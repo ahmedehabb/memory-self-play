@@ -2,7 +2,10 @@ import re
 from functools import partial
 from typing import Any, Dict
 
+import logging
 import numpy as np
+
+logger = logging.getLogger(__name__)
 import torch
 import verl
 from verl import DataProto
@@ -62,7 +65,12 @@ def quarl_compute_data_metrics(tokenizer, batch: DataProto, use_critic: bool = T
     prompt_length = response_info["prompt_length"]
     think_length = batch.batch["think_length"].float()
     answer_length = batch.batch["answer_length"].float()
-    metrics = compute_data_metrics(batch, use_critic=use_critic)
+    try:
+        metrics = compute_data_metrics(batch, use_critic=use_critic)
+    except RuntimeError as e:
+        # e.g. all-dummy batches (0% extraction) leave valid_adv empty -> torch.max fails
+        logger.warning(f"compute_data_metrics failed ({e}); continuing without data metrics")
+        metrics = {}
 
     
     if think_total_lengths:
