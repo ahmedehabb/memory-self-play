@@ -127,6 +127,7 @@ ROLLOUT_TP=${ROLLOUT_TP:-2}
 ROLLOUT_N=${ROLLOUT_N:-2}
 WRITER_N=${WRITER_N:-4}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
+LEARNING_RATE=${LEARNING_RATE:-1e-6}
 # GRPO is the reference writer recipe.  REINFORCE++ must be an explicit
 # ablation: the no-GRPO arm collapsed after step 20 when the old default was
 # inherited accidentally by a relaunch.
@@ -170,7 +171,7 @@ python3 -m quarl.main_rl \
     data.shuffle=True \
     data.custom_cls.name=null \
     actor_rollout_ref.model.path=${ACTOR_PATH} \
-    actor_rollout_ref.actor.optim.lr=1e-6 \
+    actor_rollout_ref.actor.optim.lr=${LEARNING_RATE} \
     actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
