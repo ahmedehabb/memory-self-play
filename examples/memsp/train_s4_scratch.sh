@@ -128,6 +128,7 @@ ROLLOUT_N=${ROLLOUT_N:-2}
 WRITER_N=${WRITER_N:-4}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
 LEARNING_RATE=${LEARNING_RATE:-1e-6}
+KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # GRPO is the reference writer recipe.  REINFORCE++ must be an explicit
 # ablation: the no-GRPO arm collapsed after step 20 when the old default was
 # inherited accidentally by a relaunch.
@@ -179,7 +180,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=False \
     actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=0.01 \
+    actor_rollout_ref.actor.kl_loss_coef=${KL_LOSS_COEF} \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
