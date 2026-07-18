@@ -25,7 +25,10 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.ebnf_composer import EBNFComposer
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.qwen25_detector import Qwen25Detector
-from sglang.srt.openai_api.protocol import Tool
+try:
+    from sglang.srt.openai_api.protocol import Tool  # sglang <= 0.4.6
+except ModuleNotFoundError:
+    from sglang.srt.entrypoints.openai.protocol import Tool  # sglang >= 0.4.7
 from tensordict import TensorDict
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.nn.utils.rnn import pad_sequence
@@ -268,8 +271,20 @@ class QuarkSGLangRollout(SGLangRollout):
             zip(prompts.non_tensor_batch["raw_prompt"], multi_modal_data_list)
         ):
             if self._tool_schemas:
-                _tools_kwargs = prompts.non_tensor_batch["tools_kwargs"][data_idx]
-                _tool_schemas = [self._tool_map[k].get_openai_tool_schema() for k in _tools_kwargs.keys()]
+                # HuggingFace datasets materialize a missing dict-valued column as
+                # None.  Mixed tool/no-tool batches are valid (for example an
+                # empty memory next to searchable memories), so normalize every
+                # row before looking up its schemas.
+                tools_column = prompts.non_tensor_batch.get("tools_kwargs")
+                _tools_kwargs = (tools_column[data_idx] if tools_column is not None else None) or {}
+                unknown = set(_tools_kwargs) - set(self._tool_map)
+                if unknown:
+                    raise ValueError(f"Unknown rollout tools for row {data_idx}: {sorted(unknown)}")
+                _tool_schemas = [self._tool_map[k].get_openai_tool_schema() for k in _tools_kwargs]
+                # Multi-turn requests are reconstructed from their messages.
+                # Callers must therefore bound message content before dispatch;
+                # silently using the dataset's left-truncated tensor can remove
+                # the system prompt and corrupt role behaviour.
                 _input_ids = None
                 _attention_mask = None
             else:
@@ -283,9 +298,9 @@ class QuarkSGLangRollout(SGLangRollout):
             else:
                 _interaction_kwargs = {}
 
-            if "tools_kwargs" in prompts.non_tensor_batch:
+            if _tools_kwargs:
                 ground_truth = (
-                    prompts.non_tensor_batch["tools_kwargs"][data_idx]
+                    _tools_kwargs
                     .get("search", {})
                     .get("create_kwargs", {})
                     .get("ground_truth", None)
@@ -590,7 +605,11 @@ class QuarkSGLangRollout(SGLangRollout):
             req_list = self._preprocess_prompt_to_async_rollout_requests(
                 prompts,
             )
-            loop = asyncio.get_event_loop()
+            try:
+                loop = asyncio.get_event_loop()
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
             output_req_list = loop.run_until_complete(
                 asyncio.gather(
                     *[self._async_rollout_a_request(req, do_sample, is_validate, **kwargs) for req in req_list],
@@ -695,13 +714,31 @@ class QuarkSGLangRollout(SGLangRollout):
             error_message = "\n".join(error_message_lines)
             assert req.input_ids.shape[-1] <= self.config.max_model_len, error_message
 
+            if req.prompt_ids.shape[-1] > self.config.prompt_length:
+                logger.warning(
+                    f"{req.request_id=} has prompt_ids length {req.prompt_ids.shape[-1]} "
+                    f"greater than max_prompt_len {self.config.prompt_length}; left truncating "
+                    "the rollout tensors to the configured distributed shape"
+                )
+                max_prompt = self.config.prompt_length
+                req.prompt_ids = req.prompt_ids[..., -max_prompt:]
+                req.prompt_attention_mask = req.prompt_attention_mask[..., -max_prompt:]
+                req.prompt_position_ids = req.prompt_position_ids[..., -max_prompt:]
+                req.prompt_loss_mask = req.prompt_loss_mask[..., -max_prompt:]
+
             prompt_ids.append(req.prompt_ids.to(tgt_device).squeeze(0))
             response_ids.append(req.response_ids.to(tgt_device).squeeze(0))
             if req.response_ids.shape[-1] > self.config.response_length:
                 logger.warning(
                     f"""{req.request_id=} has response_ids length {req.response_ids.shape[-1]}
-                    greater than max_response_len {self.config.response_length},\n{req=}"""
+                    greater than max_response_len {self.config.response_length}; truncating
+                    the rollout tensors to the configured distributed shape"""
                 )
+                max_response = self.config.response_length
+                req.response_ids = req.response_ids[..., :max_response]
+                req.response_attention_mask = req.response_attention_mask[..., :max_response]
+                req.response_position_ids = req.response_position_ids[..., :max_response]
+                req.response_loss_mask = req.response_loss_mask[..., :max_response]
             prompt_attention_mask.append(req.prompt_attention_mask.to(tgt_device).squeeze(0))
             response_attention_mask.append(req.response_attention_mask.to(tgt_device).squeeze(0))
             prompt_position_ids.append(req.prompt_position_ids.to(tgt_device).squeeze(0))
@@ -796,7 +833,11 @@ class QuarkSGLangRollout(SGLangRollout):
 
         # free cache engine
         if self._engine is not None and self._tp_rank == 0:
-            loop = asyncio.get_event_loop()
+            try:
+                loop = asyncio.get_event_loop()
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
             loop.run_until_complete(self._engine.flush_cache())
 
         non_tensor_batch = {

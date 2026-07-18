@@ -1,0 +1,176 @@
+"""M2 acceptance tests for the per-episode memory server (plan M2)."""
+
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quarl/tool"))
+import memory_server  # noqa: E402
+
+
+@pytest.fixture()
+def client():
+    memory_server._stores.clear()
+    return TestClient(memory_server.app)
+
+
+def test_budget_enforced(client):
+    long_entry = " ".join(["tok"] * 600)  # 600 whitespace tokens > default 512
+    r = client.post("/write", json={"episode_id": "e1", "entries": [long_entry]}).json()
+    assert r["ok"] is False and "budget" in r["error"]
+    # rejected write must leave the store untouched
+    d = client.post("/dump", json={"episode_id": "e1"}).json()
+    assert d["entries"] == []
+
+
+def test_budget_partial_batch_atomic(client):
+    ok_entry = " ".join(["tok"] * 400)
+    over_entry = " ".join(["tok"] * 200)
+    r = client.post("/write", json={"episode_id": "e2", "entries": [ok_entry, over_entry]}).json()
+    assert r["ok"] is False
+    assert client.post("/dump", json={"episode_id": "e2"}).json()["entries"] == []
+
+
+def test_commit_freezes(client):
+    r = client.post("/write", json={"episode_id": "e3", "entries": ["Alice lives in Berlin"]}).json()
+    assert r["ok"] is True
+    assert client.post("/commit", json={"episode_id": "e3"}).json()["ok"] is True
+    r = client.post("/write", json={"episode_id": "e3", "entries": ["Alice moved to Munich"]}).json()
+    assert r["ok"] is False and "committed" in r["error"]
+    d = client.post("/dump", json={"episode_id": "e3"}).json()
+    assert len(d["entries"]) == 1 and d["committed"] is True
+
+
+def test_search_is_episode_scoped(client):
+    client.post("/write", json={"episode_id": "eA", "entries": ["Alice adopted a cat named Whiskers"]})
+    client.post("/write", json={"episode_id": "eB", "entries": ["Bob bought a red bicycle"]})
+    client.post("/commit", json={"episode_id": "eA"})
+    client.post("/commit", json={"episode_id": "eB"})
+
+    hits = client.post("/search", json={"episode_id": "eA", "queries": ["cat Whiskers"], "topk": 3}).json()["result"][0]
+    assert hits and all("Whiskers" in h["text"] for h in hits)
+    assert not any("bicycle" in h["text"] for h in hits)
+
+    hits_b = client.post("/search", json={"episode_id": "eB", "queries": ["cat Whiskers"], "topk": 3}).json()["result"][0]
+    assert not any("Whiskers" in h["text"] for h in hits_b)
+
+
+def test_empty_and_zero_signal_search_return_no_arbitrary_docs(client):
+    client.post("/write", json={"episode_id": "search-safe", "entries": ["Alice lives in Berlin"]})
+    client.post("/commit", json={"episode_id": "search-safe"})
+    assert client.post("/search", json={
+        "episode_id": "search-safe", "queries": [""], "topk": 3
+    }).json()["result"] == [[]]
+
+
+def test_provenance_is_retrievable_with_natural_date_vocabulary(client):
+    episode = "date-alias"
+    client.post("/write", json={
+        "episode_id": episode,
+        "entries": ["[source_sessions: s13@3:00 pm on 25 May, 2022] Nate walked Max."],
+    })
+    client.post("/commit", json={"episode_id": episode})
+    hits = client.post("/search", json={
+        "episode_id": episode,
+        "queries": ["What was the conversation recording date?"],
+    }).json()["result"][0]
+    assert hits and "25 May, 2022" in hits[0]["text"]
+    assert client.post("/search", json={
+        "episode_id": "search-safe", "queries": ["unrelated-zebra-token"], "topk": 3
+    }).json()["result"] == [[]]
+
+
+def test_update_delete_ops(client):
+    r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "add", "text": "Alice lives in Berlin"}]}).json()
+    eid = r["results"][0]["id"]
+    r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": eid, "text": "Alice lives in Munich"}]}).json()
+    assert r["ok"] is True
+    d = client.post("/dump", json={"episode_id": "e4"}).json()
+    assert d["entries"][0]["fact"] == "Alice lives in Munich"
+    r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "delete", "id": eid}]}).json()
+    assert r["ok"] is True
+    assert client.post("/dump", json={"episode_id": "e4"}).json()["entries"] == []
+    # bad ops
+    assert client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": "nope", "text": "x"}]}).json()["ok"] is False
+
+
+def test_update_unions_trusted_lineage(client):
+    old = (
+        '[source_sessions: s1@1 May 2023] [source_spans: s1:3] Alice lived in Berlin. '
+        '<source_evidence span_id="s1:3">Alice: I live in Berlin.</source_evidence>'
+    )
+    new = (
+        '[source_sessions: s2@2 May 2023] [source_spans: s2:4] Alice moved from Berlin to Munich. '
+        '<source_evidence span_id="s2:4">Alice: I moved to Munich.</source_evidence>'
+    )
+    result = client.post("/write", json={
+        "episode_id": "lineage-update", "budget_tokens": 512,
+        "entries": [{"op": "add", "text": old}],
+    }).json()
+    eid = result["results"][0]["id"]
+    assert client.post("/write", json={
+        "episode_id": "lineage-update",
+        "entries": [{"op": "update", "id": eid, "text": new}],
+    }).json()["ok"]
+    entry = client.post("/dump", json={"episode_id": "lineage-update"}).json()["entries"][0]
+    assert entry["source_span_ids"] == ["s2:4"]
+    assert entry["fact"] == "Alice moved from Berlin to Munich."
+    assert len(entry["source_sessions"]) == 1
+    assert entry["history"] == [{
+        "fact": "Alice lived in Berlin.",
+        "source_sessions": [{"session_id": "s1", "timestamp": "1 May 2023"}],
+        "source_span_ids": ["s1:3"],
+        "status": "superseded",
+    }]
+
+
+def test_correction_marks_old_claim_retracted(client):
+    result = client.post("/write", json={
+        "episode_id": "correction", "budget_tokens": 128,
+        "entries": [{"op": "add", "fact": "Alice lives in Berlin."}],
+    }).json()
+    eid = result["results"][0]["id"]
+    assert client.post("/write", json={
+        "episode_id": "correction", "entries": [{
+            "op": "update", "id": eid, "update_kind": "correction",
+            "fact": "Alice has always lived in Munich.",
+        }],
+    }).json()["ok"]
+    entry = client.post("/dump", json={"episode_id": "correction"}).json()["entries"][0]
+    assert entry["history"][0]["status"] == "retracted"
+
+
+def test_per_episode_budget_override(client):
+    r = client.post("/write", json={"episode_id": "e5", "budget_tokens": 5, "entries": ["one two three four five six"]}).json()
+    assert r["ok"] is False
+    r = client.post("/write", json={"episode_id": "e5", "entries": ["one two three"]}).json()
+    assert r["ok"] is True and r["budget_tokens"] == 5
+
+
+def test_reset(client):
+    client.post("/write", json={"episode_id": "e6", "entries": ["x"]})
+    client.post("/commit", json={"episode_id": "e6"})
+    client.post("/reset", json={"episode_id": "e6"})
+    r = client.post("/write", json={"episode_id": "e6", "entries": ["fresh"]}).json()
+    assert r["ok"] is True
+
+
+def test_status_reports_budget_counter(client, monkeypatch):
+    monkeypatch.setattr(memory_server, "_tokenizer", None)
+    monkeypatch.setattr(memory_server, "_tokenizer_name", None)
+    status = client.get("/status").json()
+    assert status["tokenizer_enabled"] is False
+    assert status["default_budget_tokens"] == memory_server.DEFAULT_BUDGET
+
+    class TinyTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return list(text)  # deliberately differs from whitespace counting
+
+    monkeypatch.setattr(memory_server, "_tokenizer", TinyTokenizer())
+    monkeypatch.setattr(memory_server, "_tokenizer_name", "tiny-test")
+    assert memory_server.count_tokens("a b") == 3
+    status = client.get("/status").json()
+    assert status["tokenizer_enabled"] is True
+    assert status["tokenizer_name"] == "tiny-test"

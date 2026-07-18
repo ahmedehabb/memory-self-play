@@ -80,7 +80,12 @@ class TaskRunner:
 
         # Check if self-play is enabled
         use_self_play = config.get("self_play", {}).get("enable", False)
-        if use_self_play:
+        use_memsp = config.get("memsp", {}).get("enable", False)
+        if use_memsp:
+            from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer as TrainerClass
+
+            print("Using MemSP (memory self-play) Trainer")
+        elif use_self_play:
             from quarl.trainer.ppo.ssp_ray_trainer import SSPRayPPOTrainer as TrainerClass
 
             print("Using Self-Play PPO Trainer")

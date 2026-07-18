@@ -1,0 +1,332 @@
+"""Per-episode memory store server for MemSP (plan M2.1).
+
+Fork of examples/sglang_multiturn/search_r1_like/local_dense_retriever/retrieval_server.py,
+with the global wiki corpus replaced by per-episode namespaced stores.
+
+Endpoints:
+  POST /write   {episode_id, entries[], budget_tokens?}  - append/update/delete entries;
+                 rejects if the store would exceed the token budget B, or is committed.
+  POST /commit  {episode_id}                             - freeze the store. Further writes
+                 are rejected: this mechanically enforces the temporal firewall (risk #3).
+  POST /search  {episode_id, queries[], topk?}           - BM25 over the episode's entries.
+  POST /dump    {episode_id}                              - full memory (for the sufficiency judge).
+  POST /reset   {episode_id?}                             - clear one episode, or all.
+  GET  /status
+
+Entries may be plain strings (op=add) or {op: add|update|delete, id?, text?} —
+the op schema is what stage 2 (M6) uses for incremental memory maintenance.
+
+Token counting uses a HF tokenizer when --tokenizer is given, else whitespace tokens.
+The count must match what the trainer uses for the size penalty; keep them in sync.
+"""
+
+import argparse
+import re
+import threading
+from typing import Dict, List, Optional, Union
+
+import uvicorn
+from fastapi import FastAPI
+from pydantic import BaseModel
+from quarl.memsp.stage2_prompts import (
+    charged_text, merge_structured_entry, normalize_entry, solver_view,
+)
+
+_WORD_RE = re.compile(r"\S+")
+
+_tokenizer = None  # set in __main__ when --tokenizer is given
+_tokenizer_name = None
+
+
+def count_tokens(text: str) -> int:
+    if _tokenizer is not None:
+        return len(_tokenizer.encode(text, add_special_tokens=False))
+    return len(_WORD_RE.findall(text))
+
+
+def _bm25_tokenize(text: str) -> List[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def _bm25_document_tokens(text: str, has_timestamp: bool = False) -> List[str]:
+    """Expose machine-readable provenance through natural date vocabulary."""
+    tokens = _bm25_tokenize(text)
+    if has_timestamp or "source_sessions" in tokens:
+        tokens.extend(["source", "session", "sessions", "timestamp", "date",
+                       "conversation", "recorded", "recording"])
+    return tokens
+
+
+class EpisodeStore:
+    def __init__(self, budget_tokens: int):
+        self.budget_tokens = budget_tokens
+        self.entries: Dict[str, dict] = {}  # structured, insertion-ordered
+        self.committed = False
+        self._next_id = 0
+
+    def new_id(self) -> str:
+        self._next_id += 1
+        return f"m{self._next_id}"
+
+    def total_tokens(self) -> int:
+        return sum(count_tokens(charged_text(e)) for e in self.entries.values())
+
+
+class WriteEntry(BaseModel):
+    op: str = "add"  # add | update | delete
+    id: Optional[str] = None
+    text: Optional[str] = None
+    fact: Optional[str] = None
+    source_sessions: List[dict] = []
+    source_span_ids: List[str] = []
+    history: List[dict] = []
+    update_kind: str = "progression"
+
+
+class WriteRequest(BaseModel):
+    episode_id: str
+    entries: List[Union[str, WriteEntry]]
+    budget_tokens: Optional[int] = None  # only honored on the episode's first write
+
+
+class EpisodeRequest(BaseModel):
+    episode_id: str
+
+
+class ResetRequest(BaseModel):
+    episode_id: Optional[str] = None
+
+
+class SearchRequest(BaseModel):
+    episode_id: str
+    queries: List[str]
+    topk: int = 3
+    return_scores: bool = False
+    backend: str = "bm25"  # bm25 | dense | hybrid
+
+
+class DenseEncoder:
+    """Optional small HF encoder for per-episode dense/hybrid retrieval."""
+
+    def __init__(self, model_path: str, device: str = "cpu"):
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+        self.torch = torch
+        self.device = device
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True, trust_remote_code=True)
+        self.model = AutoModel.from_pretrained(model_path, trust_remote_code=True).to(device).eval()
+
+    def encode(self, texts):
+        torch = self.torch
+        inp = self.tokenizer(texts, padding=True, truncation=True, max_length=256, return_tensors="pt")
+        inp = {k: v.to(self.device) for k, v in inp.items()}
+        with torch.no_grad():
+            hidden = self.model(**inp).last_hidden_state
+            mask = inp["attention_mask"].unsqueeze(-1)
+            emb = (hidden * mask).sum(1) / mask.sum(1).clamp_min(1)
+            emb = torch.nn.functional.normalize(emb, dim=-1)
+        return emb.cpu()
+
+    def similarities(self, query, texts):
+        emb = self.encode([query] + texts)
+        return (emb[1:] @ emb[0]).tolist()
+
+
+app = FastAPI()
+_stores: Dict[str, EpisodeStore] = {}
+_lock = threading.Lock()
+DEFAULT_BUDGET = 512
+_dense_encoder = None
+
+
+def _get_store(episode_id: str, budget: Optional[int] = None) -> EpisodeStore:
+    with _lock:
+        if episode_id not in _stores:
+            _stores[episode_id] = EpisodeStore(budget or DEFAULT_BUDGET)
+        return _stores[episode_id]
+
+
+@app.post("/write")
+def write(req: WriteRequest):
+    store = _get_store(req.episode_id, req.budget_tokens)
+    with _lock:
+        if store.committed:
+            return {"ok": False, "error": "episode is committed; writes rejected"}
+
+        # apply ops to a copy so budget violations leave the store untouched
+        staged = dict(store.entries)
+        results = []
+        for raw in req.entries:
+            e = WriteEntry(text=raw) if isinstance(raw, str) else raw
+            op = e.op.lower()
+            if op == "add":
+                if not (e.fact or e.text):
+                    return {"ok": False, "error": "add requires text"}
+                eid = e.id or store.new_id()
+                staged[eid] = normalize_entry({**e.model_dump(), "id": eid})
+                results.append({"op": "add", "id": eid})
+            elif op == "update":
+                if not e.id or e.id not in staged:
+                    return {"ok": False, "error": f"update: unknown id {e.id!r}"}
+                if not (e.fact or e.text):
+                    return {"ok": False, "error": "update requires text"}
+                staged[e.id] = merge_structured_entry(staged[e.id], e.model_dump())
+                results.append({"op": "update", "id": e.id})
+            elif op == "delete":
+                if not e.id or e.id not in staged:
+                    return {"ok": False, "error": f"delete: unknown id {e.id!r}"}
+                del staged[e.id]
+                results.append({"op": "delete", "id": e.id})
+            else:
+                return {"ok": False, "error": f"unknown op {op!r}"}
+
+        total = sum(count_tokens(charged_text(e)) for e in staged.values())
+        current = store.total_tokens()
+        # reject growth past the budget, but always allow shrinking ops —
+        # otherwise a store that arrives full can never be consolidated
+        if total > store.budget_tokens and total >= current:
+            return {
+                "ok": False,
+                "error": "budget exceeded",
+                "budget_tokens": store.budget_tokens,
+                "would_be_tokens": total,
+                "current_tokens": current,
+            }
+
+        store.entries = staged
+        return {"ok": True, "results": results, "total_tokens": total,
+                "budget_tokens": store.budget_tokens, "n_entries": len(staged)}
+
+
+@app.post("/commit")
+def commit(req: EpisodeRequest):
+    store = _get_store(req.episode_id)
+    with _lock:
+        store.committed = True
+        return {"ok": True, "n_entries": len(store.entries), "total_tokens": store.total_tokens()}
+
+
+@app.post("/search")
+def search(req: SearchRequest):
+    from rank_bm25 import BM25Okapi
+
+    store = _stores.get(req.episode_id)
+    if store is None or not store.entries:
+        return {"result": [[] for _ in req.queries]}
+
+    ids = list(store.entries)
+    texts = [solver_view(store.entries[i]) for i in ids]
+    document_tokens = [
+        _bm25_document_tokens(t, bool(store.entries[i].get("source_sessions")))
+        for i, t in zip(ids, texts)
+    ]
+    document_token_sets = [set(tokens) for tokens in document_tokens]
+    bm25 = BM25Okapi(document_tokens)
+
+    resp = []
+    for q in req.queries:
+        query_tokens = _bm25_tokenize(q)
+        if not query_tokens:
+            resp.append([])
+            continue
+        bm25_scores = bm25.get_scores(query_tokens)
+        scores = bm25_scores
+        if req.backend in ("dense", "hybrid"):
+            if _dense_encoder is None:
+                raise ValueError("dense retrieval requested but server has no --embedding_model")
+            dense_scores = _dense_encoder.similarities(q, texts)
+            if req.backend == "dense":
+                scores = dense_scores
+            else:
+                def norm(values):
+                    lo, hi = float(min(values)), float(max(values))
+                    return [(float(v) - lo) / (hi - lo) if hi > lo else 0.0 for v in values]
+                scores = [a + b for a, b in zip(norm(bm25_scores), norm(dense_scores))]
+        # A BM25 score is not a match predicate.  In very small episode stores
+        # (especially a single document), rank_bm25 can assign matching terms
+        # zero or negative IDF.  Filtering on score > 0 therefore hid exact
+        # memories and provenance/date aliases.  Use lexical overlap to decide
+        # BM25 eligibility, and reserve the score only for ranking.
+        if req.backend == "bm25":
+            query_token_set = set(query_tokens)
+            eligible = [
+                i for i, doc_tokens in enumerate(document_token_sets)
+                if query_token_set.intersection(doc_tokens)
+            ]
+        else:
+            eligible = list(range(len(ids)))
+        ranked = sorted(eligible, key=lambda i: float(scores[i]), reverse=True)[: req.topk]
+        hits = []
+        for i in ranked:
+            entry = store.entries[ids[i]]
+            doc = {
+                "id": ids[i], "title": ids[i], "fact": entry["fact"],
+                "timestamps": [s.get("timestamp", "unknown")
+                               for s in entry.get("source_sessions", [])],
+                "history": entry.get("history", []),
+                "text": texts[i], "contents": texts[i],
+            }
+            hits.append({"document": doc, "score": float(scores[i])} if req.return_scores else doc)
+        resp.append(hits)
+    return {"result": resp}
+
+
+@app.post("/dump")
+def dump(req: EpisodeRequest):
+    store = _stores.get(req.episode_id)
+    if store is None:
+        return {"ok": False, "error": "unknown episode"}
+    return {
+        "ok": True,
+        "entries": [dict(e, id=i) for i, e in store.entries.items()],
+        "total_tokens": store.total_tokens(),
+        "committed": store.committed,
+    }
+
+
+@app.post("/reset")
+def reset(req: ResetRequest):
+    with _lock:
+        if req.episode_id is None:
+            n = len(_stores)
+            _stores.clear()
+        else:
+            n = int(req.episode_id in _stores)
+            _stores.pop(req.episode_id, None)
+    return {"ok": True, "cleared": n}
+
+
+@app.get("/status")
+def status():
+    return {
+        "ok": True,
+        "episodes": len(_stores),
+        "tokenizer_enabled": _tokenizer is not None,
+        "tokenizer_name": _tokenizer_name,
+        "default_budget_tokens": DEFAULT_BUDGET,
+        "dense_retrieval_enabled": _dense_encoder is not None,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Launch the per-episode memory store server.")
+    parser.add_argument("--port", type=int, default=8100)
+    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--default_budget", type=int, default=512, help="Default token budget B per episode.")
+    parser.add_argument("--tokenizer", type=str, default=None,
+                        help="HF tokenizer path for token counting (else whitespace tokens).")
+    parser.add_argument("--embedding_model", type=str, default=None,
+                        help="Optional HF encoder for dense/hybrid retrieval.")
+    parser.add_argument("--embedding_device", type=str, default="cpu")
+    args = parser.parse_args()
+
+    DEFAULT_BUDGET = args.default_budget
+    if args.tokenizer:
+        from transformers import AutoTokenizer
+
+        _tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True, trust_remote_code=True)
+        _tokenizer_name = args.tokenizer
+    if args.embedding_model:
+        _dense_encoder = DenseEncoder(args.embedding_model, args.embedding_device)
+
+    uvicorn.run(app, host=args.host, port=args.port)

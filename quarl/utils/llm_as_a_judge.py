@@ -38,11 +38,13 @@ Evaluation Criteria:
 3. For textual questions, the core meaning must be correct.
 4. Differences in wording or language are allowed as long as the core answer is the same.
 5. If the model answer includes the correct answer and does not contain conflicting information, it is also considered correct.
+6. If the reference answer lists multiple distinct items, the model answer must cover all of them; covering only some of the items is Wrong.
 
 Please respond only with "Correct" or "Wrong". Do not provide any additional explanation.
 """
 
         try:
+            is_gptoss = "gpt-oss" in self.model.lower()
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -53,13 +55,18 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.1,
-                max_tokens=10,
+                max_tokens=256 if is_gptoss else 10,
+                extra_body={"reasoning_effort": "low"} if is_gptoss else {},
             )
 
-            judgment = response.choices[0].message.content.strip()
+            judgment = (response.choices[0].message.content or "").strip()
             logger.debug(f"LLM judgment result: {judgment}")
 
-            return "correct" in judgment.lower()
+            normalized = judgment.casefold()
+            if normalized not in {"correct", "wrong"}:
+                logger.error("LLM match judge violated output contract: %r", judgment)
+                return False
+            return normalized == "correct"
 
         except Exception as e:
             logger.error(f"LLM judgment error: {e}")
@@ -89,7 +96,7 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                 results.append(False)
         return results
 
-    def model_based_answer(self, materials, question) -> str:
+    def model_based_answer(self, materials, question, temperature: float = 0.1, max_tokens: int = 70) -> str:
         """
         Model-based answer generation
         """
@@ -99,23 +106,163 @@ Answer the given question based on the provided materials. You should first cond
 """
 
         try:
+            is_gptoss = "gpt-oss" in self.model.lower()
             response_result = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": "You are a helpful assistant."},
                     {"role": "user", "content": prompt},
                 ],
-                temperature=0.1,
-                max_tokens=70,
+                temperature=temperature,
+                max_tokens=max(max_tokens, 256) if is_gptoss else max_tokens,
+                extra_body={"reasoning_effort": "low"} if is_gptoss else {},
             )
 
-            answer = response_result.choices[0].message.content.strip()
+            answer = (response_result.choices[0].message.content or "").strip()
 
             return answer
 
         except Exception as e:
             logger.error(f"LLM answer error: {e}")
             return ""
+
+    def sufficiency_check(
+        self,
+        memory: str,
+        question: str,
+        golden_answer: Any,
+        n_votes: int = 3,
+        method: str = "answer_match",
+        temperature: float = 0.7,
+    ) -> Dict[str, Any]:
+        """Judge whether `memory` alone suffices to answer `question` with `golden_answer`.
+
+        Used as the writer's dense reward and the solver's curator (MemSP plan M4.3).
+
+        method:
+            "answer_match" - judge answers the question from the memory only, then the
+                             answer is matched against the gold (reuses SSP's two calls).
+            "direct"       - judge is shown memory + question + gold and asked yes/no
+                             whether the memory contains sufficient information.
+        Majority vote over n_votes samples; ties count as insufficient.
+        """
+        votes: List[bool] = []
+        details: List[str] = []
+        errors: List[str] = []
+        temp = temperature if n_votes > 1 else 0.1
+        answer_prompt = f"""
+Answer the question using ONLY the memory entries below.
+
+Rules:
+- Entries may begin with a bracketed session timestamp like "[1:56 pm on 8 May, 2023]". Resolve any relative time expressions in the entries ("yesterday", "next month", "last summer") into absolute dates using that entry's timestamp, and answer with the absolute date.
+- If the question asks for multiple items, list ALL items supported by the memory.
+- Check every entry carefully, including descriptions of shared photos. Reasonable inference from what the entries say is allowed.
+- Only if, after checking every entry, the needed fact is genuinely absent, reply exactly: insufficient information
+
+First reason very concisely (under 50 words), then give your final answer after 'Answer:'.
+
+MEMORY:
+{memory}
+
+Question: {question}
+"""
+        for _ in range(n_votes):
+            extra_body = ({"reasoning_effort": "low"}
+                          if "gpt-oss" in self.model.lower() else {})
+            if method == "answer_match":
+                try:
+                    resp = self.client.chat.completions.create(
+                        model=self.model,
+                        messages=[
+                            {"role": "system", "content": "You are a careful assistant that answers strictly from the provided memory."},
+                            {"role": "user", "content": answer_prompt},
+                        ],
+                        temperature=temp,
+                        max_tokens=200,
+                        extra_body=extra_body,
+                    )
+                    ans = (resp.choices[0].message.content or "").strip()
+                except Exception as e:
+                    logger.error(f"LLM sufficiency answer error: {e}")
+                    ans = "insufficient information"
+                    errors.append(str(e))
+                if "insufficient information" in ans.lower():
+                    ok = False
+                else:
+                    ok = self.model_based_match(question, golden_answer, ans)
+                votes.append(ok)
+                details.append(ans)
+            elif method == "direct":
+                prompt = f"""
+You are auditing a memory store. Decide whether the MEMORY below contains sufficient information to derive the reference answer to the question. The answer must be derivable from the memory alone, without outside knowledge.
+
+If the reference answer is an absolute date/month/year and the memory instead states a relative time expression (e.g. "one year ago", "last month"), resolve that expression against the memory's own attached timestamp before deciding -- treat it as sufficient if the resolved date matches, do not mark it insufficient merely because the wording is relative rather than absolute.
+
+MEMORY:
+{memory}
+
+Question: {question}
+Reference Answer: {golden_answer}
+
+Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words, e.g. "No: memory never mentions the puppy's name". Do not write anything else.
+"""
+                call_error = None
+                try:
+                    resp = self.client.chat.completions.create(
+                        model=self.model,
+                        messages=[
+                            {"role": "system", "content": "You are a strict auditor of memory sufficiency."},
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=temp,
+                        # Reasoning models such as GPT-OSS spend completion
+                        # tokens in a separate reasoning channel before emitting
+                        # the final Yes/No. Five tokens can therefore yield an
+                        # empty `content` and a systematic false negative.
+                        # GPT-OSS commonly spends 130--250 tokens in hidden
+                        # reasoning even for a short binary audit.  With real
+                        # 1k-token memory banks, a 256-token cap can therefore
+                        # finish with empty `content` despite a healthy server.
+                        # Leave enough headroom for reasoning plus the required
+                        # one-line verdict; the prompt still constrains visible
+                        # output to 12 words.
+                        max_tokens=512,
+                        extra_body=extra_body,
+                    )
+                    text = (resp.choices[0].message.content or "").strip()
+                except Exception as e:
+                    logger.error(f"LLM sufficiency error: {e}")
+                    text = ""
+                    call_error = str(e)
+                match = re.fullmatch(r"(Yes|No):\s+([^\r\n]+)", text)
+                if match is None:
+                    # Count one failed request as one failed vote. Previously
+                    # an API exception was appended here a second time as a
+                    # format error, so one timeout looked like a 2/3 judge
+                    # outage and incorrectly aborted the entire train step.
+                    if call_error is not None:
+                        errors.append(call_error)
+                    elif not text:
+                        errors.append("empty response")
+                    else:
+                        errors.append(f"judge violated output contract: {text!r}")
+                    votes.append(False)
+                else:
+                    votes.append(match.group(1) == "Yes")
+                details.append(text)
+            else:
+                raise ValueError(f"unknown sufficiency method: {method}")
+
+        # Never turn a dead/misconfigured judge into a writer-learning signal.
+        # A single failed vote can be outvoted, but if a majority of the calls
+        # failed there is no trustworthy verdict to return.  The trainer lets
+        # this exception abort the step instead of recording a false write gap.
+        if len(errors) * 2 >= n_votes:
+            raise RuntimeError(
+                f"sufficiency judge failed on {len(errors)}/{n_votes} votes: {errors[0]}"
+            )
+        sufficient = sum(votes) * 2 > len(votes)
+        return {"sufficient": sufficient, "votes": votes, "details": details, "errors": errors}
 
     def close(self):
         """Close client connection"""

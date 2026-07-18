@@ -819,14 +819,18 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                         if our_name in adapted_timing_raw and expected_name not in adapted_timing_raw:
                             adapted_timing_raw[expected_name] = adapted_timing_raw[our_name]
 
-                    all_metrics.update(
-                        compute_timing_metrics(batch=representative_batch, timing_raw=adapted_timing_raw)
-                    )
-                    all_metrics.update(
-                        compute_throughout_metrics(
-                            batch=representative_batch, timing_raw=adapted_timing_raw, n_gpus=n_gpus
+                    try:
+                        all_metrics.update(
+                            compute_timing_metrics(batch=representative_batch, timing_raw=adapted_timing_raw)
                         )
-                    )
+                        all_metrics.update(
+                            compute_throughout_metrics(
+                                batch=representative_batch, timing_raw=adapted_timing_raw, n_gpus=n_gpus
+                            )
+                        )
+                    except (ZeroDivisionError, RuntimeError) as e:
+                        # degenerate batches (e.g. 0% extraction -> empty responses) break these stats
+                        logger.warning(f"timing/throughput metrics failed ({e}); continuing")
 
                     # Log metrics
                     tracking_logger.log(data=all_metrics, step=self.global_steps)
@@ -1472,8 +1476,65 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             ]:
                 gen_batch.batch[key] = gen_batch.batch[key].long()
 
+        # Rare model behavior: an immediate-EOS completion leaves response_mask
+        # entirely zero for that row. HF's remove-padding flash-attention path
+        # derives sequence boundaries from position resets and crashes with an
+        # empty-tensor RuntimeError when it finds zero total response length in
+        # a micro-batch (observed intermittently, ~1 in hundreds of steps).
+        # Force at least one valid token rather than dropping the row: dropping
+        # would break the world-size divisibility DP dispatch already relies on
+        # for this batch. The forced position holds whatever token id the model
+        # actually emitted there (typically pad/eos) -- this trajectory's own
+        # reward is unaffected, only its log-prob/entropy contribution for this
+        # one token becomes a negligible no-op instead of a crash.
+        resp_mask = gen_batch.batch["response_mask"]
+        empty_rows = resp_mask.sum(-1) == 0
+        if bool(empty_rows.any()):
+            n_empty = int(empty_rows.sum().item())
+            logger.warning(
+                f"{role}: {n_empty} degenerate zero-length response(s) this step "
+                f"(immediate EOS) -- forcing 1 valid token to avoid an empty-tensor "
+                f"crash in compute_log_prob"
+            )
+            resp_len = resp_mask.size(1)
+            resp_mask[empty_rows, 0] = 1
+            gen_batch.batch["response_mask"] = resp_mask
+            full_mask = gen_batch.batch["attention_mask"]
+            full_mask[empty_rows, -resp_len] = 1
+            gen_batch.batch["attention_mask"] = full_mask
+            # verl's remove-padding flash-attention path derives sequence
+            # boundaries from position_ids, not attention_mask directly (an
+            # earlier version of this guard patched only attention_mask and
+            # still crashed identically, because position_ids -- computed once
+            # at rollout time as cumsum(attention_mask)-1 -- was left stale).
+            # Recompute it from the now-patched attention_mask so the two never
+            # disagree.
+            if "position_ids" in gen_batch.batch.keys():
+                gen_batch.batch["position_ids"] = torch.clip(
+                    torch.cumsum(full_mask, dim=-1) - 1, min=0
+                ).to(gen_batch.batch["position_ids"].dtype)
+
         with marked_timer(f"{role}_old_log_prob", timing_raw, color="blue"):
-            old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
+            try:
+                old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
+            except Exception as e:
+                # Hard safety net: the guard above targets the one confirmed
+                # cause (stale position_ids after an immediate-EOS response),
+                # but this failure has already recurred once from a mechanism
+                # the first attempt at this guard missed. Rather than trust
+                # any single tensor-level fix completely, don't let this
+                # specific empty-packed-sequence error take down an entire
+                # training job -- skip this role's update for this step only.
+                # Any OTHER exception still propagates and crashes normally.
+                if "numel() == 0" not in str(e) and "cu_seq_lens" not in str(e):
+                    raise
+                logger.warning(
+                    f"{role}: compute_log_prob hit the empty-packed-sequence "
+                    f"error despite the response_mask/position_ids guard -- "
+                    f"skipping this role's update for step {self.global_steps} "
+                    f"rather than crashing the run: {e}"
+                )
+                return metrics
             entropys = old_log_prob.batch["entropys"]
             response_masks = gen_batch.batch["response_mask"]
             loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
@@ -1508,6 +1569,17 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             if role == "solver":
                 num_repeat = self.rollout_n
                 adv_estimator = self.config.algorithm.adv_estimator
+            elif role == "writer" and getattr(self, "writer_adv_estimator", None):
+                # A global-batch baseline still supplies recovery gradient when
+                # every alternative for one prompt has the same format failure.
+                num_repeat = getattr(self, "writer_n", self.sp_config.proposer.n)
+                adv_estimator = self.writer_adv_estimator
+            elif role == "qproposer" and getattr(self, "qprop_adv_estimator", None):
+                # MemSP M7 (SSP paper protocol): question proposer updates with
+                # REINFORCE++ (global-batch baseline) so all-rejected candidate
+                # groups still carry gradient; writer/solver stay on GRPO
+                num_repeat = getattr(self, "qprop_n", self.sp_config.proposer.n)
+                adv_estimator = self.qprop_adv_estimator
             else:
                 num_repeat = self.sp_config.proposer.n
                 if num_repeat == 1:
@@ -1877,4 +1949,3 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix="global_seqlen"
         )
         metrics.update(global_balance_stats)
-

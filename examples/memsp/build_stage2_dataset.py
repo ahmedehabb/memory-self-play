@@ -1,0 +1,193 @@
+"""M6.1: stage-2 episode dataset — (cached M_k, new sessions, mixed questions).
+
+Episode = start from the cached memory M_k (prefix cache, M6.2), ingest sessions
+k..k+j-1 (j in {1,2}) with ADD/UPDATE/DELETE ops, then answer:
+  - NEW questions        anchored in the just-ingested sessions (write-fresh signal)
+  - RETENTION questions  anchored in sessions < k (must survive in M_k + ops;
+                         judge-pass vs probe distance (k - source) is the M6
+                         acceptance curve)
+
+The writer prompt contains M_k and the new sessions ONLY — never questions
+(temporal firewall), and probe outcomes flow only to the loss (M6.3 firewall ext).
+
+Output rows are RLHFDataset-compatible; extra_info carries everything the stage-2
+trainer needs to seed the memory server and assemble solver branches.
+"""
+
+import argparse
+import json
+import random
+import re
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from quarl.memsp.stage2_prompts import (  # noqa: E402
+    WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, canonicalize_relative_date, charged_text,
+    render_memory, render_sessions, retrieve_entries,
+)
+
+WID_RE = re.compile(r"_w1_(\d+)$")
+
+
+def valid_learning_target(row):
+    """Keep only proposer-authored, canonical, answer-bearing probes.
+
+    Legacy pools included Gate-B judge rewrites as accepted examples. Those are
+    not proposer outputs and several rewrites became metadata questions rather
+    than durable-memory questions. They must never define writer reward.
+    """
+    if row.get("accepted") is not True:
+        return False
+    if row.get("relabeled") or row.get("gates", {}).get("B_supersession") != "unique":
+        return False
+    question, answer = str(row.get("q", "")).strip(), str(row.get("a", "")).strip()
+    if not question or not answer or len(answer.split()) > 10:
+        return False
+    if re.search(
+        r"\blikely\b|\bconversation take place\b|\bdate of the conversation\b|"
+        r"\bdate was (?:this |the )?conversation\b|\bdate mentioned in the conversation\b|"
+        r"\bconversation (?:was )?recorded\b|\btime was (?:the )?dialogue\b|"
+        r"\b(?:send|sent)\b.*\bmessage\b|\bwhen did\b.*\b(?:mention|discuss|"
+        r"share|express|have)\b.*\b(?:conversation|dialogue|words|photo|plans?)\b",
+        question, re.I,
+    ):
+        return False
+    return True
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--sessions-parquet", default=str(REPO / "data/streams/locomo_sessions.parquet"))
+    p.add_argument("--pool", default=str(REPO / "data/question_pools/stage2_session_pool.jsonl"))
+    p.add_argument("--prefix-cache", default=str(REPO / "data/prefix_cache"))
+    p.add_argument("--budget-base", type=int, default=128)
+    p.add_argument("--budget-per-session", type=int, default=100)
+    p.add_argument("--budget-cap", type=int, default=4096)
+    p.add_argument("--writer-topk", type=int, default=24)
+    p.add_argument("--n-new", type=int, default=2, help="new-session questions per episode")
+    p.add_argument("--n-retention", type=int, default=2, help="retention questions per episode")
+    p.add_argument("--seed", type=int, default=17)
+    p.add_argument("--output", default=str(REPO / "data/streams/stage2_episodes.parquet"))
+    args = p.parse_args()
+
+    rng = random.Random(args.seed)
+
+    # per-(stream, session) question pool
+    pool = {}
+    rejected_targets = 0
+    for line in open(args.pool):
+        r = json.loads(line)
+        if not valid_learning_target(r):
+            rejected_targets += 1
+            continue
+        m = WID_RE.search(r["window_id"])
+        if not m:
+            continue
+        r["session_idx"] = int(m.group(1))
+        pool.setdefault((r["stream_id"], r["session_idx"]), []).append(r)
+
+    df = pd.read_parquet(args.sessions_parquet)
+    rows = []
+    for sid, grp in df.groupby("stream_id"):
+        cache_file = Path(args.prefix_cache) / f"{sid}.json"
+        if not cache_file.exists():
+            print(f"skip {sid}: no prefix cache")
+            continue
+        cache = json.load(open(cache_file))
+        snapshots = {int(k): v for k, v in cache["snapshots"].items()}
+        cached_stats = {int(k): v for k, v in cache.get("session_stats", {}).items()}
+        grp = grp.sort_values("session_idx")
+        sessions = {int(r.session_idx): json.loads(r.sessions)[0] for r in grp.itertuples()}
+        n = max(sessions) + 1
+
+        for k in range(0, n - 1):
+            j = rng.choice([1, 2]) if k < n - 2 else 1
+            new_idx = [k + d for d in range(j) if (k + d) in sessions]
+            if not new_idx:
+                continue
+            new_qs = [q for i in new_idx for q in pool.get((sid, i), [])]
+            if len(new_qs) < args.n_new:
+                continue
+            old_idx = [i for i in range(k) if (sid, i) in pool]
+            ret_qs = []
+            if old_idx and args.n_retention:
+                # stratify retention probes over distance: prefer a far and a near session
+                picks = rng.sample(old_idx, min(len(old_idx), args.n_retention))
+                for i in picks:
+                    ret_qs.append(rng.choice(pool[(sid, i)]))
+
+            mk = snapshots.get(k - 1, []) if k > 0 else []
+            next_id_start = max([int(e["id"][1:]) for e in mk if e["id"].startswith("m")] or [0])
+            # per-episode budget: constant per-session compression pressure
+            last_new = k + j - 1
+            if last_new in cached_stats:
+                memory_target_tokens = int(cached_stats[last_new]["budget_tokens"])
+                budget_words = int(cached_stats[last_new].get(
+                    "capacity_tokens", memory_target_tokens
+                ))
+            else:
+                scheduled = args.budget_base + args.budget_per_session * (k + j)
+                budget_words = min(args.budget_cap, scheduled) if args.budget_cap > 0 else scheduled
+                memory_target_tokens = budget_words
+            new_sessions = [sessions[i] for i in new_idx]
+            working = retrieve_entries(
+                mk, render_sessions(new_sessions), args.writer_topk
+            )
+            # No tokenizer available in this offline dataset builder; word count
+            # is an approximation consistent with the budget schedule's own
+            # naming ("budget_words") -- the trainer recomputes the real
+            # token-based bank status online at each step regardless.
+            bank_tokens_est = sum(len(charged_text(e).split()) for e in mk)
+            prompt_user = WRITER_OPS_TEMPLATE.format(
+                budget=memory_target_tokens,
+                bank_tokens=bank_tokens_est,
+                bank_entries=len(mk),
+                shown_entries=len(working),
+                memory=render_memory(working),
+                sessions=render_sessions(new_sessions),
+            )
+
+            def pack(q, kind):
+                source_session = sessions[q["session_idx"]]
+                answer = canonicalize_relative_date(q["a"], source_session.get("timestamp", ""))
+                return {"q": q["q"], "a": answer, "qtype": q.get("qtype", ""),
+                        "kind": kind, "src_session": q["session_idx"],
+                        "distance": (k + j - 1) - q["session_idx"]}
+
+            questions = [pack(q, "new") for q in rng.sample(new_qs, args.n_new)] + \
+                        [pack(q, "retention") for q in ret_qs]
+
+            rows.append({
+                "data_source": "memsp_stage2",
+                "prompt": [{"role": "system", "content": WRITER_OPS_SYSTEM},
+                           {"role": "user", "content": prompt_user}],
+                "ability": "memory-maintenance",
+                "reward_model": {"style": "rule", "ground_truth": {"target": ["<computed downstream>"]}},
+                "extra_info": {
+                    "index": len(rows),
+                    "window_id": f"{sid}::k{k}j{j}",   # trainer pool key (unused in stage 2)
+                    "stream_id": sid,
+                    "k": k, "j": j,
+                    "budget_words": budget_words,
+                    "memory_target_tokens": memory_target_tokens,
+                    "mk_entries": json.dumps(mk, ensure_ascii=False),
+                    "next_id_start": next_id_start,
+                    "questions": json.dumps(questions, ensure_ascii=False),
+                    "need_tools_kwargs": False,
+                },
+            })
+
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(out, index=False)
+    n_ret = sum(1 for r in rows for q in json.loads(r["extra_info"]["questions"]) if q["kind"] == "retention")
+    print(f"stage-2 episodes: {len(rows)} ({n_ret} retention probes, "
+          f"{rejected_targets} invalid targets excluded) -> {out}")
+
+
+if __name__ == "__main__":
+    main()

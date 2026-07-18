@@ -46,6 +46,13 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
 
         rollout_name = self.config.rollout.name
 
+        # verl >= cb809d6 dispatches generate_sequences via a named "rollout" mesh;
+        # workers that skip this registration fail _query_dispatch_info at first use
+        is_collect = rollout_device_mesh["infer_tp"].get_local_rank() == 0
+        self._register_dispatch_collect_info(
+            "rollout", dp_rank=rollout_device_mesh["dp"].get_local_rank(), is_collect=is_collect
+        )
+
         if rollout_name in ["sglang", "sglang_async"]:
             if rollout_name == "sglang_async":
                 warnings.warn(

@@ -1,0 +1,504 @@
+"""Stage-2 (M6) shared writer-ops prompt and op parsing.
+
+The writer maintains an EXISTING memory store across sessions: it reads the store
+(entries with ids) plus the newly ingested session(s), and emits ADD/UPDATE/DELETE
+ops. Shared by the prefix-cache builder, the stage-2 dataset builder, and the
+trainer so prompts and parsing never drift apart.
+"""
+
+import json
+import re
+from datetime import timedelta
+from dateutil import parser as date_parser
+from typing import Dict, List, Tuple
+
+WRITER_OPS_SYSTEM = (
+    "You are a careful long-term memory maintainer. Preserve atomic factual evidence "
+    "across an ongoing conversation while staying within the memory budget."
+)
+
+WRITER_OPS_TEMPLATE = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
+
+CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total
+in the bank -- only the {shown_entries} most relevant to the new session(s) are shown below as your
+retrieved working set). Use this to decide whether you have room to add freely or must consolidate
+before adding.
+
+Rules:
+- LOSSLESS ATOMICITY: each entry represents exactly one durable fact, event, preference,
+  intention, personal attribute, or one coherent state progression. Never bundle unrelated
+  facts. Be concise only after preserving every answer-bearing detail: exact people, places,
+  organizations, activities, quantities, relationships, reasons, and temporal expressions.
+  Never replace a specific detail with a broader category (for example, do not rewrite
+  "psychology and a counseling certificate" as "mental-health studies"). A fact may exceed
+  40 words when that is necessary to remain faithful to its cited spans.
+- Do NOT write one summary of the session. Emit a separate ADD item for every independent durable
+  fact in the new evidence; the typed arrays are intended to hold many items.
+- SELF-CONTAINED: explicitly name the person the fact is ABOUT and avoid unresolved pronouns
+  such as he, she, they, it, this, or that. Ignore greetings, small talk, and generic remarks.
+- TIME IS ANSWER-BEARING: when time is needed to interpret a fact, retain the exact time wording
+  in that fact (for example, "yesterday", "last Sunday", or "two months ago"). The environment
+  mechanically attaches the trusted session timestamp; do not invent or separately list dates.
+- Separate a past event, a current state, and a future intention into different entries.
+- ADD a genuinely new durable fact. An item in the `add` array has exactly
+  `text,source_span_ids`; it never has `op`, `id`, or `update_kind`. Do not add a paraphrase.
+- UPDATE when new evidence concerns the SAME person and SAME state/event and progresses, corrects,
+  or refines a RETRIEVED entry. An item in the `update` array has exactly
+  `id,update_kind,text,source_span_ids`; it never has `op`.
+  Use `update_kind` = `progression`, `correction`, or `refinement`. The environment preserves the
+  old version in history, so `text` contains only the new fact. Only displayed memory ids are valid.
+- When RETRIEVED EXISTING MEMORY WORKING SET is `(empty)`, there are no addressable ids:
+  `update` and `delete` must both be empty arrays. Never guess that an id such as `m0` exists.
+- DELETE only an explicitly contradicted, exactly duplicated, or fully subsumed RETRIEVED entry.
+  An item in the `delete` array has exactly `id`; it never has `op`. Never delete an entry merely
+  because it is old.
+- Keep the total memory under {budget} model tokens. Operations apply in order. Perform safe
+  UPDATE/DELETE operations before ADD when space is tight; an ADD exceeding the budget fails.
+- Before output, perform a turn-by-turn coverage check over NEW SESSION(S): (1) every durable
+  event/state/detail has an operation, (2) its exact names, numbers, relations, reasons, and
+  time expressions survive, (3) every entry has an explicit subject, (4) every UPDATE targets the
+  same state/event, (5) every DELETE meets the strict rule, and (6) no id was invented.
+- Then perform an operation-level check: (1) split any entry containing independent facts that
+  could answer different questions, (2) remove paraphrase duplicates, (3) every cited value starts
+  with `s` and comes verbatim from a displayed NEW SESSION span_id (memory ids start with `m` and
+  can never be citations), and (4) every operation has exactly the fields required by its schema.
+- Output ONLY one JSON object inside <memory_ops> and </memory_ops>, with no other tags. Use
+  exactly three typed arrays. Do not put an `op` field inside an item:
+  {{"add":[
+    {{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}}
+  ],"update":[
+    {{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}}
+  ],"delete":[
+    {{"id":"m3"}}
+  ]}}
+- Emit the JSON in compact single-line form without indentation or explanatory whitespace so the
+  complete closing brace and </memory_ops> fit within the response limit. Escape quotes in titles
+  and names using normal valid JSON syntax.
+- The typed arrays may contain as many operations as needed. Do not write ids or source_sessions
+  inside `text`; ids for ADD and all provenance metadata are assigned by the environment. The hard
+  memory-token budget, not an arbitrary operation-count cap, determines which growth can apply.
+- Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic
+  fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.
+RETRIEVED EXISTING MEMORY WORKING SET:
+{memory}
+
+NEW SESSION(S):
+{sessions}
+
+<memory_ops>
+"""
+
+
+def provenance_prefix(sessions: List[dict]) -> str:
+    refs = [f"{s['session_id']}@{s.get('timestamp', 'unknown')}" for s in sessions]
+    return f"[source_sessions: {', '.join(refs)}]"
+
+
+def attach_provenance(op: dict, sessions: List[dict]) -> dict:
+    """Attach trusted ingestion provenance mechanically.
+
+    Provenance shown in CURRENT MEMORY is context, not policy-writable data.  Strip
+    any copied or invented provenance fields before attaching the exact sessions
+    that produced this operation.
+    """
+    op = dict(op)
+    if op.get("op") in ("add", "update") and op.get("text"):
+        # Exact evidence is environment-owned. Remove any model-authored copy so
+        # it cannot fabricate quotations or stale evidence.
+        clean_text = re.sub(
+            r"\[(?:source_sessions|source_spans)\s*:[^\]]*\]\s*", "", op["text"],
+            flags=re.IGNORECASE,
+        ).strip()
+        clean_text = re.sub(
+            r"<source_evidence\b[^>]*>.*?</source_evidence>\s*", "", clean_text,
+            flags=re.IGNORECASE | re.DOTALL,
+        ).strip()
+        clean_text = re.sub(r"\[recorded\s*:[^\]]*\]\s*", "", clean_text,
+                            flags=re.IGNORECASE).strip()
+        clean_text = re.sub(r"^(?:CURRENT|SUPERSEDED|RETRACTED)\s*:\s*", "", clean_text,
+                            flags=re.IGNORECASE).strip()
+        valid_spans = {
+            f"{session['session_id']}:{turn_idx}": turn
+            for session in sessions
+            for turn_idx, turn in enumerate(session.get("turns", []), 1)
+        }
+        requested = op.get("source_span_ids", [])
+        if not isinstance(requested, list) or not requested:
+            raise ValueError("missing source_span_ids")
+        invalid_spans = [str(value) for value in requested if str(value).strip() not in valid_spans]
+        if invalid_spans:
+            raise ValueError(f"unknown source_span_ids: {invalid_spans}")
+        cited = []
+        for span_id in requested:
+            span_id = str(span_id).strip()
+            if span_id in valid_spans and span_id not in cited:
+                cited.append(span_id)
+        cited_text = "\n".join(str(valid_spans[span_id].get("text", "")) for span_id in cited)
+        span_prefix = f"[source_spans: {', '.join(cited)}] " if cited else ""
+        # Raw turns remain in the audit corpus and are never copied into the
+        # deployable memory bank. The validated span ids are sufficient to pair
+        # a compact fact with its source during offline fidelity evaluation.
+        op["fact"] = clean_text
+        op["text"] = clean_text  # legacy transport compatibility
+        op["source_sessions"] = [
+            {"session_id": s["session_id"], "timestamp": s.get("timestamp", "unknown")}
+            for s in sessions
+        ]
+        op["source_span_ids"] = cited
+    return op
+
+
+def canonicalize_relative_date(answer: str, session_timestamp: str) -> str:
+    """Resolve simple conversational relative dates against the source session."""
+    if not answer or not session_timestamp:
+        return answer
+    try:
+        base = date_parser.parse(session_timestamp, fuzzy=True)
+    except (ValueError, TypeError, OverflowError):
+        return answer
+    low = answer.strip().lower()
+    offsets = {"today": 0, "yesterday": -1, "tomorrow": 1, "last week": -7, "next week": 7}
+    days = offsets.get(low)
+    if days is None:
+        m = re.fullmatch(r"(\d+)\s+days?\s+ago", low)
+        if m:
+            days = -int(m.group(1))
+    if days is None:
+        return answer
+    return (base + timedelta(days=days)).date().isoformat()
+
+OP_RE = re.compile(
+    r"^\s*(?:(ADD)\s*:?\s+(.+)|(UPDATE)\s+(\S+)\s*:\s*(.+)|(DELETE)\s+(\S+)\s*)$",
+    re.IGNORECASE,
+)
+OPS_BLOCK_RE = re.compile(r"<memory_ops>(.*?)(?:</memory_ops>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def normalize_entry(entry: dict) -> dict:
+    """Normalize legacy serialized entries into the leak-safe structured schema."""
+    entry = dict(entry)
+    if entry.get("fact") is not None:
+        return {
+            "id": entry.get("id"), "fact": str(entry.get("fact", "")).strip(),
+            "source_sessions": list(entry.get("source_sessions") or []),
+            "source_span_ids": list(entry.get("source_span_ids") or []),
+            "history": list(entry.get("history") or []),
+        }
+    text = str(entry.get("text", ""))
+    sessions = []
+    for block in re.findall(r"\[source_sessions\s*:\s*([^\]]*)\]", text, re.I):
+        # Legacy timestamps may contain commas, so only split at a new sN@ marker.
+        for ref in re.split(r",\s*(?=s\d+@)", block):
+            sid, sep, timestamp = ref.strip().partition("@")
+            if sep:
+                sessions.append({"session_id": sid, "timestamp": timestamp})
+    spans = []
+    for block in re.findall(r"\[source_spans\s*:\s*([^\]]*)\]", text, re.I):
+        spans.extend(v.strip() for v in block.split(",") if v.strip())
+    fact = re.sub(r"\[(?:source_sessions|source_spans)\s*:[^\]]*\]\s*", "", text,
+                  flags=re.I)
+    fact = re.sub(r"<source_evidence\b[^>]*>.*?</source_evidence>\s*", "", fact,
+                  flags=re.I | re.S).strip()
+    return {"id": entry.get("id"), "fact": fact, "source_sessions": sessions,
+            "source_span_ids": list(dict.fromkeys(spans)), "history": []}
+
+
+def solver_view(entry: dict) -> str:
+    """Only this answer-bearing representation is exposed to solver/judge."""
+    e = normalize_entry(entry)
+    times = [str(s.get("timestamp", "unknown")) for s in e["source_sessions"]]
+    suffix = f" [recorded: {'; '.join(dict.fromkeys(times))}]" if times else ""
+    current = f"CURRENT: {e['fact']}{suffix}".strip()
+    history = []
+    for version in e.get("history", []):
+        status = str(version.get("status", "superseded")).upper()
+        times = [str(s.get("timestamp", "unknown"))
+                 for s in version.get("source_sessions", [])]
+        time_text = f" [recorded: {'; '.join(dict.fromkeys(times))}]" if times else ""
+        history.append(f"{status}: {version.get('fact', '')}{time_text}")
+    return " | ".join(history + [current])
+
+
+def writer_view(entry: dict) -> str:
+    e = normalize_entry(entry)
+    return f"[{e['id']}] {solver_view(e)}"
+
+
+def charged_text(entry: dict) -> str:
+    """Exact tokenizer charge: everything answer-bearing plus fixed entry framing."""
+    return solver_view(entry)
+
+
+def render_memory(entries: List[dict]) -> str:
+    if not entries:
+        return "(empty)"
+    return "\n".join(f"- {writer_view(e)}" for e in entries)
+
+
+def render_sessions(sessions: List[dict]) -> str:
+    parts = []
+    for s in sessions:
+        parts.append(f"[Session {s['session_id']} — {s.get('timestamp', 'unknown time')}]")
+        for turn_idx, t in enumerate(s["turns"], 1):
+            parts.append(
+                f"[span_id={s['session_id']}:{turn_idx}] {t['speaker']}: {t['text']}"
+            )
+    return "\n".join(parts)
+
+
+def merge_entry_lineage(old_text: str, new_text: str) -> str:
+    """Replace an entry's claim while retaining old and new trusted lineage."""
+    block_re = re.compile(r"\[source_sessions\s*:[^\]]*\]", re.I)
+    span_re = re.compile(r"\[source_spans\s*:\s*([^\]]*)\]", re.I)
+    evidence_re = re.compile(
+        r"<source_evidence\b[^>]*span_id=[\"']([^\"']+)[\"'][^>]*>.*?</source_evidence>",
+        re.I | re.S,
+    )
+
+    session_blocks = []
+    for value in block_re.findall(old_text) + block_re.findall(new_text):
+        if value not in session_blocks:
+            session_blocks.append(value)
+    spans = []
+    for text in (old_text, new_text):
+        for match in span_re.finditer(text):
+            for value in match.group(1).split(","):
+                value = value.strip()
+                if value and value not in spans:
+                    spans.append(value)
+    evidence = {}
+    for text in (old_text, new_text):
+        for match in evidence_re.finditer(text):
+            evidence[match.group(1)] = match.group(0)
+
+    semantic = block_re.sub("", new_text)
+    semantic = span_re.sub("", semantic)
+    semantic = evidence_re.sub("", semantic).strip()
+    pieces = session_blocks
+    if spans:
+        pieces.append(f"[source_spans: {', '.join(spans)}]")
+    if semantic:
+        pieces.append(semantic)
+    pieces.extend(evidence.values())
+    return " ".join(pieces)
+
+
+def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
+    old, new = normalize_entry(old_entry), normalize_entry(new_op)
+    kind = str(new_op.get("update_kind", "progression")).lower()
+    if kind not in ("progression", "correction", "refinement"):
+        kind = "progression"
+    status = "retracted" if kind == "correction" else "superseded"
+    old_version = {
+        "fact": old["fact"], "source_sessions": old["source_sessions"],
+        "source_span_ids": old["source_span_ids"], "status": status,
+    }
+    history = list(old.get("history", []))
+    if not history or history[-1] != old_version:
+        history.append(old_version)
+    return {"id": old["id"], "fact": new["fact"],
+            "source_sessions": new["source_sessions"],
+            "source_span_ids": new["source_span_ids"], "history": history}
+
+
+_UPDATE_STOP = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for",
+    "from", "had", "has", "have", "he", "her", "his", "in", "is", "it", "of",
+    "on", "or", "she", "that", "the", "their", "they", "to", "was", "were",
+    "with", "now", "new",
+}
+
+
+def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
+    """Conservative structural gate against UPDATE-as-consolidation hacking."""
+    old, new = normalize_entry(old_entry), normalize_entry(new_op)
+    old_fact, new_fact = old["fact"].strip(), new["fact"].strip()
+    old_norm = re.sub(r"\W+", " ", old_fact.lower()).strip()
+    new_norm = re.sub(r"\W+", " ", new_fact.lower()).strip()
+    old_words, new_words = old_norm.split(), new_norm.split()
+    if old_norm and old_norm in new_norm and len(new_words) > len(old_words) + 5:
+        return False, "append_consolidation"
+    content = lambda words: {w for w in words if len(w) > 2 and w not in _UPDATE_STOP}
+    old_content, new_content = content(old_words), content(new_words)
+    shared = old_content.intersection(new_content)
+    overlap = len(shared) / max(1, min(len(old_content), len(new_content)))
+    if str(new_op.get("update_kind", "")).lower() == "correction" and shared:
+        return True, "ok"
+    if len(shared) < 2 or overlap < 0.2:
+        return False, "different_state_or_event"
+    return True, "ok"
+
+
+def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[dict]:
+    """Return a bounded lexical working set while keeping the full bank external.
+
+    Retrieval is deliberately deterministic and uses the same tokenization family
+    as the memory server.  Empty/non-lexical queries return the newest entries so
+    the writer can still inspect recent state without rendering the whole bank.
+    """
+    if not entries or topk <= 0:
+        return []
+    if len(entries) <= topk:
+        return [dict(e) for e in entries]
+    from rank_bm25 import BM25Okapi
+
+    tokenize = lambda value: re.findall(r"\w+", value.lower())
+    docs = [tokenize(solver_view(e)) for e in entries]
+    q_tokens = tokenize(query)
+    if not q_tokens:
+        return [dict(e) for e in entries[-topk:]]
+    q_set = set(q_tokens)
+    scores = BM25Okapi(docs).get_scores(q_tokens)
+    eligible = [i for i, tokens in enumerate(docs) if q_set.intersection(tokens)]
+    ranked = sorted(eligible, key=lambda i: (float(scores[i]), i), reverse=True)[:topk]
+    # No overlap is safer as an empty working set than unrelated memories that
+    # encourage destructive UPDATE/DELETE operations.
+    return [dict(entries[i]) for i in ranked]
+
+
+def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
+              return_diagnostics: bool = False):
+    """Parse the prompted writer protocol atomically, without repair.
+
+    The prompt defines one JSON schema.  A response outside that schema is an
+    environment failure and executes zero operations.  In particular, this
+    function does not salvage truncation, Markdown, XML, line commands, missing
+    fields, coerced IDs, or valid objects embedded in an invalid response.
+    """
+    diagnostics = {
+        "partial": False,
+        "contract_valid": False,
+        "raw_operations": 0,
+        "invalid_operations": 0,
+        "error": None,
+    }
+
+    def reject(error: str, raw_count: int = 0, invalid_count: int = 1):
+        diagnostics.update({
+            "partial": True,
+            "raw_operations": raw_count,
+            "invalid_operations": invalid_count,
+            "error": error,
+        })
+        if return_diagnostics:
+            return [], diagnostics
+        return ([], True) if return_status else []
+
+    scope = text.strip()
+    # The rendered prompt already ends in <memory_ops>, so the normal completion
+    # is JSON followed by </memory_ops>.  Repeating the matching wrapper is also
+    # schema-equivalent; any other surrounding material is not.
+    if scope.lower().startswith("<memory_ops>"):
+        if not scope.lower().endswith("</memory_ops>"):
+            return reject("unclosed_memory_ops")
+        scope = scope[len("<memory_ops>") : -len("</memory_ops>")].strip()
+    elif scope.lower().endswith("</memory_ops>"):
+        scope = scope[: -len("</memory_ops>")].strip()
+    if "<" in scope or ">" in scope:
+        return reject("unexpected_markup")
+
+    try:
+        payload = json.loads(scope)
+    except (json.JSONDecodeError, TypeError):
+        return reject("invalid_json")
+    if not isinstance(payload, dict) or set(payload) != {"add", "update", "delete"}:
+        return reject("invalid_top_level_schema")
+    if any(not isinstance(payload[kind], list) for kind in ("add", "update", "delete")):
+        return reject("operations_not_list")
+    raw_operations = [
+        {"op": kind, **raw}
+        for kind in ("add", "update", "delete")
+        for raw in payload[kind]
+        if isinstance(raw, dict)
+    ]
+    raw_count = sum(len(payload[kind]) for kind in ("add", "update", "delete"))
+    if len(raw_operations) != raw_count:
+        return reject("operation_not_object", raw_count)
+    diagnostics["raw_operations"] = len(raw_operations)
+    # Optional caller-owned guard for hostile external inputs. Training passes
+    # max_ops=0: rollout length and the actual memory budget are the constraints.
+    if max_ops > 0 and len(raw_operations) > max_ops:
+        return reject("too_many_operations", len(raw_operations), len(raw_operations) - max_ops)
+
+    parsed = []
+    span_re = re.compile(r"^s\d+:\d+$")
+    for index, raw in enumerate(raw_operations):
+        kind = raw.get("op")
+        if kind == "add":
+            required = {"op", "text", "source_span_ids"}
+        elif kind == "update":
+            required = {"op", "id", "update_kind", "text", "source_span_ids"}
+        elif kind == "delete":
+            required = {"op", "id"}
+        else:
+            return reject(f"operation_{index}_invalid_kind", len(raw_operations))
+        if set(raw) != required:
+            return reject(f"operation_{index}_invalid_fields", len(raw_operations))
+        if kind in ("update", "delete") and (
+            not isinstance(raw["id"], str) or not re.fullmatch(r"m\d+", raw["id"])
+        ):
+            return reject(f"operation_{index}_invalid_id", len(raw_operations))
+        if kind in ("add", "update"):
+            if not isinstance(raw["text"], str) or not raw["text"].strip():
+                return reject(f"operation_{index}_invalid_text", len(raw_operations))
+            spans = raw["source_span_ids"]
+            if not isinstance(spans, list) or not spans or any(
+                not isinstance(value, str) or not span_re.fullmatch(value) for value in spans
+            ):
+                return reject(f"operation_{index}_invalid_spans", len(raw_operations))
+            if kind == "update" and raw["update_kind"] not in {
+                "progression", "correction", "refinement"
+            }:
+                return reject(f"operation_{index}_invalid_update_kind", len(raw_operations))
+        parsed.append(dict(raw))
+
+    diagnostics["contract_valid"] = True
+    if return_diagnostics:
+        return parsed, diagnostics
+    return (parsed, False) if return_status else parsed
+
+
+def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
+                      next_id_start: int, count_tokens=None) -> Tuple[List[dict], int, Dict[str, int]]:
+    """Apply ops to a python-side store with the same semantics as memory_server.
+
+    Returns (new_entries, next_id, stats). Ops that would exceed the budget or
+    reference unknown ids are skipped (counted in stats) — mirrors server rejects.
+    """
+    store = {e["id"]: normalize_entry(e) for e in entries}
+    # UPDATE/DELETE ids refer to the working set shown to the writer. An id
+    # invented by the model must not accidentally become valid because an ADD
+    # earlier in this same response happened to allocate it.
+    addressable_ids = frozenset(store)
+    next_id = next_id_start
+    stats = {"applied": 0, "skipped_unknown_id": 0, "skipped_budget": 0}
+
+    if count_tokens is None:
+        count_tokens = lambda text: len(text.split())
+
+    def total_tokens(d):
+        return sum(count_tokens(charged_text(e)) for e in d.values())
+
+    for op in ops:
+        staged = dict(store)
+        if op["op"] == "add":
+            new_id = f"m{next_id + 1}"
+            staged[new_id] = normalize_entry({**op, "id": new_id})
+        elif op["op"] in ("update", "delete"):
+            if op.get("id") not in addressable_ids or op.get("id") not in staged:
+                stats["skipped_unknown_id"] += 1
+                continue
+            if op["op"] == "update":
+                staged[op["id"]] = merge_structured_entry(staged[op["id"]], op)
+            else:
+                del staged[op["id"]]
+        if total_tokens(staged) > budget_tokens and total_tokens(staged) >= total_tokens(store):
+            # growth past budget rejected; shrinking ops always allowed
+            stats["skipped_budget"] += 1
+            continue
+        if op["op"] == "add":
+            next_id += 1
+        store = staged
+        stats["applied"] += 1
+
+    return [dict(v, id=k) for k, v in store.items()], next_id, stats

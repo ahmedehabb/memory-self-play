@@ -1,0 +1,21 @@
+tools:
+  - class_name: quarl.tool.memory_tool.MemoryWriteTool
+    config:
+      memory_service_url: "http://0.0.0.0:8100"
+      timeout: 30
+      type: native
+    tool_schema:
+      type: function
+      function:
+        name: memory_write
+        description: Store distilled memory entries about the dialog. Each entry should be one self-contained fact, including who it is about and when it happened. Writes are rejected if the total memory would exceed the token budget.
+        parameters:
+          type: object
+          properties:
+            entries:
+              type: array
+              items:
+                type: string
+              description: A list of concise, self-contained memory entries to store.
+          required:
+            - entries

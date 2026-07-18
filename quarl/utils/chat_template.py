@@ -160,8 +160,23 @@ class QuarkChatTemplate:
                     # ToDO: non_search_calls not implemented
 
             elif msg["role"] == "tool":
-                result = json.loads(msg["content"])
-                prompt += cls.search_result_prefix + result.get("result", "") + cls.search_result_suffix
+                content = msg["content"]
+                # verl >= 0.4.9 builds tool message content as a list of parts
+                if isinstance(content, list):
+                    content = "".join(
+                        part.get("text", "") if isinstance(part, dict) else str(part) for part in content
+                    )
+                try:
+                    result = json.loads(content)
+                    payload = result.get("result", "") if isinstance(result, dict) else result
+                    # Memory search returns structured lists of hits. Preserve
+                    # that structure as JSON text for the solver rather than
+                    # attempting list + string concatenation.
+                    result_text = (payload if isinstance(payload, str) else
+                                   json.dumps(payload, ensure_ascii=False))
+                except (TypeError, ValueError):
+                    result_text = str(content)
+                prompt += cls.search_result_prefix + result_text + cls.search_result_suffix
 
             else:
                 raise ValueError("no such role!!!", msg["role"])

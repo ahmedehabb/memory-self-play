@@ -1,0 +1,23 @@
+tools:
+  - class_name: quarl.tool.memory_tool.MemorySearchTool
+    config:
+      memory_service_url: "http://hkn0920:8101"
+      timeout: 30
+      topk: 8
+      backend: "bm25"             # bm25 | dense | hybrid
+      type: native
+    tool_schema:
+      type: function
+      function:
+        name: search
+        description: Search the memory store for entries relevant to the given queries. Returns the top matching memory entries.
+        parameters:
+          type: object
+          properties:
+            query_list:
+              type: array
+              items:
+                type: string
+              description: A list of fully-formed semantic queries. The tool will return matching memory entries for each query.
+          required:
+            - query_list
