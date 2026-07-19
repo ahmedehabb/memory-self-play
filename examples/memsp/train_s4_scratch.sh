@@ -133,6 +133,12 @@ ROLLOUT_TP=${ROLLOUT_TP:-2}
 # the dominant generation cost.
 ROLLOUT_N=${ROLLOUT_N:-2}
 WRITER_N=${WRITER_N:-4}
+# verl's FSDPOptimizerConfig default (1.0) still lets a single bad step move
+# the shared policy far enough to matter - a raw pre-clip grad_norm of 3-4.6
+# was observed on the writer role right before it locked permanently onto
+# byte-identical malformed output for 12+ consecutive steps (2026-07-19,
+# kl03_musize0_rep2). Exposed so a tighter value can be tested directly.
+GRAD_CLIP=${GRAD_CLIP:-1.0}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
 LEARNING_RATE=${LEARNING_RATE:-1e-6}
 KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
@@ -181,6 +187,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.model.path=${ACTOR_PATH} \
     actor_rollout_ref.actor.optim.lr=${LEARNING_RATE} \
     actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
+    actor_rollout_ref.actor.optim.grad_clip=${GRAD_CLIP} \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
