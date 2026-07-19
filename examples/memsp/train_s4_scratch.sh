@@ -112,6 +112,13 @@ PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.45}
 QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}
 TOTAL_STEPS=${TOTAL_STEPS:-60}
+# Whichever of total_epochs/total_training_steps is hit first stops training.
+# The default of 10 assumes the default (larger) TRAIN_FILE. With the small
+# locomo_1train_conv50.parquet stream (24 windows / batch_size 8 = 3
+# steps/epoch), 10 epochs = 30 steps and silently truncates a TOTAL_STEPS=60
+# run half way with no error - confirmed 2026-07-19 on two from-scratch runs
+# that stopped cleanly (exit 0) at step 30. Set TOTAL_EPOCHS>=30 explicitly
+# for that stream so total_training_steps is always the binding constraint.
 TOTAL_EPOCHS=${TOTAL_EPOCHS:-10}
 SAVE_FREQ=${SAVE_FREQ:-10}
 TEST_FREQ=${TEST_FREQ:-10}
