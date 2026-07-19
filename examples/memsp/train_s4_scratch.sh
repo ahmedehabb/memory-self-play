@@ -187,7 +187,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.model.path=${ACTOR_PATH} \
     actor_rollout_ref.actor.optim.lr=${LEARNING_RATE} \
     actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
-    actor_rollout_ref.actor.optim.grad_clip=${GRAD_CLIP} \
+    actor_rollout_ref.actor.grad_clip=${GRAD_CLIP} \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
