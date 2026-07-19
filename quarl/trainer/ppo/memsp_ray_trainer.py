@@ -66,12 +66,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         super().__init__(*args, **kwargs)
         mcfg = self.config.get("memsp", OmegaConf.create({}))
         self.memory_budget = int(mcfg.get("memory_budget_tokens", 512))
-        # Writer reward = mean solver F1 across its own questions - size
-        # penalty, directly; no judge-gating and no separate format/overflow/
-        # op-failure/retention-floor penalty terms (see _compute_memsp_rewards
-        # for why those are redundant with F1 and, for uniform-across-a-GRPO-
-        # -group failures, ineffective anyway).
+        # Valid writer reward is downstream solver F1 minus memory size.  An
+        # invalid contract must override that reward: cached prefix memory can
+        # answer old/retention questions even though the current operation was
+        # malformed, which previously gave some invalid writers reward 1.0.
+        # The response is never repaired or coerced.
         self.mu = float(mcfg.get("mu_size_penalty", 0.05))
+        self.writer_invalid_penalty = float(mcfg.get("writer_invalid_penalty", -1.0))
         self.validation_max_batches = int(mcfg.get("validation_max_batches", 1))
         self._validation_batch_cursor = 0
         self.writer_adv_estimator = str(mcfg.get("writer_adv_estimator", "reinforce_plus_plus"))
@@ -142,6 +143,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
             m7 = mcfg.get("m7", OmegaConf.create({}))
             self.live_proposer_enabled = bool(m7.get("enable", True))
+            self.live_proposer_train_updates = bool(m7.get("train_updates", True))
             self.qprop_temperature = float(m7.get("temperature", 0.9))
             # One flat penalty for every invalid candidate (unparseable or any
             # gate rejection) -- no per-gate severity ranking, no actionability
@@ -227,10 +229,91 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ))
             # collusion insurance: at most this many solver slots per episode come
             # from the live proposer; the rest stay independent offline probes
-            self.live_questions_max = int(m7.get("live_questions_max", self.questions_per_dialog // 2))
+            requested_live_max = int(m7.get(
+                "live_questions_max", self.questions_per_dialog // 2
+            ))
+            reserved_offline = self.offline_new_questions + self.offline_retention_questions
+            self.live_questions_max = min(
+                requested_live_max,
+                max(0, self.questions_per_dialog - reserved_offline),
+            )
+            if self.live_questions_max != requested_live_max:
+                logger.warning(
+                    "memsp.m7.live_questions_max=%s exceeds the slots left after "
+                    "reserving %s offline questions; clamped to %s",
+                    requested_live_max, reserved_offline, self.live_questions_max,
+                )
+            # Official end-to-end validation is conversation-level, not a mean
+            # over independently seeded episode windows.  Keep the validation
+            # stream ids and grounded LoCoMo questions here; _validate_memsp
+            # rebuilds one cumulative policy-written memory per stream and asks
+            # every official category 1/2/4 question only after the final session.
+            val_files = list(map(str, self.config.data.val_files))
+            self._validation_stream_ids = []
+            for data_path in val_files:
+                infos = pd.read_parquet(data_path, columns=["extra_info"])["extra_info"]
+                for info in infos:
+                    sid = str(info["stream_id"])
+                    if sid not in self._validation_stream_ids:
+                        self._validation_stream_ids.append(sid)
+            locomo_path = os.path.join(
+                os.environ.get("REPO_DIR", "."), "data/raw/locomo10.json"
+            )
+            category_names = {
+                1: "multi_hop",
+                2: "temporal",
+                3: "open_domain",
+                4: "single_hop",
+                5: "adversarial",
+            }
+            self._streaming_validation_questions = {}
+            if os.path.exists(locomo_path):
+                with open(locomo_path, encoding="utf-8") as handle:
+                    samples = json.load(handle)
+                for sample in samples:
+                    sid = f"locomo_{sample['sample_id']}"
+                    if sid not in self._validation_stream_ids:
+                        continue
+                    questions = []
+                    n_sessions = len(self.stream_sessions.get(sid, []))
+                    for qa in sample.get("qa", []):
+                        category = qa.get("category")
+                        answer = qa.get("answer")
+                        # Evaluate all answer-bearing categories except adversarial.
+                        # Open-domain is both reported separately and included in
+                        # the primary category-1/2/3/4 overall F1.
+                        if category not in (1, 2, 3, 4) or answer is None:
+                            continue
+                        evidence_sessions = []
+                        for evidence_id in qa.get("evidence", []):
+                            match = re.match(r"[DS](\d+):", str(evidence_id), re.I)
+                            if match:
+                                evidence_sessions.append(int(match.group(1)))
+                        distance = (
+                            n_sessions - min(evidence_sessions)
+                            if evidence_sessions else 0
+                        )
+                        questions.append({
+                            "q": str(qa["question"]),
+                            "a": str(answer),
+                            "qtype": category_names[category],
+                            "kind": "final",
+                            "distance": max(0, distance),
+                        })
+                    self._streaming_validation_questions[sid] = questions
+            missing_questions = set(self._validation_stream_ids) - set(
+                self._streaming_validation_questions
+            )
+            if missing_questions:
+                raise RuntimeError(
+                    "missing official streaming validation questions for "
+                    f"{sorted(missing_questions)} in {locomo_path}"
+                )
             print(f"[MemSP] stage 4: live proposer enabled={self.live_proposer_enabled}; "
+                  f"train updates={self.live_proposer_train_updates}; "
                   f"{len(self.stream_sessions)} streams, qprop_n={self.qprop_n}, "
-                  f"live slots <= {self.live_questions_max}/{self.questions_per_dialog}")
+                  f"live slots <= {self.live_questions_max}/{self.questions_per_dialog}; "
+                  f"streaming val={self._validation_stream_ids}")
 
         self._factory = None  # lazily constructed gate runner (needs env QUARK_BASE_URL)
         self._judge = None  # lazily constructed (needs env QUARK_BASE_URL/QUARK_MODEL)
@@ -824,6 +907,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "Question: {question}"
     )
 
+    @staticmethod
+    def _judge_rationale_at(rationales, writer_idx: int, question_idx: int) -> str:
+        """Return an optional judge rationale without coupling solver assembly to judging.
+
+        Training questions normally pass through the sufficiency judge, whereas official
+        streaming-validation questions deliberately do not.  The solver input contract is
+        otherwise identical, so missing or shorter rationale grids are expected here.
+        """
+        if not isinstance(rationales, list) or writer_idx >= len(rationales):
+            return ""
+        row = rationales[writer_idx]
+        if not isinstance(row, list) or question_idx >= len(row):
+            return ""
+        return str(row[question_idx] or "")
+
     def _assemble_solver_branches(
         self, mem_records: List[dict], questions_per_mem: List[List[dict]], c: List[List[int]]
     ) -> Tuple[Optional[DataProto], List[dict]]:
@@ -856,9 +954,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "answer": q["a"],
                         "qtype": q.get("qtype", ""),
                         "judge_pass": int(c[i][j]),
-                        "judge_rationale": (
-                            self._last_judge_rationale[i][j]
-                            if hasattr(self, "_last_judge_rationale") else ""
+                        "judge_rationale": self._judge_rationale_at(
+                            getattr(self, "_last_judge_rationale", None), i, j
                         ),
                         "search_mode": int(search_mode),
                         "need_tools_kwargs": bool(search_mode),
@@ -917,10 +1014,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     base_score = float(pred_date == gold_date)
                 except (ValueError, TypeError, OverflowError):
                     pass
-            # The solver has no memory in-context: no completed tool call means
-            # its answer is unsupported, so it already can't have scored above
-            # 0 -- no separate invalid-query penalty needed on top of F1.
-            if not extract_search_queries(responses[k]):
+            # In search mode the solver has no memory in-context: no completed
+            # tool call means its answer is unsupported, so it must score 0.
+            # In-context rows legitimately answer without searching, so the
+            # rule must not apply there.
+            if int(extra[k].get("search_mode", 1)) and not extract_search_queries(responses[k]):
                 base_score = 0.0
             raw_solver_scores[k] = base_score
 
@@ -948,7 +1046,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 [np.mean(acc.get((i, j), [0.0])) for j in range(len(kinds))]
             )) if len(kinds) else 0.0
             size_pen = self.mu * mem_records[i]["n_tokens"] / max(1, mem_records[i].get("budget", self.memory_budget))
-            writer_vals[i] = mean_f1 - size_pen
+            if mem_records[i].get("contract_valid", True):
+                writer_vals[i] = mean_f1 - size_pen
+            else:
+                # Override rather than add: no solver credit inherited from an
+                # unchanged cached memory may offset a malformed current write.
+                writer_vals[i] = self.writer_invalid_penalty
 
         # Direct F1, no judge-gating here: only judge-passing branches are ever
         # selected for the actual solver update (`passing` filter in fit()),
@@ -1008,6 +1111,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for r in mem_records
             ])),
             "memsp/writer_reward_mean": float(writer_vals.mean()),
+            "memsp/writer_invalid_reward_override_rate": float(np.mean([
+                not record.get("contract_valid", True) for record in mem_records
+            ])),
             "memsp/attr_write_failure": attr["write_failure"],
             "memsp/attr_read_failure": attr["read_failure"],
             "memsp/attr_success": attr["success"],
@@ -1314,7 +1420,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         writer_rewards, solver_rewards, memsp_metrics, acc = self._compute_memsp_rewards(
                             writer_batch, solver_gen, mem_records, c, questions_per_mem
                         )
-                        if self.stage in (3, 4) and self.live_proposer_enabled:
+                        if (self.stage in (3, 4) and self.live_proposer_enabled
+                                and self.live_proposer_train_updates):
                             prop_rewards, qprop_metrics = self._compute_qproposer_rewards(
                                 prop_gen, prop_cands, questions_per_mem, c, acc
                             )
@@ -1366,6 +1473,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                                 )
                                 metrics.update({f"qproposer/{k}": v for k, v in qprop_update.items()})
                             metrics["qprop/branches_trained"] = len(trainable_prop)
+                        elif self.stage in (3, 4) and self.live_proposer_enabled:
+                            # Control arm: use the same live-question curriculum
+                            # and compute proposer diagnostics, but apply no
+                            # proposer gradients to the shared policy.
+                            metrics["qprop/branches_trained"] = 0
 
                     role_kls = [
                         abs(float(value)) for key, value in metrics.items()
@@ -1425,82 +1537,247 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     return
 
     def _validate_memsp(self) -> Dict[str, float]:
-        """Held-out writer→memory→judge→solver evaluation with no updates.
+        """Chronological final-memory validation with no parameter updates.
 
-        `validation_max_batches` is clamped to the dataloader length.  Production
-        runs set it above that length so every window from both held-out LoCoMo
-        conversations is evaluated at each checkpoint; a smaller value remains
-        available only for explicit smoke tests.
+        Rebuild each held-out conversation from an empty bank with the current
+        writer, retain one cumulative memory through all sessions, then answer
+        every official grounded LoCoMo question from the final committed bank.
+        No sufficiency-judge gate is used: final F1 must measure the complete
+        writer→retriever→solver system rather than judge recall.
         """
-        totals: Dict[str, List[float]] = {}
+        # Validation must reflect the exact current checkpoint, not a prefix
+        # cache that may be up to max_age_steps old.  The initial validation can
+        # reuse the refresh performed immediately before it.
+        if self._prefix_refresh_step != self.global_steps:
+            self._refresh_online_prefixes()
+
+        from quarl.memsp.stage2_prompts import solver_view
+        from dateutil import parser as date_parser
+
         old_namespace = self.run_namespace
-        self.run_namespace = f"{old_namespace}.val"
-        n_batches = len(self.val_dataloader)
-        max_batches = min(max(1, self.validation_max_batches), n_batches)
-        selected = {
-            (self._validation_batch_cursor + offset) % n_batches
-            for offset in range(max_batches)
-        }
+        self.run_namespace = f"{old_namespace}.streaming_val"
+        conversation_scores: Dict[str, List[float]] = {}
+        conversation_all_non_adversarial_scores: Dict[str, List[float]] = {}
+        type_scores: Dict[str, List[float]] = {}
+        distance_scores: Dict[str, List[float]] = {}
+        contract_valid: List[float] = []
+        search_counts: List[float] = []
+        no_search_results: List[float] = []
+        final_budget_fracs: List[float] = []
+        final_entries: List[float] = []
+        final_tokens: List[float] = []
+        episode_ids: List[str] = []
+        timing: Dict[str, float] = {}
+        # Post-hoc error analysis needs the raw validation evidence, not just
+        # aggregates: every prediction with its retrieval transcript, and the
+        # exact final memory each conversation was answered from.
+        val_records: List[dict] = []
+        val_memories: Dict[str, dict] = {}
+
         try:
-            for batch_idx, batch_dict in enumerate(self.val_dataloader):
-                if batch_idx not in selected:
-                    continue
-                batch = DataProto.from_single_dict(batch_dict)
-                batch = self._replace_with_online_prefixes(batch)
-                extras = batch.non_tensor_batch["extra_info"]
-                keep = [i for i, ei in enumerate(extras) if json.loads(ei["questions"])]
-                ws = self.actor_rollout_wg.world_size
-                if not keep:
-                    continue
-                # Dispatch requires a world-size multiple.  Pad by duplicating a
-                # real row, then remove padding immediately after generation;
-                # dropping the tail here used to omit two of the 38 held-out
-                # windows when val_batch_size=8 and world_size=4.
-                real_count = len(keep)
-                dispatch = list(keep)
-                while len(dispatch) % ws:
-                    dispatch.append(keep[-1])
-                if dispatch != list(range(len(batch.batch))):
-                    batch = batch.select_idxs(dispatch)
-                timing = {}
-                writer_batch = self._generate_role_trajectories(
-                    batch, timing, phase="writer_val", n=1, temperature=0.0
-                )
-                if len(writer_batch.batch) > real_count:
-                    writer_batch = writer_batch.select_idxs(list(range(real_count)))
-                mem_records = self._commit_memories(writer_batch)
-                questions = []
-                for ei in writer_batch.non_tensor_batch["extra_info"]:
-                    qs = json.loads(ei["questions"])
-                    reps = -(-self.questions_per_dialog // len(qs))
-                    questions.append((qs * reps)[: self.questions_per_dialog])
-                sufficiency = self._judge_sufficiency(mem_records, questions)
-                solver_batch, _ = self._assemble_solver_branches(mem_records, questions, sufficiency)
-                if solver_batch is not None:
-                    solver_gen = self._generate_solver_trajectories(solver_batch, timing)
-                    writer_rewards, solver_rewards, vals, _ = self._compute_memsp_rewards(
-                        writer_batch, solver_gen, mem_records, sufficiency, questions
+            for conv_idx, sid in enumerate(self._validation_stream_ids):
+                snapshots = self._online_prefixes.get(sid, {})
+                if not snapshots:
+                    raise RuntimeError(f"streaming validation has no rebuilt memory for {sid}")
+                last_session = max(snapshots)
+                entries = [dict(entry) for entry in snapshots[last_session]]
+                eid = f"{self.run_namespace}::{sid}::s{self.global_steps}"
+                episode_ids.append(eid)
+                self._mem("reset", {"episode_id": eid})
+                budget = self._prefix_budget(len(self.stream_sessions[sid]), sid)
+                seed_entries = []
+                for entry in entries:
+                    seeded = {"op": "add", **entry}
+                    seeded["text"] = str(entry.get("fact", entry.get("text", "")))
+                    seed_entries.append(seeded)
+                out = self._mem("write", {
+                    "episode_id": eid,
+                    "entries": seed_entries,
+                    "budget_tokens": budget,
+                })
+                if not out.get("ok"):
+                    raise RuntimeError(
+                        f"could not seed final streaming memory for {sid}: {out.get('error')}"
                     )
-                    writer_batch.batch["token_level_scores"] = writer_rewards
-                    solver_gen.batch["token_level_scores"] = solver_rewards
-                    self._dump_memsp_step(
-                        writer_batch, solver_gen, mem_records, questions, sufficiency,
-                        split="validation", batch_idx=batch_idx,
+                self._mem("commit", {"episode_id": eid})
+                dump = self._mem("dump", {"episode_id": eid})
+                stored = dump.get("entries", [])
+                n_tokens = float(dump.get("total_tokens", 0))
+                final_tokens.append(n_tokens)
+                final_entries.append(float(len(stored)))
+                final_budget_fracs.append(n_tokens / max(1, budget))
+                record = {
+                    "episode_id": eid,
+                    "window_id": f"{sid}::final",
+                    "entries": stored,
+                    "n_tokens": n_tokens,
+                    "capacity": budget,
+                    "budget": budget,
+                    "overflow": False,
+                    "memory_text": "\n".join(f"- {solver_view(e)}" for e in stored),
+                }
+                val_memories[sid] = {
+                    "entries": stored,
+                    "n_tokens": n_tokens,
+                    "n_entries": len(stored),
+                    "budget": budget,
+                }
+
+                questions = self._streaming_validation_questions[sid]
+                conversation_scores[sid] = []
+                conversation_all_non_adversarial_scores[sid] = []
+                # Bound each generation request while preserving one committed
+                # final-memory episode for retrieval across every chunk.
+                chunk_size = 32
+                for start in range(0, len(questions), chunk_size):
+                    chunk = questions[start : start + chunk_size]
+                    passing = [[1] * len(chunk)]
+                    solver_batch, _ = self._assemble_solver_branches(
+                        [record], [chunk], passing
                     )
-                    for key, value in vals.items():
-                        totals.setdefault(key, []).append(float(value))
-                for record in mem_records:
-                    self._mem("reset", {"episode_id": record["episode_id"]})
+                    if solver_batch is None:
+                        continue
+                    # Validation is inference, not an RL sampling estimate.  The
+                    # inherited solver generator otherwise uses the training
+                    # temperature and rollout_n, which made identical base
+                    # checkpoints report different step-0 F1 across runs.
+                    old_rollout_n = self.config.actor_rollout_ref.rollout.n
+                    solver_cfg = self.sp_config.setdefault("solver", {})
+                    old_do_sample = solver_cfg.get("do_sample", True)
+                    old_temperature = solver_cfg.get("temperature", 0.7)
+                    try:
+                        self.config.actor_rollout_ref.rollout.n = 1
+                        solver_cfg["do_sample"] = False
+                        solver_cfg["temperature"] = 0.0
+                        solver_gen = self._generate_solver_trajectories(
+                            solver_batch, timing
+                        )
+                    finally:
+                        self.config.actor_rollout_ref.rollout.n = old_rollout_n
+                        solver_cfg["do_sample"] = old_do_sample
+                        solver_cfg["temperature"] = old_temperature
+                    responses = self.tokenizer.batch_decode(
+                        solver_gen.batch["responses"], skip_special_tokens=True
+                    )
+                    extras = solver_gen.non_tensor_batch["extra_info"]
+                    per_question: Dict[int, List[float]] = {}
+                    per_contract: Dict[int, List[float]] = {}
+                    for response, extra in zip(responses, extras):
+                        prediction = extract_answer(response)
+                        score = (
+                            best_token_f1(prediction, [extra["answer"]])
+                            if prediction is not None else 0.0
+                        )
+                        if score == 0 and extra.get("qtype") == "temporal":
+                            try:
+                                pred_date = date_parser.parse(prediction, fuzzy=True).date()
+                                gold_date = date_parser.parse(
+                                    str(extra["answer"]), fuzzy=True
+                                ).date()
+                                score = float(pred_date == gold_date)
+                            except (ValueError, TypeError, OverflowError):
+                                pass
+                        if int(extra.get("search_mode", 1)) and not extract_search_queries(response):
+                            score = 0.0
+                        local_idx = int(extra["q_idx"])
+                        per_question.setdefault(local_idx, []).append(float(score))
+                        per_contract.setdefault(local_idx, []).append(
+                            float(prediction is not None)
+                        )
+                        search_counts.append(float(len(extract_search_queries(response))))
+                        no_search_results.append(float(
+                            '"result": "no results"' in response
+                            or "<information>no results</information>" in response
+                        ))
+                        chunk_q = chunk[local_idx] if local_idx < len(chunk) else {}
+                        val_records.append({
+                            "step": self.global_steps,
+                            "conversation": sid,
+                            "question": extra.get("question", ""),
+                            "gold": extra.get("answer", ""),
+                            "prediction": prediction,
+                            "score": float(score),
+                            "qtype": extra.get("qtype", ""),
+                            "distance": int(chunk_q.get("distance", 0)),
+                            "search_mode": int(extra.get("search_mode", 1)),
+                            "search_queries": extract_search_queries(response),
+                            "response": response,
+                        })
+                    for local_idx, question in enumerate(chunk):
+                        score = float(np.mean(per_question.get(local_idx, [0.0])))
+                        conversation_all_non_adversarial_scores[sid].append(score)
+                        conversation_scores[sid].append(score)
+                        type_scores.setdefault(question["qtype"], []).append(score)
+                        distance = int(question.get("distance", 0))
+                        bucket = "d1_4" if distance <= 4 else (
+                            "d5_9" if distance <= 9 else "d10p"
+                        )
+                        distance_scores.setdefault(bucket, []).append(score)
+                        contract_valid.extend(per_contract.get(local_idx, [0.0]))
         finally:
+            for eid in episode_ids:
+                try:
+                    self._mem("reset", {"episode_id": eid})
+                except Exception:
+                    pass
             self.run_namespace = old_namespace
-            self._validation_batch_cursor = (
-                self._validation_batch_cursor + max_batches
-            ) % n_batches
-        result = {
-            f"val/{key.removeprefix('memsp/')}": float(np.mean(values))
-            for key, values in totals.items() if values
+
+        # Persist raw validation evidence for post-hoc error analysis: without
+        # this, only aggregates survive and per-question failures (fact absent
+        # vs retrieval miss vs bad answer) cannot be diagnosed offline.
+        run_dir = os.path.dirname(self.config.trainer.default_local_dir)
+        val_dir = os.path.join(run_dir, "val")
+        os.makedirs(val_dir, exist_ok=True)
+        with open(
+            os.path.join(val_dir, f"step_{self.global_steps:04d}.jsonl"),
+            "w", encoding="utf-8",
+        ) as f:
+            for rec in val_records:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        with open(
+            os.path.join(val_dir, f"step_{self.global_steps:04d}_memory.json"),
+            "w", encoding="utf-8",
+        ) as f:
+            json.dump(val_memories, f, ensure_ascii=False, indent=1, default=str)
+
+        per_conv = {
+            sid: float(np.mean(scores)) if scores else 0.0
+            for sid, scores in conversation_scores.items()
         }
-        result["val/batches"] = float(max_batches)
+        result = {
+            "val/solver_f1_all": float(np.mean(list(per_conv.values()))) if per_conv else 0.0,
+            "val/streaming_final_f1": float(np.mean(list(per_conv.values()))) if per_conv else 0.0,
+            "val/conversation_macro_f1": float(np.mean(list(per_conv.values()))) if per_conv else 0.0,
+            "val/question_micro_f1": float(np.mean([
+                score for scores in conversation_scores.values() for score in scores
+            ])) if conversation_scores else 0.0,
+            "val/all_non_adversarial_micro_f1": float(np.mean([
+                score for scores in conversation_all_non_adversarial_scores.values()
+                for score in scores
+            ])) if conversation_all_non_adversarial_scores else 0.0,
+            "val/solver_answer_contract_valid_rate": float(np.mean(contract_valid)) if contract_valid else 0.0,
+            "val/solver_search_count_mean": float(np.mean(search_counts)) if search_counts else 0.0,
+            "val/solver_no_search_result_rate": float(np.mean(no_search_results)) if no_search_results else 0.0,
+            "val/mem_tokens_mean": float(np.mean(final_tokens)) if final_tokens else 0.0,
+            "val/mem_budget_frac": float(np.mean(final_budget_fracs)) if final_budget_fracs else 0.0,
+            "val/mem_entries_mean": float(np.mean(final_entries)) if final_entries else 0.0,
+            "val/conversations": float(len(per_conv)),
+            "val/questions": float(sum(len(v) for v in conversation_scores.values())),
+            "val/questions_all_non_adversarial": float(sum(
+                len(v) for v in conversation_all_non_adversarial_scores.values()
+            )),
+        }
+        for sid, score in per_conv.items():
+            result[f"val/f1_{sid.removeprefix('locomo_').replace('-', '_')}"] = score
+            result[f"val/n_{sid.removeprefix('locomo_').replace('-', '_')}"] = float(
+                len(conversation_scores[sid])
+            )
+        for qtype, scores in type_scores.items():
+            result[f"val/f1_{qtype}"] = float(np.mean(scores))
+            result[f"val/n_{qtype}"] = float(len(scores))
+        for bucket, scores in distance_scores.items():
+            result[f"val/f1_retention_{bucket}"] = float(np.mean(scores))
+            result[f"val/n_retention_{bucket}"] = float(len(scores))
         return result
 
     # ------------------------------------------------------------- writer gen

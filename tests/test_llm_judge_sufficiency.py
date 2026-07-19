@@ -45,3 +45,22 @@ def test_sufficiency_empty_responses_are_failures_not_negative_votes():
     judge = _judge(["", "", "Yes: present"])
     with pytest.raises(RuntimeError, match="empty response"):
         judge.sufficiency_check("fact", "question", "answer", method="direct")
+
+
+def test_sufficiency_tolerates_preamble_and_case_around_verdict():
+    judge = _judge([
+        "Sure, let me audit the memory.\nyes: the fact is stored verbatim",
+        "**No** - the memory never mentions it",
+        "No: memory lacks the detail",
+    ])
+    result = judge.sufficiency_check("fact", "question", "answer", method="direct")
+    assert result["sufficient"] is False
+    assert result["votes"] == [True, False, False]
+    assert result["errors"] == []
+
+
+def test_sufficiency_ambiguous_rambling_is_still_a_contract_violation():
+    rambling = "Yes it mentions a puppy.\nNo, wait, the name is missing."
+    judge = _judge([rambling, rambling, "No: name absent"])
+    with pytest.raises(RuntimeError, match="violated output contract"):
+        judge.sufficiency_check("fact", "question", "answer", method="direct")

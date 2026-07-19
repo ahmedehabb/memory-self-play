@@ -239,7 +239,21 @@ Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words
                     text = ""
                     call_error = str(e)
                 match = re.fullmatch(r"(Yes|No):\s+([^\r\n]+)", text)
-                if match is None:
+                verdict = match.group(1) if match else None
+                if verdict is None and text:
+                    # Tolerant fallback: judges occasionally wrap the verdict in
+                    # preamble, markdown, or casing variants instead of the exact
+                    # "Yes:/No: reason" line (observed 2026-07-19, aborting a run
+                    # at step 7). Accept the output when every verdict-looking
+                    # line agrees on one reading; stay a contract violation when
+                    # none or both appear.
+                    hits = {
+                        m.group(1).capitalize()
+                        for m in re.finditer(r"(?im)^[\s>*#\"'`-]*(yes|no)\b", text)
+                    }
+                    if len(hits) == 1:
+                        verdict = hits.pop()
+                if verdict is None:
                     # Count one failed request as one failed vote. Previously
                     # an API exception was appended here a second time as a
                     # format error, so one timeout looked like a 2/3 judge
@@ -252,7 +266,7 @@ Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words
                         errors.append(f"judge violated output contract: {text!r}")
                     votes.append(False)
                 else:
-                    votes.append(match.group(1) == "Yes")
+                    votes.append(verdict == "Yes")
                 details.append(text)
             else:
                 raise ValueError(f"unknown sufficiency method: {method}")
