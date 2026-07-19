@@ -225,8 +225,12 @@ Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words
                         # finish with empty `content` despite a healthy server.
                         # Leave enough headroom for reasoning plus the required
                         # one-line verdict; the prompt still constrains visible
-                        # output to 12 words.
-                        max_tokens=512,
+                        # output to 12 words. Observed 512 still hit 3/3 empty
+                        # responses in production (2026-07-19) with 5 training
+                        # runs sharing one judge GPU at 100% util - raised to
+                        # give more headroom against both larger memory banks
+                        # and load-induced reasoning-length variance.
+                        max_tokens=900,
                         extra_body=extra_body,
                     )
                     text = (resp.choices[0].message.content or "").strip()
