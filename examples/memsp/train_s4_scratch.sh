@@ -15,7 +15,8 @@ source $WS/miniconda3/etc/profile.d/conda.sh
 conda activate ssp
 
 HFHUB=$HOME/.cache/huggingface/hub
-ACTOR_PATH=$(ls -d $HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B-Instruct/snapshots/*/ | head -1)
+# Overridable for model-family comparisons (Phase 6); defaults to Qwen2.5-7B.
+ACTOR_PATH=${ACTOR_PATH:-$(ls -d $HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B-Instruct/snapshots/*/ | head -1)}
 ACTOR_PATH=${ACTOR_PATH%/}
 CRITIC_PATH=$ACTOR_PATH   # unused under GRPO but the config requires a valid path
 REWARD_PATH=$ACTOR_PATH
@@ -48,7 +49,7 @@ JUDGE_WORKERS=${JUDGE_WORKERS:-8}
 VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (both LoCoMo conversations)
 export QUARK_BASE_URL=$JUDGE_BASE_URL
 export QUARK_MODEL=$JUDGE_MODEL
-export QUARK_SEARCH_CHAT_TEMPLATE=qwen2p5
+export QUARK_SEARCH_CHAT_TEMPLATE=${QUARK_SEARCH_CHAT_TEMPLATE:-qwen2p5}
 SEARCH_IP=${SEARCH_IP:-hkn1952}
 # Accept the older MEMORY_URL spelling as a compatibility alias, then use one
 # normalized value everywhere.  Previously a misspelled override silently fell
@@ -89,7 +90,11 @@ export CC=gcc CXX=g++
 export TRITON_CACHE_DIR=$OUTPUT_DIR/triton_cache
 rm -rf "$TRITON_CACHE_DIR"
 
-TOOL_CONFIG=$REPO/examples/sglang_multiturn/config/tool_config/memory_search_tool_config.yaml
+TOOL_CONFIG_SOURCE=$REPO/examples/sglang_multiturn/config/tool_config/memory_search_tool_config.yaml
+# Every concurrent run owns its resolved endpoints. Mutating the repository-wide
+# YAML made launches race with one another and made old runs irreproducible.
+TOOL_CONFIG=$OUTPUT_DIR/memory_search_tool_config.yaml
+cp "$TOOL_CONFIG_SOURCE" "$TOOL_CONFIG"
 sed -i "s|http://[0-9a-zA-Z.]*:8000/retrieve|http://${SEARCH_IP}:8000/retrieve|g" "$TOOL_CONFIG"
 # The tool config's memory_service_url is a separate hardcoded host:port that
 # the sed above never touched (it only matched a :8000/retrieve pattern this
@@ -106,6 +111,7 @@ TRAIN_METHOD=grpo
 # LIVE_PROPOSER=false so a missing environment override cannot silently turn a
 # self-play experiment into writer/solver-only training.
 LIVE_PROPOSER=${LIVE_PROPOSER:-true}
+TRAIN_PROPOSER_UPDATES=${TRAIN_PROPOSER_UPDATES:-true}
 PREFIX_MAX_AGE_STEPS=${PREFIX_MAX_AGE_STEPS:-5}
 PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
@@ -147,9 +153,12 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # inherited accidentally by a relaunch.
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
 MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.01}
+WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
 QPROP_N=${QPROP_N:-16}
 QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-10}
-LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-6}
+# Default to an equal live/offline mix. The trainer also clamps this value so
+# the explicit new/retention anchors can never be displaced by live questions.
+LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-2}
 OFFLINE_NEW_QUESTIONS=${OFFLINE_NEW_QUESTIONS:-2}
 OFFLINE_RETENTION_QUESTIONS=${OFFLINE_RETENTION_QUESTIONS:-2}
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
@@ -252,7 +261,7 @@ python3 -m quarl.main_rl \
     trainer.project_name=memsp \
     trainer.experiment_name=${EXPERIMENT_NAME} \
     trainer.val_before_train=True \
-    trainer.val_only=False \
+    trainer.val_only=${VAL_ONLY:-False} \
     trainer.n_gpus_per_node=4 \
     trainer.nnodes=1 \
     trainer.save_freq=${SAVE_FREQ} \
@@ -306,11 +315,13 @@ python3 -m quarl.main_rl \
     memsp.stage=4 \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
+    memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
     memsp.m7.enable=${LIVE_PROPOSER} \
+    memsp.m7.train_updates=${TRAIN_PROPOSER_UPDATES} \
     memsp.m7.reward_type=${QPROP_REWARD} \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.live_questions_max=${LIVE_QUESTIONS_MAX} \

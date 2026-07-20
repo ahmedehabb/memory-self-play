@@ -1277,6 +1277,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             initial_row.update({k: v for k, v in initial_val.items() if k.startswith("val/")})
             self._curve_rows.append(initial_row)
             pd.DataFrame(self._curve_rows).to_csv(self._curves_path, index=False)
+        if self.config.trainer.get("val_only", False):
+            # Pretrained-model comparisons need the deterministic streaming
+            # validation without any RL updates; the generic trainer honors
+            # this flag but this fit loop previously ignored it and trained.
+            print("[MemSP] trainer.val_only=True: stopping after initial validation")
+            return
         self.global_steps += 1
 
         for epoch in range(self.config.trainer.total_epochs):

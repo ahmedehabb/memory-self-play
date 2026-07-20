@@ -41,6 +41,28 @@ class QuarkChatTemplate:
             "search_result_suffix": "</information>\n\n",
             "add_think_after_tool": True,  
         },
+        "qwen3_nothink": {
+            # Qwen3 non-thinking mode: the model expects an empty think block in
+            # the generation prefix (its native template emits one when
+            # enable_thinking=False); without it Qwen3 spontaneously generates
+            # visible <think> reasoning that breaks strict output contracts
+            # (confirmed empirically 2026-07-20: writer contract_valid=0.0).
+            "system_prefix": "<|im_start|>system\n",
+            "assist_prefix": "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            "user_prefix": "<|im_start|>user\n",
+            "tool_prefix": "<|im_start|>function\n",
+            "bos": "",
+            "eos": "<|im_end|>",
+            "think_prefix": "<think>",
+            "think_suffix": "</think>",
+            "search_prefix": "<search>",
+            "search_suffix": "</search>",
+            "answer_prefix": "<answer>",
+            "answer_suffix": "</answer>",
+            "search_result_prefix": "\n<information>\n",
+            "search_result_suffix": "</information>\n\n",
+            "add_think_after_tool": True,
+        },
         "R-Search": {
             "system_prefix": "<|im_start|>system\n",
             "assist_prefix": "<|im_start|>assistant\n",
