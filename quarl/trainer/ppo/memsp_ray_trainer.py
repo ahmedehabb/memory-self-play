@@ -239,9 +239,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for sid, sessions in self.stream_sessions.items()
                 if sid in self._prefix_depths
             }
+            # multi_hop's generation instructions are fully implemented
+            # (question_factory.GEN_INSTRUCTIONS) but were never a key in this
+            # default quota, so the live proposer never sampled it -- verified
+            # zero multi_hop questions across every training run's trajectories
+            # regardless of config, while it's 69/308 (22%) of official
+            # validation questions and stuck at F1 0.22-0.28 there (vs
+            # 0.41-0.47 for single_hop/temporal, which the proposer does
+            # sample). open_domain has no implemented generation instruction
+            # at all (inherently harder to auto-verify; left as a known,
+            # architectural gap, not a quota bug).
             self.stage4_quota = dict(m7.get(
                 "stage4_quota",
-                {"cross_time": 0.35, "single_hop": 0.25, "temporal": 0.2, "retention": 0.2},
+                {"cross_time": 0.25, "single_hop": 0.2, "temporal": 0.15,
+                 "retention": 0.15, "multi_hop": 0.25},
             ))
             # collusion insurance: at most this many solver slots per episode come
             # from the live proposer; the rest stay independent offline probes
