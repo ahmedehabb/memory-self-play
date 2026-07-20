@@ -80,6 +80,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.prefix_refresh_enabled = bool(refresh_cfg.get("enable", True))
         self.prefix_refresh_max_age = int(refresh_cfg.get("max_age_steps", 5))
         self.prefix_refresh_kl_threshold = float(refresh_cfg.get("kl_threshold", 0.02))
+        # Best-of-N refresh (2026-07-20): a single temperature=0 refresh rollout
+        # is one dice roll standing in for "current policy behavior" for up to
+        # max_age_steps training steps; an unlucky sparse sample gets locked in
+        # with no recovery path (verified: dense-only ablation's cached entries
+        # dropped 116->27 at one refresh and never recovered, while a healthier
+        # arm dipped as low but kept bouncing back). Sampling N independent full
+        # rollouts and keeping the richest one that stays contract-valid does
+        # not change refresh cadence/staleness at all -- same on/off-policy
+        # trade-off as before -- it only reduces the chance that cadence is
+        # spent caching a degenerate single draw. n_candidates=1 reproduces the
+        # exact prior behavior (temperature forced to 0.0 in that case).
+        self.prefix_refresh_n_candidates = int(refresh_cfg.get("n_candidates", 1))
+        self.prefix_refresh_temperature = float(refresh_cfg.get("temperature", 0.7))
+        self.prefix_refresh_contract_valid_floor = float(
+            refresh_cfg.get("contract_valid_floor", 0.7)
+        )
         self.prefix_budget_base = int(refresh_cfg.get("budget_base", 128))
         self.prefix_budget_per_session = int(refresh_cfg.get("budget_per_session", 100))
         self.prefix_budget_cap = int(refresh_cfg.get("budget_cap", 4096))
@@ -379,9 +395,108 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     def _refresh_online_prefixes(self) -> Dict[str, float]:
         """Chronologically rebuild canonical prefix states with the current policy.
 
-        One deterministic writer trajectory is propagated per stream. Training still
-        samples multiple writer alternatives from these states, but alternatives are
-        not recursively branched, so state count remains bounded.
+        Draws `prefix_refresh_n_candidates` independent full-stream rollouts (a
+        single deterministic one when n_candidates==1, matching prior behavior
+        exactly) and, per stream, keeps the richest candidate whose own writer
+        contract-valid rate clears `prefix_refresh_contract_valid_floor` -- see
+        the n_candidates comment in __init__ for why. Each candidate is a
+        complete, independently-generated trajectory; per-stream selection never
+        mixes entries across candidates, so the cached state always remains
+        something one coherent writer rollout actually produced.
+        """
+        n_candidates = max(1, self.prefix_refresh_n_candidates)
+        temperature = 0.0 if n_candidates == 1 else self.prefix_refresh_temperature
+        candidates = [
+            self._run_one_prefix_refresh_candidate(temperature)
+            for _ in range(n_candidates)
+        ]
+
+        snapshots: Dict[str, dict] = {}
+        totals = Counter()
+        refresh_records = []
+        all_degenerate_streams = 0
+        for sid in self.stream_sessions:
+            scored = []
+            for cand_idx, (cand_snapshots, cand_totals, cand_records, cand_stream_stats) in enumerate(candidates):
+                stats = cand_stream_stats.get(sid)
+                if stats is None:
+                    continue
+                scored.append((cand_idx, stats["contract_valid_rate"], stats["final_tokens"]))
+            survivors = [s for s in scored if s[1] >= self.prefix_refresh_contract_valid_floor]
+            if not survivors and self._online_prefixes.get(sid):
+                # Every independent candidate agreed this stream came out
+                # degenerate -- much stronger evidence of real policy collapse
+                # than one bad sample, so keep the previous cache another
+                # window rather than accepting a rebuild every candidate
+                # itself flagged as broken.
+                all_degenerate_streams += 1
+                snapshots[sid] = self._online_prefixes[sid]
+                continue
+            pool = survivors if survivors else scored
+            winner_idx = max(pool, key=lambda s: s[2])[0]
+            cand_snapshots, cand_totals, cand_records, _ = candidates[winner_idx]
+            snapshots[sid] = cand_snapshots[sid]
+            totals.update({k: cand_totals.get(f"{sid}::{k}", 0) for k in
+                           ("emitted", "invalid", "partial", "zero_op_responses",
+                            "applied", "skipped_unknown_id", "skipped_budget")})
+            refresh_records.extend(
+                r for r in cand_records if r["stream_id"] == sid
+            )
+
+        self._online_prefixes = snapshots
+        self._prefix_refresh_step = self.global_steps
+        self._prefix_refresh_requested = False
+        n_states = sum(len(v) for v in snapshots.values())
+        refresh_dir = os.path.join(
+            os.path.dirname(self.config.trainer.default_local_dir),
+            "prefix_refresh_trajectories",
+        )
+        os.makedirs(refresh_dir, exist_ok=True)
+        refresh_path = os.path.join(
+            refresh_dir, f"step_{self.global_steps:04d}.jsonl"
+        )
+        with open(refresh_path, "w", encoding="utf-8") as handle:
+            for record in refresh_records:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        print(
+            f"[MemSP] on-policy prefix refresh at step {self.global_steps}: "
+            f"{len(snapshots)} streams, {n_states} states, "
+            f"n_candidates={n_candidates}, all_degenerate_streams={all_degenerate_streams}, "
+            f"ops={dict(totals)}"
+        )
+        return {
+            "memsp/prefix_refresh": 1.0,
+            "memsp/prefix_cache_age": 0.0,
+            "memsp/prefix_streams": float(len(snapshots)),
+            "memsp/prefix_sessions": float(n_states),
+            "memsp/prefix_states": float(n_states),
+            "memsp/prefix_ops_applied": float(totals.get("applied", 0)),
+            "memsp/prefix_ops_emitted": float(totals.get("emitted", 0)),
+            "memsp/prefix_invalid_ops": float(totals.get("invalid", 0)),
+            "memsp/prefix_partial_parse_rate": float(
+                totals.get("partial", 0) / max(1, n_states)
+            ),
+            "memsp/prefix_zero_op_rate": float(
+                totals.get("zero_op_responses", 0) / max(1, n_states)
+            ),
+            "memsp/prefix_ops_failed": float(
+                totals.get("skipped_unknown_id", 0) + totals.get("skipped_budget", 0)
+            ),
+            "memsp/prefix_refresh_candidates": float(n_candidates),
+            "memsp/prefix_refresh_all_degenerate_rate": float(
+                all_degenerate_streams / max(1, len(self.stream_sessions))
+            ),
+        }
+
+    def _run_one_prefix_refresh_candidate(
+        self, temperature: float
+    ) -> Tuple[Dict[str, dict], Dict[str, float], List[dict], Dict[str, dict]]:
+        """Chronologically rebuild one independent candidate prefix state.
+
+        Returns (snapshots, totals-keyed-by-'stream::field', refresh_records,
+        per_stream_stats) where per_stream_stats[sid] holds this candidate's own
+        contract_valid_rate and final token count for that stream, used by the
+        caller to select the best candidate per stream.
         """
         from quarl.memsp.stage2_prompts import (
             WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally,
@@ -392,6 +507,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         next_ids = {sid: 0 for sid in self.stream_sessions}
         snapshots = {sid: {} for sid in self.stream_sessions}
         totals = Counter()
+        stream_contract_counts = {sid: [0, 0] for sid in self.stream_sessions}  # [valid, total]
         refresh_records = []
         world_size = self.actor_rollout_wg.world_size
         max_sessions = max(len(v) for v in self.stream_sessions.values())
@@ -509,7 +625,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 rows.append(padded)
             refresh_batch = self._prepare_solving_batch_from_data(rows)
             generated = self._generate_role_trajectories(
-                refresh_batch, timing, phase="prefix_refresh", n=1, temperature=0.0
+                refresh_batch, timing, phase="prefix_refresh", n=1, temperature=temperature
             )
             responses = self.tokenizer.batch_decode(
                 generated.batch["responses"], skip_special_tokens=True
@@ -528,10 +644,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "invalid_operations": max(1, len(parsed_ops)),
                         "error": f"invalid_provenance:{exc}",
                     })
-                totals["emitted"] += len(ops)
-                totals["invalid"] += int(diagnostics.get("invalid_operations", 0))
-                totals["partial"] += int(bool(diagnostics.get("partial", False)))
-                totals["zero_op_responses"] += int(not ops)
+                totals[f"{sid}::emitted"] += len(ops)
+                totals[f"{sid}::invalid"] += int(diagnostics.get("invalid_operations", 0))
+                totals[f"{sid}::partial"] += int(bool(diagnostics.get("partial", False)))
+                totals[f"{sid}::zero_op_responses"] += int(not ops)
+                stream_contract_counts[sid][0] += int(bool(diagnostics.get("contract_valid", False)))
+                stream_contract_counts[sid][1] += 1
                 states[sid], next_ids[sid], stats = apply_ops_locally(
                     states[sid], ops, self._prefix_budget(t + 1, sid), next_ids[sid],
                     count_tokens=lambda text: len(
@@ -539,7 +657,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     ),
                 )
                 snapshots[sid][t] = [dict(entry) for entry in states[sid]]
-                totals.update(stats)
+                for k, v in stats.items():
+                    totals[f"{sid}::{k}"] += v
                 refresh_records.append({
                     "step": self.global_steps,
                     "stream_id": sid,
@@ -556,44 +675,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     ),
                 })
 
-        self._online_prefixes = snapshots
-        self._prefix_refresh_step = self.global_steps
-        self._prefix_refresh_requested = False
-        n_states = sum(len(v) for v in snapshots.values())
-        refresh_dir = os.path.join(
-            os.path.dirname(self.config.trainer.default_local_dir),
-            "prefix_refresh_trajectories",
-        )
-        os.makedirs(refresh_dir, exist_ok=True)
-        refresh_path = os.path.join(
-            refresh_dir, f"step_{self.global_steps:04d}.jsonl"
-        )
-        with open(refresh_path, "w", encoding="utf-8") as handle:
-            for record in refresh_records:
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        print(
-            f"[MemSP] on-policy prefix refresh at step {self.global_steps}: "
-            f"{len(snapshots)} streams, {n_states} states, ops={dict(totals)}"
-        )
-        return {
-            "memsp/prefix_refresh": 1.0,
-            "memsp/prefix_cache_age": 0.0,
-            "memsp/prefix_streams": float(len(snapshots)),
-            "memsp/prefix_sessions": float(n_states),
-            "memsp/prefix_states": float(n_states),
-            "memsp/prefix_ops_applied": float(totals.get("applied", 0)),
-            "memsp/prefix_ops_emitted": float(totals.get("emitted", 0)),
-            "memsp/prefix_invalid_ops": float(totals.get("invalid", 0)),
-            "memsp/prefix_partial_parse_rate": float(
-                totals.get("partial", 0) / max(1, n_states)
-            ),
-            "memsp/prefix_zero_op_rate": float(
-                totals.get("zero_op_responses", 0) / max(1, n_states)
-            ),
-            "memsp/prefix_ops_failed": float(
-                totals.get("skipped_unknown_id", 0) + totals.get("skipped_budget", 0)
-            ),
-        }
+        per_stream_stats = {}
+        for sid in self.stream_sessions:
+            valid, total = stream_contract_counts[sid]
+            final_tokens = 0
+            if snapshots[sid]:
+                last_t = max(snapshots[sid])
+                final_tokens = sum(
+                    len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
+                    for entry in snapshots[sid][last_t]
+                )
+            per_stream_stats[sid] = {
+                "contract_valid_rate": valid / max(1, total),
+                "final_tokens": final_tokens,
+            }
+        return snapshots, totals, refresh_records, per_stream_stats
 
     def _replace_with_online_prefixes(self, batch: DataProto) -> DataProto:
         """Retokenize episode prompts using the latest refreshed prefix states."""

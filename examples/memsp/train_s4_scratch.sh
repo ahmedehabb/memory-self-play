@@ -35,7 +35,7 @@ mkdir -p $OUTPUT_DIR/logs $OUTPUT_DIR/val $OUTPUT_DIR/rollout $OUTPUT_DIR/tb
 
 # Frozen external judge. Override these for a stronger OpenAI-compatible server,
 # e.g. GPT-OSS-120B, without changing the shared trainable Qwen policy.
-JUDGE_BASE_URL=${JUDGE_BASE_URL:-http://hkn1952:5000/v1}
+JUDGE_BASE_URL=${JUDGE_BASE_URL:-http://hkn1956:5000/v1}
 # The current GPT-OSS vLLM service exposes its canonical Hugging Face model ID
 # (see /v1/models), not the old local alias "judge".  Keep this overridable for
 # other OpenAI-compatible servers, but make the production default valid.
@@ -50,7 +50,7 @@ VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (bo
 export QUARK_BASE_URL=$JUDGE_BASE_URL
 export QUARK_MODEL=$JUDGE_MODEL
 export QUARK_SEARCH_CHAT_TEMPLATE=${QUARK_SEARCH_CHAT_TEMPLATE:-qwen2p5}
-SEARCH_IP=${SEARCH_IP:-hkn1952}
+SEARCH_IP=${SEARCH_IP:-hkn1956}
 # Accept the older MEMORY_URL spelling as a compatibility alias, then use one
 # normalized value everywhere.  Previously a misspelled override silently fell
 # back to a stale node and was only discovered after model initialization.
@@ -104,6 +104,13 @@ sed -i "s|http://[0-9a-zA-Z.]*:8000/retrieve|http://${SEARCH_IP}:8000/retrieve|g
 # tool silently points at a dead node. Keep it in lockstep with the trainer's
 # own memsp.memory_server_url.
 sed -i "s|memory_service_url:.*|memory_service_url: \"${MEMORY_SERVER_URL}\"|" "$TOOL_CONFIG"
+# Overridable retrieval backend/topk. bm25 (default) matches every prior run;
+# dense/hybrid require the target memory server to have been started with
+# --embedding_model, or its /search calls raise (see memory_server.py).
+TOOL_BACKEND=${TOOL_BACKEND:-bm25}
+TOOL_TOPK=${TOOL_TOPK:-8}
+sed -i "s|backend:.*|backend: \"${TOOL_BACKEND}\"             # bm25 | dense | hybrid|" "$TOOL_CONFIG"
+sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
 
 MAX_TURNS=4
 TRAIN_METHOD=grpo
@@ -114,6 +121,13 @@ LIVE_PROPOSER=${LIVE_PROPOSER:-true}
 TRAIN_PROPOSER_UPDATES=${TRAIN_PROPOSER_UPDATES:-true}
 PREFIX_MAX_AGE_STEPS=${PREFIX_MAX_AGE_STEPS:-5}
 PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
+# Best-of-N refresh (2026-07-20): default 1 reproduces prior exact behavior
+# (temperature forced to 0.0 for a single candidate). Set >1 to draw multiple
+# independent full rollouts and keep the richest one that stays contract-valid,
+# guarding against one unlucky greedy sample being cached for a whole window.
+PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-1}
+PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
+PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.45}
 QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}
@@ -145,6 +159,12 @@ WRITER_N=${WRITER_N:-4}
 # byte-identical malformed output for 12+ consecutive steps (2026-07-19,
 # kl03_musize0_rep2). Exposed so a tighter value can be tested directly.
 GRAD_CLIP=${GRAD_CLIP:-1.0}
+# Circuit breaker distinct from GRAD_CLIP: rescaling still applies a spiked
+# update, just smaller. This skips the writer's optimizer step outright above
+# the threshold. Root-caused 2026-07-20: dense-seed1's collapse (step 41)
+# showed grad_norm 3.5->6.1 and mem_budget_frac 0.78->0.14 in the same step;
+# healthy runs stayed under ~4.7 throughout. Empty means off (verl default).
+GRAD_NORM_SKIP_THRESHOLD=${GRAD_NORM_SKIP_THRESHOLD:-}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
 LEARNING_RATE=${LEARNING_RATE:-1e-6}
 KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
@@ -197,6 +217,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.optim.lr=${LEARNING_RATE} \
     actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
     actor_rollout_ref.actor.grad_clip=${GRAD_CLIP} \
+    $( [ -n "${GRAD_NORM_SKIP_THRESHOLD}" ] && echo "actor_rollout_ref.actor.grad_norm_skip_threshold=${GRAD_NORM_SKIP_THRESHOLD}" ) \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
@@ -318,6 +339,9 @@ python3 -m quarl.main_rl \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
+    memsp.prefix_refresh.n_candidates=${PREFIX_REFRESH_N_CANDIDATES} \
+    memsp.prefix_refresh.temperature=${PREFIX_REFRESH_TEMPERATURE} \
+    memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
     memsp.m7.enable=${LIVE_PROPOSER} \
