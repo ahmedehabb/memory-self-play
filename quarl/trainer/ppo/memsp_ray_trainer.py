@@ -1439,12 +1439,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     if self.stage in (3, 4) and self.live_proposer_enabled:
                         with marked_timer("qproposer_generation", timing_raw):
                             prop_gen, prop_tasks = self._propose_questions(batch, timing_raw)
+                        if self.live_proposer_train_updates:
+                            # Only worth capturing if the proposer actually gets
+                            # updated this run (frozen-proposer diagnostics still
+                            # generate live questions but never train on them).
+                            prop_gen = self._capture_role_log_prob(prop_gen, "qproposer")
                         with marked_timer("qproposer_gates", timing_raw):
                             prop_cands = self._gate_proposals(prop_gen, prop_tasks)
 
                     # ---- writer phase (proposer slot) ----
                     with marked_timer("writer_generation", timing_raw):
                         writer_batch = self._generate_writer_trajectories(batch, timing_raw)
+                        writer_batch = self._capture_role_log_prob(writer_batch, "writer")
 
                     with marked_timer("memory_commit", timing_raw):
                         mem_records = self._commit_memories(writer_batch)
@@ -1527,6 +1533,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
                     with marked_timer("solver_generation", timing_raw):
                         solver_gen = self._generate_solver_trajectories(solver_batch, timing_raw)
+                        solver_gen = self._capture_role_log_prob(solver_gen, "solver")
 
                     # ---- rewards ----
                     with marked_timer("reward_calculation", timing_raw):
@@ -1934,6 +1941,66 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         print(f"[MemSP] generated {len(batch.batch)} {phase} trajectories")
         return batch
+
+    def _capture_role_log_prob(self, gen_batch: DataProto, role: str) -> DataProto:
+        """Capture old_log_probs/entropys for one role immediately after its own
+        generation, before ANY role's update this step has run.
+
+        Root cause this fixes: writer, solver, and qproposer share one policy and
+        update it sequentially within a single step (writer, then solver, then
+        proposer). _update_on_trajectories previously computed each role's
+        old_log_prob lazily, right before that role's own update -- so the
+        second and third roles updated each step had their "old" reference
+        computed AFTER an earlier role's gradient step had already moved the
+        shared parameters. That silently measures drift from an
+        already-updated policy instead of the one that actually produced the
+        rollout, corrupting the PPO/GRPO ratio with cross-role drift unrelated
+        to that role's own reward signal -- worse the later a role updates
+        (proposer, updated third, is most exposed).
+
+        Calling this right after each role's own generation call (writer/
+        solver/proposer all generate before any of the three update) captures
+        old_log_probs/entropys once, from the true pre-any-update policy. The
+        result stays correctly row-aligned through any later filtering
+        (DataProto.select_idxs preserves whatever is already unioned into
+        .batch), so _update_on_trajectories only needs to skip recomputing
+        when it finds old_log_probs already present.
+        """
+        resp_mask = gen_batch.batch["response_mask"]
+        empty_rows = resp_mask.sum(-1) == 0
+        if bool(empty_rows.any()):
+            n_empty = int(empty_rows.sum().item())
+            logger.warning(
+                f"{role}: {n_empty} degenerate zero-length response(s) this step "
+                f"(immediate EOS) -- forcing 1 valid token to avoid an empty-tensor "
+                f"crash in compute_log_prob"
+            )
+            resp_len = resp_mask.size(1)
+            resp_mask[empty_rows, 0] = 1
+            gen_batch.batch["response_mask"] = resp_mask
+            full_mask = gen_batch.batch["attention_mask"]
+            full_mask[empty_rows, -resp_len] = 1
+            gen_batch.batch["attention_mask"] = full_mask
+            if "position_ids" in gen_batch.batch.keys():
+                gen_batch.batch["position_ids"] = torch.clip(
+                    torch.cumsum(full_mask, dim=-1) - 1, min=0
+                ).to(gen_batch.batch["position_ids"].dtype)
+        try:
+            old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
+        except Exception as e:
+            if "numel() == 0" not in str(e) and "cu_seq_lens" not in str(e):
+                raise
+            logger.warning(
+                f"{role}: compute_log_prob hit the empty-packed-sequence error "
+                f"despite the response_mask/position_ids guard -- leaving "
+                f"old_log_probs uncaptured; this role's update falls back to "
+                f"lazy (potentially cross-role-contaminated) capture this step: {e}"
+            )
+            return gen_batch
+        # entropys stays in the batch (not popped here) so _update_on_trajectories
+        # can compute the entropy metric from whatever subset actually survives
+        # to that role's update, after judge-passing/trainable filtering.
+        return gen_batch.union(old_log_prob)
 
     def _generate_writer_trajectories(self, batch: DataProto, timing_raw: Dict) -> DataProto:
         """Writer rollouts: same plumbing as the proposer slot, phase tag 'writer'."""

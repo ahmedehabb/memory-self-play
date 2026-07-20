@@ -1514,34 +1514,54 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     torch.cumsum(full_mask, dim=-1) - 1, min=0
                 ).to(gen_batch.batch["position_ids"].dtype)
 
-        with marked_timer(f"{role}_old_log_prob", timing_raw, color="blue"):
-            try:
-                old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
-            except Exception as e:
-                # Hard safety net: the guard above targets the one confirmed
-                # cause (stale position_ids after an immediate-EOS response),
-                # but this failure has already recurred once from a mechanism
-                # the first attempt at this guard missed. Rather than trust
-                # any single tensor-level fix completely, don't let this
-                # specific empty-packed-sequence error take down an entire
-                # training job -- skip this role's update for this step only.
-                # Any OTHER exception still propagates and crashes normally.
-                if "numel() == 0" not in str(e) and "cu_seq_lens" not in str(e):
-                    raise
-                logger.warning(
-                    f"{role}: compute_log_prob hit the empty-packed-sequence "
-                    f"error despite the response_mask/position_ids guard -- "
-                    f"skipping this role's update for step {self.global_steps} "
-                    f"rather than crashing the run: {e}"
-                )
-                return metrics
-            entropys = old_log_prob.batch["entropys"]
+        # A caller may have already captured old_log_probs/entropys right after
+        # this role's own generation, before ANY role's update this step ran
+        # (see _capture_role_log_prob). That matters for multi-role training on
+        # one shared policy: computing old_log_prob lazily here, at update time,
+        # means a role updated second or third would have it measured AFTER an
+        # earlier role's gradient step already moved the shared parameters --
+        # the "old" reference would silently reflect an already-updated policy
+        # instead of the one that actually generated this role's rollout,
+        # corrupting the PPO/GRPO ratio with unrelated cross-role drift. Skip
+        # recomputation when it's already present and correctly captured;
+        # compute it lazily here otherwise (unchanged behavior for any caller
+        # that does not pre-capture, e.g. a single-role fit loop).
+        if "old_log_probs" in gen_batch.batch.keys():
+            entropys = gen_batch.batch["entropys"]
             response_masks = gen_batch.batch["response_mask"]
             loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
             entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
             metrics[f"{role}/actor/entropy"] = entropy_agg.detach().item()
-            old_log_prob.batch.pop("entropys")
-            gen_batch = gen_batch.union(old_log_prob)
+            gen_batch.batch.pop("entropys")
+        else:
+            with marked_timer(f"{role}_old_log_prob", timing_raw, color="blue"):
+                try:
+                    old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
+                except Exception as e:
+                    # Hard safety net: the guard above targets the one confirmed
+                    # cause (stale position_ids after an immediate-EOS response),
+                    # but this failure has already recurred once from a mechanism
+                    # the first attempt at this guard missed. Rather than trust
+                    # any single tensor-level fix completely, don't let this
+                    # specific empty-packed-sequence error take down an entire
+                    # training job -- skip this role's update for this step only.
+                    # Any OTHER exception still propagates and crashes normally.
+                    if "numel() == 0" not in str(e) and "cu_seq_lens" not in str(e):
+                        raise
+                    logger.warning(
+                        f"{role}: compute_log_prob hit the empty-packed-sequence "
+                        f"error despite the response_mask/position_ids guard -- "
+                        f"skipping this role's update for step {self.global_steps} "
+                        f"rather than crashing the run: {e}"
+                    )
+                    return metrics
+                entropys = old_log_prob.batch["entropys"]
+                response_masks = gen_batch.batch["response_mask"]
+                loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+                entropy_agg = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
+                metrics[f"{role}/actor/entropy"] = entropy_agg.detach().item()
+                old_log_prob.batch.pop("entropys")
+                gen_batch = gen_batch.union(old_log_prob)
 
         if self.use_reference_policy:
             with marked_timer(f"{role}_ref", timing_raw, color="olive"):
