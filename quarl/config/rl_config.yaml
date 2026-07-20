@@ -101,21 +101,32 @@ memsp:
   enable: false
   stage: 4                        # stage 4 only — earlier stages retired (trainer asserts)
   memory_budget_tokens: 512       # B; sweep {256, 512, 1024}
-  # Writer reward = mean solver F1 (unweighted across question kinds) across
-  # its own questions - mu*tokens/budget. No judge-gating, no format/overflow/
-  # op-failure/retention-floor/retention-weight penalty or weighting terms:
-  # those are either redundant with F1 (a bad memory already scores ~0) or,
-  # for a failure shared uniformly by an entire GRPO group, invisible to the
-  # group-relative advantage regardless of magnitude. mu is the one exception
-  # -- it's not shaping, it's the structural constraint that prevents the
-  # degenerate copy-the-whole-session optimum.
+  # A contract-valid writer receives mean downstream solver F1 minus
+  # mu*tokens/budget. Contract-invalid output receives writer_invalid_penalty
+  # instead: it must not inherit high F1 from old facts already in the cached
+  # prefix. Uniformly invalid GRPO groups still have zero relative advantage,
+  # which is why writer_adv_estimator is an explicit GRPO/REINFORCE++ ablation.
   mu_size_penalty: 0.01
+  writer_invalid_penalty: -1.0   # invalid writer contracts cannot inherit reward from cached old memory
   writer_adv_estimator: reinforce_plus_plus
   validation_max_batches: 999     # clamp to len(val_dataloader): evaluate both held-out conversations fully
   prefix_refresh:
     enable: true
     max_age_steps: 5              # hard bound; never rely on KL alone
     kl_threshold: 0.02            # refresh earlier when any role drifts this far
+    # Best-of-N refresh (2026-07-20): a single temperature=0 greedy rollout
+    # stood in as ground truth for up to max_age_steps steps with no fallback
+    # -- verified this can lock in one unlucky sparse sample permanently
+    # (dense-only ablation: cached entries crashed 116->27 at one refresh,
+    # never recovered). n_candidates=1 (default) reproduces exact prior
+    # behavior (temperature forced to 0.0). n_candidates>1 draws independent
+    # full rollouts at `temperature` and keeps, per stream, the richest one
+    # whose own contract-valid rate clears `contract_valid_floor`; falls back
+    # to the previous cache only if every candidate for that stream fails the
+    # floor. Does not change refresh cadence/staleness.
+    n_candidates: 1
+    temperature: 0.7
+    contract_valid_floor: 0.7
     # Real intake measurements (locomo_sessions.parquet, policy tokenizer) show
     # the old base=1024/ratio=0.25 floor was binding almost immediately (by
     # session ~5, well before any real redundancy exists to consolidate) and
@@ -157,6 +168,7 @@ memsp:
   qtype_quota: {single_hop: 0.4, multi_hop: 0.2, temporal: 0.2, update: 0.2}
   m7:                             # stages 3/4 (plan M7): live gated proposer joins the game
     enable: true                  # false = frozen/offline-probe ablation
+    train_updates: true           # false keeps live-question generation/rewards but freezes proposer optimization
     windows_parquet: null         # stage 3: defaults to $REPO_DIR/data/streams/stage1_windows.parquet
     sessions_parquet: null        # stage 4: defaults to $REPO_DIR/data/streams/locomo_sessions.parquet
     temperature: 0.9              # proposer sampling temperature

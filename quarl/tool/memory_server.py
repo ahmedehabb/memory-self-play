@@ -63,6 +63,22 @@ class EpisodeStore:
         self.entries: Dict[str, dict] = {}  # structured, insertion-ordered
         self.committed = False
         self._next_id = 0
+        # Per-entry-id dense-embedding cache, keyed on the exact solver_view
+        # text last embedded. Without this, dense/hybrid search re-embeds the
+        # entire bank on every call -- fine for a small local encoder, but
+        # unusable latency/cost against an API-based encoder (OpenAI) once
+        # bank size and search volume both grow. Only entries whose text
+        # actually changed since the last search need re-embedding.
+        self.dense_cache: Dict[str, tuple] = {}  # id -> (text, embedding)
+        # /search runs as a sync FastAPI route, which Starlette executes in a
+        # threadpool -- concurrent requests for the SAME episode_id (e.g.
+        # parallel writer/solver branches) can genuinely overlap. Reads of
+        # store.entries were already safe (plain reference reads under the
+        # GIL), but dense_cache is now read-check-written here, which is not.
+        # A dedicated per-store lock (not the module-level _lock used by
+        # write/commit/reset) avoids serializing every episode's searches, and
+        # every other store's writes, behind one search's embedding-API call.
+        self.cache_lock = threading.Lock()
 
     def new_id(self) -> str:
         self._next_id += 1
@@ -127,9 +143,26 @@ class DenseEncoder:
             emb = torch.nn.functional.normalize(emb, dim=-1)
         return emb.cpu()
 
-    def similarities(self, query, texts):
-        emb = self.encode([query] + texts)
-        return (emb[1:] @ emb[0]).tolist()
+
+class OpenAIDenseEncoder:
+    """Dense retrieval via the OpenAI embeddings API instead of a local HF encoder.
+
+    Per-entry embeddings are cached by the /search handler (_cached_entry_embeddings),
+    so steady-state cost/latency is one API call for the query plus one batched call
+    for any bank entries whose text actually changed since the last search -- not the
+    full bank on every call. Still a real operational tradeoff against the free, local
+    DenseEncoder: network dependency, per-call cost on cache misses, and a new external
+    failure mode (rate limits, outages) mid-training.
+    """
+
+    def __init__(self, model: str = "text-embedding-3-small", api_key: Optional[str] = None):
+        from openai import OpenAI
+        self.client = OpenAI(api_key=api_key)
+        self.model = model
+
+    def encode(self, texts):
+        resp = self.client.embeddings.create(model=self.model, input=texts)
+        return [d.embedding for d in resp.data]
 
 
 app = FastAPI()
@@ -206,6 +239,37 @@ def commit(req: EpisodeRequest):
         return {"ok": True, "n_entries": len(store.entries), "total_tokens": store.total_tokens()}
 
 
+def _cosine(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def _cached_entry_embeddings(store, ids, texts):
+    """Return one embedding per id, re-embedding only entries whose text
+    changed (or that were never embedded) since the last call. Without this,
+    every /search call re-embeds the entire bank -- negligible for a tiny
+    local encoder but prohibitive in latency/cost against an API encoder
+    (OpenAI) as bank size and search volume grow."""
+    with store.cache_lock:
+        to_embed_idx = [
+            i for i, (eid, text) in enumerate(zip(ids, texts))
+            if store.dense_cache.get(eid, (None, None))[0] != text
+        ]
+        if to_embed_idx:
+            fresh_texts = [texts[i] for i in to_embed_idx]
+            fresh_embs = _dense_encoder.encode(fresh_texts)
+            fresh_embs = fresh_embs.tolist() if hasattr(fresh_embs, "tolist") else list(fresh_embs)
+            for i, emb in zip(to_embed_idx, fresh_embs):
+                store.dense_cache[ids[i]] = (texts[i], emb)
+        # Drop cache entries for ids no longer in the bank (deleted/superseded).
+        stale = set(store.dense_cache) - set(ids)
+        for eid in stale:
+            del store.dense_cache[eid]
+        return [store.dense_cache[eid][1] for eid in ids]
+
+
 @app.post("/search")
 def search(req: SearchRequest):
     from rank_bm25 import BM25Okapi
@@ -223,6 +287,12 @@ def search(req: SearchRequest):
     document_token_sets = [set(tokens) for tokens in document_tokens]
     bm25 = BM25Okapi(document_tokens)
 
+    entry_embeddings = None
+    if req.backend in ("dense", "hybrid"):
+        if _dense_encoder is None:
+            raise ValueError("dense retrieval requested but server has no --embedding_model")
+        entry_embeddings = _cached_entry_embeddings(store, ids, texts)
+
     resp = []
     for q in req.queries:
         query_tokens = _bm25_tokenize(q)
@@ -232,9 +302,9 @@ def search(req: SearchRequest):
         bm25_scores = bm25.get_scores(query_tokens)
         scores = bm25_scores
         if req.backend in ("dense", "hybrid"):
-            if _dense_encoder is None:
-                raise ValueError("dense retrieval requested but server has no --embedding_model")
-            dense_scores = _dense_encoder.similarities(q, texts)
+            q_emb = _dense_encoder.encode([q])
+            q_emb = q_emb.tolist()[0] if hasattr(q_emb, "tolist") else list(q_emb)[0]
+            dense_scores = [_cosine(q_emb, e) for e in entry_embeddings]
             if req.backend == "dense":
                 scores = dense_scores
             else:
@@ -316,8 +386,14 @@ if __name__ == "__main__":
     parser.add_argument("--tokenizer", type=str, default=None,
                         help="HF tokenizer path for token counting (else whitespace tokens).")
     parser.add_argument("--embedding_model", type=str, default=None,
-                        help="Optional HF encoder for dense/hybrid retrieval.")
+                        help="Optional HF encoder path (embedding_provider=hf) or "
+                             "OpenAI embedding model name (embedding_provider=openai) "
+                             "for dense/hybrid retrieval.")
     parser.add_argument("--embedding_device", type=str, default="cpu")
+    parser.add_argument("--embedding_provider", type=str, default="hf", choices=["hf", "openai"],
+                        help="hf: local HF encoder, free, no network dependency. "
+                             "openai: OpenAI embeddings API, re-embeds the full episode "
+                             "bank on every /search call -- real per-call latency/cost.")
     args = parser.parse_args()
 
     DEFAULT_BUDGET = args.default_budget
@@ -327,6 +403,9 @@ if __name__ == "__main__":
         _tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True, trust_remote_code=True)
         _tokenizer_name = args.tokenizer
     if args.embedding_model:
-        _dense_encoder = DenseEncoder(args.embedding_model, args.embedding_device)
+        if args.embedding_provider == "openai":
+            _dense_encoder = OpenAIDenseEncoder(args.embedding_model)
+        else:
+            _dense_encoder = DenseEncoder(args.embedding_model, args.embedding_device)
 
     uvicorn.run(app, host=args.host, port=args.port)
