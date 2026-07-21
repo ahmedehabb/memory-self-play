@@ -62,8 +62,9 @@ Rules:
   could answer different questions, (2) remove paraphrase duplicates, (3) every cited value starts
   with `s` and comes verbatim from a displayed NEW SESSION span_id (memory ids start with `m` and
   can never be citations), and (4) every operation has exactly the fields required by its schema.
-- Output ONLY one JSON object inside <memory_ops> and </memory_ops>, with no other tags. Use
-  exactly three typed arrays. Do not put an `op` field inside an item:
+- Output ONLY one JSON object inside <memory_ops> and </memory_ops>, with no other tags. ALWAYS
+  include all three keys `add`, `update`, `delete` even when one or more has nothing to report --
+  an empty array `[]` for that key, never an omitted key. Do not put an `op` field inside an item:
   {{"add":[
     {{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}}
   ],"update":[
@@ -71,6 +72,11 @@ Rules:
   ],"delete":[
     {{"id":"m3"}}
   ]}}
+  Most turns only add: still emit all three keys, with `update`/`delete` as empty arrays, exactly
+  like this:
+  {{"add":[
+    {{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}}
+  ],"update":[],"delete":[]}}
 - Emit the JSON in compact single-line form without indentation or explanatory whitespace so the
   complete closing brace and </memory_ops> fit within the response limit. Escape quotes in titles
   and names using normal valid JSON syntax.
