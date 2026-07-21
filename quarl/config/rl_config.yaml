@@ -179,6 +179,6 @@ memsp:
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
     reward_type: one_minus_acc    # 1-s over judge-passing branches (SSP minimax);
                                   # or intermediate_difficulty = 4*s*(1-s)
-    stage4_quota: {cross_time: 0.35, single_hop: 0.25, temporal: 0.2, retention: 0.2}
+    stage4_quota: {cross_time: 0.25, single_hop: 0.2, temporal: 0.15, retention: 0.15, multi_hop: 0.25}
     live_questions_max: 6         # stage 4: proposer-majority mix; two independent anchors remain
                                   # stay independent offline probes (collusion insurance)
