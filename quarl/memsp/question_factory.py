@@ -223,11 +223,21 @@ Rules:
 - Never mention "the first excerpt", "the second excerpt", "both excerpts", or the evidence format
   in the question. Ask naturally about the people, events, and time periods.
 
-For multi-excerpt tasks, follow patterns like these only when supported:
-- Earlier: Maya adopted a cat. Recent: Maya adopted a dog. Question: How many different kinds of
-  pets did Maya adopt across the two excerpts? Answer: 2.
-- Earlier: Lee preferred hiking. Recent: Lee preferred kayaking. Question: Did Lee mention the same
-  preferred activity in both excerpts? Answer: no.
+For multi-excerpt tasks, follow patterns like these only when supported. The instruction above names
+five valid composition types (comparison, count, shared entity, changed state, explicit relationship)
+-- use whichever one the excerpts actually support, not just count/comparison:
+- [count] Earlier: Maya adopted a cat. Recent: Maya adopted a dog. Question: How many different
+  kinds of pets did Maya adopt across the two excerpts? Answer: 2.
+- [comparison] Earlier: Lee preferred hiking. Recent: Lee preferred kayaking. Question: Did Lee
+  mention the same preferred activity in both excerpts? Answer: no.
+- [shared entity] Earlier: Priya's sister Anjali started a bakery. Recent: Priya visited Anjali's
+  bakery for her birthday. Question: Whose bakery did Priya visit for her birthday? Answer: Anjali's.
+- [changed state] Earlier: Tom was renting an apartment downtown. Recent: Tom mentioned closing on a
+  house in the suburbs. Question: Did Tom's housing situation change from renting to owning? Answer:
+  yes.
+- [explicit relationship] Earlier: Noah said his coworker Dana recommended a trail. Recent: Noah went
+  hiking with Dana on that same trail. Question: Who recommended the trail Noah later hiked with
+  them? Answer: Dana.
 In each example, neither excerpt alone determines the answer about BOTH excerpts.
 
 AVOID "how many times did X mention/do Y"-style frequency counts: that count is almost always

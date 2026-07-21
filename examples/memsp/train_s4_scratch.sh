@@ -109,8 +109,18 @@ sed -i "s|memory_service_url:.*|memory_service_url: \"${MEMORY_SERVER_URL}\"|" "
 # --embedding_model, or its /search calls raise (see memory_server.py).
 TOOL_BACKEND=${TOOL_BACKEND:-bm25}
 TOOL_TOPK=${TOOL_TOPK:-8}
-sed -i "s|backend:.*|backend: \"${TOOL_BACKEND}\"             # bm25 | dense | hybrid|" "$TOOL_CONFIG"
+# NOTE: use '@' as the sed delimiter here, not '|' -- the replacement text
+# itself contains literal '|' characters (the "bm25 | dense | hybrid" comment),
+# which previously broke the 's|...|...|' expression ("unknown option to `s'")
+# and silently left backend at its old value with no script-level failure
+# (this file has `set -x` but not `set -e`). Confirmed 2026-07-21: every run
+# launched with TOOL_BACKEND=dense/hybrid to date actually trained on bm25.
+sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # bm25 | dense | hybrid@" "$TOOL_CONFIG"
 sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
+if ! grep -q "backend: \"${TOOL_BACKEND}\"" "$TOOL_CONFIG"; then
+    echo "FATAL: failed to set tool backend to '${TOOL_BACKEND}' in ${TOOL_CONFIG} -- refusing to silently train against the wrong backend." >&2
+    exit 1
+fi
 
 MAX_TURNS=4
 TRAIN_METHOD=grpo

@@ -499,6 +499,38 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ),
         }
 
+    def _build_validation_prefixes(self) -> Dict[str, dict]:
+        """Build a deterministic, validation-only memory snapshot.
+
+        Unlike `_refresh_online_prefixes`, this never reads or writes
+        `self._online_prefixes` -- the shared cache training reads from via
+        `_replace_with_online_prefixes`. Validation was previously calling
+        `_refresh_online_prefixes()` directly whenever the shared cache
+        hadn't already been refreshed this exact step, which rebuilds and
+        overwrites the ENTIRE shared cache (training streams included, since
+        both share one `self.stream_sessions`/`_online_prefixes` keyspace)
+        using the training-time refresh settings (e.g. n_candidates=4,
+        temperature=0.7 for best-of-4 arms). That meant validation was not
+        read-only: whenever it happened to trigger the rebuild, the result
+        became the persistent prefix state the NEXT training batch trained
+        against, injecting an extra out-of-schedule refresh purely as a side
+        effect of `test_freq` timing, and evaluating "how good is a best-of-N
+        stochastic pick" rather than "what does this exact checkpoint
+        deterministically produce". Fixed 2026-07-21: scope the rebuild to
+        only the validation streams, always at temperature=0/n_candidates=1
+        (independent of the training-time refresh config), and never assign
+        into `self._online_prefixes`.
+        """
+        original_stream_sessions = self.stream_sessions
+        try:
+            self.stream_sessions = {
+                sid: original_stream_sessions[sid] for sid in self._validation_stream_ids
+            }
+            snapshots, _totals, _records, _stats = self._run_one_prefix_refresh_candidate(0.0)
+        finally:
+            self.stream_sessions = original_stream_sessions
+        return snapshots
+
     def _run_one_prefix_refresh_candidate(
         self, temperature: float
     ) -> Tuple[Dict[str, dict], Dict[str, float], List[dict], Dict[str, dict]]:
@@ -1003,8 +1035,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "</information>. Search for EVIDENCE using person names plus distinctive event, object, "
         "place, or time keywords. Avoid generic metadata-only queries when the question provides "
         "an entity or event; for a session-date question, include any available people or event "
-        "terms. Never fabricate a date in a query and never emit an empty query. If results are "
-        "poor, change the entity/event terms rather than repeating the same query. Identify who "
+        "terms. Never fabricate a date in a query and never emit an empty query. "
+        "If the question asks about TWO separate facts (e.g. comparing two things, or combining "
+        "an earlier fact with a later one), search for each fact SEPARATELY with its own query "
+        "rather than one query trying to cover both -- a single search rarely retrieves two "
+        "unrelated facts at once. "
+        "If results are poor, your next query must be a genuinely different reformulation, not a "
+        "near-duplicate: try a synonym or paraphrase of the key terms (e.g. \"camping trip\" for "
+        "\"camped\"), drop a term that may not match the memory's exact wording, or search a "
+        "different entity/event mentioned in the question. A second query that only drops or "
+        "reorders a couple of words from the first (e.g. \"Sam first second doctor appointment "
+        "months lapsed\" -> \"Sam doctor appointment months lapsed\") is not a real reformulation "
+        "and will likely return the same results. "
+        "Identify who "
         "each fact is about; do not confuse mentioned people with speakers. For mutable states, "
         "use evidence valid for the date asked. Resolve relative time by calculating from the "
         "retrieved entry's source timestamp and return an absolute date/month/year. Use ONLY "
@@ -1485,9 +1528,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             # allowed a writer to delete most old facts cheaply.
                             new_q = [q for q in eq if q.get("kind") != "retention"]
                             ret_q = [q for q in eq if q.get("kind") == "retention"]
+                            # Random subset, not a fixed prefix slice: the dataset
+                            # now stores more offline candidates per row than are
+                            # used per visit (build_stage2_dataset.py's
+                            # --n-new-pool/--n-retention-pool) specifically so a
+                            # dialog row revisited across epochs sees a different
+                            # offline question mix each time rather than the
+                            # identical --n-new/--n-retention questions every
+                            # single epoch (confirmed real on datasets built
+                            # before this fix -- the stored pool WAS exactly
+                            # offline_new/retention_questions long, so this was a
+                            # no-op there; it only helps on datasets rebuilt with
+                            # the deeper pool).
                             fill = (
-                                new_q[: self.offline_new_questions]
-                                + ret_q[: self.offline_retention_questions]
+                                random.sample(new_q, min(len(new_q), self.offline_new_questions))
+                                + random.sample(ret_q, min(len(ret_q), self.offline_retention_questions))
                             )
                             # Rare early windows have fewer retention probes. Fill
                             # remaining independent slots from unused offline probes,
@@ -1521,6 +1576,33 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         reps = -(-self.questions_per_dialog // len(qs))
                         questions_per_mem.append((qs * reps)[: self.questions_per_dialog])
 
+                    # Log requested vs realized live/new/retention mix. Cycle-padding
+                    # a short pool up to questions_per_dialog (above) silently
+                    # repeats whatever few valid questions exist rather than filling
+                    # the intended live/new/retention split, so "requested" (the
+                    # config targets) and "realized" (what's actually in
+                    # questions_per_mem after padding) can diverge substantially --
+                    # this makes that divergence visible instead of assumed.
+                    question_mix_metrics = {}
+                    if self.stage == 4 and self.live_proposer_enabled:
+                        all_q = [q for qs in questions_per_mem for q in qs]
+                        n_total = max(1, len(all_q))
+                        denom = max(1, self.questions_per_dialog)
+                        question_mix_metrics = {
+                            "memsp/questions_requested_live_frac": self.live_questions_max / denom,
+                            "memsp/questions_requested_new_frac": self.offline_new_questions / denom,
+                            "memsp/questions_requested_retention_frac": self.offline_retention_questions / denom,
+                            "memsp/questions_realized_live_frac": sum(
+                                1 for q in all_q if q.get("kind") == "live"
+                            ) / n_total,
+                            "memsp/questions_realized_new_frac": sum(
+                                1 for q in all_q if q.get("kind") == "new"
+                            ) / n_total,
+                            "memsp/questions_realized_retention_frac": sum(
+                                1 for q in all_q if q.get("kind") == "retention"
+                            ) / n_total,
+                        }
+
                     with marked_timer("judge_hook", timing_raw):
                         c = self._judge_sufficiency(mem_records, questions_per_mem)
 
@@ -1540,6 +1622,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         writer_rewards, solver_rewards, memsp_metrics, acc = self._compute_memsp_rewards(
                             writer_batch, solver_gen, mem_records, c, questions_per_mem
                         )
+                        memsp_metrics.update(question_mix_metrics)
                         if (self.stage in (3, 4) and self.live_proposer_enabled
                                 and self.live_proposer_train_updates):
                             prop_rewards, qprop_metrics = self._compute_qproposer_rewards(
@@ -1666,10 +1749,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         writer→retriever→solver system rather than judge recall.
         """
         # Validation must reflect the exact current checkpoint, not a prefix
-        # cache that may be up to max_age_steps old.  The initial validation can
-        # reuse the refresh performed immediately before it.
-        if self._prefix_refresh_step != self.global_steps:
-            self._refresh_online_prefixes()
+        # cache that may be up to max_age_steps old, so it always rebuilds its
+        # own view. This uses `_build_validation_prefixes`, NOT
+        # `_refresh_online_prefixes` -- the latter overwrites the shared
+        # `self._online_prefixes` cache that subsequent TRAINING batches read
+        # from, which made validation silently perturb training state
+        # whenever it happened to run at a step the training schedule hadn't
+        # already refreshed at (see `_build_validation_prefixes` docstring).
+        val_snapshots = self._build_validation_prefixes()
 
         from quarl.memsp.stage2_prompts import solver_view
         from dateutil import parser as date_parser
@@ -1696,7 +1783,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         try:
             for conv_idx, sid in enumerate(self._validation_stream_ids):
-                snapshots = self._online_prefixes.get(sid, {})
+                snapshots = val_snapshots.get(sid, {})
                 if not snapshots:
                     raise RuntimeError(f"streaming validation has no rebuilt memory for {sid}")
                 last_session = max(snapshots)

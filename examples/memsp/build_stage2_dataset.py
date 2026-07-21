@@ -68,8 +68,14 @@ def main():
     p.add_argument("--budget-per-session", type=int, default=100)
     p.add_argument("--budget-cap", type=int, default=4096)
     p.add_argument("--writer-topk", type=int, default=24)
-    p.add_argument("--n-new", type=int, default=2, help="new-session questions per episode")
-    p.add_argument("--n-retention", type=int, default=2, help="retention questions per episode")
+    p.add_argument("--n-new", type=int, default=2, help="minimum new-session questions required for an episode to be included")
+    p.add_argument("--n-retention", type=int, default=2, help="minimum retention questions required for an episode to be included")
+    p.add_argument("--n-new-pool", type=int, default=6,
+                    help="store up to this many new-session candidates per episode (>= --n-new) "
+                         "so the trainer can resample a different subset each epoch instead of "
+                         "seeing the identical --n-new questions on every visit")
+    p.add_argument("--n-retention-pool", type=int, default=6,
+                    help="store up to this many retention candidates per episode (>= --n-retention), same reason as --n-new-pool")
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--output", default=str(REPO / "data/streams/stage2_episodes.parquet"))
     args = p.parse_args()
@@ -115,8 +121,11 @@ def main():
             old_idx = [i for i in range(k) if (sid, i) in pool]
             ret_qs = []
             if old_idx and args.n_retention:
-                # stratify retention probes over distance: prefer a far and a near session
-                picks = rng.sample(old_idx, min(len(old_idx), args.n_retention))
+                # Store candidates from more distinct old sessions than the
+                # required minimum (n_retention) so the trainer has a real
+                # pool to resample from each visit, not just the exact
+                # n_retention sessions picked once here.
+                picks = rng.sample(old_idx, min(len(old_idx), args.n_retention_pool))
                 for i in picks:
                     ret_qs.append(rng.choice(pool[(sid, i)]))
 
@@ -158,7 +167,12 @@ def main():
                         "kind": kind, "src_session": q["session_idx"],
                         "distance": (k + j - 1) - q["session_idx"]}
 
-            questions = [pack(q, "new") for q in rng.sample(new_qs, args.n_new)] + \
+            # Store up to n_new_pool candidates (not just the n_new minimum)
+            # so the trainer can draw a different subset each epoch instead
+            # of seeing the identical offline questions on every visit to
+            # this row -- see the trainer's offline-question resampling in
+            # memsp_ray_trainer.py.
+            questions = [pack(q, "new") for q in rng.sample(new_qs, min(len(new_qs), args.n_new_pool))] + \
                         [pack(q, "retention") for q in ret_qs]
 
             rows.append({
