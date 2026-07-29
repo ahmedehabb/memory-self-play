@@ -48,7 +48,7 @@ from verl.workers.rollout.schemas import (
     FinishReasonTypeEnum,
     Message,
 )
-from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout, _pre_process_inputs
+from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout
 from verl.workers.rollout.sglang_rollout.utils import broadcast_pyobj
 
 from quarl.utils.chat_template import QuarkChatTemplate as QSCT
@@ -60,6 +60,30 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 QUARK_SEARCH_DETECTOR_NAME = "quark-search"
+
+
+def unpad_prompt_tensors(
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    position_ids: torch.Tensor,
+    pad_token_id: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Remove left padding while preserving all three request tensors.
+
+    AsyncRolloutRequest re-tokenizes from messages whenever *any* of these
+    tensors is missing. Keep the trainer-built prompt and truncation identical
+    through generation and log-prob computation. Keep a batch dimension because
+    subsequent request updates concatenate 2-D token blocks.
+    """
+    non_pad = torch.nonzero(input_ids != pad_token_id, as_tuple=False)
+    if not len(non_pad):
+        raise ValueError("rollout prompt contains only padding")
+    start = int(non_pad[0, 0].item())
+    return (
+        input_ids[start:].unsqueeze(0),
+        attention_mask[start:].unsqueeze(0),
+        position_ids[..., start:].unsqueeze(0),
+    )
 
 
 class QuarkSearchDetector(Qwen25Detector):
@@ -281,17 +305,29 @@ class QuarkSGLangRollout(SGLangRollout):
                 if unknown:
                     raise ValueError(f"Unknown rollout tools for row {data_idx}: {sorted(unknown)}")
                 _tool_schemas = [self._tool_map[k].get_openai_tool_schema() for k in _tools_kwargs]
-                # Multi-turn requests are reconstructed from their messages.
-                # Callers must therefore bound message content before dispatch;
-                # silently using the dataset's left-truncated tensor can remove
-                # the system prompt and corrupt role behaviour.
-                _input_ids = None
-                _attention_mask = None
             else:
-                _input_ids = _pre_process_inputs(self.pad_token_id, prompts.batch["input_ids"][data_idx])
-                _attention_mask = _pre_process_inputs(0, prompts.batch["attention_mask"][data_idx])
                 _tools_kwargs = {}
                 _tool_schemas = None
+
+            if _tool_schemas:
+                # Actual tool-using rows are reconstructed from messages so
+                # tool schemas participate in chat-template rendering. Callers
+                # must bound message content before dispatch.
+                _input_ids = None
+                _attention_mask = None
+                _position_ids = None
+            else:
+                # A globally configured tool map does not mean every row uses a
+                # tool. Tool-less rows must retain their exact trainer-built
+                # tensor prompt and truncation.
+                # Supplying position_ids is essential: the request validator
+                # re-tokenizes from raw messages if any one tensor is absent.
+                _input_ids, _attention_mask, _position_ids = unpad_prompt_tensors(
+                    prompts.batch["input_ids"][data_idx],
+                    prompts.batch["attention_mask"][data_idx],
+                    prompts.batch["position_ids"][data_idx],
+                    self.pad_token_id,
+                )
 
             if self.interaction_map:
                 _interaction_kwargs = prompts.non_tensor_batch["interaction_kwargs"][data_idx]
@@ -318,8 +354,12 @@ class QuarkSGLangRollout(SGLangRollout):
                 tools_kwargs=_tools_kwargs,
                 interaction_kwargs=_interaction_kwargs,
                 input_ids=_input_ids,
+                prompt_ids=_input_ids,
                 response_ids=None,
                 attention_mask=_attention_mask,
+                prompt_attention_mask=_attention_mask,
+                position_ids=_position_ids,
+                prompt_position_ids=_position_ids,
                 response_attention_mask=None,
                 response_position_ids=None,
                 response_loss_mask=None,

@@ -19,6 +19,29 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
     timing_info: Optional[Dict[str, float]] = None
     last_generation_output: Optional[Dict[str, Any]] = None
 
+    def _update_input_ids(
+        self,
+        processing_class: Union[PreTrainedTokenizer, PreTrainedTokenizerFast, ProcessorMixin],
+        new_input_ids: torch.Tensor,
+        attention_mask: bool,
+        loss_mask: bool,
+        new_multi_modal_inputs: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> None:
+        """Append tokens on the request tensor's device.
+
+        Message-tokenization APIs return CPU tensors.  Tool-less structured
+        rows now intentionally retain trainer tensors on CUDA, so every later
+        assistant/user append must normalize devices before concatenation.
+        """
+        new_input_ids = new_input_ids.to(self.input_ids.device)
+        super()._update_input_ids(
+            processing_class,
+            new_input_ids,
+            attention_mask,
+            loss_mask,
+            new_multi_modal_inputs,
+        )
+
     def get_generation_prompt(self, tokenizer: PreTrainedTokenizer) -> list[int]:
         return self.input_ids
 

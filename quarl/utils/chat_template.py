@@ -42,13 +42,44 @@ class QuarkChatTemplate:
             "add_think_after_tool": True,  
         },
         "qwen3_nothink": {
-            # Qwen3 non-thinking mode: the model expects an empty think block in
-            # the generation prefix (its native template emits one when
-            # enable_thinking=False); without it Qwen3 spontaneously generates
-            # visible <think> reasoning that breaks strict output contracts
-            # (confirmed empirically 2026-07-20: writer contract_valid=0.0).
+            # Restored 2026-07-22 to resume the pre-existing qwen3_8b run,
+            # which was launched against this key before it was replaced by
+            # "qwen3_think" below. Do not use for new launches -- the
+            # empty-think-prefix-injection approach was deliberately replaced
+            # by native thinking + strip_leading_think() (see "qwen3_think"'s
+            # own comment and program.md's mixedthinkfix history for why).
+            # Kept only so a checkpoint already trained against this exact
+            # template's assist_prefix distribution can resume without a
+            # sudden distribution shift.
             "system_prefix": "<|im_start|>system\n",
             "assist_prefix": "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            "user_prefix": "<|im_start|>user\n",
+            "tool_prefix": "<|im_start|>function\n",
+            "bos": "",
+            "eos": "<|im_end|>",
+            "think_prefix": "<think>",
+            "think_suffix": "</think>",
+            "search_prefix": "<search>",
+            "search_suffix": "</search>",
+            "answer_prefix": "<answer>",
+            "answer_suffix": "</answer>",
+            "search_result_prefix": "\n<information>\n",
+            "search_result_suffix": "</information>\n\n",
+            "add_think_after_tool": True,
+        },
+        "qwen3_think": {
+            # Qwen3 native thinking mode, matching its default template
+            # (identical structurally to "qwen2p5" below -- named separately
+            # for clarity in launch commands/logs). The resulting
+            # <think>...reasoning...</think> preamble
+            # would break parse_ops()/parse_candidate()'s strict single-JSON-
+            # payload contract; callers must strip it before parsing (see
+            # strip_leading_think() in quarl/trainer/ppo/memsp_ray_trainer.py,
+            # added 2026-07-21 specifically to unblock this template). The
+            # solver's <answer>/<search> regex extraction does not need this
+            # -- it already tolerates arbitrary surrounding text.
+            "system_prefix": "<|im_start|>system\n",
+            "assist_prefix": "<|im_start|>assistant\n",
             "user_prefix": "<|im_start|>user\n",
             "tool_prefix": "<|im_start|>function\n",
             "bos": "",
