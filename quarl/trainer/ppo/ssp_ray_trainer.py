@@ -1590,14 +1590,13 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                 num_repeat = self.rollout_n
                 adv_estimator = self.config.algorithm.adv_estimator
             elif role == "writer" and getattr(self, "writer_adv_estimator", None):
-                # A global-batch baseline still supplies recovery gradient when
-                # every alternative for one prompt has the same format failure.
                 num_repeat = getattr(self, "writer_n", self.sp_config.proposer.n)
                 adv_estimator = self.writer_adv_estimator
             elif role == "qproposer" and getattr(self, "qprop_adv_estimator", None):
-                # MemSP M7 (SSP paper protocol): question proposer updates with
-                # REINFORCE++ (global-batch baseline) so all-rejected candidate
-                # groups still carry gradient; writer/solver stay on GRPO
+                # MemSP follows SSP's role split: question proposer uses
+                # REINFORCE++, while writer and solver use GRPO. A uniformly
+                # rewarded all-rejected batch still has zero centered advantage;
+                # fail-loud collapse handling is separate from this estimator.
                 num_repeat = getattr(self, "qprop_n", self.sp_config.proposer.n)
                 adv_estimator = self.qprop_adv_estimator
             else:
@@ -1615,6 +1614,12 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                 norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                 config=self.config.algorithm,
             )
+            response_mask = gen_batch.batch["response_mask"].bool()
+            advantage = gen_batch.batch["advantages"]
+            nonzero_rows = ((advantage.abs() * response_mask).sum(-1) > 0)
+            metrics[f"{role}_nonzero_advantage_frac"] = float(
+                nonzero_rows.float().mean().item()
+            )
 
         if self.use_critic:
             with marked_timer(f"{role}_update_critic", timing_raw, color="pink"):
@@ -1625,6 +1630,10 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         if self.config.trainer.critic_warmup <= self.global_steps:
             with marked_timer(f"{role}_update_actor", timing_raw, color="red"):
                 gen_batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                gen_batch.meta_info["full_role_batch_update"] = bool(
+                    getattr(self, "equal_role_updates", False)
+                    and role in {"writer", "solver", "qproposer"}
+                )
                 actor_output = self.actor_rollout_wg.update_actor(gen_batch)
             actor_metrics = reduce_metrics(actor_output.meta_info["metrics"])
             metrics.update({f"{role}_actor_{k}": v for k, v in actor_metrics.items()})

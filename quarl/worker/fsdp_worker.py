@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import warnings
 from functools import partial
@@ -12,6 +13,10 @@ from verl.utils.fs import copy_to_local
 from verl.workers.fsdp_workers import (
     ActorRolloutRefWorker,
 )
+from verl.single_controller.base.decorator import (
+    make_nd_compute_dataproto_dispatch_fn,
+    register,
+)
 
 from quarl.utils.patch.chat_template import switch_apply_chat_template
 
@@ -19,7 +24,81 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def role_update_minibatch_size(
+    local_batch_size: int,
+    configured_minibatch_size: int,
+    micro_batch_size: int,
+    *,
+    full_role_batch_update: bool,
+) -> int:
+    """Choose the local actor mini-batch size for one dispatched role batch.
+
+    A full-role update accumulates every retained row before one optimizer
+    step.  This preserves all post-filter data without implicitly giving roles
+    with more rows more optimizer steps.
+    """
+    if not full_role_batch_update:
+        return configured_minibatch_size
+    if local_batch_size <= 0:
+        raise ValueError("a full-role update requires a non-empty local batch")
+    if micro_batch_size <= 0 or local_batch_size % micro_batch_size:
+        raise ValueError(
+            "full-role local batch must be divisible by the actor micro-batch size"
+        )
+    return local_batch_size
+
+
+def count_applied_optimizer_steps(grad_norms, skip_threshold=None) -> int:
+    """Mirror the actor's finite/threshold gates for dashboard accounting."""
+    if not isinstance(grad_norms, (list, tuple)):
+        grad_norms = [grad_norms]
+    return sum(
+        math.isfinite(float(value))
+        and (skip_threshold is None or float(value) <= float(skip_threshold))
+        for value in grad_norms
+    )
+
+
 class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    def update_actor(self, data):
+        """Optionally reduce a complete role batch to one optimizer step.
+
+        Dispatch has already split the global DataProto evenly over actor
+        workers, so ``len(data)`` is the correct per-rank mini-batch size.
+        Restore the configured value after the call so non-MemSP and explicit
+        ablation updates keep their original behavior.
+        """
+        full_role_batch = bool(data.meta_info.get("full_role_batch_update", False))
+        configured = self.actor.config.ppo_mini_batch_size
+        micro = self.actor.config.ppo_micro_batch_size_per_gpu
+        selected = role_update_minibatch_size(
+            len(data),
+            configured,
+            micro,
+            full_role_batch_update=full_role_batch,
+        )
+        self.actor.config.ppo_mini_batch_size = selected
+        try:
+            output = super().update_actor(data)
+        finally:
+            self.actor.config.ppo_mini_batch_size = configured
+        output.meta_info["metrics"]["actor/optimizer_step_attempts"] = (
+            self.actor.config.ppo_epochs if full_role_batch else
+            self.actor.config.ppo_epochs * max(1, -(-len(data) // configured))
+        )
+        output.meta_info["metrics"]["actor/optimizer_steps_applied"] = (
+            count_applied_optimizer_steps(
+                output.meta_info["metrics"].get("actor/grad_norm", []),
+                getattr(self.actor.config, "grad_norm_skip_threshold", None),
+            )
+        )
+        output.meta_info["metrics"]["actor/update_rows_local"] = len(data)
+        output.meta_info["metrics"]["actor/full_role_batch_update"] = float(
+            full_role_batch
+        )
+        return output
+
     def _switch_tokenizer_chat_template(self):
         from quarl.utils.chat_template import QuarkChatTemplate
 
