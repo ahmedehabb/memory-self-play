@@ -120,3 +120,8 @@ tests/e2e/toy_examples/deepspeed/synchronous/output.txt
 *.swp
 
 t.py
+wandb/
+
+# Claude Code auto-memory (personal, machine-local, relocated off $HOME quota)
+.claude/memory/
+.claude/settings.local.json
