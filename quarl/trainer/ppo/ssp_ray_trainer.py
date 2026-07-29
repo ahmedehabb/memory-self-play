@@ -1692,68 +1692,84 @@ class SSPRayPPOTrainer(RayPPOTrainer):
     def _prepare_solving_batch_from_data(self, solving_data: List[Dict]) -> DataProto:
         assert solving_data is not None, "No solving data available"
 
-        import os
-        import tempfile
+        import datasets
+        from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 
-        import pandas as pd
+        if SELF_PLAY_DEBUG:
+            logger.debug(f"Input solving_data length: {len(solving_data)}")
 
-        df = pd.DataFrame(solving_data)
+        # RLHFDataset normally accepts parquet paths and calls
+        # datasets.load_dataset(), which creates a persistent, hash-keyed cache
+        # entry.  This method is called several times per training step with
+        # one-use data, so the old temp-parquet route leaked a new cache entry
+        # on every call and eventually exhausted the user's HOME quota.
+        #
+        # Build the identical ephemeral RLHFDataset view directly in memory.
+        # Keep these attributes synchronized with RLHFDataset.__init__; its
+        # __getitem__ implementation is reused unchanged below.
+        temp_config = deepcopy(self.config.data)
+        temp_config.filter_overlong_prompts = False
+        temp_dataset = RLHFDataset.__new__(RLHFDataset)
+        temp_dataset.data_files = []
+        temp_dataset.original_data_files = []
+        temp_dataset.tokenizer = self.tokenizer
+        temp_dataset.processor = self.processor
+        temp_dataset.config = temp_config
+        temp_dataset.cache_dir = os.path.expanduser(
+            temp_config.get("cache_dir", "~/.cache/verl/rlhf")
+        )
+        temp_dataset.prompt_key = temp_config.get("prompt_key", "prompt")
+        temp_dataset.image_key = temp_config.get("image_key", "images")
+        temp_dataset.video_key = temp_config.get("video_key", "videos")
+        temp_dataset.max_prompt_length = temp_config.get("max_prompt_length", 1024)
+        temp_dataset.return_raw_chat = temp_config.get("return_raw_chat", False)
+        temp_dataset.return_full_prompt = temp_config.get("return_full_prompt", False)
+        temp_dataset.truncation = temp_config.get("truncation", "error")
+        temp_dataset.filter_overlong_prompts = False
+        temp_dataset.num_workers = 0
+        temp_dataset.use_shm = False
+        temp_dataset.chat_template_func = temp_config.get("chat_template_func", None)
+        temp_dataset.need_tools_kwargs = temp_config.get("need_tools_kwargs", False)
+        temp_dataset.filter_prompts = temp_config.get("filter_prompts", True)
+        temp_dataset.serialize_dataset = False
+        temp_dataset.return_multi_modal_inputs = temp_config.get(
+            "return_multi_modal_inputs", True
+        )
+        temp_dataset.dataframe = datasets.Dataset.from_list(solving_data)
 
-        with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
-            temp_file = f.name
-            df.to_parquet(temp_file, index=False)
+        if SELF_PLAY_DEBUG:
+            logger.debug(f"RLHFDataset length after creation: {len(temp_dataset)}")
 
-        try:
-            from verl.utils.dataset.rl_dataset import RLHFDataset
+        from torchdata.stateful_dataloader import StatefulDataLoader
 
-            if SELF_PLAY_DEBUG:
-                logger.debug(f"Input solving_data length: {len(solving_data)}")
+        temp_dataloader = StatefulDataLoader(
+            dataset=temp_dataset,
+            batch_size=len(solving_data),
+            num_workers=0,
+            drop_last=False,
+            collate_fn=collate_fn,
+            shuffle=False,
+        )
 
-            temp_config = deepcopy(self.config.data)
-            temp_config.filter_overlong_prompts = False
+        batch_dict = next(iter(temp_dataloader))
+        batch = DataProto.from_single_dict(batch_dict)
 
-            temp_dataset = RLHFDataset(
-                data_files=[temp_file], tokenizer=self.tokenizer, config=temp_config, processor=self.processor
-            )
+        if SELF_PLAY_DEBUG:
+            logger.debug(f"Final batch size after processing: {len(batch)}")
 
-            if SELF_PLAY_DEBUG:
-                logger.debug(f"RLHFDataset length after creation: {len(temp_dataset)}")
+        for key in batch.batch.keys():
+            if key not in [
+                "old_log_probs",
+                "ref_log_prob",
+                "token_level_scores",
+                "token_level_rewards",
+                "advantages",
+                "returns",
+                "values",
+            ]:
+                batch.batch[key] = batch.batch[key].long()
 
-            from torchdata.stateful_dataloader import StatefulDataLoader
-            from verl.utils.dataset.rl_dataset import collate_fn
-
-            temp_dataloader = StatefulDataLoader(
-                dataset=temp_dataset,
-                batch_size=len(solving_data),
-                num_workers=0,
-                drop_last=False,
-                collate_fn=collate_fn,
-                shuffle=False,
-            )
-
-            batch_dict = next(iter(temp_dataloader))
-            batch = DataProto.from_single_dict(batch_dict)
-
-            if SELF_PLAY_DEBUG:
-                logger.debug(f"Final batch size after processing: {len(batch)}")
-
-            for key in batch.batch.keys():
-                if key not in [
-                    "old_log_probs",
-                    "ref_log_prob",
-                    "token_level_scores",
-                    "token_level_rewards",
-                    "advantages",
-                    "returns",
-                    "values",
-                ]:
-                    batch.batch[key] = batch.batch[key].long()
-
-            return batch
-
-        finally:
-            if os.path.exists(temp_file):
-                os.unlink(temp_file)
+        return batch
 
     def _extract_trajectories_from_batch(self, batch: DataProto) -> List[Dict[str, Any]]:
         trajectories = []
