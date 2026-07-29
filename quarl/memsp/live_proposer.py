@@ -8,9 +8,10 @@ minimax surrogate r = 4*s*(1-s), zero at s=0 and s=1, maximal at s=0.5.
 
 Prompts and gates are imported from question_factory so the live proposer and the
 offline factory sample the same question distribution; only the generator changes
-(policy rollout instead of a frozen endpoint). The offline pool remains as
-fallback fill for dialogs where every candidate is rejected, which also mixes
-difficulties per dialog (risk register #4).
+(policy rollout instead of a frozen endpoint). There is no offline pool anymore
+(removed 2026-07-27, user directive): a dialog with zero valid candidates
+contributes no questions at all -- see grouped_stage4_question_sources in
+memsp_ray_trainer.py.
 """
 
 import json
@@ -39,18 +40,6 @@ PROPOSER_SYSTEM = (
 # always RAW session text (never the memory artifact) — memory may be stale or
 # wrong, and grounding questions in it would let the writer define its own exam.
 STAGE4_INSTRUCTIONS = {
-    "cross_time": (
-        "Write ONE natural comparison or composition question that strictly requires one fact from "
-        "the EARLIER excerpt and one fact from the RECENT excerpt. Do not merely ask for a fact stated "
-        "in either excerpt. Compute the final answer from both facts: for example a change status "
-        "(yes/no), a before-versus-after pair, a difference, or a union count. A reader given either "
-        "excerpt alone must have to answer 'insufficient information'. Never force a relation when "
-        "the facts do not describe the same person/entity and topic. The answer must be a short "
-        "before-to-after phrase, entity, date, number, or yes/no. In the "
-        "JSON, identify fact_from_excerpt_1, fact_from_excerpt_2, and composition before question and "
-        "answer. If the excerpts cannot support this without guessing, return empty question and "
-        "answer strings."
-    ),
     "retention": (
         "Write ONE factual question about a durable long-term-memory fact in the EARLIER conversation "
         "excerpt below whose answer is exactly determined by it. Ask about the underlying fact, not "
@@ -60,166 +49,148 @@ STAGE4_INSTRUCTIONS = {
     ),
 }
 
+MULTIHOP_PROMPT = """Construct ONE natural multi-hop memory question from the evidence pool below.
+
+The CURRENT SESSION is shown in full as exact turns, so a question may connect distant turns such as
+turn 1 and turn 10. RETRIEVED HISTORICAL EVIDENCE contains exact raw turns reached by searching every
+current turn against the pre-write memory bank. Memory retrieval only selected candidates; the raw
+turns below, not a memory summary, are the evidence.
+
+Requirements:
+- Select at least two distinct span_id values, including at least one CURRENT SESSION span.
+- The answer must require every selected span. Removing any selected span must make the answer
+  impossible from the remaining selected evidence.
+- Let the evidence determine the connection. Do not emit or predict a relation label.
+- Do not staple independent questions together and do not invent a connection.
+- Ask naturally without mentioning evidence, spans, turns, retrieval, or conversations.
+- Use an explicit person/entity and enough concrete anchors for memory search.
+- The answer must be one short canonical span and must not appear in the question.
+- If no genuine composition exists, return empty question and answer strings and an empty
+  evidence_ids list.
+
+CURRENT SESSION:
+{current}
+
+RETRIEVED HISTORICAL EVIDENCE:
+{historical}
+
+Respond with exactly one JSON object and no other fields:
+{{"evidence_ids":["s1:1","s2:3"],"question":"...","answer":"..."}}"""
+
 MEMORY_CONTEXT_TEMPLATE = (
     "Your current memory of the conversation so far (facts you may reference; questions should be "
     "answerable using this memory plus the recent conversation):\n{memory}\n\n"
 )
 
 
-def _span_from(session: dict, rng: random.Random, span_turns: int = 3) -> dict:
-    ti = rng.randrange(max(1, len(session["turns"]) - span_turns + 1))
-    turns = session["turns"][ti : ti + span_turns]
-    return {
-        "session_id": session["session_id"],
-        "timestamp": session.get("timestamp", ""),
-        "span_id": f"{session['session_id']}:{ti}",
-        "text": " | ".join(f"{t['speaker']}: {t['text']}" for t in turns),
-    }
-
-
-_PAIR_STOP = {
-    "about", "after", "again", "also", "been", "could", "from", "have", "just",
-    "like", "really", "that", "their", "there", "they", "this", "very", "what",
-    "when", "where", "which", "with", "would", "yeah", "your",
-}
-
-
-def _content_terms(span: dict) -> set:
-    speaker_terms = {
-        token.lower()
-        for label in re.findall(r"(?:^|\|)\s*([^:|]+):", span["text"])
-        for token in re.findall(r"[A-Za-z][A-Za-z'-]+", label)
-    }
-    return {
-        token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", span["text"].lower())
-        if len(token) >= 4 and token not in _PAIR_STOP and token not in speaker_terms
-    }
-
-
-def _related_cross_time_spans(prefix_sessions: list, new_sessions: list,
-                              rng: random.Random, candidates: int = 32) -> Tuple[list, int]:
-    """Sample a related old/new pair instead of two arbitrary excerpts."""
-    old = []
-    for _ in range(min(candidates, max(1, len(prefix_sessions) * 3))):
-        si = rng.randrange(len(prefix_sessions))
-        old.append((si, _span_from(prefix_sessions[si], rng)))
-    recent = []
-    for session in new_sessions:
-        for start in range(0, max(1, len(session["turns"]) - 2), 3):
-            turns = session["turns"][start:start + 3]
-            recent.append({
+def exact_turn_spans(sessions: list, source_kind: str) -> list:
+    """Represent each raw dialogue turn as one independently citable unit."""
+    spans = []
+    for session in sessions:
+        for turn_index, turn in enumerate(session.get("turns", []), 1):
+            spans.append({
                 "session_id": session["session_id"],
                 "timestamp": session.get("timestamp", ""),
-                "span_id": f"{session['session_id']}:{start}",
-                "text": " | ".join(f"{t['speaker']}: {t['text']}" for t in turns),
+                "span_id": f"{session['session_id']}:{turn_index}",
+                "text": f"{turn['speaker']}: {turn['text']}",
+                "source_kind": source_kind,
             })
-    if len(recent) > candidates:
-        recent = rng.sample(recent, candidates)
-    scored = []
-    for si, a in old:
-        ta = _content_terms(a)
-        for b in recent:
-            tb = _content_terms(b)
-            overlap = len(ta & tb)
-            jaccard = overlap / max(1, len(ta | tb))
-            scored.append((overlap, jaccard, rng.random(), si, a, b))
-    _, _, _, si, a, b = max(scored, key=lambda x: (x[0], x[1], x[2]))
-    return [a, b], si
+    return spans
 
 
-def _memory_grounded_cross_time_spans(prefix_sessions: list, new_sessions: list,
-                                      memory_entries: list, rng: random.Random):
-    """Find an old-memory/new-evidence bridge without forcing a fake relation.
+def historical_spans_from_retrieved_ids(
+    prefix_sessions: list,
+    memory_entries: list,
+    retrieved_memory_ids: list,
+) -> list:
+    """Map retrieved memory IDs to their exact raw provenance turns.
 
-    The old side must be a real memory entry that can be traced back to a raw
-    prefix turn.  The new side must mention the same person/entity and at least
-    one distinctive topic term.  Returning ``None`` is intentional: some
-    windows simply do not support a natural cross-time question.
+    Selection is exclusively the memory server's retrieval output. This helper
+    performs no lexical or semantic filtering; it only follows trusted
+    ``source_span_ids`` back to raw turns and deduplicates exact turn IDs.
     """
-    by_session = {session["session_id"]: (index, session)
-                  for index, session in enumerate(prefix_sessions)}
-    recent = []
-    for session in new_sessions:
-        for start in range(0, max(1, len(session["turns"]) - 2)):
-            turns = session["turns"][start:start + 3]
-            recent.append({
+    sessions = {str(session["session_id"]): session for session in prefix_sessions}
+    entries = {
+        str(entry.get("id")): entry
+        for entry in memory_entries or []
+        if entry.get("id") is not None
+    }
+    spans, seen = [], set()
+    for memory_id in retrieved_memory_ids:
+        entry = entries.get(str(memory_id))
+        if entry is None:
+            continue
+        for source_id in entry.get("source_span_ids", []) or []:
+            match = re.fullmatch(r"(.+):(\d+)", str(source_id))
+            if not match or str(source_id) in seen:
+                continue
+            session = sessions.get(match.group(1))
+            turn_index = int(match.group(2))
+            if session is None or not (1 <= turn_index <= len(session.get("turns", []))):
+                continue
+            turn = session["turns"][turn_index - 1]
+            seen.add(str(source_id))
+            spans.append({
                 "session_id": session["session_id"],
                 "timestamp": session.get("timestamp", ""),
-                "span_id": f"{session['session_id']}:{start}",
-                "text": " | ".join(f"{turn['speaker']}: {turn['text']}" for turn in turns),
+                "span_id": str(source_id),
+                "text": f"{turn['speaker']}: {turn['text']}",
+                "source_kind": "historical",
+                "retrieved_memory_id": str(memory_id),
             })
+    return spans
 
-    pairs = []
+
+def deduplicate_retrieved_memory_ids(search_results: list) -> list:
+    """Union batched /search results by exact memory ID, preserving first rank."""
+    retrieved, seen = [], set()
+    for query_hits in search_results or []:
+        for hit in query_hits:
+            document = hit.get("document", hit) if isinstance(hit, dict) else {}
+            memory_id = str(document.get("id", "")).strip()
+            if memory_id and memory_id not in seen:
+                seen.add(memory_id)
+                retrieved.append(memory_id)
+    return retrieved
+
+
+def memory_provenance_span_candidates(
+    prefix_sessions: list,
+    memory_entries: list,
+) -> list:
+    """Return raw old spans that are demonstrably represented in pre-write M_k.
+
+    Retention probes train the current writer to preserve observable memory,
+    not to recover arbitrary old history it never sees. Every candidate must
+    therefore start from an M_k entry with trusted source provenance and map
+    that provenance back to a raw prefix span for proposer grounding/gating.
+    """
+    by_session = {
+        session["session_id"]: (index, session)
+        for index, session in enumerate(prefix_sessions)
+    }
+    candidates, seen = [], set()
     for entry in memory_entries or []:
-        fact = str(entry.get("fact", entry.get("text", ""))).strip()
-        fact_terms = _content_terms({"text": fact})
         for source_id in entry.get("source_span_ids", []) or []:
             match = re.fullmatch(r"(s\d+):(\d+)", str(source_id), re.I)
             if not match or match.group(1) not in by_session:
                 continue
             old_index, session = by_session[match.group(1)]
-            # Writer provenance is one-based; proposer chunk labels are
-            # zero-based. Include local context but preserve a citable label.
             turn_index = max(0, int(match.group(2)) - 1)
             start = max(0, turn_index - 1)
+            span_id = f"{session['session_id']}:{start}"
+            if span_id in seen:
+                continue
+            seen.add(span_id)
             turns = session["turns"][start:start + 3]
-            old = {
+            candidates.append(({
                 "session_id": session["session_id"],
                 "timestamp": session.get("timestamp", ""),
-                "span_id": f"{session['session_id']}:{start}",
-                "text": " | ".join(f"{turn['speaker']}: {turn['text']}" for turn in turns),
-            }
-            speakers = {
-                token.lower()
-                for turn in turns for token in re.findall(r"[A-Za-z][A-Za-z'-]+", turn["speaker"])
-            }
-            old_terms = _content_terms(old)
-            if not (fact_terms & old_terms):
-                continue
-            for new in recent:
-                new_lower = new["text"].lower()
-                shared_people = {name for name in speakers if name in fact.lower() and name in new_lower}
-                shared_topics = fact_terms & _content_terms(new)
-                if not shared_people or not shared_topics:
-                    continue
-                pairs.append((len(shared_people), len(shared_topics), rng.random(), old_index,
-                              old, new))
-    if not pairs:
-        return None
-    _, _, _, old_index, old, new = max(pairs, key=lambda value: value[:3])
-    return [old, new], old_index
-
-
-def cross_time_span_candidates(prefix_sessions: list, new_sessions: list,
-                               memory_entries: list, rng: random.Random,
-                               limit: int = 6) -> list:
-    """Return several distinct, ranked old/new bridge candidates.
-
-    Lexical relatedness is only a cheap eligibility proposal, not proof of a
-    compositional relation.  Returning several pairs lets the frozen semantic
-    planner say ``unusable`` without throwing away an otherwise eligible
-    window merely because its top lexical pair was a false positive.
-    """
-    candidates = []
-    seen = set()
-    # Re-sample because the underlying selector deliberately uses randomized
-    # local contexts around provenance anchors.  Deduplication makes the result
-    # stable enough for auditing while preserving useful alternative contexts.
-    attempts = max(limit * 5, 12)
-    for _ in range(attempts):
-        result = _memory_grounded_cross_time_spans(
-            prefix_sessions, new_sessions, memory_entries, rng
-        )
-        if result is None:
-            break
-        spans, old_index = result
-        key = tuple(span["span_id"] for span in spans)
-        if key in seen:
-            continue
-        seen.add(key)
-        candidates.append((spans, old_index))
-        if len(candidates) >= limit:
-            break
+                "span_id": span_id,
+                "text": " | ".join(
+                    f"{turn['speaker']}: {turn['text']}" for turn in turns
+                ),
+            }, old_index))
     return candidates
 
 
@@ -258,43 +229,36 @@ def sample_stage4_task(
 ) -> Tuple[str, list, int]:
     """Stage 4: sample a qtype + evidence spans for a (M_k, new sessions) episode.
 
-    cross_time -> one span from a raw PREFIX session + one from a NEW session
-    retention  -> one span from a raw PREFIX session
+    retention  -> one M_k-provenance-backed PREFIX span
+    multi_hop  -> placeholder only; the trainer builds the exact-turn evidence pool
     others     -> span(s) from the NEW sessions (fresh-ingestion questions)
 
     Returns (qtype, spans, distance) with distance = sessions between the oldest
     evidence span and the current ingestion point (0 for new-only questions).
     """
     qtype = rng.choices(list(quota), weights=list(quota.values()))[0]
-    if qtype in ("cross_time", "retention") and not prefix_sessions:
+    if qtype == "retention" and not prefix_sessions:
         qtype = "single_hop"
-    if qtype == "multi_hop" and len(new_sessions) < 2:
-        qtype = "single_hop"
-    if qtype == "update":
-        # update questions need old state + new state: anchor old span + new span
-        qtype = "cross_time" if prefix_sessions else "temporal"
 
     k = len(prefix_sessions)
-    if qtype == "cross_time":
-        candidates = cross_time_span_candidates(
-            prefix_sessions, new_sessions, memory_entries or [], rng, limit=1
-        )
-        if not candidates:
-            # Do not manufacture a relation. Retention still tests the old
-            # memory, while single-hop tests ingestion when no prefix exists.
-            if prefix_sessions:
-                src = rng.randrange(k)
-                return "retention", [_span_from(prefix_sessions[src], rng)], (
-                    k + len(new_sessions) - 1
-                ) - src
-            return "single_hop", sample_spans(new_sessions, "single_hop", rng), 0
-        spans, src = candidates[0]
-        return qtype, spans, (k + len(new_sessions) - 1) - src
+    retention_candidates = memory_provenance_span_candidates(
+        prefix_sessions, memory_entries or []
+    )
+
+    def retention_or_new():
+        if retention_candidates:
+            span, src = rng.choice(retention_candidates)
+            return "retention", [span], (k + len(new_sessions) - 1) - src
+        return "single_hop", sample_spans(new_sessions, "single_hop", rng), 0
+
     if qtype == "retention":
-        src = rng.randrange(k)
-        return qtype, [_span_from(prefix_sessions[src], rng)], (k + len(new_sessions) - 1) - src
+        return retention_or_new()
     if qtype == "temporal":
         return qtype, [_temporal_span(new_sessions, rng)], 0
+    if qtype == "multi_hop":
+        # Placeholder only. The trainer replaces it with all exact current
+        # turns plus exact historical turns returned by batched memory search.
+        return qtype, sample_spans(new_sessions, "single_hop", rng), 0
     spans = sample_spans(new_sessions, qtype, rng)
     return qtype, spans, 0
 
@@ -302,10 +266,6 @@ def sample_stage4_task(
 def sample_proposer_task(meta: dict, quota: Dict[str, float], rng: random.Random) -> Tuple[str, list]:
     """Pick a qtype under the quota (respecting window constraints) and sample spans."""
     qtype = rng.choices(list(quota), weights=list(quota.values()))[0]
-    if qtype == "multi_hop" and meta["n_sessions"] < 2:
-        qtype = "single_hop"
-    if qtype == "update" and not meta["has_update_signal"]:
-        qtype = "temporal"
     sessions = json.loads(meta["sessions"]) if isinstance(meta["sessions"], str) else meta["sessions"]
     spans = sample_spans(sessions, qtype, rng)
     return qtype, spans
@@ -313,22 +273,25 @@ def sample_proposer_task(meta: dict, quota: Dict[str, float], rng: random.Random
 
 def build_proposer_row(
     window_id: str, stream_id: str, qtype: str, spans: list, index: int,
-    memory_text: Optional[str] = None, bridge_plan: Optional[dict] = None,
+    memory_text: Optional[str] = None,
 ) -> dict:
     """RLHFDataset-compatible row for one proposer generation prompt.
 
     memory_text (stage 4): M_k shown as CONTEXT so the proposer learns to ask
     actionable questions; evidence + gating stay anchored to raw session text.
     """
-    instruction = {**GEN_INSTRUCTIONS, **STAGE4_INSTRUCTIONS}[qtype]
-    prompt = GEN_PROMPT.format(
-        instruction=instruction, spans=render_spans(spans), schema=generation_schema(qtype)
-    )
-    if bridge_plan:
-        prompt = (
-            "A frozen evidence planner verified this composition. Express exactly this information "
-            "as one natural question; do not substitute a single-excerpt fact:\n"
-            f"{json.dumps(bridge_plan, ensure_ascii=False)}\n\n" + prompt
+    if qtype == "multi_hop":
+        current = [span for span in spans if span.get("source_kind") == "current"]
+        historical = [span for span in spans if span.get("source_kind") == "historical"]
+        prompt = MULTIHOP_PROMPT.format(
+            current=render_spans(current) or "(empty)",
+            historical=render_spans(historical) or "(empty)",
+        )
+    else:
+        instruction = {**GEN_INSTRUCTIONS, **STAGE4_INSTRUCTIONS}[qtype]
+        prompt = GEN_PROMPT.format(
+            instruction=instruction, spans=render_spans(spans),
+            schema=generation_schema(qtype, len(spans)),
         )
     if memory_text is not None:
         prompt = MEMORY_CONTEXT_TEMPLATE.format(memory=memory_text or "- (empty)") + prompt
@@ -350,26 +313,46 @@ def build_proposer_row(
     }
 
 
-def parse_candidate(text: str, qtype: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+def parse_candidate_details(
+    text: str,
+    qtype: Optional[str] = None,
+    allowed_evidence_ids: Optional[set] = None,
+) -> Tuple[Optional[str], Optional[str], list]:
     """Accept only the exact prompted JSON object; never extract or coerce it."""
     try:
         obj = json.loads(text.strip())
     except (json.JSONDecodeError, TypeError):
-        return None, None
+        return None, None, []
     if not isinstance(obj, dict) or "question" not in obj or "answer" not in obj:
-        return None, None
-    required = {"question", "answer"}
-    if qtype in ("multi_hop", "cross_time"):
-        required.update({"fact_from_excerpt_1", "fact_from_excerpt_2", "composition"})
-    if set(obj) != required:
-        return None, None
+        return None, None, []
+    evidence_ids = []
+    if qtype == "multi_hop":
+        if set(obj) != {"evidence_ids", "question", "answer"}:
+            return None, None, []
+        raw_ids = obj.get("evidence_ids")
+        if not isinstance(raw_ids, list) or len(raw_ids) < 2:
+            return None, None, []
+        if any(not isinstance(value, str) or not value.strip() for value in raw_ids):
+            return None, None, []
+        evidence_ids = [value.strip() for value in raw_ids]
+        if len(set(evidence_ids)) != len(evidence_ids):
+            return None, None, []
+        if allowed_evidence_ids is not None and not set(evidence_ids) <= allowed_evidence_ids:
+            return None, None, []
+    elif set(obj) != {"question", "answer"}:
+        return None, None, []
     q, a = obj["question"], obj["answer"]
     if not isinstance(q, str) or not isinstance(a, str):
-        return None, None
+        return None, None, []
     q, a = q.strip(), a.strip()
     if q and a and len(a) < 120 and a.lower() not in q.lower():
-        return q, a
-    return None, None
+        return q, a, evidence_ids
+    return None, None, []
+
+
+def parse_candidate(text: str, qtype: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    q, a, _ = parse_candidate_details(text, qtype=qtype)
+    return q, a
 
 
 def gate_candidate(
@@ -382,25 +365,62 @@ def gate_candidate(
     qtype: str,
     rng: random.Random,
     skip_dedup: bool = False,
+    enable_gate_q: bool = True,
 ) -> dict:
     """Run gates A-C on a parsed candidate (gate D separately: shared buffer).
 
     Mirrors Factory.process_window minus generation. Returns
     {valid, q, a, qtype, reject_stage, relabeled} with (q, a) possibly
     relabeled to the latest state by gate B.
+
+    enable_gate_q (2026-07-27, user-directed experiment): gate_Q is the only
+    gate in this chain that's a subjective LLM-taste audit (atomic/unambiguous/
+    lexical-anchors) rather than a functional test against evidence, unlike
+    gate_A/gate_C/gate_MH below (all "does the evidence/model actually support
+    this claim", closer to SSP's own search-validated design). It's also the
+    dominant rejection reason (26-40% of attempts) and a major driver of the
+    ~78% of step wall-clock time spent on judge calls (qproposer_gates alone:
+    40-51% of every step). Default stays True (no behavior change for any
+    existing launcher); set False to test whether the existing downstream
+    solver-accuracy reward (`_compute_qproposer_rewards`'s minimax signal,
+    already SSP-style and already built) is sufficient to keep question
+    quality in check on its own, the way SSP's own proposer has no separate
+    upfront quality-audit gate at all.
     """
-    rec = {"valid": False, "q": q, "a": a, "qtype": qtype, "reject_stage": None,
-           "relabeled": False, "mh_downgraded": False}
+    rec = {
+        "valid": False, "q": q, "a": a, "qtype": qtype,
+        "reject_stage": None, "relabeled": False, "mh_downgraded": False,
+        "gates": {},
+    }
 
     if re.search(r"\b(?:first|second|both|provided)\s+(?:excerpt|excerpts)\b", q, re.I):
+        rec["gates"]["format"] = {
+            "passed": False, "reason": "forbidden_excerpt_reference"
+        }
         rec["reject_stage"] = "gate_format"
         return rec
+    rec["gates"]["format"] = {"passed": True}
 
     # Grounding gates answer "is this in the raw text?" but not "is this a
     # well-posed, atomic, searchable task for a solver that sees only memory?"
-    if not factory.gate_q(q, a, spans, qtype=qtype):
-        rec["reject_stage"] = "gate_Q"
-        return rec
+    if enable_gate_q:
+        # Preserve compatibility with specialized factories that override only
+        # the boolean method, while recording full production votes/rationales.
+        if type(factory).gate_q is not Factory.gate_q:
+            gate_q = {
+                "passed": bool(factory.gate_q(q, a, spans, qtype=qtype)),
+                "implementation": "boolean_override",
+            }
+        else:
+            gate_q = factory.gate_q_details(q, a, spans, qtype=qtype)
+        rec["gates"]["Q_solver_view"] = gate_q
+        if not gate_q["passed"]:
+            rec["reject_stage"] = "gate_Q"
+            return rec
+    else:
+        rec["gates"]["Q_solver_view"] = {
+            "passed": None, "skipped": True, "reason": "disabled_by_config"
+        }
 
     evidence_ids = {sp["span_id"] for sp in spans}
     distractor_spans = sample_distractors(sessions, evidence_ids, rng, factory.distractors)
@@ -408,9 +428,14 @@ def gate_candidate(
         r"\b(?:today|yesterday|tomorrow|recently|last\s+\w+|next\s+\w+|\d+\s+\w+\s+ago)\b",
         a, re.I,
     ):
+        rec["gates"]["T_absolute_answer"] = {
+            "passed": False, "reason": "relative_answer"
+        }
         rec["reject_stage"] = "gate_T"
         return rec
+    rec["gates"]["T_absolute_answer"] = {"passed": True}
     gate_a = factory.gate_a_details(q, a, list(spans), distractor_spans, rng)
+    rec["gates"]["A_grounding"] = gate_a
     if not gate_a["passed"]:
         rec["reject_stage"] = "gate_A"
         return rec
@@ -422,12 +447,32 @@ def gate_candidate(
     # Multi-hop / cross-time must genuinely need both spans (leave-one-out).
     # Do not silently turn failed hard-question attempts into easy questions;
     # that lets the proposer satisfy its quota without learning composition.
-    if qtype in ("multi_hop", "cross_time") and len(spans) >= 2:
-        if not factory.gate_mh_necessity(q, a, list(spans), distractor_spans, rng):
+    if qtype == "multi_hop" and len(spans) >= 2:
+        if type(factory).gate_mh_necessity is not Factory.gate_mh_necessity:
+            gate_mh = {
+                "passed": bool(factory.gate_mh_necessity(
+                    q, a, list(spans), distractor_spans, rng
+                )),
+                "implementation": "boolean_override",
+            }
+        else:
+            gate_mh = factory.gate_mh_necessity_details(
+                q, a, list(spans), distractor_spans, rng
+            )
+        rec["gates"]["MH_necessity"] = gate_mh
+        if not gate_mh["passed"]:
             rec["reject_stage"] = "gate_MH"
             return rec
+    else:
+        rec["gates"]["MH_necessity"] = {
+            "passed": None, "skipped": True, "reason": "not_multi_hop"
+        }
 
-    verdict, q2, a2 = factory.gate_b(q, a, spans, sessions, rng)
+    gate_b = factory.gate_b_details(q, a, spans, sessions, rng)
+    rec["gates"]["B_uniqueness"] = gate_b
+    verdict, q2, a2 = (
+        gate_b["verdict"], gate_b["question"], gate_b["answer"]
+    )
     if verdict == "reject":
         rec["reject_stage"] = "gate_B"
         return rec
@@ -437,13 +482,26 @@ def gate_candidate(
         rec["reject_stage"] = "gate_B"
         return rec
 
-    if not factory.gate_c(q, a):
+    if type(factory).gate_c is not Factory.gate_c:
+        gate_c = {
+            "passed": bool(factory.gate_c(q, a)),
+            "implementation": "boolean_override",
+        }
+    else:
+        gate_c = factory.gate_c_details(q, a)
+    rec["gates"]["C_memory_necessity"] = gate_c
+    if not gate_c["passed"]:
         rec["reject_stage"] = "gate_C"
         return rec
 
     if not skip_dedup and not factory.gate_d(stream_id, q):
+        rec["gates"]["D_novelty"] = {"passed": False}
         rec["reject_stage"] = "gate_D"
         return rec
+    rec["gates"]["D_novelty"] = {
+        "passed": None if skip_dedup else True,
+        "deferred": bool(skip_dedup),
+    }
 
     rec["valid"] = True
     return rec
