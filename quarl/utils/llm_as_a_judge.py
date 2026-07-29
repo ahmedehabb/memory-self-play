@@ -5,6 +5,8 @@ from typing import Any, Dict, List
 
 from openai import OpenAI
 
+from quarl.utils.openai_pool import RoundRobinOpenAI
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,8 +22,18 @@ class SyncLLMAsAJudge:
             api_key: API key
             model: Model name to use
         """
-        self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=30.0, max_retries=3)
+        self.client_pool = RoundRobinOpenAI(
+            base_url, api_key=api_key, timeout=30.0, max_retries=3
+        )
+        # Retain the historical attribute for diagnostics and test doubles.
+        self.client = self.client_pool.clients[0]
         self.model = model
+
+    def _chat_completion_create(self, **kwargs):
+        pool = getattr(self, "client_pool", None)
+        if pool is not None:
+            return pool.chat_completion_create(**kwargs)
+        return self.client.chat.completions.create(**kwargs)
 
     def model_based_match(self, question: str, golden_answer: Any, model_answer: str) -> bool:
         """Model-based answer matching"""
@@ -45,7 +57,7 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
 
         try:
             is_gptoss = "gpt-oss" in self.model.lower()
-            response = self.client.chat.completions.create(
+            response = self._chat_completion_create(
                 model=self.model,
                 messages=[
                     {
@@ -107,7 +119,7 @@ Answer the given question based on the provided materials. You should first cond
 
         try:
             is_gptoss = "gpt-oss" in self.model.lower()
-            response_result = self.client.chat.completions.create(
+            response_result = self._chat_completion_create(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": "You are a helpful assistant."},
@@ -171,7 +183,7 @@ Question: {question}
                           if "gpt-oss" in self.model.lower() else {})
             if method == "answer_match":
                 try:
-                    resp = self.client.chat.completions.create(
+                    resp = self._chat_completion_create(
                         model=self.model,
                         messages=[
                             {"role": "system", "content": "You are a careful assistant that answers strictly from the provided memory."},
@@ -208,7 +220,7 @@ Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words
 """
                 call_error = None
                 try:
-                    resp = self.client.chat.completions.create(
+                    resp = self._chat_completion_create(
                         model=self.model,
                         messages=[
                             {"role": "system", "content": "You are a strict auditor of memory sufficiency."},
@@ -284,7 +296,9 @@ Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words
 
     def close(self):
         """Close client connection"""
-        if hasattr(self, "client"):
+        if hasattr(self, "client_pool"):
+            self.client_pool.close()
+        elif hasattr(self, "client"):
             self.client.close()
 
     def __del__(self):
