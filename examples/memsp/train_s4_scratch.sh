@@ -1,11 +1,11 @@
 #!/bin/bash
 # Stage 4: ops episodes (stage 2) + live cross-time proposer (M7) — full self-play
-# at stream scale. Proposer sees M_k as context + raw prefix/new session spans;
-# gates verify against raw text; live slots capped at 2/4 (collusion insurance).
+# at stream scale. Proposer sees M_k plus new-session evidence; provenance maps
+# old facts to raw prefix spans and gates verify against raw text.
 # Init = stage-2 leg2 step-60 (ops-trained). Services on hkn1952 (memory :8101).
 # Run ON a compute node: srun --jobid=<id> --overlap ... bash examples/memsp/train_s4_scratch.sh
 
-set -x
+set -euxo pipefail
 ulimit -n 65535
 
 WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
@@ -14,10 +14,19 @@ VERL=$WS/projects/harness/verl
 source $WS/miniconda3/etc/profile.d/conda.sh
 conda activate ssp
 
-HFHUB=$HOME/.cache/huggingface/hub
-# Overridable for model-family comparisons (Phase 6); defaults to Qwen2.5-7B.
-ACTOR_PATH=${ACTOR_PATH:-$(ls -d $HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B-Instruct/snapshots/*/ | head -1)}
+HF_HOME_ROOT=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_home
+HF_HUB_ROOT=$HF_HOME_ROOT/hub
+# The corrected generation defaults to Qwen3-8B from the workspace cache.
+# Never fall back to the quota-limited user-home Hugging Face cache.
+ACTOR_PATH=${ACTOR_PATH:-$(ls -d "$HF_HUB_ROOT"/models--Qwen--Qwen3-8B/snapshots/*/ | head -1)}
 ACTOR_PATH=${ACTOR_PATH%/}
+case "$ACTOR_PATH" in
+    "$HF_HUB_ROOT"/*) ;;
+    *)
+        echo "FATAL: ACTOR_PATH must resolve under $HF_HUB_ROOT, got: $ACTOR_PATH" >&2
+        exit 2
+        ;;
+esac
 CRITIC_PATH=$ACTOR_PATH   # unused under GRPO but the config requires a valid path
 REWARD_PATH=$ACTOR_PATH
 
@@ -31,11 +40,20 @@ EXPERIMENT_NAME=${EXPERIMENT_NAME:-${RUN_NAME#train_}}
 OUTPUT_DIR=$REPO/outputs/$RUN_NAME
 SAVE_CHECKPOINT_DIR=$OUTPUT_DIR/ckpt
 export TENSORBOARD_DIR=$OUTPUT_DIR/tb
-mkdir -p $OUTPUT_DIR/logs $OUTPUT_DIR/val $OUTPUT_DIR/rollout $OUTPUT_DIR/tb
+export WANDB_DIR=${WANDB_DIR:-$OUTPUT_DIR/wandb}
+export WANDB_DATA_DIR=${WANDB_DATA_DIR:-$WS/cache/wandb-data}
+export WANDB_CACHE_DIR=${WANDB_CACHE_DIR:-$WS/cache/wandb-cache}
+mkdir -p $OUTPUT_DIR/logs $OUTPUT_DIR/val $OUTPUT_DIR/rollout $OUTPUT_DIR/tb \
+    "$WANDB_DIR" "$WANDB_DATA_DIR" "$WANDB_CACHE_DIR"
 
 # Frozen external judge. Override these for a stronger OpenAI-compatible server,
 # e.g. GPT-OSS-120B, without changing the shared trainable Qwen policy.
 JUDGE_BASE_URL=${JUDGE_BASE_URL:-http://hkn1956:5000/v1}
+# Equivalent judge replicas, comma-separated. Independent requests are sharded
+# round-robin; a logical vote is still exactly one request, never broadcast to
+# all replicas. Example for four GPUs:
+#   JUDGE_BASE_URLS=http://host:5000/v1,http://host:5001/v1,http://host:5002/v1,http://host:5003/v1
+JUDGE_BASE_URLS=${JUDGE_BASE_URLS:-$JUDGE_BASE_URL}
 # The current GPT-OSS vLLM service exposes its canonical Hugging Face model ID
 # (see /v1/models), not the old local alias "judge".  Keep this overridable for
 # other OpenAI-compatible servers, but make the production default valid.
@@ -48,24 +66,36 @@ JUDGE_VOTES=${JUDGE_VOTES:-3}
 JUDGE_WORKERS=${JUDGE_WORKERS:-8}
 VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (both LoCoMo conversations)
 export QUARK_BASE_URL=$JUDGE_BASE_URL
+export QUARK_BASE_URLS=$JUDGE_BASE_URLS
 export QUARK_MODEL=$JUDGE_MODEL
-export QUARK_SEARCH_CHAT_TEMPLATE=${QUARK_SEARCH_CHAT_TEMPLATE:-qwen2p5}
+if [[ -z ${QUARK_SEARCH_CHAT_TEMPLATE:-} ]]; then
+    if [[ $ACTOR_PATH == *Qwen3* ]]; then
+        QUARK_SEARCH_CHAT_TEMPLATE=qwen3_think
+    else
+        QUARK_SEARCH_CHAT_TEMPLATE=qwen2p5
+    fi
+fi
+export QUARK_SEARCH_CHAT_TEMPLATE
 SEARCH_IP=${SEARCH_IP:-hkn1956}
 # Accept the older MEMORY_URL spelling as a compatibility alias, then use one
 # normalized value everywhere.  Previously a misspelled override silently fell
 # back to a stale node and was only discovered after model initialization.
 MEMORY_SERVER_URL=${MEMORY_SERVER_URL:-${MEMORY_URL:-http://${SEARCH_IP}:8101}}
 
-# Fail before allocating Ray/FSDP state when either external service is wrong.
-JUDGE_MODELS_JSON=$(curl -fsS --max-time 10 "${JUDGE_BASE_URL%/}/models") || {
-    echo "Judge service is unreachable: ${JUDGE_BASE_URL}" >&2
-    exit 2
-}
-grep -Fq "\"id\":\"${JUDGE_MODEL}\"" <<<"$JUDGE_MODELS_JSON" || {
-    echo "Judge model '${JUDGE_MODEL}' is not served by ${JUDGE_BASE_URL}" >&2
-    echo "Available models: ${JUDGE_MODELS_JSON}" >&2
-    exit 2
-}
+# Fail before allocating Ray/FSDP state when any configured replica is wrong.
+IFS=',' read -ra JUDGE_ENDPOINTS <<<"$JUDGE_BASE_URLS"
+for JUDGE_ENDPOINT in "${JUDGE_ENDPOINTS[@]}"; do
+    JUDGE_ENDPOINT=${JUDGE_ENDPOINT//[[:space:]]/}
+    JUDGE_MODELS_JSON=$(curl -fsS --max-time 10 "${JUDGE_ENDPOINT%/}/models") || {
+        echo "Judge service is unreachable: ${JUDGE_ENDPOINT}" >&2
+        exit 2
+    }
+    grep -Fq "\"id\":\"${JUDGE_MODEL}\"" <<<"$JUDGE_MODELS_JSON" || {
+        echo "Judge model '${JUDGE_MODEL}' is not served by ${JUDGE_ENDPOINT}" >&2
+        echo "Available models: ${JUDGE_MODELS_JSON}" >&2
+        exit 2
+    }
+done
 curl -fsS --max-time 10 "${MEMORY_SERVER_URL%/}/openapi.json" >/dev/null || {
     echo "Memory service is unreachable: ${MEMORY_SERVER_URL}" >&2
     exit 2
@@ -79,6 +109,44 @@ export NCCL_TIMEOUT=72000000
 export TORCH_DISTRIBUTED_TIMEOUT=72000
 export LANG=en
 export HF_HUB_OFFLINE=1
+# _prepare_solving_batch_from_data (ssp_ray_trainer.py) builds a fresh temp
+# parquet "dataset" via datasets.load_dataset() on every training step, for
+# every role's solver-branch assembly -- each gets a unique hash-keyed cache
+# entry that's never reused or cleaned up. Left on the default $HOME/.cache
+# location (a small, quota-limited filesystem), this exhausted the disk quota
+# after ~7h across 8 concurrent arms (OSError: [Errno 122] Disk quota exceeded,
+# 2026-07-22 ~20:45, killed 3 arms simultaneously). Redirected ONLY the
+# datasets cache to the large work/scratch filesystem (16PB, 62% used at the
+# time) where this unbounded growth pattern isn't a near-term problem.
+# The datasets-cache growth itself is still unbounded at the source -- this is
+# a location change, not a fix for the leak. Model resolution is separately
+# pinned below to the populated workspace hub.
+export HF_DATASETS_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/datasets
+# All Hugging Face model resolution is pinned to the shared workspace hub.
+# Set both current and compatibility names so child processes cannot silently
+# fall back to the user-home cache.
+export HF_HOME=$HF_HOME_ROOT
+export HF_HUB_CACHE=$HF_HUB_ROOT
+export HUGGINGFACE_HUB_CACHE=$HF_HUB_ROOT
+export XDG_CACHE_HOME=$WS/cache/xdg
+export VLLM_NO_USAGE_STATS=1
+mkdir -p "$XDG_CACHE_HOME"
+# Triton (PyTorch/vLLM/sglang kernel compiler) defaults its compile cache to
+# $HOME/.triton/cache -- same quota-limited filesystem as the datasets cache
+# above, and this project runs many distinct response-length/batch-size
+# combinations (1536 vs 4096 tokens etc.), each compiling its own kernel
+# cache entries. Redirected proactively, not yet a crisis (906M at last
+# check) but same risk class as the cache that just caused an outage.
+# Verified the actual env var by reading triton.runtime.cache.get_home_dir()
+# directly: it reads TRITON_HOME (falling back to Path.home()), NOT
+# TRITON_CACHE_DIR -- an initial edit set the wrong variable and would have
+# silently done nothing; caught by checking the real source before trusting it.
+export TRITON_HOME=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/triton
+export TORCH_EXTENSIONS_DIR=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/torch_extensions
+export HF_XET_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/xet
+# TMPDIR and Ray's own temp dir are already correctly set by Slurm to a
+# per-job local NVMe scratch disk (/scratch/slurm_tmpdir/job_<id>, 14TB,
+# ~1% used at last check) -- verified, not a risk, no override needed.
 unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES
 # module CUDA 12.4 libs shadow the cu126 pip wheels (nvJitLink symbol mismatch).
 # Rebuild LD_LIBRARY_PATH from the pip nvidia wheel libs so subprocesses
@@ -109,6 +177,7 @@ sed -i "s|memory_service_url:.*|memory_service_url: \"${MEMORY_SERVER_URL}\"|" "
 # --embedding_model, or its /search calls raise (see memory_server.py).
 TOOL_BACKEND=${TOOL_BACKEND:-bm25}
 TOOL_TOPK=${TOOL_TOPK:-8}
+MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-2}
 # NOTE: use '@' as the sed delimiter here, not '|' -- the replacement text
 # itself contains literal '|' characters (the "bm25 | dense | hybrid" comment),
 # which previously broke the 's|...|...|' expression ("unknown option to `s'")
@@ -117,11 +186,14 @@ TOOL_TOPK=${TOOL_TOPK:-8}
 # launched with TOOL_BACKEND=dense/hybrid to date actually trained on bm25.
 sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # bm25 | dense | hybrid@" "$TOOL_CONFIG"
 sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
+sed -i "s|max_search_calls:.*|max_search_calls: ${MAX_SEARCH_CALLS}|" "$TOOL_CONFIG"
 if ! grep -q "backend: \"${TOOL_BACKEND}\"" "$TOOL_CONFIG"; then
     echo "FATAL: failed to set tool backend to '${TOOL_BACKEND}' in ${TOOL_CONFIG} -- refusing to silently train against the wrong backend." >&2
     exit 1
 fi
 
+# Two real searches, one possible over-budget observation, and one reserved
+# answer generation.  The search tool itself owns the independent call budget.
 MAX_TURNS=4
 TRAIN_METHOD=grpo
 # Stage 4 is three-player self-play by default. Controls must explicitly set
@@ -130,6 +202,7 @@ TRAIN_METHOD=grpo
 LIVE_PROPOSER=${LIVE_PROPOSER:-true}
 TRAIN_PROPOSER_UPDATES=${TRAIN_PROPOSER_UPDATES:-true}
 PREFIX_MAX_AGE_STEPS=${PREFIX_MAX_AGE_STEPS:-5}
+PPO_EPOCHS=${PPO_EPOCHS:-1}
 PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
 # Best-of-N refresh (2026-07-20): default 1 reproduces prior exact behavior
 # (temperature forced to 0.0 for a single candidate). Set >1 to draw multiple
@@ -140,7 +213,8 @@ PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.45}
-QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}
+QPROP_REWARD=${QPROP_REWARD:-one_minus_acc}
+QPROP_ADV_ESTIMATOR=${QPROP_ADV_ESTIMATOR:-reinforce_plus_plus}
 TOTAL_STEPS=${TOTAL_STEPS:-60}
 # Whichever of total_epochs/total_training_steps is hit first stops training.
 # The default of 10 assumes the default (larger) TRAIN_FILE. With the small
@@ -154,8 +228,11 @@ SAVE_FREQ=${SAVE_FREQ:-10}
 TEST_FREQ=${TEST_FREQ:-10}
 BATCH_SIZE=${BATCH_SIZE:-8}
 MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
-MAX_PROMPT_LENGTH=8192
-MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-1536}
+N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-4}
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-8192}
+# Qwen3 native thinking shares this pooled budget with the final JSON/tool
+# output. 4096 avoids the measured unclosed-think/truncated-JSON failure class.
+MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-4096}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
 # Each live question is evaluated across four writer alternatives, so two solver
@@ -181,16 +258,27 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # GRPO is the reference writer recipe.  REINFORCE++ must be an explicit
 # ablation: the no-GRPO arm collapsed after step 20 when the old default was
 # inherited accidentally by a relaunch.
+# wandb confirmed working from compute nodes (network egress + existing login
+# verified 2026-07-22) and every launcher already shares trainer.project_name
+# =memsp, so enabling it by default puts every run from every launcher on one
+# shared dashboard with no per-run setup. Override to 'console,tensorboard'
+# to disable for a specific run without editing this script.
+LOGGER=${LOGGER:-console,tensorboard,wandb}
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
+WRITER_DELTA_F1=${WRITER_DELTA_F1:-true}
 MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.01}
 WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
+WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
+WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
+EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
 QPROP_N=${QPROP_N:-16}
+COVERAGE_GAP_ENABLE=${COVERAGE_GAP_ENABLE:-false}
+COVERAGE_GAP_REWARD=${COVERAGE_GAP_REWARD:-0.5}
 QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-10}
-# Default to an equal live/offline mix. The trainer also clamps this value so
-# the explicit new/retention anchors can never be displaced by live questions.
-LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-2}
-OFFLINE_NEW_QUESTIONS=${OFFLINE_NEW_QUESTIONS:-2}
-OFFLINE_RETENTION_QUESTIONS=${OFFLINE_RETENTION_QUESTIONS:-2}
+# 2026-07-27: no offline pool anymore (user directive -- self-play only).
+# Both values are caps on unique live questions. A dialog with fewer accepted
+# questions stays shorter; the trainer never repeats questions to fill the cap.
+LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-10}
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
 # SGLang's torch_memory_saver sleep/wake path intermittently faults while
 # restoring static state on H200 (CUDA illegal memory access).  The 7B policy
@@ -231,6 +319,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
+    actor_rollout_ref.actor.ppo_epochs=${PPO_EPOCHS} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=False \
     actor_rollout_ref.actor.use_kl_loss=True \
@@ -288,12 +377,12 @@ python3 -m quarl.main_rl \
     quark.diff_val_reward_fn_config.custom_reward_function.path=$REPO/quarl/reward/score/search_eval_score.py \
     quark.diff_val_reward_fn_config.custom_reward_function.name=compute_score \
     trainer.critic_warmup=0 \
-    trainer.logger=['console','tensorboard'] \
+    "trainer.logger=[$(echo "$LOGGER" | sed "s/,/','/g" | sed "s/^/'/;s/\$/'/")]" \
     trainer.project_name=memsp \
     trainer.experiment_name=${EXPERIMENT_NAME} \
     trainer.val_before_train=True \
     trainer.val_only=${VAL_ONLY:-False} \
-    trainer.n_gpus_per_node=4 \
+    trainer.n_gpus_per_node=${N_GPUS_PER_NODE} \
     trainer.nnodes=1 \
     trainer.save_freq=${SAVE_FREQ} \
     trainer.test_freq=${TEST_FREQ} \
@@ -320,7 +409,6 @@ python3 -m quarl.main_rl \
     self_play.proposer.format_penalty=0 \
     self_play.proposer.n=${WRITER_N} \
     self_play.proposer.reward_type=1-acc \
-    self_play.proposer.adv_estimator=grpo \
     self_play.proposer.right=1.0 \
     self_play.proposer.left=0.0 \
     self_play.extraction_failure.strategy=reuse \
@@ -336,17 +424,18 @@ python3 -m quarl.main_rl \
     self_play.validate_config=True \
     self_play.extraction_failure.keep_ratio=0 \
     memsp.enable=True \
-    memsp.question_pool=$REPO/data/question_pools/stage1_pool_v2.jsonl \
     memsp.memory_server_url=${MEMORY_SERVER_URL} \
     memsp.require_memory_tokenizer=True \
     memsp.questions_per_dialog=${QUESTIONS_PER_DIALOG} \
-    memsp.offline_new_questions=${OFFLINE_NEW_QUESTIONS} \
-    memsp.offline_retention_questions=${OFFLINE_RETENTION_QUESTIONS} \
     memsp.memory_budget_tokens=1024 \
     memsp.stage=4 \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
+    memsp.writer_delta_f1=${WRITER_DELTA_F1} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
+    memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
+    memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
+    memsp.equal_role_updates=${EQUAL_ROLE_UPDATES} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.n_candidates=${PREFIX_REFRESH_N_CANDIDATES} \
@@ -356,9 +445,13 @@ python3 -m quarl.main_rl \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
     memsp.m7.enable=${LIVE_PROPOSER} \
     memsp.m7.train_updates=${TRAIN_PROPOSER_UPDATES} \
+    memsp.m7.adv_estimator=${QPROP_ADV_ESTIMATOR} \
     memsp.m7.reward_type=${QPROP_REWARD} \
+    memsp.m7.coverage_gap_enable=${COVERAGE_GAP_ENABLE} \
+    memsp.m7.coverage_gap_reward=${COVERAGE_GAP_REWARD} \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.live_questions_max=${LIVE_QUESTIONS_MAX} \
     memsp.judge.n_votes=${JUDGE_VOTES} \
     memsp.judge.workers=${JUDGE_WORKERS} \
-    memsp.validation_max_batches=${VALIDATION_MAX_BATCHES}
+    memsp.validation_max_batches=${VALIDATION_MAX_BATCHES} \
+    "$@"

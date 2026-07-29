@@ -108,7 +108,33 @@ memsp:
   # which is why writer_adv_estimator is an explicit GRPO/REINFORCE++ ablation.
   mu_size_penalty: 0.01
   writer_invalid_penalty: -1.0   # invalid writer contracts cannot inherit reward from cached old memory
-  writer_adv_estimator: reinforce_plus_plus
+  # parse_ops() keeps well-formed operations even when a sibling operation in
+  # the same response is malformed (envelope-level failures still hit
+  # writer_invalid_penalty above, unchanged). This scales a graduated penalty
+  # by the fraction of attempted operations that were invalid, instead of
+  # discarding the whole response's genuine content when only part of it
+  # was bad. 2026-07-22: added after finding real writer trajectories where a
+  # single malformed operation (e.g. one bad source_span_id) discarded
+  # several other well-formed operations in the same response.
+  writer_partial_invalid_penalty: 0.3
+  # When true, the writer's per-question F1 component is (post-write solver F1
+  # - pre-write solver F1) instead of raw post-write F1 -- isolating THIS
+  # turn's causal contribution from facts the memory already had before this
+  # write (e.g. retention-question F1 that would score identically whether or
+  # not this turn touched anything). In causal mode the grounded-support and
+  # size terms are deltas too: post_support-pre_support and
+  # post_tokens-pre_tokens. The baseline is shared across writer_n candidates.
+  writer_delta_f1: true
+  writer_adv_estimator: grpo
+  # Writer reward = (1-w)*delta solver token-F1 + w*delta grounded-memory
+  # sufficiency, averaged uniformly across represented question types.
+  writer_grounded_credit: 0.3
+  writer_type_balanced_reward: true
+  # All three active roles retain their complete post-filter data but take one
+  # full-role-batch optimizer step each. False restores the old behavior where
+  # a role took one optimizer step per fixed-size PPO mini-batch and therefore
+  # solver trajectory volume implicitly dominated the shared policy.
+  equal_role_updates: true
   validation_max_batches: 999     # clamp to len(val_dataloader): evaluate both held-out conversations fully
   prefix_refresh:
     enable: true
@@ -149,10 +175,8 @@ memsp:
   judge_retrieval_topk: 32         # high-recall writer oracle; solver search is evaluated separately
   memory_server_url: http://localhost:8100
   require_memory_tokenizer: true # fail fast unless server uses the policy tokenizer
-  question_pool: null             # jsonl from quarl/memsp/question_factory.py (M3)
-  questions_per_dialog: 10        # six live + two new-session + two retention anchors
-  offline_new_questions: 2
-  offline_retention_questions: 2
+  questions_per_dialog: 10        # compatibility cap on unique self-play questions per
+                                   # dialog; never cycle-pad a shorter accepted set
   solver_search_threshold_words: 0     # 0 = solver ALWAYS searches (uniform modality
                                        # across memory sizes — no in-context/search
                                        # confound along the stream's temporal axis)
@@ -165,20 +189,40 @@ memsp:
     necessity_samples: 4
     dedup_sim_threshold: 0.7
     supersession: relabel_latest  # or reject
-  qtype_quota: {single_hop: 0.4, multi_hop: 0.2, temporal: 0.2, update: 0.2}
-  m7:                             # stages 3/4 (plan M7): live gated proposer joins the game
-    enable: true                  # false = frozen/offline-probe ablation
+  m7:                             # plan M7: live gated proposer (self-play, mandatory)
+    enable: true                  # 2026-07-27: must stay true -- there is no offline-pool
+                                   # fallback anymore (removed, user directive: mixing in
+                                   # questions from an old static pool contradicted the
+                                   # self-play premise); trainer asserts this at startup.
     train_updates: true           # false keeps live-question generation/rewards but freezes proposer optimization
-    windows_parquet: null         # stage 3: defaults to $REPO_DIR/data/streams/stage1_windows.parquet
     sessions_parquet: null        # stage 4: defaults to $REPO_DIR/data/streams/locomo_sessions.parquet
     temperature: 0.9              # proposer sampling temperature
     n_candidates: 16              # enough candidates to fill six live slots at measured pass rates
-    invalid_penalty: -1.0         # below valid difficulty [0,1]; valid questions without a
-                                  # memory-supported branch are masked from proposer optimization
+    invalid_penalty: -1.0         # below valid difficulty [0,1]; unparseable/gate-rejected only
+    coverage_gap_enable: false    # isolated ablation; the reference proposer remains solver-F1-only
+    coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
+                                  # memory supports an otherwise valid, slotted question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
+    enable_gate_q: true           # 2026-07-27: gate_Q is a subjective LLM-taste
+                                  # audit, unlike gate_A/C/MH's functional evidence
+                                  # tests; dominant rejection reason and a major
+                                  # driver of judge compute cost. False = test
+                                  # whether the downstream minimax solver-accuracy
+                                  # reward alone (already SSP-style) keeps quality
+                                  # in check, per gate_candidate's own docstring.
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
     reward_type: one_minus_acc    # 1-s over judge-passing branches (SSP minimax);
                                   # or intermediate_difficulty = 4*s*(1-s)
-    stage4_quota: {cross_time: 0.25, single_hop: 0.2, temporal: 0.15, retention: 0.15, multi_hop: 0.25}
-    live_questions_max: 6         # stage 4: proposer-majority mix; two independent anchors remain
-                                  # stay independent offline probes (collusion insurance)
+    stage4_quota: {single_hop: 0.25, multi_hop: 0.25, temporal: 0.25, retention: 0.25}
+                                  # Equal weight across the four active self-play qtypes.
+                                  # open_domain is intentionally absent (no generator implemented;
+                                  # can only come from a human-curated anchor pool later). Retune
+                                  # freely -- fully config-driven, weights need not sum to 1.
+    multi_hop:
+      # Fallbacks used only when no resolved solver tool config is present.
+      # In training the proposer reads backend/topk from that tool config, so
+      # every current-session turn uses exactly the solver's /search behavior.
+      retrieval_topk: 8
+      retrieval_backend: bm25
+    live_questions_max: 10        # cap on unique accepted live questions per dialog;
+                                  # shorter sets remain variable length

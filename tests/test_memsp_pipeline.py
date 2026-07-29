@@ -1,13 +1,16 @@
 import json
+import random
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quarl.memsp.question_factory import Factory, render_spans
-from quarl.memsp.live_proposer import cross_time_span_candidates, parse_candidate
+from quarl.memsp.live_proposer import gate_candidate, parse_candidate
 from quarl.memsp.stage2_prompts import (
     apply_ops_locally, attach_provenance, canonicalize_relative_date, parse_ops,
     retrieve_entries,
@@ -15,6 +18,384 @@ from quarl.memsp.stage2_prompts import (
 from quarl.memsp.scoring import extract_answer, normalize_text, token_f1
 from quarl.memsp.scoring import extract_search_queries
 from examples.memsp.build_stage2_dataset import valid_learning_target
+from quarl.memsp.question_factory import sample_spans
+from quarl.trainer.ppo.memsp_ray_trainer import (
+    MemSPRayTrainer,
+    grouped_stage4_question_sources,
+    qproposer_update_indices,
+    selfplay_dialog_indices,
+    stable_int_seed,
+    strip_leading_think,
+    writer_update_indices,
+)
+from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
+from quarl.worker.rollout.sglang_rollout import unpad_prompt_tensors
+from quarl.worker.fsdp_worker import (
+    count_applied_optimizer_steps,
+    role_update_minibatch_size,
+)
+from quarl.memsp.plot_curves import plot_curves
+
+
+class _CharacterTokenizer:
+    def encode(self, text, add_special_tokens=False):
+        assert add_special_tokens is False
+        return [ord(character) for character in text]
+
+
+def test_full_role_batch_uses_one_minibatch_without_discarding_rows():
+    assert role_update_minibatch_size(
+        73, 4, 1, full_role_batch_update=True
+    ) == 73
+    assert role_update_minibatch_size(
+        73, 4, 1, full_role_batch_update=False
+    ) == 4
+
+
+def test_full_role_batch_requires_microbatch_divisibility():
+    with pytest.raises(ValueError, match="divisible"):
+        role_update_minibatch_size(
+            7, 4, 2, full_role_batch_update=True
+        )
+
+
+def test_applied_optimizer_step_count_respects_safety_gates():
+    assert count_applied_optimizer_steps([1.0, 2.0], None) == 2
+    assert count_applied_optimizer_steps([1.0, 3.0], 2.0) == 1
+    assert count_applied_optimizer_steps([float("nan"), float("inf")], None) == 0
+
+
+def test_role_survival_plot_is_written(tmp_path):
+    csv_path = tmp_path / "curves.csv"
+    pd.DataFrame([{
+        "step": 1,
+        "memsp/writer_reward_mean": 0.1,
+        "memsp/judge_pass_rate": 0.5,
+        "memsp/mem_budget_frac": 0.4,
+        "memsp/attr_success": 1,
+        "memsp/qprop/reward_mean": 0.2,
+        "memsp/qprop/valid_rate": 0.5,
+        "memsp/qprop/success_rate_mean": 0.4,
+        "memsp/writer_branches_generated": 32,
+        "memsp/writer_branches_trained": 32,
+        "memsp/writer_branch_survival_rate": 1.0,
+        "memsp/writer_response_tokens_trained": 100,
+        "memsp/writer_optimizer_step_attempts": 1,
+        "memsp/writer_optimizer_steps_applied": 1,
+        "memsp/writer_nonzero_advantage_frac": 0.75,
+        "memsp/solver_branches_generated": 640,
+        "memsp/solver_branches_trained": 320,
+        "memsp/solver_branch_survival_rate": 0.5,
+        "memsp/solver_response_tokens_trained": 1000,
+        "memsp/solver_optimizer_step_attempts": 1,
+        "memsp/solver_optimizer_steps_applied": 1,
+        "memsp/solver_nonzero_advantage_frac": 0.6,
+        "memsp/qproposer_branches_generated": 128,
+        "memsp/qproposer_branches_trained": 64,
+        "memsp/qproposer_branch_survival_rate": 0.5,
+        "memsp/qproposer_response_tokens_trained": 500,
+        "memsp/qproposer_optimizer_step_attempts": 1,
+        "memsp/qproposer_optimizer_steps_applied": 1,
+        "memsp/qproposer_nonzero_advantage_frac": 0.5,
+    }]).to_csv(csv_path, index=False)
+    written = plot_curves(str(csv_path), str(tmp_path / "plots"))
+    assert str(tmp_path / "plots" / "role_signal_throughput.png") in written
+    assert (tmp_path / "plots" / "role_signal_throughput.png").stat().st_size > 0
+
+
+def test_qwen3_think_preamble_is_removed_only_when_complete_and_leading():
+    assert strip_leading_think(
+        '  <think>reasoning</think> {"add":[],"update":[],"delete":[]}'
+    ) == '{"add":[],"update":[],"delete":[]}'
+    assert strip_leading_think('<think>unclosed {"add":[]}') == (
+        '<think>unclosed {"add":[]}'
+    )
+    assert strip_leading_think('{"question":"literal <think> tag"}') == (
+        '{"question":"literal <think> tag"}'
+    )
+
+
+def test_parse_ops_accepts_one_json_string_serialization_layer():
+    inner = json.dumps({
+        "add": [{"text": "Rex is her dog", "source_span_ids": ["s1:2"]}],
+        "update": [],
+        "delete": [],
+    })
+    ops, diagnostics = parse_ops(json.dumps(inner), return_diagnostics=True)
+
+    assert ops == [{
+        "op": "add",
+        "text": "Rex is her dog",
+        "source_span_ids": ["s1:2"],
+    }]
+    assert diagnostics["contract_valid"] is True
+    assert diagnostics["json_string_envelope"] is True
+    # A second serialization layer is not recursively repaired.
+    assert parse_ops(json.dumps(json.dumps(inner))) == []
+
+
+def test_parse_ops_accepts_only_the_observed_single_trailing_quote_suffix():
+    payload = json.dumps({
+        "add": [{"text": "Rex is her dog", "source_span_ids": ["s1:2"]}],
+        "update": [],
+        "delete": [],
+    })
+    ops, diagnostics = parse_ops(payload + '"', return_diagnostics=True)
+
+    assert len(ops) == 1
+    assert diagnostics["contract_valid"] is True
+    assert diagnostics["trailing_quote_removed"] is True
+    assert parse_ops(payload + '" trailing prose') == []
+
+
+def test_async_request_preserves_unpadded_prompt_and_position_ids():
+    import torch
+
+    input_ids = torch.tensor([0, 0, 101, 102, 201, 202])
+    attention = torch.tensor([0, 0, 1, 1, 1, 1])
+    positions = torch.tensor([0, 0, 0, 1, 2, 3])
+    ids, mask, pos = unpad_prompt_tensors(
+        input_ids, attention, positions, pad_token_id=0
+    )
+    assert ids.tolist() == [[101, 102, 201, 202]]
+    assert mask.tolist() == [[1, 1, 1, 1]]
+    assert pos.tolist() == [[0, 1, 2, 3]]
+
+
+def test_async_preprocessor_does_not_retokenize_toolless_row(
+    monkeypatch,
+):
+    """A global tool map must not erase a tool-less row's exact prompt."""
+    import numpy as np
+    import torch
+    from types import SimpleNamespace
+    import quarl.worker.rollout.sglang_rollout as rollout_module
+
+    captured = []
+
+    def fake_request(**kwargs):
+        captured.append(kwargs)
+        ids = kwargs["input_ids"]
+        mask = kwargs["attention_mask"]
+        positions = kwargs["position_ids"]
+        return SimpleNamespace(
+            input_ids=ids,
+            attention_mask=mask,
+            position_ids=positions,
+            loss_mask=torch.zeros_like(ids),
+            request_id=kwargs["request_id"],
+        )
+
+    monkeypatch.setattr(rollout_module, "QuarkAsyncRolloutRequest", fake_request)
+    fake_rollout = SimpleNamespace(
+        _tool_schemas=[object()],
+        _tool_map={"search": object()},
+        interaction_map={},
+        pad_token_id=0,
+        config=SimpleNamespace(
+            prompt_length=8,
+            response_length=4,
+            max_model_len=12,
+            multi_turn=SimpleNamespace(
+                use_inference_chat_template=False,
+                tokenization_sanity_check_mode="disable",
+            ),
+        ),
+        processing_class=object(),
+    )
+    prompts = SimpleNamespace(
+        non_tensor_batch={
+            "raw_prompt": np.array(
+                [[{"role": "user", "content": "structured writer"}]],
+                dtype=object,
+            ),
+            # The rollout has a search tool globally, but this row does not use
+            # it and must therefore retain its exact tensor prompt.
+            "tools_kwargs": np.array([{}], dtype=object),
+        },
+        batch={
+            "input_ids": torch.tensor([[0, 0, 101, 102, 201, 202]]),
+            "attention_mask": torch.tensor([[0, 0, 1, 1, 1, 1]]),
+            "position_ids": torch.tensor([[0, 0, 0, 1, 2, 3]]),
+        },
+    )
+
+    requests = rollout_module.QuarkSGLangRollout._preprocess_prompt_to_async_rollout_requests(
+        fake_rollout, prompts
+    )
+    assert len(requests) == 1
+    assert captured[0]["tool_schemas"] == []
+    assert captured[0]["input_ids"].tolist() == [[101, 102, 201, 202]]
+    assert captured[0]["position_ids"].tolist() == [[0, 1, 2, 3]]
+    assert captured[0]["prompt_ids"].tolist() == [[101, 102, 201, 202]]
+    assert captured[0]["prompt_attention_mask"].tolist() == [[1, 1, 1, 1]]
+    assert captured[0]["prompt_position_ids"].tolist() == [[0, 1, 2, 3]]
+
+
+@pytest.mark.skipif(
+    __import__("torch").cuda.device_count() == 0,
+    reason="request-device regression requires a compute GPU",
+)
+def test_async_request_moves_cpu_message_tokens_to_cuda_before_append():
+    import torch
+
+    request = QuarkAsyncRolloutRequest.model_construct(
+        input_ids=torch.tensor([[101, 102]], device="cuda"),
+        attention_mask=torch.ones((1, 2), dtype=torch.long, device="cuda"),
+        position_ids=torch.tensor([[0, 1]], device="cuda"),
+        loss_mask=torch.zeros((1, 2), dtype=torch.bool, device="cuda"),
+        multi_modal_inputs={},
+    )
+    request._update_input_ids(
+        _CharacterTokenizer(),
+        torch.tensor([[201, 202]], device="cpu"),
+        attention_mask=True,
+        loss_mask=True,
+    )
+    assert request.input_ids.device.type == "cuda"
+    assert request.input_ids.tolist() == [[101, 102, 201, 202]]
+
+
+def test_stable_seed_is_repeatable_and_input_sensitive():
+    assert stable_int_seed("window", 7, base_seed=3) == stable_int_seed(
+        "window", 7, base_seed=3
+    )
+    assert stable_int_seed("window", 7, base_seed=3) != stable_int_seed(
+        "window", 8, base_seed=3
+    )
+
+
+def test_sufficiency_judge_deduplicates_cycle_padding_and_can_preserve_rationale():
+    calls = []
+
+    class Judge:
+        def sufficiency_check(self, memory, question, answer, **kwargs):
+            calls.append((memory, question, answer))
+            return {"sufficient": True, "details": ["post-write evidence"]}
+
+    trainer = SimpleNamespace(
+        judge=Judge(),
+        judge_n_votes=3,
+        judge_method="direct",
+        judge_workers=2,
+        _last_judge_rationale=[["keep post rationale"]],
+    )
+    trainer._judge_sufficiency = MemSPRayTrainer._judge_sufficiency.__get__(trainer)
+    records = [{"memory_text": "Rex is her dog."}]
+    repeated = [[
+        {"q": "What is her dog's name?", "a": "Rex"},
+        {"q": "What is her dog's name?", "a": "Rex"},
+    ]]
+
+    verdicts = trainer._judge_sufficiency(
+        records, repeated, store_rationale=False
+    )
+
+    assert verdicts == [[1, 1]]
+    assert calls == [("Rex is her dog.", "What is her dog's name?", "Rex")]
+    assert trainer._last_judge_rationale == [["keep post rationale"]]
+
+
+def test_writer_grpo_alternatives_share_one_sampled_probe_set():
+    """No offline pool anymore (2026-07-27, self-play only): all writer
+    alternatives for a dialog must receive the identical live probe set."""
+    extras = [{"questions": json.dumps([])} for _ in range(4)]
+    sources = grouped_stage4_question_sources(
+        extras,
+        [[{"q": "live one", "a": "1", "kind": "live"},
+          {"q": "live two", "a": "2", "kind": "live"}]],
+        writer_n=4,
+    )
+    assert len(sources) == 4
+    assert all(source == sources[0] for source in sources[1:])
+    assert [q["kind"] for q in sources[0]].count("live") == 2
+
+
+def test_grouped_stage4_leaves_an_empty_dialog_empty_not_cross_dialog_borrowed():
+    """One dialog's live proposer delivering nothing must NOT borrow a
+    sibling dialog's question (corrected 2026-07-27, same day as introduced):
+    a raw artifact check on the first "fixed" run showed the borrowed
+    question's answer doesn't live in the recipient dialog's memory, so the
+    writer was scored on an unrelated, effectively unanswerable exam while
+    still labeled "live". The correct behavior is to leave that dialog's
+    question list empty -- the caller (_compute_memsp_rewards) must treat an
+    empty list as a neutral, zero-advantage writer row, not a solver
+    failure and not something to paper over with a substitute question."""
+    extras = [{"questions": json.dumps([])} for _ in range(4)]
+    sources = grouped_stage4_question_sources(
+        extras,
+        [[],  # dialog 0: live proposer produced zero valid candidates
+         [{"q": "live from dialog 1", "a": "a", "kind": "live"}]],  # dialog 1
+        writer_n=2,
+    )
+    assert len(sources) == 4
+    assert sources[0] == sources[1] == []
+    assert sources[2] == sources[3] == [{"q": "live from dialog 1", "a": "a", "kind": "live"}]
+
+
+def test_grouped_stage4_raises_when_entire_batch_has_zero_valid_questions():
+    """No offline pool backstop anymore: if every dialog in the batch failed
+    to produce a single valid live question, fail loudly (proposer collapse)
+    rather than silently padding from a static pool."""
+    extras = [{"questions": json.dumps([])} for _ in range(2)]
+    with pytest.raises(RuntimeError, match="zero valid questions"):
+        grouped_stage4_question_sources(extras, [[]], writer_n=2)
+
+
+def test_selfplay_dialog_selection_never_depends_on_legacy_question_pool():
+    assert selfplay_dialog_indices(8, writer_n=4, world_size=4) == list(range(8))
+    assert selfplay_dialog_indices(5, writer_n=2, world_size=4) == [0, 1, 2, 3]
+
+
+def test_qproposer_reinforce_filters_rows_but_grpo_keeps_complete_groups():
+    candidates = [
+        {"proposer_trainable": True},
+        {"proposer_trainable": False},
+        {"proposer_trainable": True},
+        {"proposer_trainable": False},
+        *[{"proposer_trainable": False} for _ in range(4)],
+    ]
+    assert qproposer_update_indices(
+        candidates, qprop_n=4, world_size=2,
+        adv_estimator="reinforce_plus_plus",
+    ) == [0, 2]
+    assert qproposer_update_indices(
+        candidates, qprop_n=4, world_size=2, adv_estimator="grpo",
+    ) == [0, 1, 2, 3]
+
+
+def test_writer_update_indices_excludes_empty_groups_from_all_actor_losses():
+    questions = [[], [], [{"q": "own live"}], [{"q": "own live"}]]
+    assert writer_update_indices(questions, writer_n=2, world_size=2) == [2, 3]
+
+
+def test_writer_update_indices_rejects_partial_grpo_group():
+    with pytest.raises(ValueError, match="disagree"):
+        writer_update_indices([[], [{"q": "probe"}]], writer_n=2, world_size=2)
+
+
+def test_multihop_sampling_prefers_related_cross_session_excerpts():
+    sessions = [
+        {"session_id": "s1", "turns": [
+            {"speaker": "A", "text": "The telescope needs a silver tripod."},
+        ]},
+        {"session_id": "s2", "turns": [
+            {"speaker": "B", "text": "I packed the telescope for Chile."},
+        ]},
+        {"session_id": "s3", "turns": [
+            {"speaker": "C", "text": "My pottery class starts tomorrow."},
+        ]},
+    ]
+    spans = sample_spans(sessions, "multi_hop", __import__("random").Random(4))
+    assert {span["session_id"] for span in spans} == {"s1", "s2"}
+
+
+def test_solver_assembly_accepts_validation_questions_without_judge_rationales():
+    assert MemSPRayTrainer._judge_rationale_at(None, 0, 0) == ""
+    assert MemSPRayTrainer._judge_rationale_at([], 0, 0) == ""
+    assert MemSPRayTrainer._judge_rationale_at([["first"]], 0, 1) == ""
+    assert MemSPRayTrainer._judge_rationale_at([["first"]], 1, 0) == ""
+    assert MemSPRayTrainer._judge_rationale_at([["first"]], 0, 0) == "first"
 
 
 def test_normalized_token_f1_is_dense_and_counts_duplicates():
@@ -107,18 +488,42 @@ def test_writer_ops_parser_rejects_truncated_json_atomically():
     assert ops == []
 
 
-def test_writer_ops_parser_rejects_one_bad_operation_atomically():
+def test_writer_ops_parser_skips_one_bad_operation_and_keeps_the_rest():
     text = (
         '<memory_ops>{"add":[{"text":"Alice moved to Munich.","source_span_ids":["s1:1"]}],'
         '"update":[{"id":"","update_kind":"progression","text":"Bob adopted a dog.","source_span_ids":["s1:2"]}],'
         '"delete":[]}</memory_ops>'
     )
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
+    # The envelope is well-formed JSON matching the schema, so it is not
+    # rejected outright; the one malformed operation (empty id) is dropped
+    # on its own and the well-formed "add" survives.
+    assert ops == [
+        {"op": "add", "text": "Alice moved to Munich.", "source_span_ids": ["s1:1"]},
+    ]
+    assert diagnostics["contract_valid"] is True
+    assert diagnostics["partial"] is True
+    assert diagnostics["raw_operations"] == 2
+    assert diagnostics["valid_operations"] == 1
+    assert diagnostics["invalid_operations"] == 1
+    assert diagnostics["valid_operation_frac"] == 0.5
+    assert diagnostics["error"] == "operation_1_invalid_id"
+    assert diagnostics["operation_errors"] == ["operation_1_invalid_id"]
+
+
+def test_writer_ops_parser_envelope_failures_still_reject_atomically():
+    """Broken JSON / wrong schema is still an all-or-nothing environment
+    failure -- only individual, well-formed-envelope operations get
+    partial credit, never a genuinely malformed response."""
+    truncated = (
+        '<memory_ops>{"add":['
+        '{"text":"Alice moved to Munich.","source_span_ids":["s1:2"]},'
+        '{"text":"Bob adopted a dog"'
+    )
+    ops, diagnostics = parse_ops(truncated, return_diagnostics=True)
     assert ops == []
     assert diagnostics["contract_valid"] is False
     assert diagnostics["partial"] is True
-    assert diagnostics["raw_operations"] == 2
-    assert diagnostics["error"] == "operation_1_invalid_id"
 
 
 def test_writer_ops_parser_marks_truncation_before_first_complete_object():
@@ -147,13 +552,18 @@ def test_writer_ops_parser_accepts_all_memory_operations():
     ]
 
 
-def test_writer_ops_parser_rejects_mixed_operation_fields_atomically():
+def test_writer_ops_parser_rejects_a_single_malformed_operation_but_not_the_envelope():
     text = json.dumps({
         "add": [{"text": "Alice adopted Max.", "source_span_ids": ["s2:3"], "id": "m2"}],
         "update": [], "delete": [],
     })
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
+    # This response happens to have only one (malformed) operation, so no
+    # operations survive -- but that's a consequence of there being nothing
+    # else to keep, not an envelope-level rejection.
     assert ops == []
+    assert diagnostics["contract_valid"] is True
+    assert diagnostics["valid_operation_frac"] == 0.0
     assert diagnostics["error"] == "operation_0_invalid_fields"
 
 
@@ -251,41 +661,6 @@ def test_live_proposer_parser_accepts_exact_prompted_json():
     ) == ("Where does Alice live?", "Munich")
 
 
-def test_live_proposer_cross_time_parser_requires_composition_fields():
-    assert parse_candidate(
-        '{"question":"How did Alice travel change?","answer":"bus to train"}',
-        qtype="cross_time",
-    ) == (None, None)
-    complete = json.dumps({
-        "fact_from_excerpt_1": "Alice traveled by bus.",
-        "fact_from_excerpt_2": "Alice later traveled by train.",
-        "composition": "transport changed from bus to train",
-        "question": "How did Alice's mode of travel change over time?",
-        "answer": "bus to train",
-    })
-    assert parse_candidate(complete, qtype="cross_time") == (
-        "How did Alice's mode of travel change over time?", "bus to train"
-    )
-
-
-def test_cross_time_candidate_search_returns_no_forced_unrelated_pair():
-    prefix = [{
-        "session_id": "s1", "timestamp": "old",
-        "turns": [{"speaker": "Alice", "text": "I adopted a cat named Max."}],
-    }]
-    recent = [{
-        "session_id": "s2", "timestamp": "new",
-        "turns": [{"speaker": "Bob", "text": "I moved to Munich."}],
-    }]
-    memory = [{
-        "id": "m1", "fact": "Alice adopted a cat named Max.",
-        "source_span_ids": ["s1:1"],
-    }]
-    assert cross_time_span_candidates(
-        prefix, recent, memory, __import__("random").Random(3)
-    ) == []
-
-
 def test_writer_learning_targets_exclude_judge_rewrites_and_metadata_questions():
     base = {
         "accepted": True, "gates": {"B_supersession": "unique"},
@@ -330,6 +705,44 @@ class _AuditFactory(Factory):
     def gate_a(self, q, a, spans, distractor_spans, rng):
         self.revalidated = (q, a, [s["span_id"] for s in spans])
         return True
+
+
+class _GateQRejectingFactory(Factory):
+    """Always fails gate_q, always passes gate_a -- isolates the toggle."""
+
+    def __init__(self):
+        self.distractors = 0
+
+    def gate_q(self, q, a, spans, qtype=None):
+        return False
+
+    def gate_a_details(self, q, a, spans, distractor_spans, rng):
+        return {"passed": True, "supporting_span_ids": [s["span_id"] for s in spans]}
+
+
+def test_gate_q_toggle_bypasses_the_subjective_audit_when_disabled():
+    """Regression for the 2026-07-27 gate_Q experiment: enable_gate_q=False
+    must skip the subjective quality audit and reach the functional gates
+    (gate_A etc.) instead, while the default (True) preserves prior behavior
+    -- a candidate gate_q would reject must still be rejected at gate_Q."""
+    factory = _GateQRejectingFactory()
+    sessions = [{"session_id": "s1", "timestamp": "", "turns": [
+        {"speaker": "Alice", "text": "I live in Berlin."}]}]
+    spans = [{"session_id": "s1", "timestamp": "", "span_id": "s1:0", "text": "irrelevant"}]
+    rng = random.Random(1)
+
+    default_rec = gate_candidate(
+        factory, sessions, "stream", "Where does Alice live?", "Berlin",
+        spans, "single_hop", rng, skip_dedup=True,
+    )
+    assert default_rec["valid"] is False
+    assert default_rec["reject_stage"] == "gate_Q"
+
+    bypassed_rec = gate_candidate(
+        factory, sessions, "stream", "Where does Alice live?", "Berlin",
+        spans, "single_hop", rng, skip_dedup=True, enable_gate_q=False,
+    )
+    assert bypassed_rec["reject_stage"] != "gate_Q"
 
 
 def test_full_dialog_audit_revalidates_correction():

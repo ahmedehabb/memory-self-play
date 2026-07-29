@@ -61,15 +61,26 @@ class _StubTokenizer:
         return text.split()
 
 
-def _trainer_stub(mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty"):
+def _trainer_stub(
+    mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty",
+    grounded_credit=0.3, partial_invalid_penalty=0.3, delta_f1=False,
+    coverage_gap_enable=False, coverage_gap_reward=0.5,
+):
     """A bare object carrying only the attributes the two reward functions
     actually read from `self` -- bypasses MemSPRayTrainer.__init__ (Ray/FSDP)
     entirely while calling the REAL unbound methods below."""
     stub = SimpleNamespace(
         mu=mu,
         memory_budget=512,
+        writer_invalid_penalty=invalid_penalty,
+        writer_partial_invalid_penalty=partial_invalid_penalty,
+        writer_grounded_credit=grounded_credit,
+        writer_type_balanced_reward=True,
+        writer_delta_f1=delta_f1,
         qprop_invalid_penalty=invalid_penalty,
         qprop_reward_type=reward_type,
+        qprop_coverage_gap_enable=coverage_gap_enable,
+        qprop_coverage_gap_reward=coverage_gap_reward,
         stage=4,
     )
     # both reward functions call self._place_last_token(...) internally --
@@ -78,10 +89,22 @@ def _trainer_stub(mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_diffi
     return stub
 
 
-def _writer_reward(mem_records, solver_answers, gold_answers, budget=None, n_tokens=None):
+def _writer_reward(
+    mem_records, solver_answers, gold_answers, budget=None, n_tokens=None,
+    judge_passes=None, grounded_credit=0.3, partial_invalid_penalty=0.3,
+    baseline_answers=None, baseline_judge_passes=None, baseline_n_tokens=0,
+    delta_f1=False, baseline_same_memory=False,
+):
     """One writer (i=0) with len(solver_answers) questions, each answered by
-    exactly one solver rollout. Returns the writer's scalar reward."""
-    stub = _trainer_stub()
+    exactly one solver rollout. Returns the writer's scalar reward.
+
+    baseline_answers (optional, same length as solver_answers): the solver's
+    answers against the PRE-write memory, for exercising writer_delta_f1.
+    """
+    stub = _trainer_stub(
+        grounded_credit=grounded_credit, partial_invalid_penalty=partial_invalid_penalty,
+        delta_f1=delta_f1,
+    )
     n_q = len(solver_answers)
     solver_batch = _dp(
         (n_q, 4),
@@ -100,10 +123,48 @@ def _writer_reward(mem_records, solver_answers, gold_answers, budget=None, n_tok
         rec["budget"] = budget
     if n_tokens is not None:
         rec["n_tokens"] = n_tokens
-    c = [[1] * n_q]
-    questions_per_mem = [[{"kind": "new"} for _ in range(n_q)]]
+    c = [list(judge_passes) if judge_passes is not None else [1] * n_q]
+    questions_per_mem = [[{"kind": "new", "qtype": "single_hop"} for _ in range(n_q)]]
+    baseline_gen, writer_group_index = None, None
+    if baseline_answers is not None:
+        baseline_gen = _dp(
+            (n_q, 4),
+            non_tensor_batch={
+                "extra_info": np.array(
+                    [{"answer": g, "qtype": "single_hop", "writer_idx": 0, "q_idx": j}
+                     for j, g in enumerate(gold_answers)],
+                    dtype=object,
+                )
+            },
+        )
+        # batch_decode is called twice (post-write solver_batch, then this
+        # baseline) against the SAME stub tokenizer -- swap the canned text
+        # in between via a tiny wrapper that serves each call's own list.
+        texts_by_call = iter([solver_answers, baseline_answers])
+        stub.tokenizer = SimpleNamespace(
+            batch_decode=lambda ids, skip_special_tokens=True, _it=texts_by_call: next(_it),
+            encode=lambda text, add_special_tokens=False: text.split(),
+        )
+        writer_group_index = [0]  # one writer candidate (i=0) -> baseline group 0
+    baseline_records = (
+        [{
+            "n_tokens": baseline_n_tokens,
+            "budget": rec.get("budget", 512),
+            "memory_text": (
+                rec.get("memory_text") if baseline_same_memory
+                else "__different_baseline_memory__"
+            ),
+        }]
+        if baseline_answers is not None else None
+    )
+    baseline_c = (
+        [list(baseline_judge_passes or [0] * n_q)]
+        if baseline_answers is not None else None
+    )
     writer_rewards, _, metrics, _ = MemSPRayTrainer._compute_memsp_rewards(
-        stub, writer_batch, solver_batch, [rec], c, questions_per_mem
+        stub, writer_batch, solver_batch, [rec], c, questions_per_mem,
+        baseline_gen=baseline_gen, writer_group_index=writer_group_index,
+        baseline_c=baseline_c, baseline_records=baseline_records,
     )
     # reward is placed at the last real response token (index 3 here)
     return float(writer_rewards[0, 3]), metrics
@@ -150,8 +211,86 @@ def test_writer_useless_memory_scores_near_zero():
         mem_records=[{"n_tokens": 20, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
         solver_answers=["<search>q</search><answer>I don't know</answer>", "<search>q</search><answer>unclear</answer>"],
         gold_answers=["Paris", "Tuesday"],
+        judge_passes=[0, 0],
     )
     assert reward < 0.1
+
+
+def test_writer_gets_neutral_zero_reward_not_size_penalty_when_dialog_has_no_questions():
+    """2026-07-27 P0 fix: a dialog whose live proposer produced zero valid
+    questions this step must NOT be scored as a memory failure. An earlier
+    version borrowed a question from a sibling dialog (which corrupted the
+    writer/proposer signal -- see grouped_stage4_question_sources); the
+    corrected behavior is an empty question list. Reward calculation remains
+    neutral for diagnostics, while writer_update_indices removes these rows
+    from the actor update entirely so entropy/KL cannot move them. A large
+    memory must therefore not drag this diagnostic reward below zero."""
+    reward, metrics = _writer_reward(
+        mem_records=[{"n_tokens": 5000, "budget": 512, "entries": [{"fact": "x"}] * 200, "overflow": True}],
+        solver_answers=[], gold_answers=[],
+    )
+    assert reward == pytest.approx(0.0, abs=1e-9)
+    assert metrics["memsp/writer_reward_f1_component_mean"] == pytest.approx(0.0)
+
+
+def test_writer_gets_partial_grounding_credit_on_solver_read_failure():
+    reward, metrics = _writer_reward(
+        mem_records=[{"n_tokens": 0, "budget": 512, "entries": [{"fact": "Paris"}], "overflow": False}],
+        solver_answers=["<search>capital</search><answer>wrong</answer>"],
+        gold_answers=["Paris"],
+        judge_passes=[1],
+    )
+    assert reward == pytest.approx(0.3)
+    assert metrics["memsp/writer_reward_f1_component_mean"] == 0.0
+    assert metrics["memsp/writer_reward_grounded_component_mean"] == 1.0
+
+
+def test_invalid_writer_cannot_inherit_perfect_solver_credit_from_cached_memory():
+    reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 300,
+            "budget": 512,
+            "entries": [{"fact": "Old cached memory already contains Paris."}],
+            "overflow": False,
+            "contract_valid": False,
+            "parse_error": "invalid_json",
+        }],
+        solver_answers=["<search>capital</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+    )
+    assert reward == pytest.approx(-1.0)
+    assert metrics["memsp/writer_invalid_reward_override_rate"] == 1.0
+
+
+def test_partially_invalid_writer_gets_graduated_penalty_not_full_override():
+    """A response whose envelope parsed fine but only wrote half its
+    attempted operations (parse_ops keeps the well-formed ones and reports
+    valid_op_frac) must NOT be treated the same as a fully-broken response --
+    it genuinely wrote real content and should keep most of its earned
+    reward, just scaled down by the wasted fraction."""
+    full_reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False,
+            "contract_valid": True, "valid_op_frac": 1.0,
+        }],
+        solver_answers=["<search>capital</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        partial_invalid_penalty=0.3,
+    )
+    half_valid_reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False,
+            "contract_valid": True, "valid_op_frac": 0.5,
+        }],
+        solver_answers=["<search>capital</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        partial_invalid_penalty=0.3,
+    )
+    # Exactly 0.3 * (1 - 0.5) = 0.15 lower than the fully-valid case, not
+    # anywhere near a full -1.0 override.
+    assert half_valid_reward == pytest.approx(full_reward - 0.15, abs=1e-6)
+    assert half_valid_reward > -0.5
+    assert metrics["memsp/writer_invalid_reward_override_rate"] == 0.0
 
 
 def test_writer_copy_everything_reward_hacking_is_suppressed_by_size_penalty():
@@ -185,6 +324,125 @@ def test_writer_reward_no_longer_weights_retention_over_new():
         gold_answers=["Paris", "London"],
     )
     assert good_new_bad_retention == pytest.approx(good_retention_bad_new, abs=1e-6)
+
+
+def test_delta_f1_disabled_by_default_matches_raw_f1_even_with_baseline_data():
+    """writer_delta_f1=False (the explicit rollback) ignores baseline
+    data and reproduce today's raw-F1 behavior exactly -- this is the
+    disable/rollback path: flipping the flag off must be a true no-op."""
+    without_baseline, _ = _writer_reward(
+        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
+        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
+    )
+    with_baseline_but_disabled, _ = _writer_reward(
+        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
+        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
+        baseline_answers=["<search>q</search><answer>Paris</answer>"],  # perfect baseline too
+        delta_f1=False,
+    )
+    assert with_baseline_but_disabled == pytest.approx(without_baseline, abs=1e-6)
+
+
+def test_delta_f1_zeroes_credit_for_facts_the_pre_write_memory_already_answered():
+    """The core case this mechanism exists for: a retention question the OLD
+    memory could already answer must not inflate the reward for THIS write,
+    even though post-write F1 is also perfect."""
+    reward, metrics = _writer_reward(
+        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
+        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
+        baseline_answers=["<search>q</search><answer>Paris</answer>"],  # pre-write already correct
+        grounded_credit=0.0, delta_f1=True,
+    )
+    # post F1=1.0, pre F1=1.0 -> delta=0.0 -> content reward ~0 (minus tiny size_pen)
+    assert reward == pytest.approx(-0.05 * 50 / 512, abs=1e-6)
+    assert metrics["memsp/writer_reward_baseline_f1_component_mean"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_delta_f1_credits_genuinely_new_content_the_baseline_could_not_answer():
+    """A fact the pre-write memory had no way to answer, now answered
+    correctly post-write, should score close to raw F1 (delta ~= post - 0)."""
+    reward, metrics = _writer_reward(
+        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
+        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
+        baseline_answers=["<search>q</search><answer>I don't know</answer>"],  # pre-write: no info
+        grounded_credit=0.0, delta_f1=True,
+    )
+    size_pen = 0.05 * 50 / 512
+    assert reward == pytest.approx(1.0 - size_pen, abs=1e-6)
+    assert metrics["memsp/writer_reward_baseline_f1_component_mean"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_delta_f1_can_go_negative_when_write_makes_retrieval_worse():
+    """A write that displaces/dilutes previously-retrievable content (the
+    documented over-consolidation failure mode) should show up as negative
+    delta -- raw F1 alone can't distinguish this from 'just mediocre'."""
+    reward, _ = _writer_reward(
+        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
+        solver_answers=["<search>q</search><answer>wrong</answer>"], gold_answers=["Paris"],
+        baseline_answers=["<search>q</search><answer>Paris</answer>"],  # pre-write: was correct
+        grounded_credit=0.0, delta_f1=True,
+    )
+    size_pen = 0.05 * 50 / 512
+    # post F1=0, pre F1=1 -> delta=-1.0
+    assert reward == pytest.approx(-1.0 - size_pen, abs=1e-6)
+
+
+def test_causal_noop_memory_has_exact_zero_despite_independent_sample_noise():
+    reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 50, "budget": 512, "entries": [{"fact": "Paris"}],
+            "memory_text": "- Paris", "overflow": False,
+        }],
+        # Deliberately disagreeing stochastic samples. Identical environment
+        # state means neither difference belongs to the writer action.
+        solver_answers=["<search>q</search><answer>wrong</answer>"],
+        gold_answers=["Paris"],
+        judge_passes=[0],
+        baseline_answers=["<search>q</search><answer>Paris</answer>"],
+        baseline_judge_passes=[1],
+        baseline_n_tokens=50,
+        grounded_credit=0.3,
+        delta_f1=True,
+        baseline_same_memory=True,
+    )
+    assert reward == pytest.approx(0.0, abs=1e-6)
+    assert metrics["memsp/writer_reward_f1_component_mean"] == pytest.approx(0.0)
+    assert metrics["memsp/writer_reward_grounded_component_mean"] == pytest.approx(0.0)
+
+
+def test_causal_writer_reward_does_not_charge_inherited_memory_size():
+    reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 500, "budget": 1000, "entries": [{"fact": "old"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        baseline_answers=["<search>q</search><answer>Paris</answer>"],
+        baseline_n_tokens=500,
+        grounded_credit=0.0,
+        delta_f1=True,
+    )
+    assert reward == pytest.approx(0.0, abs=1e-6)
+
+
+def test_causal_writer_reward_subtracts_inherited_grounded_support():
+    reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 100, "budget": 1000, "entries": [{"fact": "old"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        judge_passes=[1],
+        baseline_answers=["<search>q</search><answer>Paris</answer>"],
+        baseline_judge_passes=[1],
+        baseline_n_tokens=100,
+        grounded_credit=0.3,
+        delta_f1=True,
+    )
+    assert reward == pytest.approx(0.0, abs=1e-6)
+    assert metrics["memsp/writer_reward_grounded_component_mean"] == pytest.approx(0.0)
 
 
 # --------------------------------------------------------------- solver reward
@@ -261,26 +519,67 @@ def test_qprop_valid_but_unsupported_gets_literal_zero_not_a_penalty():
     assert rewards[0] == 0.0
 
 
-def test_qprop_no_actionability_floor_easy_and_unsupported_both_near_zero():
-    """Without the removed bonus, a trivially-easy-but-supported question
-    (s=1.0) and an unsupported one should both land at/near 0 -- neither
-    tested the solver's boundary, so they shouldn't be reward-separated by
-    an arbitrary floor."""
-    cands = [
-        {"valid": True, "reject_stage": None},  # k=0: supported, s=1.0 (trivial)
-        {"valid": True, "reject_stage": None},  # k=1: unsupported
-    ]
-    # k=0 is scored (judge passed, c=1); k=1 is unsupported (never in acc-with-pass)
+def test_qprop_no_actionability_floor_trivial_easy_question_near_zero():
+    """A trivially-easy-but-SUPPORTED question (s=1.0, c=1) must still land
+    near 0 -- it never tested the solver's boundary, so the raw difficulty
+    formula (not an arbitrary bonus) is what should suppress it. This is
+    unaffected by the P0 #3 coverage-gap fix below, which only changes
+    behavior for c=0 (judge-unsupported) candidates."""
+    cands = [{"valid": True, "reject_stage": None}]
     stub = _trainer_stub()
-    questions_per_mem = [[{"_prop_k": 0}, {"_prop_k": 1}]]
-    c = [[1, 0]]
-    acc = {(0, 0): [1.0], (0, 1): [0.0]}
-    prop_gen = _dp((2, 4))
+    questions_per_mem = [[{"_prop_k": 0}]]
+    c = [[1]]
+    acc = {(0, 0): [1.0]}
+    prop_gen = _dp((1, 4))
     vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
         stub, prop_gen, cands, questions_per_mem, c, acc
     )
     assert float(vals[0, 3]) == pytest.approx(0.0, abs=1e-6)
-    assert float(vals[1, 3]) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_qprop_coverage_gap_reward_for_slotted_judge_unsupported_question():
+    """The optional coverage-gap ablation is explicit and testable; it is not
+    part of the default solver-F1-only proposer objective."""
+    cands = [
+        {"valid": True, "reject_stage": None},  # k=0: supported, trivial (s=1.0)
+        {"valid": True, "reject_stage": None},  # k=1: judge-unsupported, slotted
+    ]
+    stub = _trainer_stub(coverage_gap_enable=True, coverage_gap_reward=0.5)
+    questions_per_mem = [[{"_prop_k": 0}, {"_prop_k": 1}]]
+    c = [[1, 0]]
+    acc = {(0, 0): [1.0], (0, 1): [0.0]}
+    prop_gen = _dp((2, 4))
+    vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, prop_gen, cands, questions_per_mem, c, acc
+    )
+    assert float(vals[0, 3]) == pytest.approx(0.0, abs=1e-6)
+    assert float(vals[1, 3]) == pytest.approx(0.5, abs=1e-6)
+    assert cands[1]["coverage_gap"] is True
+    assert cands[1]["proposer_trainable"] is True
+    assert metrics["qprop/coverage_gap_count"] == 1
+
+
+def test_qprop_coverage_gap_reward_does_not_apply_to_never_slotted_candidates():
+    """A valid candidate that never reached ANY slot (pure capacity miss, not
+    a judge verdict) must still use the old neutral-fill path, not the new
+    coverage-gap reward -- the two are different situations (no evidence
+    either way, vs. a judge explicitly saying insufficient)."""
+    cands = [
+        {"valid": True, "reject_stage": None},  # k=0: scored normally
+        {"valid": True, "reject_stage": None},  # k=1: never slotted at all
+    ]
+    stub = _trainer_stub()
+    questions_per_mem = [[{"_prop_k": 0}]]
+    c = [[1]]
+    acc = {(0, 0): [0.5]}
+    prop_gen = _dp((2, 4))
+    vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, prop_gen, cands, questions_per_mem, c, acc
+    )
+    assert "coverage_gap" not in cands[1]
+    assert cands[1]["proposer_trainable"] is False
+    assert metrics["qprop/valid_unslotted"] == 1
+    assert metrics["qprop/coverage_gap_count"] == 0
 
 
 def test_qprop_intermediate_difficulty_peaks_at_fifty_fifty():
