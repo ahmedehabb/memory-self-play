@@ -183,9 +183,15 @@ OPS_BLOCK_RE = re.compile(r"<memory_ops>(.*?)(?:</memory_ops>|$)", re.DOTALL | r
 def normalize_entry(entry: dict) -> dict:
     """Normalize legacy serialized entries into the leak-safe structured schema."""
     entry = dict(entry)
-    if entry.get("fact") is not None:
+    if (
+        entry.get("fact") is not None
+        or entry.get("source_sessions")
+        or entry.get("source_span_ids")
+        or entry.get("history")
+    ):
         return {
-            "id": entry.get("id"), "fact": str(entry.get("fact", "")).strip(),
+            "id": entry.get("id"),
+            "fact": str(entry.get("fact") or entry.get("text") or "").strip(),
             "source_sessions": list(entry.get("source_sessions") or []),
             "source_span_ids": list(entry.get("source_span_ids") or []),
             "history": list(entry.get("history") or []),
@@ -364,18 +370,33 @@ def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[di
 
 def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
               return_diagnostics: bool = False):
-    """Parse the prompted writer protocol atomically, without repair.
+    """Parse the prompted writer protocol with only explicit JSON normalization.
 
-    The prompt defines one JSON schema.  A response outside that schema is an
-    environment failure and executes zero operations.  In particular, this
-    function does not salvage truncation, Markdown, XML, line commands, missing
-    fields, coerced IDs, or valid objects embedded in an invalid response.
+    The prompt defines one JSON schema. A response outside that schema (not
+    valid JSON, wrong top-level shape, truncation, Markdown, XML, line
+    commands) is an environment failure and executes zero operations. The only
+    accepted envelope normalizations are one standards-compliant JSON-string
+    serialization layer and the empirically observed lone trailing quote after
+    an otherwise complete object; both are tracked in diagnostics.
+
+    Within a structurally valid envelope, each individual operation is
+    validated on its own terms: a single malformed operation (bad id, missing
+    field, invalid span, etc.) is dropped, but does not invalidate the other,
+    well-formed operations in the same response -- one bad line item is not
+    "a different format" that needs repairing, it's an ordinary partial
+    failure, and discarding otherwise-valid sibling operations along with it
+    was never something the no-repair principle required.
+    `diagnostics["valid_operation_frac"]` reports what fraction of the
+    attempted operations actually parsed, for callers that want a graduated
+    penalty instead of an all-or-nothing one.
     """
     diagnostics = {
         "partial": False,
         "contract_valid": False,
         "raw_operations": 0,
         "invalid_operations": 0,
+        "json_string_envelope": False,
+        "trailing_quote_removed": False,
         "error": None,
     }
 
@@ -406,7 +427,30 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     try:
         payload = json.loads(scope)
     except (json.JSONDecodeError, TypeError):
-        return reject("invalid_json")
+        # Qwen3 native-thinking artifacts revealed one highly specific,
+        # repeated serialization defect: a complete valid object followed by
+        # one lone quote (`{...}"`). Accept only that exact suffix after
+        # JSONDecoder has independently delimited a complete top-level value.
+        # Arbitrary trailing prose, fragments, or other malformed JSON remain
+        # rejected.
+        try:
+            payload, end = json.JSONDecoder().raw_decode(scope)
+        except (json.JSONDecodeError, TypeError):
+            return reject("invalid_json")
+        if scope[end:].strip() != '"':
+            return reject("invalid_json")
+        diagnostics["trailing_quote_removed"] = True
+    # Some otherwise schema-faithful generations serialize the complete JSON
+    # object once more as a JSON string: "{\"add\": ...}".  Unwrap exactly
+    # one such standards-compliant layer. This is deterministic decoding, not
+    # heuristic extraction/repair; prose, Markdown, fragments, and multiply
+    # wrapped strings remain invalid.
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return reject("invalid_json_string_envelope")
+        diagnostics["json_string_envelope"] = True
     if not isinstance(payload, dict) or set(payload) != {"add", "update", "delete"}:
         return reject("invalid_top_level_schema")
     if any(not isinstance(payload[kind], list) for kind in ("add", "update", "delete")):
@@ -426,10 +470,18 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     if max_ops > 0 and len(raw_operations) > max_ops:
         return reject("too_many_operations", len(raw_operations), len(raw_operations) - max_ops)
 
+    # Each operation is validated independently: a malformed operation is
+    # dropped on its own, not treated as evidence the whole envelope is
+    # broken. This is still "without repair" -- a bad operation is discarded,
+    # never coerced or guessed into something valid -- it just no longer
+    # takes its well-formed siblings down with it.
     parsed = []
+    op_errors = []
     span_re = re.compile(r"^s\d+:\d+$")
     for index, raw in enumerate(raw_operations):
         kind = raw.get("op")
+        error = None
+        required = None
         if kind == "add":
             required = {"op", "text", "source_span_ids"}
         elif kind == "update":
@@ -437,31 +489,47 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         elif kind == "delete":
             required = {"op", "id"}
         else:
-            return reject(f"operation_{index}_invalid_kind", len(raw_operations))
-        if set(raw) != required:
-            return reject(f"operation_{index}_invalid_fields", len(raw_operations))
-        if kind in ("update", "delete") and (
+            error = f"operation_{index}_invalid_kind"
+        if error is None and set(raw) != required:
+            error = f"operation_{index}_invalid_fields"
+        if error is None and kind in ("update", "delete") and (
             not isinstance(raw["id"], str) or not re.fullmatch(r"m\d+", raw["id"])
         ):
-            return reject(f"operation_{index}_invalid_id", len(raw_operations))
-        if kind in ("add", "update"):
+            error = f"operation_{index}_invalid_id"
+        if error is None and kind in ("add", "update"):
             if not isinstance(raw["text"], str) or not raw["text"].strip():
-                return reject(f"operation_{index}_invalid_text", len(raw_operations))
-            spans = raw["source_span_ids"]
-            if not isinstance(spans, list) or not spans or any(
-                not isinstance(value, str) or not span_re.fullmatch(value) for value in spans
-            ):
-                return reject(f"operation_{index}_invalid_spans", len(raw_operations))
-            if kind == "update" and raw["update_kind"] not in {
-                "progression", "correction", "refinement"
-            }:
-                return reject(f"operation_{index}_invalid_update_kind", len(raw_operations))
+                error = f"operation_{index}_invalid_text"
+            else:
+                spans = raw["source_span_ids"]
+                if not isinstance(spans, list) or not spans or any(
+                    not isinstance(value, str) or not span_re.fullmatch(value)
+                    for value in spans
+                ):
+                    error = f"operation_{index}_invalid_spans"
+                elif kind == "update" and raw["update_kind"] not in {
+                    "progression", "correction", "refinement"
+                }:
+                    error = f"operation_{index}_invalid_update_kind"
+        if error is not None:
+            op_errors.append(error)
+            continue
         parsed.append(dict(raw))
 
     diagnostics["contract_valid"] = True
+    diagnostics["valid_operations"] = len(parsed)
+    diagnostics["invalid_operations"] = len(op_errors)
+    diagnostics["valid_operation_frac"] = (
+        len(parsed) / len(raw_operations) if raw_operations else 1.0
+    )
+    diagnostics["partial"] = bool(op_errors)
+    if op_errors:
+        # Keep the first error in "error" for callers that only look at one
+        # (e.g. existing dashboards/tests); the full list is also available.
+        diagnostics["error"] = op_errors[0]
+        diagnostics["operation_errors"] = op_errors
     if return_diagnostics:
         return parsed, diagnostics
-    return (parsed, False) if return_status else parsed
+    return (parsed, diagnostics["partial"]) if return_status else parsed
 
 
 def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
