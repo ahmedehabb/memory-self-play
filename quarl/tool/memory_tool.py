@@ -48,7 +48,17 @@ class _MemoryToolBase(BaseTool):
         if instance_id is None:
             instance_id = str(uuid4())
         episode_id = kwargs.get("episode_id")
-        self._instance_dict[instance_id] = {"episode_id": episode_id, "response": "", "reward": []}
+        self._instance_dict[instance_id] = {
+            "episode_id": episode_id,
+            "response": "",
+            "reward": [],
+            # Solver-search state is trajectory-local.  Keeping it here makes
+            # duplicate suppression span separate tool turns, rather than only
+            # the query_list inside one call.
+            "search_calls": 0,
+            "normalized_queries": set(),
+            "returned_entry_ids": set(),
+        }
         return instance_id, ToolResponse()
 
     def _post(self, endpoint: str, payload: dict) -> dict:
@@ -111,31 +121,108 @@ class MemorySearchTool(_MemoryToolBase):
         super().__init__(config, tool_schema)
         self.topk = config.get("topk", 3)
         self.backend = config.get("backend", "bm25")
+        self.max_search_calls = int(config.get("max_search_calls", 2))
+        if self.max_search_calls < 1:
+            raise ValueError("max_search_calls must be at least 1")
         self._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
 
+    @staticmethod
+    def _normalize_query(query: str) -> str:
+        """Normalize only surface form; never semantically rewrite a query."""
+        return " ".join(re.findall(r"\w+", query.casefold()))
+
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> Tuple[ToolResponse, float, dict]:
+        state = self._instance_dict.get(instance_id)
+        if state is None:
+            return ToolResponse(text=json.dumps({
+                "result": "Error: search trajectory is not initialized."
+            })), 0.0, {"error": "unknown_instance"}
+
+        # Count attempted tool calls, including duplicate/invalid calls.  If
+        # duplicates were free, a policy could loop on them until the outer
+        # assistant-turn cap and once again fail to leave a final-answer turn.
+        state["search_calls"] += 1
+        call_number = state["search_calls"]
+        if call_number > self.max_search_calls:
+            text = json.dumps({
+                "result": (
+                    "search budget exhausted; answer now using the information "
+                    "already returned. Do not issue another search."
+                ),
+                "search_calls_used": self.max_search_calls,
+                "search_calls_limit": self.max_search_calls,
+            })
+            state["reward"].append(text.strip())
+            return ToolResponse(text=text), 0.0, {
+                "query_count": 0,
+                "valid_queries": 0,
+                "invalid_queries": 0,
+                "duplicate_queries": 0,
+                "total_results": 0,
+                "new_results": 0,
+                "search_budget_exhausted": 1,
+                "force_answer": 1,
+            }
+
         query_list = parameters.get("query_list")
         if not query_list or not isinstance(query_list, list):
             msg = "Error: 'query_list' is missing, empty, or not a list."
-            return ToolResponse(text=json.dumps({"result": msg})), 0.0, {}
+            return ToolResponse(text=json.dumps({
+                "result": msg,
+                "search_calls_remaining": max(0, self.max_search_calls - call_number),
+            })), 0.0, {
+                "query_count": 0, "valid_queries": 0, "invalid_queries": 1,
+                "duplicate_queries": 0, "total_results": 0, "new_results": 0,
+                "search_budget_exhausted": int(call_number >= self.max_search_calls),
+            }
 
-        cleaned, seen, invalid = [], set(), 0
+        cleaned, normalized_this_call, invalid, duplicates = [], set(), 0, 0
         for query in query_list:
             query = str(query).strip()
+            normalized = self._normalize_query(query)
             content = [
                 token.lower() for token in re.findall(r"\w+", query)
                 if token.lower() not in self._stopwords
             ]
-            if not content or query.lower() in seen:
+            if not content:
                 invalid += 1
                 continue
-            seen.add(query.lower())
+            if (
+                normalized in normalized_this_call
+                or normalized in state["normalized_queries"]
+            ):
+                duplicates += 1
+                continue
+            normalized_this_call.add(normalized)
+            state["normalized_queries"].add(normalized)
             cleaned.append(query)
         if not cleaned:
-            text = json.dumps({"result": "invalid search query; use people plus event keywords"})
+            remaining = max(0, self.max_search_calls - call_number)
+            result = (
+                "that normalized query was already searched; "
+                + (
+                    "use a genuinely different query."
+                    if remaining
+                    else "search budget exhausted; answer now using the information already returned."
+                )
+                if duplicates
+                else (
+                    "invalid search query; use people plus event keywords."
+                    if remaining
+                    else "search budget exhausted; answer now using the information already returned."
+                )
+            )
+            text = json.dumps({
+                "result": result,
+                "search_calls_remaining": remaining,
+            })
+            state["reward"].append(text.strip())
             return ToolResponse(text=text), -0.1, {
                 "query_count": len(query_list), "valid_queries": 0,
-                "invalid_queries": invalid, "total_results": 0,
+                "invalid_queries": invalid, "duplicate_queries": duplicates,
+                "total_results": 0, "new_results": 0,
+                "search_budget_exhausted": int(remaining == 0),
+                "force_answer": int(remaining == 0),
             }
 
         episode_id = self._episode_id(instance_id)
@@ -149,11 +236,14 @@ class MemorySearchTool(_MemoryToolBase):
             )
             hits = result.get("result", [])
             returned = []
-            seen_ids = set()
+            seen_ids = state["returned_entry_ids"]
+            omitted_seen_ids = []
             for q, docs in zip(cleaned, hits):
                 for d in docs:
                     entry_id = d.get("id")
                     if entry_id in seen_ids:
+                        if entry_id not in omitted_seen_ids:
+                            omitted_seen_ids.append(entry_id)
                         continue
                     seen_ids.add(entry_id)
                     returned.append({
@@ -170,11 +260,32 @@ class MemorySearchTool(_MemoryToolBase):
                             for h in d.get("history", [])
                         ],
                     })
-            text = json.dumps({"result": returned or "no results"}, ensure_ascii=False)
-            self._instance_dict[instance_id]["reward"].append(text.strip())
+            remaining = max(0, self.max_search_calls - call_number)
+            if returned:
+                result_text: Any = returned
+            elif any(hits):
+                result_text = "no new results; entries returned by earlier searches were omitted"
+            else:
+                result_text = "no results"
+            text = json.dumps({
+                "result": result_text,
+                "search_calls_remaining": remaining,
+                **({
+                    "previously_returned_ids_omitted": omitted_seen_ids,
+                } if omitted_seen_ids else {}),
+                **({
+                    "instruction": "answer now using the information already returned; do not search again"
+                } if remaining == 0 else {}),
+            }, ensure_ascii=False)
+            state["reward"].append(text.strip())
             return ToolResponse(text=text), 0.0, {
                 "query_count": len(query_list), "valid_queries": len(cleaned),
-                "invalid_queries": invalid, "total_results": sum(len(d) for d in hits),
+                "invalid_queries": invalid, "duplicate_queries": duplicates,
+                "total_results": sum(len(d) for d in hits),
+                "new_results": len(returned),
+                "previously_returned_results_omitted": len(omitted_seen_ids),
+                "search_budget_exhausted": int(remaining == 0),
+                "force_answer": int(remaining == 0),
             }
         except Exception as e:
             logger.error(f"[MemorySearchTool] Execution failed: {e}")

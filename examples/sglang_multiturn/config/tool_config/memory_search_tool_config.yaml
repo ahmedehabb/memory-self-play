@@ -1,9 +1,13 @@
 tools:
   - class_name: quarl.tool.memory_tool.MemorySearchTool
     config:
-      memory_service_url: "http://hkn0920:8101"
+      memory_service_url: "http://hkn1954:8101"
       timeout: 30
       topk: 8
+      # Each tool invocation consumes one call, including duplicate/invalid
+      # queries.  The final observation at the limit instructs the solver to
+      # answer from evidence already returned; there is no repair generation.
+      max_search_calls: 2
       backend: "bm25"             # bm25 | dense | hybrid
       type: native
     tool_schema:
