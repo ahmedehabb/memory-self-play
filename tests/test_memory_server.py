@@ -126,6 +126,27 @@ def test_update_unions_trusted_lineage(client):
     }]
 
 
+def test_structured_provenance_survives_text_transport(client):
+    result = client.post("/write", json={
+        "episode_id": "structured-text", "budget_tokens": 128,
+        "entries": [{
+            "op": "add",
+            "text": "Mel adopted Rex in Berlin.",
+            "source_sessions": [{"session_id": "s1", "timestamp": "1 Jan 2023"}],
+            "source_span_ids": ["s1:1"],
+        }],
+    }).json()
+    assert result["ok"]
+    entry = client.post(
+        "/dump", json={"episode_id": "structured-text"}
+    ).json()["entries"][0]
+    assert entry["fact"] == "Mel adopted Rex in Berlin."
+    assert entry["source_span_ids"] == ["s1:1"]
+    assert entry["source_sessions"] == [{
+        "session_id": "s1", "timestamp": "1 Jan 2023"
+    }]
+
+
 def test_correction_marks_old_claim_retracted(client):
     result = client.post("/write", json={
         "episode_id": "correction", "budget_tokens": 128,
