@@ -1,4 +1,9 @@
-"""Augment an already-built stage-2/stage-4 stream dataset's "questions" field
+"""Legacy utility: augment a stream dataset's stored ``questions`` field.
+
+The current stage-4 self-play trainer ignores this field and never loads an
+offline pool. This script is retained only to reproduce or inspect older runs.
+
+Augment an already-built stage-2/stage-4 stream dataset's "questions" field
 with more candidates from the underlying pool, without rebuilding anything
 else about the row (budgets, mk_entries, next_id_start stay byte-identical).
 

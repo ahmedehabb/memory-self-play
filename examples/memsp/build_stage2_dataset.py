@@ -1,4 +1,8 @@
-"""M6.1: stage-2 episode dataset — (cached M_k, new sessions, mixed questions).
+"""M6.1 legacy dataset builder — (cached M_k, new sessions, stored probes).
+
+The current stage-4 self-play trainer ignores stored ``extra_info.questions``:
+all training questions come from the live proposer. This builder retains the
+field only for old stage-2 artifacts and offline diagnostics.
 
 Episode = start from the cached memory M_k (prefix cache, M6.2), ingest sessions
 k..k+j-1 (j in {1,2}) with ADD/UPDATE/DELETE ops, then answer:

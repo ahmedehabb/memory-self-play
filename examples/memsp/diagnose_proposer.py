@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from quarl.memsp.question_factory import Factory, sample_distractors
-from quarl.memsp.live_proposer import cross_time_span_candidates, sample_stage4_task
+from quarl.memsp.live_proposer import sample_stage4_task
 
 
 def sessions_from_locomo(row):
@@ -84,28 +84,13 @@ def evaluate_one(factory, item, mode, seed, generator=None):
     else:
         if mode == "stage4":
             generation_qtype = {
-                "cross_time": "multi_hop", "retention": "single_hop",
+                "retention": "single_hop",
                 "single_hop": "single_hop", "temporal": "temporal",
             }[item["qtype"]]
         else:
             generation_qtype = "multi_hop"
-        bridge_plan = None
-        if item.get("qtype") == "cross_time":
-            for candidate_spans, _ in cross_time_span_candidates(
-                sessions[:item["k"]], sessions[item["k"]:item["k"] + 1],
-                item.get("memory_entries", []), rng, limit=6,
-            ):
-                candidate_plan = factory.plan_cross_time_bridge(candidate_spans)
-                if candidate_plan is not None:
-                    spans, bridge_plan = candidate_spans, candidate_plan
-                    record["spans"] = spans
-                    break
-        record["bridge_plan"] = bridge_plan
-        if item.get("qtype") == "cross_time" and bridge_plan is None:
-            record.update(final="bridge_plan", passed=False)
-            return record
         q, a, attempts = (generator or factory).generate_details(
-            spans, generation_qtype, rng, bridge_plan=bridge_plan
+            spans, generation_qtype, rng
         )
         record["generation_attempts"] = attempts
     record.update(question=q, answer=a)
@@ -143,9 +128,7 @@ def evaluate_one(factory, item, mode, seed, generator=None):
         )
     else:
         record["both_spans_necessary"] = False
-    requires_multihop = mode == "generated" or (
-        mode == "stage4" and item.get("qtype") == "cross_time"
-    )
+    requires_multihop = mode == "generated"
     if requires_multihop and not record["both_spans_necessary"]:
         record.update(final="gate_MH", passed=False)
         return record
@@ -171,7 +154,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="data/raw/locomo10.json")
     parser.add_argument("--cache", default="data/prefix_cache_lossless_temporal_v2",
-                        help="Prefix-memory snapshots used to ground stage-4 cross-time pairs.")
+                        help="Prefix-memory snapshots used to ground stage-4 retention probes.")
     parser.add_argument("--base-url", default="http://hkn1952:5000/v1")
     parser.add_argument("--model", default="judge")
     parser.add_argument("--generator-url", default="",
@@ -179,8 +162,11 @@ def main():
     parser.add_argument("--generator-model", default="Qwen/Qwen2.5-7B-Instruct")
     parser.add_argument("--mode", choices=("gold", "generated", "stage4"), default="generated")
     parser.add_argument("--samples", type=int, default=12)
-    parser.add_argument("--qtype", choices=("cross_time", "retention", "single_hop", "temporal", "mixed"),
-                        default="cross_time")
+    parser.add_argument(
+        "--qtype",
+        choices=("retention", "single_hop", "temporal", "mixed"),
+        default="retention",
+    )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--output", default="outputs/proposer_diagnostic.jsonl")
@@ -199,8 +185,8 @@ def main():
                 qtype = args.qtype
                 if qtype == "mixed":
                     qtype = type_rng.choices(
-                        ["cross_time", "single_hop", "temporal", "retention"],
-                        weights=[0.35, 0.25, 0.2, 0.2],
+                        ["single_hop", "temporal", "retention"],
+                        weights=[0.35, 0.3, 0.35],
                     )[0]
                 items.append({"row": row, "k": k, "qtype": qtype})
         for item in items:

@@ -6,7 +6,7 @@ Asserts that no benchmark QA leaks into any training-side artifact:
   2. any generated question pool (data/question_pools/*.jsonl, produced by M3)
      must have zero normalized-question overlap with eval QA.
 
-Eval QA sources: LoCoMo qa[] and LongMemEval question fields.
+Eval QA sources: held-out LoCoMo qa[] and LongMemEval question fields.
 Exit code 0 = clean, 1 = leakage found.
 """
 
@@ -23,14 +23,59 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9 ]", " ", str(s).lower()).split().__str__()
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", str(s).lower()).split())
 
 
-def load_eval_questions():
+def iter_strings(value):
+    """Yield strings recursively from parquet object columns/JSON payloads."""
+    if value is None:
+        return
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                yield from iter_strings(json.loads(stripped))
+                return
+            except (json.JSONDecodeError, TypeError):
+                pass
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from iter_strings(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from iter_strings(child)
+    elif hasattr(value, "tolist"):
+        # Pandas commonly returns numpy arrays for nested parquet columns.
+        yield from iter_strings(value.tolist())
+
+
+def leaked_questions_in_frame(df, eval_qs):
+    """Find eval questions embedded in prompts, sessions, or nested metadata."""
+    hits = set()
+    for row in df.to_dict("records"):
+        for text in iter_strings(row):
+            normalized = norm(text)
+            if not normalized:
+                continue
+            for question in eval_qs:
+                if question and question in normalized:
+                    hits.add(question)
+    return hits
+
+
+DEFAULT_LOCOMO_EVAL_IDS = ("conv-26", "conv-42", "conv-47", "conv-48", "conv-49")
+
+
+def load_eval_questions(locomo_eval_ids=DEFAULT_LOCOMO_EVAL_IDS):
+    """Load only held-out questions, never QA from a training conversation."""
     qs = set()
+    locomo_eval_ids = set(locomo_eval_ids)
     locomo = REPO / "data/raw/locomo10.json"
     if locomo.exists():
         for sample in json.load(open(locomo)):
+            if sample.get("sample_id") not in locomo_eval_ids:
+                continue
             for qa in sample["qa"]:
                 qs.add(norm(qa["question"]))
     for name in ("longmemeval_s", "longmemeval_m", "longmemeval_oracle"):
@@ -45,9 +90,13 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--windows", default=str(REPO / "data/streams/stage1_windows.parquet"))
     p.add_argument("--pools-glob", default=str(REPO / "data/question_pools/*.jsonl"))
+    p.add_argument(
+        "--locomo-eval-ids", nargs="*", default=list(DEFAULT_LOCOMO_EVAL_IDS),
+        help="held-out LoCoMo sample_id values whose QA must not enter training artifacts",
+    )
     args = p.parse_args()
 
-    eval_qs = load_eval_questions()
+    eval_qs = load_eval_questions(args.locomo_eval_ids)
     print(f"eval questions loaded: {len(eval_qs)}")
     failures = 0
 
@@ -59,6 +108,14 @@ def main():
             failures += 1
         else:
             print("windows parquet columns clean:", list(df.columns))
+        embedded = leaked_questions_in_frame(df, eval_qs)
+        if embedded:
+            print(f"LEAK: windows parquet embeds {len(embedded)} eval question(s)")
+            for question in sorted(embedded)[:10]:
+                print(f"  {question}")
+            failures += 1
+        else:
+            print("windows parquet prompt/session/nested metadata clean")
     else:
         print(f"WARNING: windows parquet not found at {args.windows}")
 
