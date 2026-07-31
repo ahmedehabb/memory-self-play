@@ -45,6 +45,15 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
     def get_generation_prompt(self, tokenizer: PreTrainedTokenizer) -> list[int]:
         return self.input_ids
 
+    def _remove_generation_prompt_ids_if_present(self) -> None:
+        """Reject an empty marker before the upstream ``-0`` slice."""
+        if self.generation_prompt_ids.shape[-1] == 0:
+            raise RuntimeError(
+                "generation_prompt_ids is empty during rollout finalization; "
+                "refusing to finalize without a verified assistant marker"
+            )
+        super()._remove_generation_prompt_ids_if_present()
+
     def get_generation_prompt_ids(
         self, processing_class: Union[PreTrainedTokenizer, PreTrainedTokenizerFast, ProcessorMixin]
     ) -> List[int]:
@@ -54,7 +63,27 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
         Because rollout engine(SGLang) requires the ids to be a list, we need to convert the tensor to a list.
         """
 
-        if self.messages[-1].role in ["tool", "assistant"]:
+        # `generation_prompt_ids` is computed once at request construction as
+        # `full_with_prompt_ids[len(full_without_prompt_ids):]` against the
+        # UNTRUNCATED message token count (verl AsyncRolloutRequest model
+        # validator). When the dataset pipeline has already left-truncated
+        # `input_ids` to `max_prompt_length` before this request was built --
+        # routine for the qproposer's whole-session prompts, and possible for
+        # any role once memory grows large enough -- that stored length can
+        # exceed `input_ids.shape[-1]`, making `generation_prompt_ids` empty.
+        # `input_ids[..., -0:]` then slices from index 0 (the whole tensor,
+        # since -0 == 0), not "the empty tail", corrupting the shape compare
+        # below with a `torch.Tensor` size mismatch. There is no reliable
+        # assistant-generation marker in this state, so abort rather than
+        # generate after raw user content.
+        has_generation_prompt_ids = self.generation_prompt_ids.shape[-1] > 0
+        if not has_generation_prompt_ids:
+            raise RuntimeError(
+                "generation_prompt_ids is empty; refusing to generate without "
+                "a verified assistant marker"
+            )
+
+        if has_generation_prompt_ids and self.messages[-1].role in ["tool", "assistant"]:
             # 如果是工具调用，不加generation_prefix
             if self.input_ids[..., -self.generation_prompt_ids.shape[-1] :].eq(self.generation_prompt_ids).all():
                 self.input_ids = self.input_ids[..., : -self.generation_prompt_ids.shape[-1]]

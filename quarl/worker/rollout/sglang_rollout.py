@@ -62,6 +62,35 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 QUARK_SEARCH_DETECTOR_NAME = "quark-search"
 
 
+def restore_confirmed_matched_stop(output: dict) -> dict:
+    """Restore only a stop string SGLang explicitly reports it removed.
+
+    This is transport reconstruction, not content repair: no suffix is added
+    for LENGTH/EOS termination, an unknown matched stop, or output without the
+    corresponding opening delimiter.
+    """
+    finish_reason = output.get("meta_info", {}).get("finish_reason", {}) or {}
+    if finish_reason.get("type") != "stop":
+        return output
+    matched = finish_reason.get("matched")
+    prefix_by_suffix = {
+        QSCT.search_suffix: QSCT.search_prefix,
+        QSCT.answer_suffix: QSCT.answer_prefix,
+    }
+    prefix = prefix_by_suffix.get(matched)
+    if prefix is None:
+        return output
+    content = output.get("text", "")
+    if prefix not in content:
+        raise ValueError(
+            f"SGLang reported matched stop {matched!r} without corresponding prefix {prefix!r}"
+        )
+    if not content.endswith(matched):
+        output["text"] = content + matched
+        output["quark_restored_matched_stop"] = matched
+    return output
+
+
 def unpad_prompt_tensors(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -262,22 +291,7 @@ class QuarkSGLangRollout(SGLangRollout):
     ) -> dict:
         output = await super()._handle_engine_call(_req, sampling_params, image_data=image_data)
 
-        # deal with stop words
-        patterns = {QSCT.search_prefix: QSCT.search_suffix, QSCT.answer_prefix: QSCT.answer_suffix}
-
-        content = output.get("text", "")
-        stopped_suffix = None
-        for i in reversed(range(len(content))):
-            for prefix, suffix in patterns.items():
-                if prefix in content[i:]:
-                    stopped_suffix = suffix
-                    break
-            if stopped_suffix is not None:
-                break
-
-        if stopped_suffix is not None:
-            output["text"] = output["text"] + stopped_suffix
-        return output
+        return restore_confirmed_matched_stop(output)
 
     def _preprocess_prompt_to_async_rollout_requests(self, prompts: DataProto, n: int = 1) -> list[AsyncRolloutRequest]:
         assert (

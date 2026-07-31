@@ -29,7 +29,10 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     writer_update_indices,
 )
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
-from quarl.worker.rollout.sglang_rollout import unpad_prompt_tensors
+from quarl.worker.rollout.sglang_rollout import (
+    restore_confirmed_matched_stop,
+    unpad_prompt_tensors,
+)
 from quarl.worker.fsdp_worker import (
     count_applied_optimizer_steps,
     role_update_minibatch_size,
@@ -41,6 +44,44 @@ class _CharacterTokenizer:
     def encode(self, text, add_special_tokens=False):
         assert add_special_tokens is False
         return [ord(character) for character in text]
+
+
+def test_only_explicit_engine_matched_stop_is_restored():
+    output = {
+        "text": "<answer>Paris",
+        "meta_info": {"finish_reason": {"type": "stop", "matched": "</answer>"}},
+    }
+    assert restore_confirmed_matched_stop(output)["text"] == "<answer>Paris</answer>"
+    assert output["quark_restored_matched_stop"] == "</answer>"
+
+
+def test_length_termination_is_never_repaired():
+    output = {
+        "text": "<answer>Par",
+        "meta_info": {"finish_reason": {"type": "length", "matched": None}},
+    }
+    assert restore_confirmed_matched_stop(output)["text"] == "<answer>Par"
+    assert "quark_restored_matched_stop" not in output
+
+
+def test_matched_stop_without_matching_prefix_fails_loudly():
+    output = {
+        "text": "plain prose",
+        "meta_info": {"finish_reason": {"type": "stop", "matched": "</answer>"}},
+    }
+    with pytest.raises(ValueError, match="without corresponding prefix"):
+        restore_confirmed_matched_stop(output)
+
+
+def test_zero_length_response_aborts_without_mask_fabrication():
+    import torch
+
+    original = torch.zeros((1, 4), dtype=torch.long)
+    batch = SimpleNamespace(batch={"response_mask": original.clone()})
+    trainer = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="refusing to fabricate"):
+        MemSPRayTrainer._capture_role_log_prob(trainer, batch, "writer")
+    assert torch.equal(batch.batch["response_mask"], original)
 
 
 def test_full_role_batch_uses_one_minibatch_without_discarding_rows():
@@ -115,7 +156,7 @@ def test_qwen3_think_preamble_is_removed_only_when_complete_and_leading():
     )
 
 
-def test_parse_ops_accepts_one_json_string_serialization_layer():
+def test_parse_ops_rejects_json_string_serialization_layer():
     inner = json.dumps({
         "add": [{"text": "Rex is her dog", "source_span_ids": ["s1:2"]}],
         "update": [],
@@ -123,18 +164,13 @@ def test_parse_ops_accepts_one_json_string_serialization_layer():
     })
     ops, diagnostics = parse_ops(json.dumps(inner), return_diagnostics=True)
 
-    assert ops == [{
-        "op": "add",
-        "text": "Rex is her dog",
-        "source_span_ids": ["s1:2"],
-    }]
-    assert diagnostics["contract_valid"] is True
-    assert diagnostics["json_string_envelope"] is True
-    # A second serialization layer is not recursively repaired.
+    assert ops == []
+    assert diagnostics["contract_valid"] is False
+    assert diagnostics["error"] == "invalid_top_level_schema"
     assert parse_ops(json.dumps(json.dumps(inner))) == []
 
 
-def test_parse_ops_accepts_only_the_observed_single_trailing_quote_suffix():
+def test_parse_ops_rejects_single_trailing_quote_suffix():
     payload = json.dumps({
         "add": [{"text": "Rex is her dog", "source_span_ids": ["s1:2"]}],
         "update": [],
@@ -142,9 +178,9 @@ def test_parse_ops_accepts_only_the_observed_single_trailing_quote_suffix():
     })
     ops, diagnostics = parse_ops(payload + '"', return_diagnostics=True)
 
-    assert len(ops) == 1
-    assert diagnostics["contract_valid"] is True
-    assert diagnostics["trailing_quote_removed"] is True
+    assert ops == []
+    assert diagnostics["contract_valid"] is False
+    assert diagnostics["error"] == "invalid_json"
     assert parse_ops(payload + '" trailing prose') == []
 
 
@@ -254,6 +290,50 @@ def test_async_request_moves_cpu_message_tokens_to_cuda_before_append():
     )
     assert request.input_ids.device.type == "cuda"
     assert request.input_ids.tolist() == [[101, 102, 201, 202]]
+
+
+def test_get_generation_prompt_ids_rejects_emptied_generation_prompt():
+    """`generation_prompt_ids` is computed once at construction against the
+    UNTRUNCATED message token count. When the dataset pipeline has already
+    left-truncated `input_ids` to `max_prompt_length` before the request was
+    built -- routine for the qproposer's whole-session prompts -- that stored
+    length can exceed `input_ids.shape[-1]`, leaving `generation_prompt_ids`
+    empty. `input_ids[..., -0:]` then slices from index 0 (the whole tensor,
+    since -0 == 0) instead of "the empty tail", corrupting the shape compare
+    with a real CUDA-training crash (`ray::WorkerDict.actor_rollout_generate_
+    sequences()`, RuntimeError: tensor size mismatch, 2026-07-31 wave2 run).
+    An empty `generation_prompt_ids` must fail loudly rather than generating
+    after an unverified suffix.
+    """
+    import torch
+    from verl.workers.rollout.schemas import Message
+
+    request = QuarkAsyncRolloutRequest.model_construct(
+        messages=[Message(role="assistant", content="partial answer")],
+        input_ids=torch.tensor([[101, 102, 103]]),
+        attention_mask=torch.ones((1, 3), dtype=torch.long),
+        position_ids=torch.tensor([[0, 1, 2]]),
+        loss_mask=torch.zeros((1, 3), dtype=torch.bool),
+        generation_prompt_ids=torch.zeros((1, 0), dtype=torch.long),
+        multi_modal_inputs={},
+        use_inference_chat_template=False,
+    )
+
+    with pytest.raises(RuntimeError, match="verified assistant marker"):
+        request.get_generation_prompt_ids(_CharacterTokenizer())
+    assert request.input_ids.tolist() == [[101, 102, 103]]
+
+
+def test_finalize_rejects_emptied_generation_prompt_before_base_shape_compare():
+    import torch
+
+    request = QuarkAsyncRolloutRequest.model_construct(
+        input_ids=torch.arange(8, dtype=torch.long).unsqueeze(0),
+        generation_prompt_ids=torch.zeros((1, 0), dtype=torch.long),
+    )
+
+    with pytest.raises(RuntimeError, match="empty during rollout finalization"):
+        request._remove_generation_prompt_ids_if_present()
 
 
 def test_stable_seed_is_repeatable_and_input_sensitive():
@@ -488,25 +568,20 @@ def test_writer_ops_parser_rejects_truncated_json_atomically():
     assert ops == []
 
 
-def test_writer_ops_parser_skips_one_bad_operation_and_keeps_the_rest():
+def test_writer_ops_parser_rejects_one_bad_operation_atomically():
     text = (
         '<memory_ops>{"add":[{"text":"Alice moved to Munich.","source_span_ids":["s1:1"]}],'
         '"update":[{"id":"","update_kind":"progression","text":"Bob adopted a dog.","source_span_ids":["s1:2"]}],'
         '"delete":[]}</memory_ops>'
     )
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
-    # The envelope is well-formed JSON matching the schema, so it is not
-    # rejected outright; the one malformed operation (empty id) is dropped
-    # on its own and the well-formed "add" survives.
-    assert ops == [
-        {"op": "add", "text": "Alice moved to Munich.", "source_span_ids": ["s1:1"]},
-    ]
-    assert diagnostics["contract_valid"] is True
+    assert ops == []
+    assert diagnostics["contract_valid"] is False
     assert diagnostics["partial"] is True
     assert diagnostics["raw_operations"] == 2
-    assert diagnostics["valid_operations"] == 1
+    assert diagnostics["valid_operations"] == 0
     assert diagnostics["invalid_operations"] == 1
-    assert diagnostics["valid_operation_frac"] == 0.5
+    assert diagnostics["valid_operation_frac"] == 0.0
     assert diagnostics["error"] == "operation_1_invalid_id"
     assert diagnostics["operation_errors"] == ["operation_1_invalid_id"]
 
@@ -552,17 +627,14 @@ def test_writer_ops_parser_accepts_all_memory_operations():
     ]
 
 
-def test_writer_ops_parser_rejects_a_single_malformed_operation_but_not_the_envelope():
+def test_writer_ops_parser_rejects_a_single_malformed_operation_atomically():
     text = json.dumps({
         "add": [{"text": "Alice adopted Max.", "source_span_ids": ["s2:3"], "id": "m2"}],
         "update": [], "delete": [],
     })
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
-    # This response happens to have only one (malformed) operation, so no
-    # operations survive -- but that's a consequence of there being nothing
-    # else to keep, not an envelope-level rejection.
     assert ops == []
-    assert diagnostics["contract_valid"] is True
+    assert diagnostics["contract_valid"] is False
     assert diagnostics["valid_operation_frac"] == 0.0
     assert diagnostics["error"] == "operation_0_invalid_fields"
 
@@ -718,6 +790,17 @@ class _GateQRejectingFactory(Factory):
 
     def gate_a_details(self, q, a, spans, distractor_spans, rng):
         return {"passed": True, "supporting_span_ids": [s["span_id"] for s in spans]}
+
+    def gate_b_details(self, q, a, spans, sessions, rng):
+        return {
+            "verdict": "unique",
+            "question": q,
+            "answer": a,
+            "reason": "supported",
+        }
+
+    def gate_c_details(self, q, a):
+        return {"passed": True}
 
 
 def test_gate_q_toggle_bypasses_the_subjective_audit_when_disabled():
