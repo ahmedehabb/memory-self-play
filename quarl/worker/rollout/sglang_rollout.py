@@ -66,25 +66,18 @@ def restore_confirmed_matched_stop(output: dict) -> dict:
     """Restore only a stop string SGLang explicitly reports it removed.
 
     This is transport reconstruction, not content repair: no suffix is added
-    for LENGTH/EOS termination, an unknown matched stop, or output without the
-    corresponding opening delimiter.
+    for LENGTH/EOS termination or an unknown matched stop.  In particular, do
+    not require the model to have emitted the matching opening delimiter here;
+    malformed model output belongs to downstream contract scoring and must not
+    crash the rollout worker.
     """
     finish_reason = output.get("meta_info", {}).get("finish_reason", {}) or {}
     if finish_reason.get("type") != "stop":
         return output
     matched = finish_reason.get("matched")
-    prefix_by_suffix = {
-        QSCT.search_suffix: QSCT.search_prefix,
-        QSCT.answer_suffix: QSCT.answer_prefix,
-    }
-    prefix = prefix_by_suffix.get(matched)
-    if prefix is None:
+    if matched not in {QSCT.search_suffix, QSCT.answer_suffix}:
         return output
     content = output.get("text", "")
-    if prefix not in content:
-        raise ValueError(
-            f"SGLang reported matched stop {matched!r} without corresponding prefix {prefix!r}"
-        )
     if not content.endswith(matched):
         output["text"] = content + matched
         output["quark_restored_matched_stop"] = matched

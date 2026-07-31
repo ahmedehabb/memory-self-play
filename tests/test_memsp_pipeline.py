@@ -64,13 +64,15 @@ def test_length_termination_is_never_repaired():
     assert "quark_restored_matched_stop" not in output
 
 
-def test_matched_stop_without_matching_prefix_fails_loudly():
+def test_matched_stop_without_matching_prefix_remains_invalid_model_output():
     output = {
         "text": "plain prose",
         "meta_info": {"finish_reason": {"type": "stop", "matched": "</answer>"}},
     }
-    with pytest.raises(ValueError, match="without corresponding prefix"):
-        restore_confirmed_matched_stop(output)
+    restored = restore_confirmed_matched_stop(output)
+    assert restored["text"] == "plain prose</answer>"
+    assert restored["quark_restored_matched_stop"] == "</answer>"
+    assert extract_answer(restored["text"]) is None
 
 
 def test_zero_length_response_aborts_without_mask_fabrication():
