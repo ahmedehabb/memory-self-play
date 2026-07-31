@@ -6,8 +6,15 @@ set -euo pipefail
 WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
 REPO=$WS/projects/harness/SSP
 PY=$WS/miniconda3/envs/ssp/bin/python
-MODEL_PATH=${MODEL_PATH:-$(ls -d "$HOME"/.cache/huggingface/hub/models--Qwen--Qwen2.5-7B-Instruct/snapshots/*/ | head -1)}
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    echo "FATAL: MODEL_PATH must be the exact actor tokenizer snapshot" >&2
+    exit 2
+fi
 MODEL_PATH=${MODEL_PATH%/}
+if [[ ! -d "$MODEL_PATH" ]]; then
+    echo "FATAL: MODEL_PATH does not exist: $MODEL_PATH" >&2
+    exit 2
+fi
 PORT=${PORT:-8101}
 DEFAULT_BUDGET=${DEFAULT_BUDGET:-4096}
 EMBEDDING_MODEL=${EMBEDDING_MODEL:-}

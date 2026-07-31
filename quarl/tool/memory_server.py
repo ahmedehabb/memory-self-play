@@ -23,11 +23,11 @@ The count must match what the trainer uses for the size penalty; keep them in sy
 import argparse
 import re
 import threading
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Literal, Optional, Union
 
 import uvicorn
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from quarl.memsp.stage2_prompts import (
     charged_text, merge_structured_entry, normalize_entry, solver_view,
 )
@@ -116,9 +116,17 @@ class ResetRequest(BaseModel):
 class SearchRequest(BaseModel):
     episode_id: str
     queries: List[str]
-    topk: int = 3
+    topk: int = Field(default=3, gt=0)
     return_scores: bool = False
-    backend: str = "bm25"  # bm25 | dense | hybrid
+    backend: Literal["bm25", "dense", "hybrid"] = "bm25"
+    # dense/hybrid only: minimum similarity score an entry must clear to be
+    # eligible for top-k ranking. Unlike bm25 (already gated on lexical
+    # token overlap before ranking, see `eligible` below), dense/hybrid had
+    # no floor at all -- every stored entry was eligible regardless of
+    # relevance, so an irrelevant-but-syntactically-valid query always got
+    # some memory back. Default 0.0 is an exact no-op in the ranking code;
+    # negative thresholds are rejected.
+    min_score: float = Field(default=0.0, ge=0.0)
 
 
 class DenseEncoder:
@@ -134,7 +142,13 @@ class DenseEncoder:
 
     def encode(self, texts):
         torch = self.torch
-        inp = self.tokenizer(texts, padding=True, truncation=True, max_length=256, return_tensors="pt")
+        inp = self.tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
+        max_positions = int(getattr(self.model.config, "max_position_embeddings", 0) or 0)
+        if max_positions and int(inp["input_ids"].shape[-1]) > max_positions:
+            raise ValueError(
+                f"dense retrieval text is {inp['input_ids'].shape[-1]} tokens, above "
+                f"encoder max_position_embeddings={max_positions}; refusing to truncate"
+            )
         inp = {k: v.to(self.device) for k, v in inp.items()}
         with torch.no_grad():
             hidden = self.model(**inp).last_hidden_state
@@ -323,6 +337,12 @@ def search(req: SearchRequest):
                 i for i, doc_tokens in enumerate(document_token_sets)
                 if query_token_set.intersection(doc_tokens)
             ]
+        elif req.min_score > 0.0:
+            # Threshold the semantic (dense) score specifically, not the
+            # hybrid combined/normalized score -- "minimum similarity" means
+            # minimum semantic relevance regardless of whether bm25 is also
+            # blended in for ranking.
+            eligible = [i for i, s in enumerate(dense_scores) if s >= req.min_score]
         else:
             eligible = list(range(len(ids)))
         ranked = sorted(eligible, key=lambda i: float(scores[i]), reverse=True)[: req.topk]

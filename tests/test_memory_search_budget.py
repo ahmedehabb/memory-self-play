@@ -2,7 +2,9 @@ import asyncio
 import json
 import threading
 
-from quarl.tool.memory_tool import MemorySearchTool
+import pytest
+
+from quarl.tool.memory_tool import MemorySearchTool, MemoryServiceError
 from quarl.utils.openai_pool import RoundRobinOpenAI, parse_base_urls
 
 
@@ -10,6 +12,7 @@ def _tool(results):
     tool = object.__new__(MemorySearchTool)
     tool.topk = 16
     tool.backend = "bm25"
+    tool.min_score = 0.0
     tool.max_search_calls = 2
     tool._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
     tool._instance_dict = {
@@ -86,6 +89,22 @@ def test_over_budget_search_returns_answer_now_observation():
     assert metrics["search_budget_exhausted"] == 1
     assert metrics["force_answer"] == 1
     assert len(calls) == 2
+
+
+def test_search_service_failure_aborts_instead_of_becoming_observation():
+    tool, _ = _tool([])
+    tool._post = lambda endpoint, payload: (_ for _ in ()).throw(TimeoutError("down"))
+
+    with pytest.raises(MemoryServiceError, match="service failed"):
+        _execute(tool, ["Alice move"])
+
+
+def test_malformed_search_service_response_aborts():
+    tool, _ = _tool([])
+    tool._post = lambda endpoint, payload: {"result": "not-a-list"}
+
+    with pytest.raises(MemoryServiceError, match="service failed"):
+        _execute(tool, ["Alice move"])
 
 
 def test_round_robin_pool_shards_without_broadcasting():

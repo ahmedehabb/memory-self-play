@@ -178,6 +178,67 @@ def test_reset(client):
     assert r["ok"] is True
 
 
+@pytest.mark.parametrize("field,value", [
+    ("backend", "typo"),
+    ("topk", 0),
+    ("min_score", -0.01),
+])
+def test_search_rejects_invalid_configuration(client, field, value):
+    payload = {
+        "episode_id": "invalid-config",
+        "queries": ["Alice"],
+        field: value,
+    }
+    assert client.post("/search", json=payload).status_code == 422
+
+
+class _FakeDenseEncoder:
+    """Deterministic 2D embeddings so cosine similarity is exact and
+    controllable: axis-aligned vectors give cosine 1.0 for a matching text
+    and 0.0 for an unrelated one, with no real model/network involved."""
+
+    _VECTORS = {
+        "CURRENT: Alice works at Acme Corp as a software engineer": [1.0, 0.0],
+        "CURRENT: Bob enjoys eating pizza on weekends": [0.0, 1.0],
+        "Alice's job": [1.0, 0.0],
+    }
+
+    def encode(self, texts):
+        return [self._VECTORS[t] for t in texts]
+
+
+def test_dense_search_min_score_zero_is_a_no_op_matching_prior_behavior(client, monkeypatch):
+    monkeypatch.setattr(memory_server, "_dense_encoder", _FakeDenseEncoder())
+    client.post("/write", json={
+        "episode_id": "dense-thresh",
+        "entries": ["Alice works at Acme Corp as a software engineer", "Bob enjoys eating pizza on weekends"],
+    })
+    client.post("/commit", json={"episode_id": "dense-thresh"})
+
+    hits = client.post("/search", json={
+        "episode_id": "dense-thresh", "queries": ["Alice's job"], "topk": 3, "backend": "dense",
+    }).json()["result"][0]
+    # Default min_score=0.0: the unrelated entry (cosine 0.0) is still
+    # eligible and returned, exactly matching pre-threshold behavior.
+    assert len(hits) == 2
+
+
+def test_dense_search_min_score_filters_irrelevant_entries(client, monkeypatch):
+    monkeypatch.setattr(memory_server, "_dense_encoder", _FakeDenseEncoder())
+    client.post("/write", json={
+        "episode_id": "dense-thresh2",
+        "entries": ["Alice works at Acme Corp as a software engineer", "Bob enjoys eating pizza on weekends"],
+    })
+    client.post("/commit", json={"episode_id": "dense-thresh2"})
+
+    hits = client.post("/search", json={
+        "episode_id": "dense-thresh2", "queries": ["Alice's job"], "topk": 3,
+        "backend": "dense", "min_score": 0.5,
+    }).json()["result"][0]
+    assert len(hits) == 1
+    assert "Acme" in hits[0]["text"]
+
+
 def test_status_reports_budget_counter(client, monkeypatch):
     monkeypatch.setattr(memory_server, "_tokenizer", None)
     monkeypatch.setattr(memory_server, "_tokenizer_name", None)

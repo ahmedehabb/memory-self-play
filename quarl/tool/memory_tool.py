@@ -33,13 +33,19 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+class MemoryServiceError(RuntimeError):
+    """Memory infrastructure or protocol failed; the trajectory is unusable."""
+
+
 class _MemoryToolBase(BaseTool):
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema):
         super().__init__(config, tool_schema)
         self._instance_dict = {}
         self.memory_service_url = config.get("memory_service_url")
         assert self.memory_service_url, "Configuration must include 'memory_service_url'"
-        self.timeout = config.get("timeout", 30)
+        self.timeout = float(config.get("timeout", 30))
+        if self.timeout <= 0:
+            raise ValueError("memory tool timeout must be positive")
 
     def get_openai_tool_schema(self) -> OpenAIFunctionToolSchema:
         return self.tool_schema
@@ -93,7 +99,7 @@ class MemoryWriteTool(_MemoryToolBase):
 
         episode_id = self._episode_id(instance_id)
         if not episode_id:
-            return ToolResponse(text=json.dumps({"result": "Error: no episode_id bound to this trajectory."})), 0.0, {}
+            raise MemoryServiceError("memory write trajectory has no episode_id")
 
         try:
             result = await asyncio.to_thread(self._post, "write", {"episode_id": episode_id, "entries": entries})
@@ -110,8 +116,8 @@ class MemoryWriteTool(_MemoryToolBase):
             metrics = {"ok": bool(result.get("ok")), "total_tokens": result.get("total_tokens", 0)}
             return ToolResponse(text=text), 0.0, metrics
         except Exception as e:
-            logger.error(f"[MemoryWriteTool] Execution failed: {e}")
-            return ToolResponse(text=json.dumps({"result": f"memory write failed: {e}"})), 0.0, {"error": str(e)}
+            logger.exception("[MemoryWriteTool] infrastructure failure")
+            raise MemoryServiceError("memory write service failed") from e
 
 
 class MemorySearchTool(_MemoryToolBase):
@@ -119,9 +125,16 @@ class MemorySearchTool(_MemoryToolBase):
 
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema):
         super().__init__(config, tool_schema)
-        self.topk = config.get("topk", 3)
-        self.backend = config.get("backend", "bm25")
+        self.topk = int(config.get("topk", 3))
+        self.backend = str(config.get("backend", "bm25"))
+        self.min_score = float(config.get("min_score", 0.0))
         self.max_search_calls = int(config.get("max_search_calls", 2))
+        if self.topk < 1:
+            raise ValueError("topk must be at least 1")
+        if self.backend not in {"bm25", "dense", "hybrid"}:
+            raise ValueError(f"unsupported memory search backend: {self.backend}")
+        if self.min_score < 0:
+            raise ValueError("min_score must be nonnegative")
         if self.max_search_calls < 1:
             raise ValueError("max_search_calls must be at least 1")
         self._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
@@ -134,9 +147,7 @@ class MemorySearchTool(_MemoryToolBase):
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> Tuple[ToolResponse, float, dict]:
         state = self._instance_dict.get(instance_id)
         if state is None:
-            return ToolResponse(text=json.dumps({
-                "result": "Error: search trajectory is not initialized."
-            })), 0.0, {"error": "unknown_instance"}
+            raise MemoryServiceError("memory search trajectory is not initialized")
 
         # Count attempted tool calls, including duplicate/invalid calls.  If
         # duplicates were free, a policy could loop on them until the outer
@@ -227,14 +238,19 @@ class MemorySearchTool(_MemoryToolBase):
 
         episode_id = self._episode_id(instance_id)
         if not episode_id:
-            return ToolResponse(text=json.dumps({"result": "Error: no episode_id bound to this trajectory."})), 0.0, {}
+            raise MemoryServiceError("memory search trajectory has no episode_id")
 
         try:
             result = await asyncio.to_thread(
                 self._post, "search", {"episode_id": episode_id, "queries": cleaned,
-                                       "topk": self.topk, "backend": self.backend}
+                                       "topk": self.topk, "backend": self.backend,
+                                       "min_score": self.min_score}
             )
             hits = result.get("result", [])
+            if not isinstance(hits, list) or len(hits) != len(cleaned) or any(
+                not isinstance(docs, list) for docs in hits
+            ):
+                raise ValueError("malformed memory search response")
             returned = []
             seen_ids = state["returned_entry_ids"]
             omitted_seen_ids = []
@@ -288,5 +304,5 @@ class MemorySearchTool(_MemoryToolBase):
                 "force_answer": int(remaining == 0),
             }
         except Exception as e:
-            logger.error(f"[MemorySearchTool] Execution failed: {e}")
-            return ToolResponse(text=json.dumps({"result": f"memory search failed: {e}"})), 0.0, {"error": str(e)}
+            logger.exception("[MemorySearchTool] infrastructure failure")
+            raise MemoryServiceError("memory search service failed") from e
