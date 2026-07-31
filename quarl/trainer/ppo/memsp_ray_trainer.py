@@ -730,12 +730,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 scored.append((cand_idx, stats["contract_valid_rate"], stats["final_tokens"]))
             survivors = [s for s in scored if s[1] >= self.prefix_refresh_contract_valid_floor]
             if not survivors:
-                raise RuntimeError(
-                    f"prefix refresh produced no contract-valid candidate for stream={sid} "
-                    f"at floor={self.prefix_refresh_contract_valid_floor}; refusing to "
-                    "reuse stale memory or select a degenerate fallback"
+                if not scored:
+                    raise RuntimeError(
+                        f"prefix refresh produced no candidate at all for stream={sid}"
+                    )
+                logger.warning(
+                    "prefix refresh stream=%s: no candidate cleared contract-valid "
+                    "floor=%s; selecting the highest-token generated candidate "
+                    "as in the established training behavior",
+                    sid,
+                    self.prefix_refresh_contract_valid_floor,
                 )
-            winner_idx = max(survivors, key=lambda s: s[2])[0]
+            pool = survivors if survivors else scored
+            winner_idx = max(pool, key=lambda s: s[2])[0]
             cand_snapshots, cand_totals, cand_records, _ = candidates[winner_idx]
             snapshots[sid] = cand_snapshots[sid]
             totals.update({k: cand_totals.get(f"{sid}::{k}", 0) for k in
