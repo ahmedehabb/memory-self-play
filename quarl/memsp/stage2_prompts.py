@@ -370,33 +370,19 @@ def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[di
 
 def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
               return_diagnostics: bool = False):
-    """Parse the prompted writer protocol with only explicit JSON normalization.
+    """Parse the prompted writer protocol exactly and atomically.
 
     The prompt defines one JSON schema. A response outside that schema (not
     valid JSON, wrong top-level shape, truncation, Markdown, XML, line
-    commands) is an environment failure and executes zero operations. The only
-    accepted envelope normalizations are one standards-compliant JSON-string
-    serialization layer and the empirically observed lone trailing quote after
-    an otherwise complete object; both are tracked in diagnostics.
-
-    Within a structurally valid envelope, each individual operation is
-    validated on its own terms: a single malformed operation (bad id, missing
-    field, invalid span, etc.) is dropped, but does not invalidate the other,
-    well-formed operations in the same response -- one bad line item is not
-    "a different format" that needs repairing, it's an ordinary partial
-    failure, and discarding otherwise-valid sibling operations along with it
-    was never something the no-repair principle required.
-    `diagnostics["valid_operation_frac"]` reports what fraction of the
-    attempted operations actually parsed, for callers that want a graduated
-    penalty instead of an all-or-nothing one.
+    commands, or double serialization) is a contract failure and executes zero
+    operations. One malformed operation invalidates the complete response;
+    valid siblings are never extracted from an invalid model output.
     """
     diagnostics = {
         "partial": False,
         "contract_valid": False,
         "raw_operations": 0,
         "invalid_operations": 0,
-        "json_string_envelope": False,
-        "trailing_quote_removed": False,
         "error": None,
     }
 
@@ -405,6 +391,8 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
             "partial": True,
             "raw_operations": raw_count,
             "invalid_operations": invalid_count,
+            "valid_operations": 0,
+            "valid_operation_frac": 0.0 if raw_count else 1.0,
             "error": error,
         })
         if return_diagnostics:
@@ -427,30 +415,7 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     try:
         payload = json.loads(scope)
     except (json.JSONDecodeError, TypeError):
-        # Qwen3 native-thinking artifacts revealed one highly specific,
-        # repeated serialization defect: a complete valid object followed by
-        # one lone quote (`{...}"`). Accept only that exact suffix after
-        # JSONDecoder has independently delimited a complete top-level value.
-        # Arbitrary trailing prose, fragments, or other malformed JSON remain
-        # rejected.
-        try:
-            payload, end = json.JSONDecoder().raw_decode(scope)
-        except (json.JSONDecodeError, TypeError):
-            return reject("invalid_json")
-        if scope[end:].strip() != '"':
-            return reject("invalid_json")
-        diagnostics["trailing_quote_removed"] = True
-    # Some otherwise schema-faithful generations serialize the complete JSON
-    # object once more as a JSON string: "{\"add\": ...}".  Unwrap exactly
-    # one such standards-compliant layer. This is deterministic decoding, not
-    # heuristic extraction/repair; prose, Markdown, fragments, and multiply
-    # wrapped strings remain invalid.
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except (json.JSONDecodeError, TypeError):
-            return reject("invalid_json_string_envelope")
-        diagnostics["json_string_envelope"] = True
+        return reject("invalid_json")
     if not isinstance(payload, dict) or set(payload) != {"add", "update", "delete"}:
         return reject("invalid_top_level_schema")
     if any(not isinstance(payload[kind], list) for kind in ("add", "update", "delete")):
@@ -470,11 +435,6 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     if max_ops > 0 and len(raw_operations) > max_ops:
         return reject("too_many_operations", len(raw_operations), len(raw_operations) - max_ops)
 
-    # Each operation is validated independently: a malformed operation is
-    # dropped on its own, not treated as evidence the whole envelope is
-    # broken. This is still "without repair" -- a bad operation is discarded,
-    # never coerced or guessed into something valid -- it just no longer
-    # takes its well-formed siblings down with it.
     parsed = []
     op_errors = []
     span_re = re.compile(r"^s\d+:\d+$")
@@ -512,8 +472,12 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
                     error = f"operation_{index}_invalid_update_kind"
         if error is not None:
             op_errors.append(error)
-            continue
-        parsed.append(dict(raw))
+        else:
+            parsed.append(dict(raw))
+
+    if op_errors:
+        diagnostics["operation_errors"] = op_errors
+        return reject(op_errors[0], len(raw_operations), len(op_errors))
 
     diagnostics["contract_valid"] = True
     diagnostics["valid_operations"] = len(parsed)
@@ -521,12 +485,7 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     diagnostics["valid_operation_frac"] = (
         len(parsed) / len(raw_operations) if raw_operations else 1.0
     )
-    diagnostics["partial"] = bool(op_errors)
-    if op_errors:
-        # Keep the first error in "error" for callers that only look at one
-        # (e.g. existing dashboards/tests); the full list is also available.
-        diagnostics["error"] = op_errors[0]
-        diagnostics["operation_errors"] = op_errors
+    diagnostics["partial"] = False
     if return_diagnostics:
         return parsed, diagnostics
     return (parsed, diagnostics["partial"]) if return_status else parsed

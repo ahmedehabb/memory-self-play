@@ -393,16 +393,15 @@ class Factory:
         )
         votes, details = [], []
         for temperature in (0.0, 0.1, 0.2)[: self.n_votes]:
-            try:
-                out = self.chat(
-                    [{"role": "system", "content": "You are a strict benchmark question-quality auditor."},
-                     {"role": "user", "content": prompt}],
-                    temperature=temperature, max_tokens=120,
-                )
-                obj = json.loads(out)
-                accepted = set(obj) == {"verdict", "reason"} and obj["verdict"] == "accept"
-            except Exception:
-                accepted, out = False, locals().get("out", "")
+            out = self.chat(
+                [{"role": "system", "content": "You are a strict benchmark question-quality auditor."},
+                 {"role": "user", "content": prompt}],
+                temperature=temperature, max_tokens=120,
+            )
+            obj = json.loads(out)
+            if set(obj) != {"verdict", "reason"} or obj["verdict"] not in {"accept", "reject"}:
+                raise ValueError("Gate Q judge violated output contract")
+            accepted = obj["verdict"] == "accept"
             votes.append(accepted)
             details.append(out)
         return {"passed": sum(votes) * 2 > len(votes), "votes": votes, "details": details}
@@ -478,36 +477,30 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                 "Return exactly one JSON object with verdict supported, unsupported, or ambiguous; "
                 "canonical_answer; and supporting_span_ids."
             )
-            try:
-                ans = self.chat(
-                    [{"role": "system", "content": "You strictly audit evidence-grounded QA."},
-                     {"role": "user", "content": prompt}],
-                    temperature=temperatures[vote_idx % len(temperatures)], max_tokens=160,
-                )
-                obj = json.loads(ans.strip())
-                if set(obj) != {"verdict", "canonical_answer", "supporting_span_ids"}:
-                    raise ValueError("unexpected Gate A JSON fields")
-                if obj["verdict"] not in {"supported", "unsupported", "ambiguous"}:
-                    raise ValueError("invalid Gate A verdict")
-                if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
-                    obj["canonical_answer"], bool
-                ):
-                    raise TypeError("canonical_answer must be a string or number")
-                # Numeric relations (union_count, aggregate_count, comparison) legitimately
-                # get a bare JSON number back; coerce rather than reject the vote on type alone.
-                obj["canonical_answer"] = str(obj["canonical_answer"])
-                if not isinstance(obj["supporting_span_ids"], list) or not all(
-                    isinstance(value, str) for value in obj["supporting_span_ids"]
-                ):
-                    raise TypeError("supporting_span_ids must be a string list")
-                support_ids = set(obj["supporting_span_ids"])
-                matched = (
-                    obj.get("verdict") == "supported"
-                    and support_ids_are_covered(support_ids, mixed)
-                )
-            except Exception:
-                matched = False
-                support_ids = set()
+            ans = self.chat(
+                [{"role": "system", "content": "You strictly audit evidence-grounded QA."},
+                 {"role": "user", "content": prompt}],
+                temperature=temperatures[vote_idx % len(temperatures)], max_tokens=160,
+            )
+            obj = json.loads(ans.strip())
+            if set(obj) != {"verdict", "canonical_answer", "supporting_span_ids"}:
+                raise ValueError("unexpected Gate A JSON fields")
+            if obj["verdict"] not in {"supported", "unsupported", "ambiguous"}:
+                raise ValueError("invalid Gate A verdict")
+            if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
+                obj["canonical_answer"], bool
+            ):
+                raise TypeError("canonical_answer must be a string or number")
+            obj["canonical_answer"] = str(obj["canonical_answer"])
+            if not isinstance(obj["supporting_span_ids"], list) or not all(
+                isinstance(value, str) for value in obj["supporting_span_ids"]
+            ):
+                raise TypeError("supporting_span_ids must be a string list")
+            support_ids = set(obj["supporting_span_ids"])
+            matched = (
+                obj.get("verdict") == "supported"
+                and support_ids_are_covered(support_ids, mixed)
+            )
             votes.append(matched)
             answers.append(ans)
             supporting_ids.append(sorted(support_ids) if matched else [])
@@ -541,34 +534,16 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                     f"EVIDENCE:\n{materials}\n\nQUESTION: {q}\nPROPOSED ANSWER: {a}\n\n"
                     "Return exactly one JSON object with fields sufficient (boolean) and reason."
                 )
-                try:
-                    out = self.chat(
-                        [{"role": "system", "content": "You strictly audit evidence sufficiency."},
-                         {"role": "user", "content": prompt}],
-                        temperature=0.1, max_tokens=100,
-                    )
-                    obj = json.loads(out.strip())
-                    votes.append(
-                        set(obj) == {"sufficient", "reason"}
-                        and isinstance(obj["sufficient"], bool)
-                        and obj["sufficient"]
-                    )
-                    details.append(out)
-                except Exception as exc:
-                    # A malformed audit cannot establish the leave-one-out
-                    # requirement, so reject the candidate rather than infer.
-                    details.append(out)
-                    audits.append({
-                        "removed_span_id": spans[i].get("span_id"),
-                        "votes_sufficient": votes,
-                        "details": details,
-                        "error": str(exc),
-                    })
-                    return {
-                        "passed": False,
-                        "leave_one_out": audits,
-                        "reason": "audit_error",
-                    }
+                out = self.chat(
+                    [{"role": "system", "content": "You strictly audit evidence sufficiency."},
+                     {"role": "user", "content": prompt}],
+                    temperature=0.1, max_tokens=100,
+                )
+                obj = json.loads(out.strip())
+                if set(obj) != {"sufficient", "reason"} or not isinstance(obj["sufficient"], bool):
+                    raise ValueError("multi-hop necessity judge violated output contract")
+                votes.append(obj["sufficient"])
+                details.append(out)
             audits.append({
                 "removed_span_id": spans[i].get("span_id"),
                 "votes_sufficient": votes,
@@ -607,36 +582,31 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
             "corrected, include canonical_answer and supporting_span_ids. For corrected, also include "
             "corrected_question (keep the original meaning and add only a necessary time qualifier)."
         )
-        try:
-            out = self.chat(
-                [{"role": "system", "content": "You are a strict auditor of answer uniqueness over a dialog corpus."},
-                 {"role": "user", "content": prompt}],
-                temperature=0.1, max_tokens=240,
-            )
-            obj = json.loads(out.strip())
-            v = obj.get("verdict")
-            required = {"verdict", "canonical_answer", "supporting_span_ids"}
-            if v == "corrected":
-                required.add("corrected_question")
-            if set(obj) != required:
-                raise ValueError("unexpected Gate B JSON fields")
-            if v not in {"supported", "corrected", "ambiguous"}:
-                raise ValueError("invalid Gate B verdict")
-            if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
-                obj["canonical_answer"], bool
-            ):
-                raise TypeError("canonical_answer must be a string or number")
-            obj["canonical_answer"] = str(obj["canonical_answer"])
-            if not isinstance(obj["supporting_span_ids"], list) or not all(
-                isinstance(value, str) for value in obj["supporting_span_ids"]
-            ):
-                raise TypeError("supporting_span_ids must be a string list")
-            if v == "corrected" and not isinstance(obj["corrected_question"], str):
-                raise TypeError("corrected_question must be a string")
-        except Exception as exc:
-            return {"verdict": "reject", "question": q, "answer": a,
-                    "reason": "audit_parse", "error": str(exc), "raw": locals().get("out", ""),
-                    "n_audit_spans": len(corpus)}
+        out = self.chat(
+            [{"role": "system", "content": "You are a strict auditor of answer uniqueness over a dialog corpus."},
+             {"role": "user", "content": prompt}],
+            temperature=0.1, max_tokens=240,
+        )
+        obj = json.loads(out.strip())
+        v = obj.get("verdict")
+        required = {"verdict", "canonical_answer", "supporting_span_ids"}
+        if v == "corrected":
+            required.add("corrected_question")
+        if set(obj) != required:
+            raise ValueError("unexpected Gate B JSON fields")
+        if v not in {"supported", "corrected", "ambiguous"}:
+            raise ValueError("invalid Gate B verdict")
+        if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
+            obj["canonical_answer"], bool
+        ):
+            raise TypeError("canonical_answer must be a string or number")
+        obj["canonical_answer"] = str(obj["canonical_answer"])
+        if not isinstance(obj["supporting_span_ids"], list) or not all(
+            isinstance(value, str) for value in obj["supporting_span_ids"]
+        ):
+            raise TypeError("supporting_span_ids must be a string list")
+        if v == "corrected" and not isinstance(obj["corrected_question"], str):
+            raise TypeError("corrected_question must be a string")
         support_ids = set(obj.get("supporting_span_ids") or [])
         if v == "ambiguous":
             return {"verdict": "reject", "question": q, "answer": a,
@@ -664,10 +634,6 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                         "n_audit_spans": len(corpus)}
             return {"verdict": "relabeled", "question": q2, "answer": a2,
                     "reason": "corrected", "raw": out, "n_audit_spans": len(corpus)}
-        # Backward compatibility with cached responses from the old prompt.
-        if v == "unique":
-            return {"verdict": "unique", "question": q, "answer": a,
-                    "reason": "legacy_unique", "raw": out, "n_audit_spans": len(corpus)}
         return {"verdict": "reject", "question": q, "answer": a,
                 "reason": "unsupported_verdict", "raw": out, "n_audit_spans": len(corpus)}
 
@@ -688,8 +654,7 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                     temperature=0.7, max_tokens=40,
                 )
             except Exception as exc:
-                attempts.append({"answer": ans, "matched": False, "error": str(exc)})
-                continue
+                raise RuntimeError("Gate C judge request failed") from exc
             matched = self.match(q, a, ans)
             attempts.append({"answer": ans, "matched": matched, "error": None})
             if matched:

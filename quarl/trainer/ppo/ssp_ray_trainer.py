@@ -1757,6 +1757,9 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         if SELF_PLAY_DEBUG:
             logger.debug(f"Final batch size after processing: {len(batch)}")
 
+        if getattr(self, "_prompt_length_metrics_enabled", False):
+            self._record_prompt_lengths(batch)
+
         for key in batch.batch.keys():
             if key not in [
                 "old_log_probs",
@@ -1770,6 +1773,20 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                 batch.batch[key] = batch.batch[key].long()
 
         return batch
+
+    def _record_prompt_lengths(self, batch: "DataProto") -> None:
+        """Record real, unpadded prompt lengths without re-rendering content.
+
+        `data.truncation=error` is the enforcement mechanism. These metrics are
+        intentionally observational: they do not alter, reject, or reconstruct
+        any otherwise-valid prompt.
+        """
+        step = int(getattr(self, "global_steps", -1))
+        raw_prompt_ids_batch = batch.non_tensor_batch["raw_prompt_ids"]
+        records = getattr(self, "_prompt_length_records", None)
+        if records is None:
+            records = self._prompt_length_records = []
+        records.extend((step, len(ids)) for ids in raw_prompt_ids_batch)
 
     def _extract_trajectories_from_batch(self, batch: DataProto) -> List[Dict[str, Any]]:
         trajectories = []

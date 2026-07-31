@@ -30,33 +30,30 @@ def _judge(outcomes):
 
 def test_sufficiency_majority_api_failure_raises_instead_of_scoring_no():
     judge = _judge([RuntimeError("404 model missing")] * 3)
-    with pytest.raises(RuntimeError, match="failed on 3/3 votes"):
+    with pytest.raises(RuntimeError, match="request failed"):
         judge.sufficiency_check("fact", "question", "answer", method="direct")
 
 
-def test_sufficiency_single_api_failure_can_be_outvoted():
+def test_sufficiency_single_api_failure_aborts_the_audit():
     judge = _judge([RuntimeError("temporary timeout"), "Yes: present", "Yes: present"])
-    result = judge.sufficiency_check("fact", "question", "answer", method="direct")
-    assert result["sufficient"] is True
-    assert len(result["errors"]) == 1
+    with pytest.raises(RuntimeError, match="request failed"):
+        judge.sufficiency_check("fact", "question", "answer", method="direct")
 
 
 def test_sufficiency_empty_responses_are_failures_not_negative_votes():
     judge = _judge(["", "", "Yes: present"])
-    with pytest.raises(RuntimeError, match="empty response"):
+    with pytest.raises(RuntimeError, match="violated output contract"):
         judge.sufficiency_check("fact", "question", "answer", method="direct")
 
 
-def test_sufficiency_tolerates_preamble_and_case_around_verdict():
+def test_sufficiency_rejects_preamble_and_case_variants():
     judge = _judge([
         "Sure, let me audit the memory.\nyes: the fact is stored verbatim",
         "**No** - the memory never mentions it",
         "No: memory lacks the detail",
     ])
-    result = judge.sufficiency_check("fact", "question", "answer", method="direct")
-    assert result["sufficient"] is False
-    assert result["votes"] == [True, False, False]
-    assert result["errors"] == []
+    with pytest.raises(RuntimeError, match="violated output contract"):
+        judge.sufficiency_check("fact", "question", "answer", method="direct")
 
 
 def test_sufficiency_ambiguous_rambling_is_still_a_contract_violation():

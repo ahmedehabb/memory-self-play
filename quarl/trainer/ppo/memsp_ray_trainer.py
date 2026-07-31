@@ -233,18 +233,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # The response is never repaired or coerced.
         self.mu = float(mcfg.get("mu_size_penalty", 0.05))
         self.writer_invalid_penalty = float(mcfg.get("writer_invalid_penalty", -1.0))
-        # parse_ops() now keeps well-formed operations even when a sibling
-        # operation in the same response is malformed (envelope-level
-        # failures -- bad JSON, wrong top-level shape -- still hit
-        # writer_invalid_penalty above unchanged). This is the graduated
-        # penalty for that partial case: scaled by the fraction of attempted
-        # operations that were actually invalid, so a response that is
-        # mostly valid is barely penalized and a response that is mostly
-        # invalid is penalized close to (but not by default as harshly as)
-        # a fully-broken envelope.
-        self.writer_partial_invalid_penalty = float(
-            mcfg.get("writer_partial_invalid_penalty", 0.3)
-        )
         self.writer_grounded_credit = float(mcfg.get("writer_grounded_credit", 0.3))
         if not 0.0 <= self.writer_grounded_credit <= 1.0:
             raise ValueError("memsp.writer_grounded_credit must be in [0, 1]")
@@ -261,6 +249,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # ops, would otherwise inflate the reward with credit the write didn't
         # earn). Adds one extra solver rollout pass per dialog when enabled.
         self.writer_delta_f1 = bool(mcfg.get("writer_delta_f1", True))
+        # Do not silently drop or truncate source rows. Prompt observability
+        # below is passive and never changes a row or its training outcome.
+        if bool(self.config.data.get("filter_overlong_prompts", True)):
+            raise ValueError(
+                "MemSP requires data.filter_overlong_prompts=false; "
+                "silently dropping long rows would change the training distribution"
+            )
+        if str(self.config.data.get("truncation", "error")) != "error":
+            raise ValueError(
+                "MemSP requires data.truncation=error; refusing "
+                "implicit token truncation"
+            )
+        self._prompt_length_metrics_enabled = True
+        self._prompt_length_records: list = []
         self.validation_max_batches = int(mcfg.get("validation_max_batches", 1))
         self._validation_batch_cursor = 0
         self.writer_adv_estimator = str(mcfg.get("writer_adv_estimator", "grpo"))
@@ -280,6 +282,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # spent caching a degenerate single draw. n_candidates=1 reproduces the
         # exact prior behavior (temperature forced to 0.0 in that case).
         self.prefix_refresh_n_candidates = int(refresh_cfg.get("n_candidates", 1))
+        if self.prefix_refresh_n_candidates < 1:
+            raise ValueError("memsp.prefix_refresh.n_candidates must be at least 1")
         self.prefix_refresh_temperature = float(refresh_cfg.get("temperature", 0.7))
         self.prefix_refresh_contract_valid_floor = float(
             refresh_cfg.get("contract_valid_floor", 0.7)
@@ -452,12 +456,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             requested_live_max = int(m7.get(
                 "live_questions_max", self.questions_per_dialog // 2
             ))
-            self.live_questions_max = min(requested_live_max, self.questions_per_dialog)
-            if self.live_questions_max != requested_live_max:
-                logger.warning(
-                    "memsp.m7.live_questions_max=%s exceeds questions_per_dialog=%s; clamped to %s",
-                    requested_live_max, self.questions_per_dialog, self.live_questions_max,
+            if requested_live_max > self.questions_per_dialog:
+                raise ValueError(
+                    "memsp.m7.live_questions_max cannot exceed questions_per_dialog: "
+                    f"{requested_live_max} > {self.questions_per_dialog}"
                 )
+            self.live_questions_max = requested_live_max
             # Official end-to-end validation is conversation-level, not a mean
             # over independently seeded episode windows.  Keep the validation
             # stream ids and grounded LoCoMo questions here; _validate_memsp
@@ -541,6 +545,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             raise RuntimeError(
                 "Memory server is using whitespace counts. Restart it with "
                 "--tokenizer equal to actor_rollout_ref.model.path."
+            )
+        actor_tokenizer = os.path.realpath(str(self.config.actor_rollout_ref.model.path))
+        server_tokenizer = os.path.realpath(str(status.get("tokenizer_name") or ""))
+        if self.require_memory_tokenizer and server_tokenizer != actor_tokenizer:
+            raise RuntimeError(
+                "Memory server tokenizer does not match the actor snapshot: "
+                f"server={server_tokenizer!r}, actor={actor_tokenizer!r}"
             )
         print(f"[MemSP] memory budget counter: {status.get('tokenizer_name') or 'whitespace'}")
 
@@ -671,6 +682,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             budget = self.prefix_budget_base + self.prefix_budget_per_session * n_ingested
         return min(self.prefix_budget_cap, budget) if self.prefix_budget_cap > 0 else budget
 
+    def _prompt_length_metrics_for_step(self, step: int) -> Dict[str, float]:
+        """Aggregate observational prompt lengths recorded during this step."""
+        rows = [length for s, length in self._prompt_length_records if s == step]
+        self._prompt_length_records = [
+            (s, length) for s, length in self._prompt_length_records if s != step
+        ]
+        if not rows:
+            return {}
+        n = float(len(rows))
+        max_prompt_length = int(self.config.data.max_prompt_length)
+        return {
+            "prompt/tokens_mean": sum(rows) / n,
+            "prompt/tokens_max": float(max(rows)),
+            "prompt/max_length_utilization": max(rows) / max_prompt_length,
+            "prompt/rows_checked": n,
+        }
+
     def _refresh_online_prefixes(self) -> Dict[str, float]:
         """Chronologically rebuild canonical prefix states with the current policy.
 
@@ -683,7 +711,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         mixes entries across candidates, so the cached state always remains
         something one coherent writer rollout actually produced.
         """
-        n_candidates = max(1, self.prefix_refresh_n_candidates)
+        n_candidates = self.prefix_refresh_n_candidates
         temperature = 0.0 if n_candidates == 1 else self.prefix_refresh_temperature
         candidates = [
             self._run_one_prefix_refresh_candidate(temperature)
@@ -693,7 +721,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         snapshots: Dict[str, dict] = {}
         totals = Counter()
         refresh_records = []
-        all_degenerate_streams = 0
         for sid in self.stream_sessions:
             scored = []
             for cand_idx, (cand_snapshots, cand_totals, cand_records, cand_stream_stats) in enumerate(candidates):
@@ -702,22 +729,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     continue
                 scored.append((cand_idx, stats["contract_valid_rate"], stats["final_tokens"]))
             survivors = [s for s in scored if s[1] >= self.prefix_refresh_contract_valid_floor]
-            if not survivors and self._online_prefixes.get(sid):
-                # Every independent candidate agreed this stream came out
-                # degenerate -- much stronger evidence of real policy collapse
-                # than one bad sample, so keep the previous cache another
-                # window rather than accepting a rebuild every candidate
-                # itself flagged as broken.
-                all_degenerate_streams += 1
-                snapshots[sid] = self._online_prefixes[sid]
-                continue
-            pool = survivors if survivors else scored
-            winner_idx = max(pool, key=lambda s: s[2])[0]
+            if not survivors:
+                raise RuntimeError(
+                    f"prefix refresh produced no contract-valid candidate for stream={sid} "
+                    f"at floor={self.prefix_refresh_contract_valid_floor}; refusing to "
+                    "reuse stale memory or select a degenerate fallback"
+                )
+            winner_idx = max(survivors, key=lambda s: s[2])[0]
             cand_snapshots, cand_totals, cand_records, _ = candidates[winner_idx]
             snapshots[sid] = cand_snapshots[sid]
             totals.update({k: cand_totals.get(f"{sid}::{k}", 0) for k in
                            ("emitted", "invalid", "partial", "zero_op_responses",
-                            "json_string_envelope", "trailing_quote_removed",
                             "applied", "skipped_unknown_id", "skipped_budget")})
             refresh_records.extend(
                 r for r in cand_records if r["stream_id"] == sid
@@ -741,7 +763,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         print(
             f"[MemSP] on-policy prefix refresh at step {self.global_steps}: "
             f"{len(snapshots)} streams, {n_states} states, "
-            f"n_candidates={n_candidates}, all_degenerate_streams={all_degenerate_streams}, "
+            f"n_candidates={n_candidates}, "
             f"ops={dict(totals)}"
         )
         return {
@@ -759,19 +781,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "memsp/prefix_zero_op_rate": float(
                 totals.get("zero_op_responses", 0) / max(1, n_states)
             ),
-            "memsp/prefix_json_string_envelope_rate": float(
-                totals.get("json_string_envelope", 0) / max(1, n_states)
-            ),
-            "memsp/prefix_trailing_quote_removed_rate": float(
-                totals.get("trailing_quote_removed", 0) / max(1, n_states)
-            ),
             "memsp/prefix_ops_failed": float(
                 totals.get("skipped_unknown_id", 0) + totals.get("skipped_budget", 0)
             ),
             "memsp/prefix_refresh_candidates": float(n_candidates),
-            "memsp/prefix_refresh_all_degenerate_rate": float(
-                all_degenerate_streams / max(1, len(self.stream_sessions))
-            ),
         }
 
     def _build_validation_prefixes(self) -> Dict[str, dict]:
@@ -852,76 +865,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     states[sid], render_sessions([session]), self.writer_retrieval_topk
                 )
                 session_text = render_sessions([session])
-                max_prompt = int(self.config.data.max_prompt_length)
-                # The async multi-turn rollout re-applies the chat template to
-                # raw messages. Bound the optional retrieved-memory context at
-                # the source, preserving the system instructions and complete
-                # current session instead of relying on destructive left
-                # truncation inside RLHFDataset.
-                #
-                # SAFETY_MARGIN: the rollout-time async request check
-                # (verl/workers/rollout/schemas.py, AsyncRolloutRequest) has
-                # been observed to measure a prompt as ~200 tokens LONGER than
-                # this local re-encoding of the same messages (e.g. 8408 vs
-                # 8192) -- root cause not fully pinned down (candidates:
-                # tokenize=True direct chat-template tokenization vs.
-                # tokenize=False+re-encode of the rendered string taking
-                # slightly different special-token paths), but the mismatch is
-                # consistent enough that an oversized prompt slipping past this
-                # guard corrupts the actor's batch shapes downstream and
-                # crashes the writer policy update. Reserve headroom and,
-                # as a last resort, truncate rather than raise -- crashing
-                # the whole training run over one oversized prefix-refresh
-                # prompt is worse than losing some of that prompt's oldest
-                # session content.
-                SAFETY_MARGIN = 256
-                budget_limit = max_prompt - SAFETY_MARGIN
-                truncated_session = False
-                while True:
-                    prompt = WRITER_OPS_TEMPLATE.format(
-                        budget=budget,
-                        bank_tokens=bank_tokens,
-                        bank_entries=len(states[sid]),
-                        shown_entries=len(working),
-                        memory=render_memory(working),
-                        sessions=session_text,
-                    )
-                    messages = [
-                        {"role": "system", "content": WRITER_OPS_SYSTEM},
-                        {"role": "user", "content": prompt},
-                    ]
-                    rendered = self.tokenizer.apply_chat_template(
-                        messages, add_generation_prompt=True, tokenize=False
-                    )
-                    n_tokens = len(self.tokenizer.encode(rendered, add_special_tokens=False))
-                    if n_tokens <= budget_limit:
-                        break
-                    if working:
-                        working = working[:-1]
-                        continue
-                    if truncated_session:
-                        # Already truncated the raw session text once and it
-                        # still doesn't fit; accept the oversized prompt
-                        # rather than loop forever -- RLHFDataset's own
-                        # truncation=left is the last line of defense.
-                        logger.warning(
-                            f"prefix refresh: session for stream={sid} session={t} "
-                            f"still exceeds max_prompt_length={max_prompt} after "
-                            "truncation; leaving it for downstream left-truncation"
-                        )
-                        break
-                    overhead = n_tokens - len(
-                        self.tokenizer.encode(session_text, add_special_tokens=False)
-                    )
-                    keep = max(64, budget_limit - overhead)
-                    session_ids = self.tokenizer.encode(session_text, add_special_tokens=False)
-                    session_text = self.tokenizer.decode(session_ids[-keep:])
-                    truncated_session = True
-                    logger.warning(
-                        f"prefix refresh: session text for stream={sid} session={t} "
-                        f"exceeds max_prompt_length={max_prompt} even with no "
-                        "retrieved memory; left-truncated it instead of crashing training"
-                    )
+                prompt = WRITER_OPS_TEMPLATE.format(
+                    budget=budget,
+                    bank_tokens=bank_tokens,
+                    bank_entries=len(states[sid]),
+                    shown_entries=len(working),
+                    memory=render_memory(working),
+                    sessions=session_text,
+                )
+                messages = [
+                    {"role": "system", "content": WRITER_OPS_SYSTEM},
+                    {"role": "user", "content": prompt},
+                ]
                 rows.append({
                     "data_source": "memsp_prefix_refresh",
                     "prompt": messages,
@@ -967,12 +922,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 totals[f"{sid}::invalid"] += int(diagnostics.get("invalid_operations", 0))
                 totals[f"{sid}::partial"] += int(bool(diagnostics.get("partial", False)))
                 totals[f"{sid}::zero_op_responses"] += int(not ops)
-                totals[f"{sid}::json_string_envelope"] += int(
-                    bool(diagnostics.get("json_string_envelope", False))
-                )
-                totals[f"{sid}::trailing_quote_removed"] += int(
-                    bool(diagnostics.get("trailing_quote_removed", False))
-                )
                 stream_contract_counts[sid][0] += int(bool(diagnostics.get("contract_valid", False)))
                 stream_contract_counts[sid][1] += 1
                 states[sid], next_ids[sid], stats = apply_ops_locally(
@@ -1189,12 +1138,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "invalid_ops": invalid_ops,
                 "valid_op_frac": valid_op_frac,
                 "parse_error": parse_diagnostics.get("error"),
-                "json_string_envelope": bool(
-                    parse_diagnostics.get("json_string_envelope", False)
-                ),
-                "trailing_quote_removed": bool(
-                    parse_diagnostics.get("trailing_quote_removed", False)
-                ),
                 "contract_valid": bool(parse_diagnostics.get("contract_valid", False)),
                 "op_failures": dict(op_failures),
                 "memory_text": "\n".join(f"- {solver_view(e)}" for e in mem_entries),
@@ -1705,16 +1648,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 1, mem_records[i].get("budget", self.memory_budget)
             )
             if mem_records[i].get("contract_valid", True):
-                # parse_ops() keeps well-formed operations even when a sibling
-                # operation in the same response was malformed, so a
-                # contract-valid response can still have partially invalid
-                # content. Penalize that fraction directly instead of an
-                # all-or-nothing override -- the valid operations genuinely
-                # entered memory and the solver F1/grounded credit above
-                # already reflects that real (partial) contribution.
-                valid_op_frac = float(mem_records[i].get("valid_op_frac", 1.0))
-                partial_pen = self.writer_partial_invalid_penalty * (1.0 - valid_op_frac)
-                writer_vals[i] = writer_content_reward - size_pen - partial_pen
+                writer_vals[i] = writer_content_reward - size_pen
             else:
                 # Override rather than add: no solver credit inherited from an
                 # unchanged cached memory may offset a malformed current write.
@@ -1830,12 +1764,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics["memsp/writer_contract_valid_rate"] = float(np.mean([
                 r.get("contract_valid", False) for r in mem_records
             ]))
-            metrics["memsp/writer_json_string_envelope_rate"] = float(np.mean([
-                r.get("json_string_envelope", False) for r in mem_records
-            ]))
-            metrics["memsp/writer_trailing_quote_removed_rate"] = float(np.mean([
-                r.get("trailing_quote_removed", False) for r in mem_records
-            ]))
             parse_errors = Counter(r.get("parse_error") or "none" for r in mem_records)
             for error in (
                 "invalid_json", "unclosed_memory_ops", "too_many_operations",
@@ -1848,13 +1776,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics["memsp/writer_invalid_ops_mean"] = float(np.mean([
                 r.get("invalid_ops", 0) for r in mem_records
             ]))
-            # Fraction of attempted operations that individually parsed, among
-            # contract-valid (envelope-ok) responses -- the direct "percent of
-            # ops that were actually correct" signal, separate from the
-            # binary envelope-level contract_valid_rate above.
-            metrics["memsp/writer_valid_op_frac_mean"] = float(np.mean([
-                r.get("valid_op_frac", 1.0) for r in mem_records if r.get("contract_valid", False)
-            ])) if any(r.get("contract_valid", False) for r in mem_records) else 0.0
             for reason in ("budget", "unknown_id", "other"):
                 metrics[f"memsp/ops_failed_{reason}"] = sum(
                     r.get("op_failures", {}).get(reason, 0) for r in mem_records
@@ -2465,6 +2386,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     with marked_timer("memsp_validation", timing_raw):
                         metrics.update(self._validate_memsp())
                 metrics.update(compute_timing_metrics(batch=solver_gen, timing_raw=timing_raw))
+                metrics.update(self._prompt_length_metrics_for_step(self.global_steps))
                 tracking_logger.log(data=metrics, step=self.global_steps)
 
                 # append per-player curves (including held-out val/* metrics,
@@ -2839,21 +2761,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         empty_rows = resp_mask.sum(-1) == 0
         if bool(empty_rows.any()):
             n_empty = int(empty_rows.sum().item())
-            logger.warning(
-                f"{role}: {n_empty} degenerate zero-length response(s) this step "
-                f"(immediate EOS) -- forcing 1 valid token to avoid an empty-tensor "
-                f"crash in compute_log_prob"
+            raise RuntimeError(
+                f"{role}: {n_empty} zero-length response(s); refusing to fabricate "
+                "a valid response token for log-prob computation"
             )
-            resp_len = resp_mask.size(1)
-            resp_mask[empty_rows, 0] = 1
-            gen_batch.batch["response_mask"] = resp_mask
-            full_mask = gen_batch.batch["attention_mask"]
-            full_mask[empty_rows, -resp_len] = 1
-            gen_batch.batch["attention_mask"] = full_mask
-            if "position_ids" in gen_batch.batch.keys():
-                gen_batch.batch["position_ids"] = torch.clip(
-                    torch.cumsum(full_mask, dim=-1) - 1, min=0
-                ).to(gen_batch.batch["position_ids"].dtype)
         try:
             old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
         except Exception as e:
@@ -3014,14 +2925,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 }
             sessions = t["sessions"]
             rng = random.Random((t["seed"] + k) & 0x7FFFFFFF)
-            try:
-                rec = gate_candidate(self.factory, sessions, t["stream_id"], q, a,
-                                     selected_spans, t["qtype"], rng, skip_dedup=True,
-                                     enable_gate_q=self.qprop_enable_gate_q)
-            except Exception as e:
-                logger.warning(f"gate failure ({e}); rejecting candidate")
-                rec = {"valid": False, "q": q, "a": a, "qtype": t["qtype"],
-                       "reject_stage": "gate_error", "relabeled": False}
+            rec = gate_candidate(self.factory, sessions, t["stream_id"], q, a,
+                                 selected_spans, t["qtype"], rng, skip_dedup=True,
+                                 enable_gate_q=self.qprop_enable_gate_q)
             rec["requested_qtype"] = t["requested_qtype"]
             rec["multihop_evidence_fallback"] = t["multihop_evidence_fallback"]
             rec["raw_response"] = raw_responses[k]

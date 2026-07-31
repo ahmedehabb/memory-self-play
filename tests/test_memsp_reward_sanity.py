@@ -63,7 +63,7 @@ class _StubTokenizer:
 
 def _trainer_stub(
     mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty",
-    grounded_credit=0.3, partial_invalid_penalty=0.3, delta_f1=False,
+    grounded_credit=0.3, delta_f1=False,
     coverage_gap_enable=False, coverage_gap_reward=0.5,
 ):
     """A bare object carrying only the attributes the two reward functions
@@ -73,7 +73,6 @@ def _trainer_stub(
         mu=mu,
         memory_budget=512,
         writer_invalid_penalty=invalid_penalty,
-        writer_partial_invalid_penalty=partial_invalid_penalty,
         writer_grounded_credit=grounded_credit,
         writer_type_balanced_reward=True,
         writer_delta_f1=delta_f1,
@@ -91,7 +90,7 @@ def _trainer_stub(
 
 def _writer_reward(
     mem_records, solver_answers, gold_answers, budget=None, n_tokens=None,
-    judge_passes=None, grounded_credit=0.3, partial_invalid_penalty=0.3,
+    judge_passes=None, grounded_credit=0.3,
     baseline_answers=None, baseline_judge_passes=None, baseline_n_tokens=0,
     delta_f1=False, baseline_same_memory=False,
 ):
@@ -102,7 +101,7 @@ def _writer_reward(
     answers against the PRE-write memory, for exercising writer_delta_f1.
     """
     stub = _trainer_stub(
-        grounded_credit=grounded_credit, partial_invalid_penalty=partial_invalid_penalty,
+        grounded_credit=grounded_credit,
         delta_f1=delta_f1,
     )
     n_q = len(solver_answers)
@@ -260,37 +259,6 @@ def test_invalid_writer_cannot_inherit_perfect_solver_credit_from_cached_memory(
     )
     assert reward == pytest.approx(-1.0)
     assert metrics["memsp/writer_invalid_reward_override_rate"] == 1.0
-
-
-def test_partially_invalid_writer_gets_graduated_penalty_not_full_override():
-    """A response whose envelope parsed fine but only wrote half its
-    attempted operations (parse_ops keeps the well-formed ones and reports
-    valid_op_frac) must NOT be treated the same as a fully-broken response --
-    it genuinely wrote real content and should keep most of its earned
-    reward, just scaled down by the wasted fraction."""
-    full_reward, _ = _writer_reward(
-        mem_records=[{
-            "n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False,
-            "contract_valid": True, "valid_op_frac": 1.0,
-        }],
-        solver_answers=["<search>capital</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        partial_invalid_penalty=0.3,
-    )
-    half_valid_reward, metrics = _writer_reward(
-        mem_records=[{
-            "n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False,
-            "contract_valid": True, "valid_op_frac": 0.5,
-        }],
-        solver_answers=["<search>capital</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        partial_invalid_penalty=0.3,
-    )
-    # Exactly 0.3 * (1 - 0.5) = 0.15 lower than the fully-valid case, not
-    # anywhere near a full -1.0 override.
-    assert half_valid_reward == pytest.approx(full_reward - 0.15, abs=1e-6)
-    assert half_valid_reward > -0.5
-    assert metrics["memsp/writer_invalid_reward_override_rate"] == 0.0
 
 
 def test_writer_copy_everything_reward_hacking_is_suppressed_by_size_penalty():

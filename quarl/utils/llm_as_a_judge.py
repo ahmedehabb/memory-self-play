@@ -76,13 +76,13 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
 
             normalized = judgment.casefold()
             if normalized not in {"correct", "wrong"}:
-                logger.error("LLM match judge violated output contract: %r", judgment)
-                return False
+                raise RuntimeError(
+                    f"LLM match judge violated output contract: {judgment!r}"
+                )
             return normalized == "correct"
 
         except Exception as e:
-            logger.error(f"LLM judgment error: {e}")
-            return False
+            raise RuntimeError("LLM match judge request failed") from e
 
     def batch_model_based_match(self, evaluations: list[dict]) -> list[bool]:
         """
@@ -94,19 +94,14 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
         Returns:
             list[bool]: Judgment result for each answer
         """
-        results = []
-        for eval_data in evaluations:
-            try:
-                result = self.model_based_match(
-                    question=eval_data["question"],
-                    golden_answer=eval_data["golden_answer"],
-                    model_answer=eval_data["model_answer"],
-                )
-                results.append(result)
-            except Exception as e:
-                logger.error(f"Batch evaluation error: {e}")
-                results.append(False)
-        return results
+        return [
+            self.model_based_match(
+                question=eval_data["question"],
+                golden_answer=eval_data["golden_answer"],
+                model_answer=eval_data["model_answer"],
+            )
+            for eval_data in evaluations
+        ]
 
     def model_based_answer(self, materials, question, temperature: float = 0.1, max_tokens: int = 70) -> str:
         """
@@ -135,8 +130,7 @@ Answer the given question based on the provided materials. You should first cond
             return answer
 
         except Exception as e:
-            logger.error(f"LLM answer error: {e}")
-            return ""
+            raise RuntimeError("LLM answer request failed") from e
 
     def sufficiency_check(
         self,
@@ -195,9 +189,7 @@ Question: {question}
                     )
                     ans = (resp.choices[0].message.content or "").strip()
                 except Exception as e:
-                    logger.error(f"LLM sufficiency answer error: {e}")
-                    ans = "insufficient information"
-                    errors.append(str(e))
+                    raise RuntimeError("LLM sufficiency answer request failed") from e
                 if "insufficient information" in ans.lower():
                     ok = False
                 else:
@@ -218,7 +210,6 @@ Reference Answer: {golden_answer}
 
 Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words, e.g. "No: memory never mentions the puppy's name". Do not write anything else.
 """
-                call_error = None
                 try:
                     resp = self._chat_completion_create(
                         model=self.model,
@@ -247,50 +238,18 @@ Respond with "Yes" or "No", followed by a colon and a reason in at most 12 words
                     )
                     text = (resp.choices[0].message.content or "").strip()
                 except Exception as e:
-                    logger.error(f"LLM sufficiency error: {e}")
-                    text = ""
-                    call_error = str(e)
+                    raise RuntimeError("LLM sufficiency request failed") from e
                 match = re.fullmatch(r"(Yes|No):\s+([^\r\n]+)", text)
                 verdict = match.group(1) if match else None
-                if verdict is None and text:
-                    # Tolerant fallback: judges occasionally wrap the verdict in
-                    # preamble, markdown, or casing variants instead of the exact
-                    # "Yes:/No: reason" line (observed 2026-07-19, aborting a run
-                    # at step 7). Accept the output when every verdict-looking
-                    # line agrees on one reading; stay a contract violation when
-                    # none or both appear.
-                    hits = {
-                        m.group(1).capitalize()
-                        for m in re.finditer(r"(?im)^[\s>*#\"'`-]*(yes|no)\b", text)
-                    }
-                    if len(hits) == 1:
-                        verdict = hits.pop()
                 if verdict is None:
-                    # Count one failed request as one failed vote. Previously
-                    # an API exception was appended here a second time as a
-                    # format error, so one timeout looked like a 2/3 judge
-                    # outage and incorrectly aborted the entire train step.
-                    if call_error is not None:
-                        errors.append(call_error)
-                    elif not text:
-                        errors.append("empty response")
-                    else:
-                        errors.append(f"judge violated output contract: {text!r}")
-                    votes.append(False)
-                else:
-                    votes.append(verdict == "Yes")
+                    raise RuntimeError(
+                        f"sufficiency judge violated output contract: {text!r}"
+                    )
+                votes.append(verdict == "Yes")
                 details.append(text)
             else:
                 raise ValueError(f"unknown sufficiency method: {method}")
 
-        # Never turn a dead/misconfigured judge into a writer-learning signal.
-        # A single failed vote can be outvoted, but if a majority of the calls
-        # failed there is no trustworthy verdict to return.  The trainer lets
-        # this exception abort the step instead of recording a false write gap.
-        if len(errors) * 2 >= n_votes:
-            raise RuntimeError(
-                f"sufficiency judge failed on {len(errors)}/{n_votes} votes: {errors[0]}"
-            )
         sufficient = sum(votes) * 2 > len(votes)
         return {"sufficient": sufficient, "votes": votes, "details": details, "errors": errors}
 
