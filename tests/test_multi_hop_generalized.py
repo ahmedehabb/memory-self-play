@@ -65,11 +65,16 @@ def test_retrieved_memory_ids_map_only_to_exact_raw_provenance():
 
 def test_batched_search_union_deduplicates_only_exact_memory_ids():
     results = [
-        [{"id": "m1"}, {"id": "m2"}],
-        [{"id": "m2"}, {"id": "m3"}],
-        [{"document": {"id": "m1"}}, {"id": "m4"}],
+        [{"id": "m1"}, {"id": "m2"}, {"id": "m3"}],
+        [{"id": "m4"}, {"id": "m2"}, {"id": "m5"}],
+        [{"document": {"id": "m6"}}],
     ]
-    assert deduplicate_retrieved_memory_ids(results) == ["m1", "m2", "m3", "m4"]
+    assert deduplicate_retrieved_memory_ids(results) == [
+        "m1", "m4", "m6", "m2", "m3", "m5",
+    ]
+    assert deduplicate_retrieved_memory_ids(results, limit=4) == [
+        "m1", "m4", "m6", "m2",
+    ]
 
 
 def test_mapping_deduplicates_turns_but_does_no_semantic_selection():

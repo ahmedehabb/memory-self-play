@@ -422,12 +422,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "stage4_quota",
                 {"single_hop": 0.25, "multi_hop": 0.25, "temporal": 0.25, "retention": 0.25},
             ))
-            # Multi-hop uses the exact same memory-server retrieval settings as
-            # the solver tool. Read the resolved per-run tool config so launcher
-            # overrides cannot silently make proposer and solver retrieval drift.
+            # Multi-hop proposer retrieval has its own explicit top-k settings:
+            # solver-topk experiments must not also multiply the proposer's
+            # evidence pool. Keep the backend aligned with the resolved solver
+            # tool, but never inherit its top-k.
             mh_cfg = m7.get("multi_hop", OmegaConf.create({}))
             search_topk = int(mh_cfg.get("retrieval_topk", 8))
+            global_search_topk = int(mh_cfg.get("global_retrieval_topk", 24))
             search_backend = str(mh_cfg.get("retrieval_backend", "bm25"))
+            if search_topk < 1 or global_search_topk < 1:
+                raise ValueError(
+                    "memsp.m7.multi_hop retrieval_topk and "
+                    "global_retrieval_topk must both be at least 1"
+                )
             tool_path = OmegaConf.select(
                 self.config,
                 "actor_rollout_ref.rollout.multi_turn.tool_config_path",
@@ -438,11 +445,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for tool in resolved_tools:
                     if str(tool.get("class_name", "")).endswith("MemorySearchTool"):
                         tool_cfg = tool.get("config", {})
-                        search_topk = int(tool_cfg.get("topk", search_topk))
                         search_backend = str(tool_cfg.get("backend", search_backend))
                         break
             self.multi_hop_cfg = {
                 "retrieval_topk": search_topk,
+                "global_retrieval_topk": global_search_topk,
                 "retrieval_backend": search_backend,
             }
             # At most this many unique solver questions per episode come from
@@ -627,15 +634,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         memory_entries: list,
         current_turns: list,
         budget_tokens: int,
-    ) -> list:
-        """Batched solver-equivalent retrieval for the multi-hop proposer.
+    ) -> tuple[list, int]:
+        """Retrieve a globally bounded historical pool for the multi-hop proposer.
 
-        Every exact current turn is one query. Results from all queries are
-        unioned in server rank/order and deduplicated only by exact memory ID.
-        No semantic merging, reranking, or query rewriting is performed.
+        Every exact current turn is one query. Results are interleaved by rank
+        across queries, deduplicated only by exact memory ID, and capped once
+        globally. No semantic merging, score fusion, query rewriting, or
+        token-length selection is performed. Returns (selected IDs, unique
+        candidate count before the global cap).
         """
         if not memory_entries or not current_turns:
-            return []
+            return [], 0
         episode_id = (
             f"{self.run_namespace}::{window_id}::multihop_retrieval::s{self.global_steps}"
         )
@@ -665,7 +674,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             })
             from quarl.memsp.live_proposer import deduplicate_retrieved_memory_ids
 
-            return deduplicate_retrieved_memory_ids(searched.get("result", []))
+            candidate_ids = deduplicate_retrieved_memory_ids(searched.get("result", []))
+            return (
+                candidate_ids[: self.multi_hop_cfg["global_retrieval_topk"]],
+                len(candidate_ids),
+            )
         finally:
             self._mem("reset", {"episode_id": episode_id})
 
@@ -1915,6 +1928,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "multihop_evidence_fallback", False
                     ),
                     "retrieved_memory_ids": rec.get("retrieved_memory_ids", []),
+                    "retrieved_memory_candidate_count": rec.get(
+                        "retrieved_memory_candidate_count", 0
+                    ),
+                    "retrieved_memory_global_limit": rec.get(
+                        "retrieved_memory_global_limit", 0
+                    ),
                     "selected_evidence_ids": rec.get("selected_evidence_ids", []),
                     "candidate_evidence_pool": rec.get("candidate_evidence_pool", []),
                     "raw_response": rec.get("raw_response", ""),
@@ -2828,12 +2847,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
             requested_qtype = qtype
             retrieved_memory_ids = []
+            retrieved_memory_candidate_count = 0
             if qtype == "multi_hop":
                 current_turns = exact_turn_spans(new, "current")
-                retrieved_memory_ids = self._retrieve_multihop_memory_ids(
-                    wid,
-                    mk,
-                    current_turns,
+                (
+                    retrieved_memory_ids,
+                    retrieved_memory_candidate_count,
+                ) = self._retrieve_multihop_memory_ids(
+                    wid, mk, current_turns,
                     int(ei.get("budget_words", self.memory_budget)),
                 )
                 historical_turns = historical_spans_from_retrieved_ids(
@@ -2875,6 +2896,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                               requested_qtype == "multi_hop" and qtype != "multi_hop"
                           ),
                           "retrieved_memory_ids": retrieved_memory_ids,
+                          "retrieved_memory_candidate_count": retrieved_memory_candidate_count,
+                          "retrieved_memory_global_limit": self.multi_hop_cfg["global_retrieval_topk"],
                           "seed": rng.randrange(1 << 30)})
 
         prop_batch = self._prepare_solving_batch_from_data(rows)
@@ -2928,6 +2951,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "source_spans": [dict(span) for span in selected_spans],
                     "candidate_evidence_pool": [dict(span) for span in t["spans"]],
                     "retrieved_memory_ids": list(t["retrieved_memory_ids"]),
+                    "retrieved_memory_candidate_count": t["retrieved_memory_candidate_count"],
+                    "retrieved_memory_global_limit": t["retrieved_memory_global_limit"],
                     "gates": {},
                 }
             sessions = t["sessions"]
@@ -2945,6 +2970,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             rec["source_spans"] = [dict(span) for span in selected_spans]
             rec["candidate_evidence_pool"] = [dict(span) for span in t["spans"]]
             rec["retrieved_memory_ids"] = list(t["retrieved_memory_ids"])
+            rec["retrieved_memory_candidate_count"] = t["retrieved_memory_candidate_count"]
+            rec["retrieved_memory_global_limit"] = t["retrieved_memory_global_limit"]
             return k, rec
 
         with ThreadPoolExecutor(max_workers=self.judge_workers) as ex:
@@ -3108,6 +3135,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "qprop/multihop_evidence_fallback_frac": float(np.mean([
                 rec.get("multihop_evidence_fallback", False) for rec in cands
             ])) if cands else 0.0,
+            "qprop/multihop_retrieved_candidates_mean": float(np.mean([
+                rec.get("retrieved_memory_candidate_count", 0) for rec in cands
+                if rec.get("requested_qtype") == "multi_hop"
+            ])) if any(rec.get("requested_qtype") == "multi_hop" for rec in cands) else 0.0,
+            "qprop/multihop_retrieved_selected_mean": float(np.mean([
+                len(rec.get("retrieved_memory_ids", [])) for rec in cands
+                if rec.get("requested_qtype") == "multi_hop"
+            ])) if any(rec.get("requested_qtype") == "multi_hop" for rec in cands) else 0.0,
+            "qprop/multihop_global_cap_hit_frac": float(np.mean([
+                rec.get("retrieved_memory_candidate_count", 0)
+                > rec.get("retrieved_memory_global_limit", 24)
+                for rec in cands if rec.get("requested_qtype") == "multi_hop"
+            ])) if any(rec.get("requested_qtype") == "multi_hop" for rec in cands) else 0.0,
             "qprop/success_rate_mean": float(np.mean(s_used)) if s_used else 0.0,
             "qprop/success_rate_std": float(np.std(s_used)) if s_used else 0.0,
             "qprop/n_scored": len(s_used),

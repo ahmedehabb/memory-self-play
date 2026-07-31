@@ -141,16 +141,31 @@ def historical_spans_from_retrieved_ids(
     return spans
 
 
-def deduplicate_retrieved_memory_ids(search_results: list) -> list:
-    """Union batched /search results by exact memory ID, preserving first rank."""
+def deduplicate_retrieved_memory_ids(search_results: list, limit: Optional[int] = None) -> list:
+    """Rank-interleave batched search results and deduplicate exact memory IDs.
+
+    Every query contributes its rank-1 result before any query contributes its
+    rank-2 result.  This keeps a global cap from being consumed entirely by the
+    earliest current-session turns.  No scores are combined and no semantic
+    reranking or length-based selection is performed.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    query_results = search_results or []
     retrieved, seen = [], set()
-    for query_hits in search_results or []:
-        for hit in query_hits:
+    max_rank = max((len(hits) for hits in query_results), default=0)
+    for rank in range(max_rank):
+        for query_hits in query_results:
+            if rank >= len(query_hits):
+                continue
+            hit = query_hits[rank]
             document = hit.get("document", hit) if isinstance(hit, dict) else {}
             memory_id = str(document.get("id", "")).strip()
             if memory_id and memory_id not in seen:
                 seen.add(memory_id)
                 retrieved.append(memory_id)
+                if limit is not None and len(retrieved) >= limit:
+                    return retrieved
     return retrieved
 
 

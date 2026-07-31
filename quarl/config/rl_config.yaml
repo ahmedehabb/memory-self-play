@@ -219,10 +219,11 @@ memsp:
                                   # can only come from a human-curated anchor pool later). Retune
                                   # freely -- fully config-driven, weights need not sum to 1.
     multi_hop:
-      # Fallbacks used only when no resolved solver tool config is present.
-      # In training the proposer reads backend/topk from that tool config, so
-      # every current-session turn uses exactly the solver's /search behavior.
+      # Proposer retrieval is explicit and independent of solver-topk
+      # experiments. Each current turn contributes candidates, then the
+      # rank-interleaved deduplicated union is bounded globally.
       retrieval_topk: 8
+      global_retrieval_topk: 24
       retrieval_backend: bm25
     live_questions_max: 10        # cap on unique accepted live questions per dialog;
                                   # shorter sets remain variable length
