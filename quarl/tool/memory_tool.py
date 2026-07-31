@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any, Optional, Tuple
 from uuid import uuid4
 
@@ -138,36 +139,49 @@ class MemorySearchTool(_MemoryToolBase):
         if self.max_search_calls < 1:
             raise ValueError("max_search_calls must be at least 1")
         # BM25 has no length ceiling, so only a dense/hybrid backend needs a
-        # query-length guard at all. An explicit config value always wins
-        # (tests, manual tuning); otherwise ask the memory server what its
-        # actual configured encoder's limit is (never guess or hardcode a
-        # number independent of the encoder actually in use -- a changed
-        # embedding model would silently make a hardcoded constant wrong in
-        # either direction). Word count is a proxy for the encoder's own
-        # subword token count, so the derived default divides the real
-        # limit by 2 for headroom, not a tight estimate of the boundary.
-        if self.backend == "bm25":
-            self.max_query_words = None
-        elif "max_query_words" in config:
-            self.max_query_words = int(config["max_query_words"])
-            if self.max_query_words < 1:
-                raise ValueError("max_query_words must be at least 1")
-        else:
-            self.max_query_words = self._derive_max_query_words()
+        # query-length guard at all. Word/character counts are approximations
+        # of what the encoder's own tokenizer would produce and can be wrong
+        # in either direction (heavy subword fragmentation on code, rare
+        # names, or non-English text can blow the real token count while
+        # staying under a word-count guess). Load the exact same tokenizer
+        # the memory server's encoder uses (reported via GET /status) and
+        # get an exact pre-flight token count instead -- no proxy, no safety
+        # margin to tune. If the server can't report a real local encoder
+        # (unreachable, or an API-based OpenAIDenseEncoder with no fixed
+        # limit and no local tokenizer to load), there is no approximate
+        # fallback: this guard is simply not enforced, and the memory
+        # server's own strict, deliberately uncaught raise remains the one
+        # authority on the limit in that case.
+        self._dense_tokenizer = None
+        self.max_query_tokens = None
+        self._dense_tokenizer_lock = threading.Lock()
+        if self.backend in ("dense", "hybrid"):
+            self._dense_tokenizer, self.max_query_tokens = self._load_dense_tokenizer()
+        self._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
 
-    _FALLBACK_MAX_QUERY_WORDS = 60  # used only if the server can't report a real limit
-
-    def _derive_max_query_words(self) -> int:
+    def _load_dense_tokenizer(self):
         try:
             resp = requests.get(f"{self.memory_service_url.rstrip('/')}/status", timeout=self.timeout)
             resp.raise_for_status()
-            limit = resp.json().get("dense_max_position_tokens")
+            status = resp.json()
+            limit = status.get("dense_max_position_tokens")
+            model_path = status.get("dense_encoder_model_path")
+            if not (isinstance(limit, (int, float)) and limit > 0 and model_path):
+                return None, None
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True, trust_remote_code=True)
         except Exception:
-            limit = None
-        if isinstance(limit, (int, float)) and limit > 0:
-            return max(1, int(limit) // 2)
-        return self._FALLBACK_MAX_QUERY_WORDS
-        self._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
+            return None, None
+        return tokenizer, int(limit)
+
+    def _query_token_count(self, query: str) -> int:
+        # Same thread-safety hazard as the server's DenseEncoder (HF fast
+        # tokenizers are not safe under genuinely concurrent calls on one
+        # instance): this tool instance is shared across every trajectory's
+        # concurrent execute() calls, so lock around the one tokenizer
+        # instance rather than assume single-threaded access.
+        with self._dense_tokenizer_lock:
+            return len(self._dense_tokenizer(query)["input_ids"])
 
     @staticmethod
     def _normalize_query(query: str) -> str:
@@ -228,14 +242,15 @@ class MemorySearchTool(_MemoryToolBase):
             if not content:
                 invalid += 1
                 continue
-            # Reject (never silently truncate or re-rank around) a query long
-            # enough to risk exceeding the memory server's dense encoder's
-            # architectural token limit -- give the model explicit,
-            # actionable feedback here at the tool boundary, the same
-            # "reject with a clear message" policy already used below for
-            # duplicate/invalid/budget-exhausted queries, rather than the
-            # memory server silently degrading or crashing on it.
-            if self.max_query_words is not None and len(re.findall(r"\w+", query)) > self.max_query_words:
+            # Reject (never silently truncate or re-rank around) a query that
+            # would exceed the memory server's dense encoder's architectural
+            # token limit -- give the model explicit, actionable feedback
+            # here at the tool boundary, the same "reject with a clear
+            # message" policy already used below for duplicate/invalid/
+            # budget-exhausted queries, rather than the memory server
+            # crashing on it. Exact count from the real encoder tokenizer,
+            # not a word/character approximation.
+            if self._dense_tokenizer is not None and self._query_token_count(query) > self.max_query_tokens:
                 too_long += 1
                 continue
             if (

@@ -1,6 +1,8 @@
 """M2 acceptance tests for the per-episode memory server (plan M2)."""
 
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,49 @@ import memory_server  # noqa: E402
 def client():
     memory_server._stores.clear()
     return TestClient(memory_server.app)
+
+
+def test_dense_encoder_serializes_concurrent_tokenizer_calls():
+    # Regression test for a 2026-08-01 live crash: HF fast (Rust-backed)
+    # tokenizers raise `RuntimeError: Already borrowed` under genuinely
+    # concurrent calls on the same instance. EpisodeStore.cache_lock only
+    # serializes one store's cache dict -- distinct episodes (distinct
+    # stores, e.g. different arms/trajectories hitting one shared memory
+    # server) could still call the one shared DenseEncoder's tokenizer at
+    # the same time. This constructs a real DenseEncoder (skipping the
+    # heavy model/tokenizer load via __new__) with a fake tokenizer that
+    # sleeps mid-call to make a race observable, and drives it from many
+    # threads through token_length() to prove DenseEncoder._lock actually
+    # serializes access rather than just happening to look correct.
+    enc = memory_server.DenseEncoder.__new__(memory_server.DenseEncoder)
+    enc._lock = threading.Lock()
+    enc.max_positions = 512
+    enc.torch = None
+    concurrent = {"count": 0, "max": 0}
+    guard = threading.Lock()
+
+    class _SlowFakeTokenizer:
+        def __call__(self, *args, **kwargs):
+            with guard:
+                concurrent["count"] += 1
+                concurrent["max"] = max(concurrent["max"], concurrent["count"])
+            time.sleep(0.03)
+            with guard:
+                concurrent["count"] -= 1
+            return {"input_ids": [0, 1, 2]}
+
+    enc.tokenizer = _SlowFakeTokenizer()
+
+    threads = [
+        threading.Thread(target=enc.token_length, args=(f"text {i}",))
+        for i in range(10)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert concurrent["max"] == 1
 
 
 def test_budget_enforced(client):

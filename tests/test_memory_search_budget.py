@@ -1,12 +1,62 @@
 import asyncio
 import json
+import sys
 import threading
 
 import pytest
+from verl.tools.schemas import OpenAIFunctionParametersSchema, OpenAIFunctionSchema, OpenAIFunctionToolSchema
 
 from quarl.tool import memory_tool
 from quarl.tool.memory_tool import MemorySearchTool, MemoryServiceError
 from quarl.utils.openai_pool import RoundRobinOpenAI, parse_base_urls
+
+
+class _FakeDenseTokenizer:
+    """Word count stands in for subword-token count in these unit tests --
+    the rejection *logic* (exact `> max`, no margin) is what's under test
+    here, not BGE's actual subword behavior, which is exercised for real
+    against the live encoder in production, not re-implemented in a mock."""
+
+    def __call__(self, text):
+        return {"input_ids": text.split()}
+
+
+def _real_search_tool(config, monkeypatch, status_json=None):
+    """Construct a MemorySearchTool through its real __init__ (not
+    object.__new__), so a test can catch attribute-initialization bugs that
+    every other test in this file -- which all bypass __init__ -- cannot.
+    This is a regression test for exactly that: an earlier max_query_words
+    refactor accidentally stranded `self._stopwords = ...` as dead code after
+    a `return` inside a helper method, so it never executed and every real
+    MemorySearchTool instance crashed on its first search call with
+    AttributeError. No test using object.__new__ could have caught this,
+    since none of them exercise __init__ at all."""
+    status_json = status_json if status_json is not None else {
+        "dense_max_position_tokens": 512, "dense_encoder_model_path": "fake/model",
+    }
+    monkeypatch.setattr(memory_tool.requests, "get", lambda *a, **k: type(
+        "R", (), {"raise_for_status": lambda self: None, "json": lambda self: status_json}
+    )())
+    monkeypatch.setattr(
+        memory_tool.MemorySearchTool, "_load_dense_tokenizer",
+        lambda self: (_FakeDenseTokenizer(), status_json.get("dense_max_position_tokens")),
+    )
+    schema = OpenAIFunctionToolSchema(
+        type="function",
+        function=OpenAIFunctionSchema(
+            name="memory_search",
+            description="search",
+            parameters=OpenAIFunctionParametersSchema(type="object", properties={}, required=[]),
+        ),
+    )
+    return MemorySearchTool({"memory_service_url": "http://memory.example", **config}, schema)
+
+
+def test_real_init_sets_every_attribute_execute_depends_on(monkeypatch):
+    tool = _real_search_tool({"backend": "dense"}, monkeypatch)
+    assert tool._stopwords == {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
+    assert tool.max_query_tokens == 512
+    assert tool._dense_tokenizer is not None
 
 
 def _tool(results):
@@ -15,7 +65,9 @@ def _tool(results):
     tool.backend = "bm25"
     tool.min_score = 0.0
     tool.max_search_calls = 2
-    tool.max_query_words = 60
+    tool._dense_tokenizer = None
+    tool.max_query_tokens = None
+    tool._dense_tokenizer_lock = threading.Lock()
     tool._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
     tool._instance_dict = {
         "request": {
@@ -100,45 +152,49 @@ def _bare_search_tool():
     return tool
 
 
-def test_max_query_words_derived_from_servers_actual_encoder_limit(monkeypatch):
-    # Regression test: the guard must track whatever encoder the server is
-    # actually configured with, not an independent hardcoded constant that
-    # could silently drift out of sync with it.
+def test_dense_tokenizer_loaded_from_servers_actual_encoder(monkeypatch):
+    # The guard must track whatever encoder the server is actually
+    # configured with -- an exact tokenizer load, not an independent
+    # hardcoded constant that could silently drift out of sync with it.
     class _Resp:
         def raise_for_status(self):
             pass
 
         def json(self):
-            return {"dense_max_position_tokens": 512}
+            return {"dense_max_position_tokens": 512, "dense_encoder_model_path": "fake/model"}
+
+    class _FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(model_path, **kwargs):
+            assert model_path == "fake/model"
+            return _FakeDenseTokenizer()
 
     monkeypatch.setattr(memory_tool.requests, "get", lambda *a, **k: _Resp())
-    assert _bare_search_tool()._derive_max_query_words() == 256  # 512 // 2 safety margin
+    monkeypatch.setitem(sys.modules, "transformers", type("M", (), {"AutoTokenizer": _FakeAutoTokenizer}))
+    tokenizer, limit = _bare_search_tool()._load_dense_tokenizer()
+    assert limit == 512
+    assert tokenizer("a b c")["input_ids"] == ["a", "b", "c"]
 
 
-def test_max_query_words_falls_back_when_server_reports_no_dense_limit(monkeypatch):
+def test_dense_tokenizer_not_loaded_when_server_reports_no_dense_limit(monkeypatch):
     class _Resp:
         def raise_for_status(self):
             pass
 
         def json(self):
-            return {"dense_max_position_tokens": None}  # e.g. OpenAIDenseEncoder, or no dense backend
+            # e.g. OpenAIDenseEncoder (no fixed limit) or no dense backend at all
+            return {"dense_max_position_tokens": None, "dense_encoder_model_path": None}
 
     monkeypatch.setattr(memory_tool.requests, "get", lambda *a, **k: _Resp())
-    assert (
-        _bare_search_tool()._derive_max_query_words()
-        == MemorySearchTool._FALLBACK_MAX_QUERY_WORDS
-    )
+    assert _bare_search_tool()._load_dense_tokenizer() == (None, None)
 
 
-def test_max_query_words_falls_back_when_status_request_fails(monkeypatch):
+def test_dense_tokenizer_not_loaded_when_status_request_fails(monkeypatch):
     def _raise(*a, **k):
         raise ConnectionError("down")
 
     monkeypatch.setattr(memory_tool.requests, "get", _raise)
-    assert (
-        _bare_search_tool()._derive_max_query_words()
-        == MemorySearchTool._FALLBACK_MAX_QUERY_WORDS
-    )
+    assert _bare_search_tool()._load_dense_tokenizer() == (None, None)
 
 
 def test_bm25_backend_has_no_query_length_guard():
@@ -146,7 +202,6 @@ def test_bm25_backend_has_no_query_length_guard():
     # would be meaningless (and would needlessly reject long BM25 queries).
     tool, calls = _tool([[[{"id": "m1", "fact": "Alice moved."}]]])
     tool.backend = "bm25"
-    tool.max_query_words = None
     long_query = " ".join(["word"] * 200)
 
     result, metrics = _execute(tool, [long_query])
@@ -156,15 +211,19 @@ def test_bm25_backend_has_no_query_length_guard():
 
 
 def test_over_length_query_rejected_with_explicit_message_without_server_call():
-    # Regression test for the 2026-07-31 next-4-batch incident: a
-    # solver-generated 529-token query reached the memory server's dense
-    # encoder (512-token architectural limit) and crashed the entire
-    # trainer. Reject at the tool boundary instead, with an explicit
-    # message the model can act on, the same pattern already used for
-    # duplicate/invalid/budget-exhausted queries -- and never call the
-    # server for it at all.
+    # Regression test: a solver-issued query that would exceed the memory
+    # server's dense encoder's architectural token limit previously reached
+    # the server and crashed the entire trainer. Reject at the tool boundary
+    # instead, with an explicit message the model can act on, the same
+    # pattern already used for duplicate/invalid/budget-exhausted queries --
+    # and never call the server for it at all. Exact tokenizer count, not a
+    # word-count proxy: this fake tokenizer's "token" count is word count,
+    # but the rejection logic itself (`> max_query_tokens`, no margin) is
+    # what's under test.
     tool, calls = _tool([[[]]])
-    long_query = " ".join(["word"] * 61)  # over tool.max_query_words=60
+    tool._dense_tokenizer = _FakeDenseTokenizer()
+    tool.max_query_tokens = 60
+    long_query = " ".join(["word"] * 61)  # over max_query_tokens=60
 
     rejected, metrics = _execute(tool, [long_query])
 
@@ -174,9 +233,11 @@ def test_over_length_query_rejected_with_explicit_message_without_server_call():
     assert len(calls) == 0
 
 
-def test_query_at_word_limit_is_not_rejected():
+def test_query_at_token_limit_is_not_rejected():
     tool, calls = _tool([[[{"id": "m1", "fact": "Alice moved."}]]])
-    borderline_query = " ".join(["word"] * 60)  # exactly tool.max_query_words
+    tool._dense_tokenizer = _FakeDenseTokenizer()
+    tool.max_query_tokens = 60
+    borderline_query = " ".join(["word"] * 60)  # exactly max_query_tokens
 
     result, metrics = _execute(tool, [borderline_query])
 

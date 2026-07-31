@@ -137,18 +137,33 @@ class DenseEncoder:
         from transformers import AutoModel, AutoTokenizer
         self.torch = torch
         self.device = device
+        self.model_path = model_path
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True, trust_remote_code=True)
         self.model = AutoModel.from_pretrained(model_path, trust_remote_code=True).to(device).eval()
         self.max_positions = int(getattr(self.model.config, "max_position_embeddings", 0) or 0)
+        # HF "fast" (Rust-backed) tokenizers are not safe to call concurrently
+        # on the same instance -- distinct requests for distinct episodes each
+        # take their own EpisodeStore.cache_lock, which only serializes that
+        # one store's cache dict, not this shared tokenizer/model across
+        # stores. Observed live as `RuntimeError: Already borrowed` once
+        # enough arms were running concurrently against one memory server.
+        # One lock around every tokenizer/model touch point in this class,
+        # not at each external call site, so no future caller can forget it.
+        self._lock = threading.Lock()
 
     def token_length(self, text: str) -> int:
         """Exact token count this encoder would assign `text` -- a different
         tokenizer/vocab than the trainer's own (Qwen) tokenizer used for the
         store's word/token budget, so that budget cannot substitute for this
         check."""
-        return int(len(self.tokenizer(text, truncation=False)["input_ids"]))
+        with self._lock:
+            return int(len(self.tokenizer(text, truncation=False)["input_ids"]))
 
     def encode(self, texts):
+        with self._lock:
+            return self._encode_locked(texts)
+
+    def _encode_locked(self, texts):
         torch = self.torch
         inp = self.tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
         max_positions = self.max_positions
@@ -432,12 +447,14 @@ def status():
         "tokenizer_name": _tokenizer_name,
         "default_budget_tokens": DEFAULT_BUDGET,
         "dense_retrieval_enabled": _dense_encoder is not None,
-        # Local HF encoders (DenseEncoder) have a fixed architectural cap;
-        # API-based encoders (OpenAIDenseEncoder) do not expose one the same
-        # way. Clients (quarl/tool/memory_tool.py) derive their own
-        # over-length-query guard from this instead of guessing a constant,
+        # Local HF encoders (DenseEncoder) have a fixed architectural cap and
+        # a loadable tokenizer path; API-based encoders (OpenAIDenseEncoder)
+        # expose neither the same way. Clients (quarl/tool/memory_tool.py)
+        # load this exact tokenizer to get an exact pre-flight token count
+        # for a query, rather than approximating from word/character count,
         # so the two stay correct if the configured embedding model changes.
         "dense_max_position_tokens": getattr(_dense_encoder, "max_positions", None),
+        "dense_encoder_model_path": getattr(_dense_encoder, "model_path", None),
     }
 
 
