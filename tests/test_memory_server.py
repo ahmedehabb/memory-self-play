@@ -223,6 +223,43 @@ def test_dense_search_min_score_zero_is_a_no_op_matching_prior_behavior(client, 
     assert len(hits) == 2
 
 
+class _FixedMaxPositionsDenseEncoder(_FakeDenseEncoder):
+    """Reports a real max_positions so write-time rejection has something to
+    check against, without loading an actual HF model."""
+    max_positions = 512
+
+    def token_length(self, text):
+        return len(text.split())
+
+
+def test_write_rejects_entry_too_large_for_dense_encoder(client, monkeypatch):
+    # Regression test: before this fix, an oversized entry was accepted at
+    # write time (only the *total* store budget was checked, using the
+    # trainer's Qwen tokenizer, not the dense encoder's own tokenizer/limit)
+    # and only failed much later inside an unrelated solver trajectory's
+    # /search call -- misattributing a writer mistake as a search-time crash.
+    monkeypatch.setattr(memory_server, "_dense_encoder", _FixedMaxPositionsDenseEncoder())
+    huge_entry = " ".join(["tok"] * 600)  # 600 "tokens" > the fake encoder's 512 max
+    r = client.post("/write", json={
+        "episode_id": "dense-oversized", "entries": [huge_entry], "budget_tokens": 4096,
+    }).json()
+    assert r["ok"] is False
+    assert r["error"] == "entry too large for dense encoder"
+    # Rejected write must leave the store untouched, same guarantee as an
+    # ordinary budget rejection.
+    d = client.post("/dump", json={"episode_id": "dense-oversized"}).json()
+    assert d["entries"] == []
+
+
+def test_write_accepts_entry_within_dense_encoder_limit(client, monkeypatch):
+    monkeypatch.setattr(memory_server, "_dense_encoder", _FixedMaxPositionsDenseEncoder())
+    small_entry = " ".join(["tok"] * 10)
+    r = client.post("/write", json={
+        "episode_id": "dense-small", "entries": [small_entry], "budget_tokens": 4096,
+    }).json()
+    assert r["ok"] is True
+
+
 def test_dense_search_min_score_filters_irrelevant_entries(client, monkeypatch):
     monkeypatch.setattr(memory_server, "_dense_encoder", _FakeDenseEncoder())
     client.post("/write", json={

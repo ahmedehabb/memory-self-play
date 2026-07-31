@@ -398,10 +398,13 @@ class Factory:
                  {"role": "user", "content": prompt}],
                 temperature=temperature, max_tokens=120,
             )
-            obj = json.loads(out)
-            if set(obj) != {"verdict", "reason"} or obj["verdict"] not in {"accept", "reject"}:
-                raise ValueError("Gate Q judge violated output contract")
-            accepted = obj["verdict"] == "accept"
+            try:
+                obj = json.loads(out)
+                if set(obj) != {"verdict", "reason"} or obj["verdict"] not in {"accept", "reject"}:
+                    raise ValueError("Gate Q judge violated output contract")
+                accepted = obj["verdict"] == "accept"
+            except (json.JSONDecodeError, ValueError):
+                accepted = False
             votes.append(accepted)
             details.append(out)
         return {"passed": sum(votes) * 2 > len(votes), "votes": votes, "details": details}
@@ -482,25 +485,29 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                  {"role": "user", "content": prompt}],
                 temperature=temperatures[vote_idx % len(temperatures)], max_tokens=160,
             )
-            obj = json.loads(ans.strip())
-            if set(obj) != {"verdict", "canonical_answer", "supporting_span_ids"}:
-                raise ValueError("unexpected Gate A JSON fields")
-            if obj["verdict"] not in {"supported", "unsupported", "ambiguous"}:
-                raise ValueError("invalid Gate A verdict")
-            if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
-                obj["canonical_answer"], bool
-            ):
-                raise TypeError("canonical_answer must be a string or number")
-            obj["canonical_answer"] = str(obj["canonical_answer"])
-            if not isinstance(obj["supporting_span_ids"], list) or not all(
-                isinstance(value, str) for value in obj["supporting_span_ids"]
-            ):
-                raise TypeError("supporting_span_ids must be a string list")
-            support_ids = set(obj["supporting_span_ids"])
-            matched = (
-                obj.get("verdict") == "supported"
-                and support_ids_are_covered(support_ids, mixed)
-            )
+            try:
+                obj = json.loads(ans.strip())
+                if set(obj) != {"verdict", "canonical_answer", "supporting_span_ids"}:
+                    raise ValueError("unexpected Gate A JSON fields")
+                if obj["verdict"] not in {"supported", "unsupported", "ambiguous"}:
+                    raise ValueError("invalid Gate A verdict")
+                if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
+                    obj["canonical_answer"], bool
+                ):
+                    raise TypeError("canonical_answer must be a string or number")
+                obj["canonical_answer"] = str(obj["canonical_answer"])
+                if not isinstance(obj["supporting_span_ids"], list) or not all(
+                    isinstance(value, str) for value in obj["supporting_span_ids"]
+                ):
+                    raise TypeError("supporting_span_ids must be a string list")
+                support_ids = set(obj["supporting_span_ids"])
+                matched = (
+                    obj.get("verdict") == "supported"
+                    and support_ids_are_covered(support_ids, mixed)
+                )
+            except (json.JSONDecodeError, ValueError, TypeError):
+                support_ids = set()
+                matched = False
             votes.append(matched)
             answers.append(ans)
             supporting_ids.append(sorted(support_ids) if matched else [])
@@ -539,10 +546,14 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                      {"role": "user", "content": prompt}],
                     temperature=0.1, max_tokens=100,
                 )
-                obj = json.loads(out.strip())
-                if set(obj) != {"sufficient", "reason"} or not isinstance(obj["sufficient"], bool):
-                    raise ValueError("multi-hop necessity judge violated output contract")
-                votes.append(obj["sufficient"])
+                try:
+                    obj = json.loads(out.strip())
+                    if set(obj) != {"sufficient", "reason"} or not isinstance(obj["sufficient"], bool):
+                        raise ValueError("multi-hop necessity judge violated output contract")
+                    sufficient = obj["sufficient"]
+                except (json.JSONDecodeError, ValueError):
+                    sufficient = True
+                votes.append(sufficient)
                 details.append(out)
             audits.append({
                 "removed_span_id": spans[i].get("span_id"),
@@ -587,26 +598,30 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
              {"role": "user", "content": prompt}],
             temperature=0.1, max_tokens=240,
         )
-        obj = json.loads(out.strip())
-        v = obj.get("verdict")
-        required = {"verdict", "canonical_answer", "supporting_span_ids"}
-        if v == "corrected":
-            required.add("corrected_question")
-        if set(obj) != required:
-            raise ValueError("unexpected Gate B JSON fields")
-        if v not in {"supported", "corrected", "ambiguous"}:
-            raise ValueError("invalid Gate B verdict")
-        if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
-            obj["canonical_answer"], bool
-        ):
-            raise TypeError("canonical_answer must be a string or number")
-        obj["canonical_answer"] = str(obj["canonical_answer"])
-        if not isinstance(obj["supporting_span_ids"], list) or not all(
-            isinstance(value, str) for value in obj["supporting_span_ids"]
-        ):
-            raise TypeError("supporting_span_ids must be a string list")
-        if v == "corrected" and not isinstance(obj["corrected_question"], str):
-            raise TypeError("corrected_question must be a string")
+        try:
+            obj = json.loads(out.strip())
+            v = obj.get("verdict")
+            required = {"verdict", "canonical_answer", "supporting_span_ids"}
+            if v == "corrected":
+                required.add("corrected_question")
+            if set(obj) != required:
+                raise ValueError("unexpected Gate B JSON fields")
+            if v not in {"supported", "corrected", "ambiguous"}:
+                raise ValueError("invalid Gate B verdict")
+            if not isinstance(obj["canonical_answer"], (str, int, float)) or isinstance(
+                obj["canonical_answer"], bool
+            ):
+                raise TypeError("canonical_answer must be a string or number")
+            obj["canonical_answer"] = str(obj["canonical_answer"])
+            if not isinstance(obj["supporting_span_ids"], list) or not all(
+                isinstance(value, str) for value in obj["supporting_span_ids"]
+            ):
+                raise TypeError("supporting_span_ids must be a string list")
+            if v == "corrected" and not isinstance(obj["corrected_question"], str):
+                raise TypeError("corrected_question must be a string")
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return {"verdict": "reject", "question": q, "answer": a,
+                    "reason": "invalid_judge_json", "raw": out, "n_audit_spans": len(corpus)}
         support_ids = set(obj.get("supporting_span_ids") or [])
         if v == "ambiguous":
             return {"verdict": "reject", "question": q, "answer": a,

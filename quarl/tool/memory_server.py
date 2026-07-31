@@ -139,11 +139,19 @@ class DenseEncoder:
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True, trust_remote_code=True)
         self.model = AutoModel.from_pretrained(model_path, trust_remote_code=True).to(device).eval()
+        self.max_positions = int(getattr(self.model.config, "max_position_embeddings", 0) or 0)
+
+    def token_length(self, text: str) -> int:
+        """Exact token count this encoder would assign `text` -- a different
+        tokenizer/vocab than the trainer's own (Qwen) tokenizer used for the
+        store's word/token budget, so that budget cannot substitute for this
+        check."""
+        return int(len(self.tokenizer(text, truncation=False)["input_ids"]))
 
     def encode(self, texts):
         torch = self.torch
         inp = self.tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
-        max_positions = int(getattr(self.model.config, "max_position_embeddings", 0) or 0)
+        max_positions = self.max_positions
         if max_positions and int(inp["input_ids"].shape[-1]) > max_positions:
             raise ValueError(
                 f"dense retrieval text is {inp['input_ids'].shape[-1]} tokens, above "
@@ -203,6 +211,7 @@ def write(req: WriteRequest):
         # apply ops to a copy so budget violations leave the store untouched
         staged = dict(store.entries)
         results = []
+        touched_ids = []
         for raw in req.entries:
             e = WriteEntry(text=raw) if isinstance(raw, str) else raw
             op = e.op.lower()
@@ -212,6 +221,7 @@ def write(req: WriteRequest):
                 eid = e.id or store.new_id()
                 staged[eid] = normalize_entry({**e.model_dump(), "id": eid})
                 results.append({"op": "add", "id": eid})
+                touched_ids.append(eid)
             elif op == "update":
                 if not e.id or e.id not in staged:
                     return {"ok": False, "error": f"update: unknown id {e.id!r}"}
@@ -219,6 +229,7 @@ def write(req: WriteRequest):
                     return {"ok": False, "error": "update requires text"}
                 staged[e.id] = merge_structured_entry(staged[e.id], e.model_dump())
                 results.append({"op": "update", "id": e.id})
+                touched_ids.append(e.id)
             elif op == "delete":
                 if not e.id or e.id not in staged:
                     return {"ok": False, "error": f"delete: unknown id {e.id!r}"}
@@ -226,6 +237,23 @@ def write(req: WriteRequest):
                 results.append({"op": "delete", "id": e.id})
             else:
                 return {"ok": False, "error": f"unknown op {op!r}"}
+
+        # Reject (never truncate) an add/update whose rendered document text
+        # would exceed the dense encoder's own architectural limit -- the
+        # same check encode() makes later, done here instead so the failure
+        # is attributed to the writer that caused it, not to an unrelated
+        # solver trajectory's /search call minutes or steps later.
+        if _dense_encoder is not None and getattr(_dense_encoder, "max_positions", 0):
+            for eid in touched_ids:
+                n = _dense_encoder.token_length(solver_view(staged[eid]))
+                if n > _dense_encoder.max_positions:
+                    return {
+                        "ok": False,
+                        "error": "entry too large for dense encoder",
+                        "entry_id": eid,
+                        "entry_tokens": n,
+                        "encoder_max_tokens": _dense_encoder.max_positions,
+                    }
 
         total = sum(count_tokens(charged_text(e)) for e in staged.values())
         current = store.total_tokens()
@@ -316,6 +344,15 @@ def search(req: SearchRequest):
         bm25_scores = bm25.get_scores(query_tokens)
         scores = bm25_scores
         if req.backend in ("dense", "hybrid"):
+            # The client (quarl/tool/memory_tool.py) is responsible for
+            # rejecting an over-length query before it ever reaches here,
+            # with an explicit message the model can see and act on -- the
+            # same "reject with clear feedback, don't silently degrade"
+            # policy as the write-time entry-size check above. This server
+            # deliberately has no fallback for that case: if an over-length
+            # query still reaches this point, the client-side guard has a
+            # gap, and that should surface loudly, not be quietly patched
+            # over a second time here.
             q_emb = _dense_encoder.encode([q])
             q_emb = q_emb.tolist()[0] if hasattr(q_emb, "tolist") else list(q_emb)[0]
             dense_scores = [_cosine(q_emb, e) for e in entry_embeddings]
@@ -395,6 +432,12 @@ def status():
         "tokenizer_name": _tokenizer_name,
         "default_budget_tokens": DEFAULT_BUDGET,
         "dense_retrieval_enabled": _dense_encoder is not None,
+        # Local HF encoders (DenseEncoder) have a fixed architectural cap;
+        # API-based encoders (OpenAIDenseEncoder) do not expose one the same
+        # way. Clients (quarl/tool/memory_tool.py) derive their own
+        # over-length-query guard from this instead of guessing a constant,
+        # so the two stay correct if the configured embedding model changes.
+        "dense_max_position_tokens": getattr(_dense_encoder, "max_positions", None),
     }
 
 

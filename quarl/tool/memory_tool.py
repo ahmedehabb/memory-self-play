@@ -137,6 +137,36 @@ class MemorySearchTool(_MemoryToolBase):
             raise ValueError("min_score must be nonnegative")
         if self.max_search_calls < 1:
             raise ValueError("max_search_calls must be at least 1")
+        # BM25 has no length ceiling, so only a dense/hybrid backend needs a
+        # query-length guard at all. An explicit config value always wins
+        # (tests, manual tuning); otherwise ask the memory server what its
+        # actual configured encoder's limit is (never guess or hardcode a
+        # number independent of the encoder actually in use -- a changed
+        # embedding model would silently make a hardcoded constant wrong in
+        # either direction). Word count is a proxy for the encoder's own
+        # subword token count, so the derived default divides the real
+        # limit by 2 for headroom, not a tight estimate of the boundary.
+        if self.backend == "bm25":
+            self.max_query_words = None
+        elif "max_query_words" in config:
+            self.max_query_words = int(config["max_query_words"])
+            if self.max_query_words < 1:
+                raise ValueError("max_query_words must be at least 1")
+        else:
+            self.max_query_words = self._derive_max_query_words()
+
+    _FALLBACK_MAX_QUERY_WORDS = 60  # used only if the server can't report a real limit
+
+    def _derive_max_query_words(self) -> int:
+        try:
+            resp = requests.get(f"{self.memory_service_url.rstrip('/')}/status", timeout=self.timeout)
+            resp.raise_for_status()
+            limit = resp.json().get("dense_max_position_tokens")
+        except Exception:
+            limit = None
+        if isinstance(limit, (int, float)) and limit > 0:
+            return max(1, int(limit) // 2)
+        return self._FALLBACK_MAX_QUERY_WORDS
         self._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
 
     @staticmethod
@@ -187,7 +217,7 @@ class MemorySearchTool(_MemoryToolBase):
                 "search_budget_exhausted": int(call_number >= self.max_search_calls),
             }
 
-        cleaned, normalized_this_call, invalid, duplicates = [], set(), 0, 0
+        cleaned, normalized_this_call, invalid, duplicates, too_long = [], set(), 0, 0, 0
         for query in query_list:
             query = str(query).strip()
             normalized = self._normalize_query(query)
@@ -197,6 +227,16 @@ class MemorySearchTool(_MemoryToolBase):
             ]
             if not content:
                 invalid += 1
+                continue
+            # Reject (never silently truncate or re-rank around) a query long
+            # enough to risk exceeding the memory server's dense encoder's
+            # architectural token limit -- give the model explicit,
+            # actionable feedback here at the tool boundary, the same
+            # "reject with a clear message" policy already used below for
+            # duplicate/invalid/budget-exhausted queries, rather than the
+            # memory server silently degrading or crashing on it.
+            if self.max_query_words is not None and len(re.findall(r"\w+", query)) > self.max_query_words:
+                too_long += 1
                 continue
             if (
                 normalized in normalized_this_call
@@ -209,20 +249,27 @@ class MemorySearchTool(_MemoryToolBase):
             cleaned.append(query)
         if not cleaned:
             remaining = max(0, self.max_search_calls - call_number)
-            result = (
-                "that normalized query was already searched; "
-                + (
-                    "use a genuinely different query."
+            if too_long:
+                result = (
+                    "query too long; use a short, focused query (a few keywords), not a long passage."
                     if remaining
                     else "search budget exhausted; answer now using the information already returned."
                 )
-                if duplicates
-                else (
+            elif duplicates:
+                result = (
+                    "that normalized query was already searched; "
+                    + (
+                        "use a genuinely different query."
+                        if remaining
+                        else "search budget exhausted; answer now using the information already returned."
+                    )
+                )
+            else:
+                result = (
                     "invalid search query; use people plus event keywords."
                     if remaining
                     else "search budget exhausted; answer now using the information already returned."
                 )
-            )
             text = json.dumps({
                 "result": result,
                 "search_calls_remaining": remaining,
@@ -231,6 +278,7 @@ class MemorySearchTool(_MemoryToolBase):
             return ToolResponse(text=text), -0.1, {
                 "query_count": len(query_list), "valid_queries": 0,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
+                "too_long_queries": too_long,
                 "total_results": 0, "new_results": 0,
                 "search_budget_exhausted": int(remaining == 0),
                 "force_answer": int(remaining == 0),
