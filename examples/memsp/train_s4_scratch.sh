@@ -16,9 +16,18 @@ conda activate ssp
 
 HF_HOME_ROOT=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_home
 HF_HUB_ROOT=$HF_HOME_ROOT/hub
-# The corrected generation defaults to Qwen3-8B from the workspace cache.
-# Never fall back to the quota-limited user-home Hugging Face cache.
-ACTOR_PATH=${ACTOR_PATH:-$(ls -d "$HF_HUB_ROOT"/models--Qwen--Qwen3-8B/snapshots/*/ | head -1)}
+# Never choose an arbitrary cached revision. An explicit ACTOR_PATH is
+# preferred; auto-resolution is allowed only when exactly one snapshot exists.
+if [[ -z "${ACTOR_PATH:-}" ]]; then
+    shopt -s nullglob
+    actor_candidates=("$HF_HUB_ROOT"/models--Qwen--Qwen3-8B/snapshots/*/)
+    shopt -u nullglob
+    if (( ${#actor_candidates[@]} != 1 )); then
+        echo "FATAL: set ACTOR_PATH explicitly; found ${#actor_candidates[@]} Qwen3-8B snapshots" >&2
+        exit 2
+    fi
+    ACTOR_PATH=${actor_candidates[0]}
+fi
 ACTOR_PATH=${ACTOR_PATH%/}
 case "$ACTOR_PATH" in
     "$HF_HUB_ROOT"/*) ;;
@@ -37,8 +46,26 @@ TEST_FILES_STR="[$VAL_FILE]" # stream-disjoint: conv-26/49
 
 RUN_NAME=${RUN_NAME:-train_s4_scratch_control}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-${RUN_NAME#train_}}
+RESUME_MODE=${RESUME_MODE:-disable}
+case "$RESUME_MODE" in
+    disable) RESUME_FROM_PATH= ;;
+    resume_path)
+        if [[ -z "${RESUME_FROM_PATH:-}" || ! -d "$RESUME_FROM_PATH" ]]; then
+            echo "FATAL: RESUME_MODE=resume_path requires an existing RESUME_FROM_PATH" >&2
+            exit 2
+        fi
+        ;;
+    *) echo "FATAL: RESUME_MODE must be disable or resume_path, got: $RESUME_MODE" >&2; exit 2 ;;
+esac
 OUTPUT_DIR=$REPO/outputs/$RUN_NAME
 SAVE_CHECKPOINT_DIR=$OUTPUT_DIR/ckpt
+if [[ "$RESUME_MODE" == disable ]] && {
+    [[ -e "$SAVE_CHECKPOINT_DIR/latest_checkpointed_iteration.txt" ]] ||
+    compgen -G "$SAVE_CHECKPOINT_DIR/global_step_*" >/dev/null;
+}; then
+    echo "FATAL: fresh run would reuse existing checkpoints in $SAVE_CHECKPOINT_DIR; choose a unique RUN_NAME" >&2
+    exit 2
+fi
 export TENSORBOARD_DIR=$OUTPUT_DIR/tb
 export WANDB_DIR=${WANDB_DIR:-$OUTPUT_DIR/wandb}
 export WANDB_DATA_DIR=${WANDB_DATA_DIR:-$WS/cache/wandb-data}
@@ -177,20 +204,45 @@ sed -i "s|memory_service_url:.*|memory_service_url: \"${MEMORY_SERVER_URL}\"|" "
 # --embedding_model, or its /search calls raise (see memory_server.py).
 TOOL_BACKEND=${TOOL_BACKEND:-bm25}
 TOOL_TOPK=${TOOL_TOPK:-8}
+# dense/hybrid only: minimum cosine similarity an entry must clear to be
+# eligible for top-k ranking (bm25 keeps its own lexical-overlap gate and
+# ignores this). 0.0 is a no-op, matching every prior run's behavior exactly.
+TOOL_MIN_SCORE=${TOOL_MIN_SCORE:-0.0}
 MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-2}
 # NOTE: use '@' as the sed delimiter here, not '|' -- the replacement text
 # itself contains literal '|' characters (the "bm25 | dense | hybrid" comment),
 # which previously broke the 's|...|...|' expression ("unknown option to `s'")
 # and silently left backend at its old value with no script-level failure
-# (this file has `set -x` but not `set -e`). Confirmed 2026-07-21: every run
+# (an older version of this file lacked `set -e`). Confirmed 2026-07-21: every run
 # launched with TOOL_BACKEND=dense/hybrid to date actually trained on bm25.
 sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # bm25 | dense | hybrid@" "$TOOL_CONFIG"
 sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
+sed -i "s|min_score:.*|min_score: ${TOOL_MIN_SCORE}|" "$TOOL_CONFIG"
 sed -i "s|max_search_calls:.*|max_search_calls: ${MAX_SEARCH_CALLS}|" "$TOOL_CONFIG"
-if ! grep -q "backend: \"${TOOL_BACKEND}\"" "$TOOL_CONFIG"; then
-    echo "FATAL: failed to set tool backend to '${TOOL_BACKEND}' in ${TOOL_CONFIG} -- refusing to silently train against the wrong backend." >&2
-    exit 1
-fi
+python3 - "$TOOL_CONFIG" "$MEMORY_SERVER_URL" "$TOOL_BACKEND" "$TOOL_TOPK" \
+    "$TOOL_MIN_SCORE" "$MAX_SEARCH_CALLS" <<'PY'
+import math
+import sys
+import yaml
+
+path, expected_url, expected_backend, expected_topk, expected_score, expected_calls = sys.argv[1:]
+with open(path, encoding="utf-8") as fh:
+    config = yaml.safe_load(fh)
+actual = config["tools"][0]["config"]
+expected = {
+    "memory_service_url": expected_url,
+    "backend": expected_backend,
+    "topk": int(expected_topk),
+    "min_score": float(expected_score),
+    "max_search_calls": int(expected_calls),
+}
+for key, value in expected.items():
+    got = actual.get(key)
+    equal = math.isclose(float(got), value) if key == "min_score" else got == value
+    if not equal:
+        raise SystemExit(f"FATAL: resolved tool config {key}={got!r}, expected {value!r}")
+print("[MemSP] verified resolved tool config:", expected)
+PY
 
 # Two real searches, one possible over-budget observation, and one reserved
 # answer generation.  The search tool itself owns the independent call budget.
@@ -307,8 +359,8 @@ python3 -m quarl.main_rl \
     data.max_prompt_length=${MAX_PROMPT_LENGTH} \
     data.max_response_length=${MAX_RESPONSE_LENGTH} \
     data.return_raw_chat=True \
-    data.filter_overlong_prompts=True \
-    data.truncation='left' \
+    data.filter_overlong_prompts=False \
+    data.truncation='error' \
     data.shuffle=True \
     data.custom_cls.name=null \
     actor_rollout_ref.model.path=${ACTOR_PATH} \
@@ -387,6 +439,8 @@ python3 -m quarl.main_rl \
     trainer.save_freq=${SAVE_FREQ} \
     trainer.test_freq=${TEST_FREQ} \
     trainer.default_local_dir=${SAVE_CHECKPOINT_DIR} \
+    trainer.resume_mode=${RESUME_MODE} \
+    trainer.resume_from_path=${RESUME_FROM_PATH:-null} \
     trainer.rollout_data_dir=$OUTPUT_DIR/rollout \
     trainer.validation_data_dir=$OUTPUT_DIR/val \
     trainer.total_epochs=${TOTAL_EPOCHS} \
