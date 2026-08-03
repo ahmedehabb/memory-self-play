@@ -30,12 +30,23 @@ def role_update_minibatch_size(
     micro_batch_size: int,
     *,
     full_role_batch_update: bool,
+    role_optimizer_steps: int = 1,
 ) -> int:
     """Choose the local actor mini-batch size for one dispatched role batch.
 
-    A full-role update accumulates every retained row before one optimizer
-    step.  This preserves all post-filter data without implicitly giving roles
-    with more rows more optimizer steps.
+    An equal-role update splits every retained row into ``role_optimizer_steps``
+    equal mini-batches, so each role takes the SAME number of optimizer steps
+    regardless of how many rows it retained.  That is the property worth
+    preserving: roles with more trajectory volume must not implicitly buy more
+    optimizer steps.
+
+    ``role_optimizer_steps=1`` (the historical behavior) accumulates the entire
+    role batch into a single step.  That made the equal-role guarantee true but
+    also capped an entire run at one update per role per PPO epoch -- with
+    ``ppo_epochs=1`` and ``total_steps=60`` that is 60 optimizer steps for the
+    whole run, and every ablation in the pre-2026-08-03 ledger was run that way.
+    Equal steps and enough steps are independent requirements; this parameter
+    separates them instead of forcing 1.
     """
     if not full_role_batch_update:
         return configured_minibatch_size
@@ -45,7 +56,14 @@ def role_update_minibatch_size(
         raise ValueError(
             "full-role local batch must be divisible by the actor micro-batch size"
         )
-    return local_batch_size
+    steps = max(1, int(role_optimizer_steps))
+    # Each mini-batch must stay a whole number of micro-batches, so the number
+    # of micro-batches -- not rows -- is what gets divided.  A batch too small
+    # to split this many ways degrades to fewer, larger steps rather than
+    # raising: retained row counts vary per step and must never abort a run.
+    n_micro = local_batch_size // micro_batch_size
+    micro_per_step = max(1, n_micro // steps)
+    return micro_per_step * micro_batch_size
 
 
 def count_applied_optimizer_steps(grad_norms, skip_threshold=None) -> int:
@@ -56,6 +74,48 @@ def count_applied_optimizer_steps(grad_norms, skip_threshold=None) -> int:
         math.isfinite(float(value))
         and (skip_threshold is None or float(value) <= float(skip_threshold))
         for value in grad_norms
+    )
+
+
+def gradient_fingerprint(parameters, max_samples: int = 8192):
+    """Deterministically sample a bounded sketch of the current local gradient shard.
+
+    Exact full-gradient retention is prohibitive for an 8B FSDP actor. Sampling
+    evenly over the flattened local shard gives a small, role-comparable vector
+    from which a distributed approximate cosine can be computed.
+    """
+    grads = [parameter.grad.detach().reshape(-1) for parameter in parameters
+             if parameter.grad is not None and parameter.grad.numel()]
+    if not grads or max_samples <= 0:
+        return None
+    total = sum(grad.numel() for grad in grads)
+    stride = max(1, math.ceil(total / max_samples))
+    sampled = []
+    offset = 0
+    remaining = max_samples
+    for grad in grads:
+        start = (-offset) % stride
+        if start < grad.numel() and remaining:
+            values = grad[start::stride][:remaining].to(dtype=torch.float32)
+            sampled.append(values)
+            remaining -= values.numel()
+        offset += grad.numel()
+        if remaining <= 0:
+            break
+    return torch.cat(sampled) if sampled else None
+
+
+def fingerprint_cosine_parts(current: torch.Tensor, previous: torch.Tensor):
+    """Local dot/norm components; callers all-reduce before forming cosine."""
+    n = min(current.numel(), previous.numel())
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    left = current[:n].float()
+    right = previous[:n].float()
+    return (
+        float(torch.dot(left, right)),
+        float(torch.dot(left, left)),
+        float(torch.dot(right, right)),
     )
 
 
@@ -77,11 +137,31 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             configured,
             micro,
             full_role_batch_update=full_role_batch,
+            role_optimizer_steps=int(data.meta_info.get("role_optimizer_steps", 1)),
         )
         self.actor.config.ppo_mini_batch_size = selected
+        probe_alignment = bool(data.meta_info.get("gradient_alignment_probe", False))
+        role = str(data.meta_info.get("memsp_role", "unknown"))
+        outer_step = int(data.meta_info.get("global_steps", -1))
+        captured_fingerprints = []
+        original_optimizer_step = self.actor._optimizer_step
+        if probe_alignment:
+            max_samples = int(data.meta_info.get("gradient_alignment_samples", 8192))
+
+            def _optimizer_step_with_fingerprint():
+                fingerprint = gradient_fingerprint(
+                    self.actor.actor_module.parameters(), max_samples=max_samples
+                )
+                if fingerprint is not None:
+                    captured_fingerprints.append(fingerprint.cpu())
+                return original_optimizer_step()
+
+            self.actor._optimizer_step = _optimizer_step_with_fingerprint
         try:
             output = super().update_actor(data)
         finally:
+            if probe_alignment:
+                self.actor._optimizer_step = original_optimizer_step
             self.actor.config.ppo_mini_batch_size = configured
         output.meta_info["metrics"]["actor/optimizer_step_attempts"] = (
             self.actor.config.ppo_epochs if full_role_batch else
@@ -97,6 +177,34 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         output.meta_info["metrics"]["actor/full_role_batch_update"] = float(
             full_role_batch
         )
+        if probe_alignment and captured_fingerprints:
+            fingerprint = torch.stack(captured_fingerprints).mean(0)
+            if getattr(self, "_memsp_gradient_step", None) != outer_step:
+                self._memsp_gradient_step = outer_step
+                self._memsp_gradient_fingerprints = {}
+            previous = getattr(self, "_memsp_gradient_fingerprints", {})
+            # ``super().update_actor`` may offload FSDP parameters back to CPU
+            # before returning.  NCCL cannot reduce a CPU tensor, so keep the
+            # tiny cosine accumulator on the active CUDA device independently
+            # of the actor's post-update residency.
+            device = (
+                torch.device(get_device_name(), torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else next(self.actor.actor_module.parameters()).device
+            )
+            for previous_role, previous_fingerprint in previous.items():
+                parts = fingerprint_cosine_parts(fingerprint, previous_fingerprint)
+                reduced = torch.tensor(parts, dtype=torch.float64, device=device)
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM)
+                dot, current_sq, previous_sq = reduced.tolist()
+                denominator = math.sqrt(max(0.0, current_sq * previous_sq))
+                cosine = dot / denominator if denominator else 0.0
+                output.meta_info["metrics"][
+                    f"actor/gradient_cosine_with_{previous_role}"
+                ] = cosine
+            previous[role] = fingerprint
+            self._memsp_gradient_fingerprints = previous
         return output
 
     def _switch_tokenizer_chat_template(self):

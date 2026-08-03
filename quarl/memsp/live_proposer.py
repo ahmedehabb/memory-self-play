@@ -28,6 +28,7 @@ from quarl.memsp.question_factory import (
     render_spans,
     sample_distractors,
     sample_spans,
+    span_has_event_time,
 )
 
 PROPOSER_SYSTEM = (
@@ -56,15 +57,20 @@ turn 1 and turn 10. RETRIEVED HISTORICAL EVIDENCE contains exact raw turns reach
 current turn against the pre-write memory bank. Memory retrieval only selected candidates; the raw
 turns below, not a memory summary, are the evidence.
 
+Every evidence unit carries a short label in square brackets, such as [E7]. Cite evidence only by
+these labels, copied exactly as printed.
+
 Requirements:
-- Select at least two distinct span_id values, including at least one CURRENT SESSION span.
-- The answer must require every selected span. Removing any selected span must make the answer
+- Select at least two distinct evidence labels, including at least one CURRENT SESSION label.
+- The answer must require every selected label. Removing any selected label must make the answer
   impossible from the remaining selected evidence.
 - Let the evidence determine the connection. Do not emit or predict a relation label.
 - Do not staple independent questions together and do not invent a connection.
-- Ask naturally without mentioning evidence, spans, turns, retrieval, or conversations.
+- Ask naturally without mentioning evidence, labels, turns, retrieval, or conversations.
 - Use an explicit person/entity and enough concrete anchors for memory search.
-- The answer must be one short canonical span and must not appear in the question.
+- The answer must be one short canonical span: under 120 characters, and normally only a few words.
+  Never copy a whole turn, and never include the bracketed label, the timestamp, or the leading
+  "Speaker:" prefix in the answer. The answer must not appear in the question.
 - If no genuine composition exists, return empty question and answer strings and an empty
   evidence_ids list.
 
@@ -75,12 +81,58 @@ RETRIEVED HISTORICAL EVIDENCE:
 {historical}
 
 Respond with exactly one JSON object and no other fields:
-{{"evidence_ids":["s1:1","s2:3"],"question":"...","answer":"..."}}"""
+{{"evidence_ids":["E1","E9"],"question":"...","answer":"..."}}"""
 
 MEMORY_CONTEXT_TEMPLATE = (
     "Your current memory of the conversation so far (facts you may reference; questions should be "
     "answerable using this memory plus the recent conversation):\n{memory}\n\n"
 )
+
+
+def multihop_evidence_order(spans: list) -> list:
+    """Canonical presentation order of the multi-hop evidence pool.
+
+    The prompt prints CURRENT SESSION before RETRIEVED HISTORICAL EVIDENCE, so
+    the label numbering must follow that same order to stay readable. Prompt
+    construction and label resolution both go through this helper: they must
+    never drift into two independent orderings.
+    """
+    current = [span for span in spans if span.get("source_kind") == "current"]
+    historical = [span for span in spans if span.get("source_kind") != "current"]
+    return current + historical
+
+
+def evidence_label_map(spans: list) -> Dict[str, str]:
+    """Map short dense evidence labels (``E1``..``En``) to exact span IDs.
+
+    2026-08-02. The proposer used to cite raw ``session:turn`` IDs directly.
+    Those are sparse and non-contiguous -- the retrieved historical turns land
+    on arbitrary indices -- so citing one meant copying several tokens exactly
+    out of a ~40-line pool while also reasoning about content. It failed
+    constantly: 590 of 1,133 multi-hop parse rejections in ``w2_qprop32`` cited
+    an ID outside the pool, and 74% of those were within a distance of 2 of a
+    real shown ID (412 off by exactly one). That is a transcription error, not
+    a hallucinated claim, and it discarded the whole candidate at parse time.
+
+    Dense sequential labels remove the arithmetic: they are one short token,
+    they run in reading order, and a slip lands on another *valid* label whose
+    composition is then judged on its merits by gate MH rather than being
+    thrown away. ``span_id`` remains the internal identity for every gate,
+    artifact, and provenance path -- this is a presentation layer only.
+    """
+    return {
+        f"E{index}": span["span_id"]
+        for index, span in enumerate(multihop_evidence_order(spans), 1)
+    }
+
+
+def render_labeled_spans(spans: list, labels: Dict[str, str]) -> str:
+    """Render evidence with its dense label instead of its raw span ID."""
+    label_by_span = {span_id: label for label, span_id in labels.items()}
+    return "\n".join(
+        f"[{label_by_span[sp['span_id']]} | timestamp={sp['timestamp']}] {sp['text']}"
+        for sp in spans
+    )
 
 
 def exact_turn_spans(sessions: list, source_kind: str) -> list:
@@ -209,33 +261,33 @@ def memory_provenance_span_candidates(
     return candidates
 
 
-_TEMPORAL_CUE = re.compile(
-    r"\b(?:today|yesterday|tomorrow|last|next|ago|earlier|later|since|until|"
-    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-    r"january|february|march|april|may|june|july|august|september|october|"
-    r"november|december|\d{4}|\d+\s+(?:day|week|month|year)s?)\b",
-    re.IGNORECASE,
-)
-
-
 def _temporal_span(sessions: list, rng: random.Random) -> dict:
-    """Prefer excerpts with an explicit event-time anchor."""
+    """Prefer excerpts that state an event time, not merely a session time.
+
+    Keep this live route on the same eligibility predicate as the offline
+    factory.  The prior independent cue matcher counted generic words such as
+    ``later`` and then used communication-act presence as a *positive*
+    tie-breaker.  That quietly steered the live proposer back toward the
+    "when was it mentioned?" curriculum the temporal prompt now rejects.
+    """
     candidates = []
     for session in sessions:
         for start in range(0, max(1, len(session["turns"]) - 2)):
             turns = session["turns"][start:start + 3]
             text = " | ".join(f"{t['speaker']}: {t['text']}" for t in turns)
-            cues = len(_TEMPORAL_CUE.findall(text))
-            communication = int(bool(re.search(
-                r"\b(?:said|mentioned|discussed|shared|sent|showed|told)\b", text, re.I
-            )))
-            candidates.append((cues, communication, rng.random(), {
+            candidates.append({
                 "session_id": session["session_id"],
                 "timestamp": session.get("timestamp", ""),
                 "span_id": f"{session['session_id']}:{start}",
                 "text": text,
-            }))
-    return max(candidates, key=lambda x: (x[0], x[1], x[2]))[3]
+            })
+    if not candidates:
+        raise ValueError("temporal sampling requires at least one dialogue turn")
+    eligible = [span for span in candidates if span_has_event_time(span)]
+    # If no event-time span exists, still provide a deterministic raw excerpt;
+    # the proposer instruction must decline with empty q/a. Never replace the
+    # missing event time with the recording timestamp.
+    return rng.choice(eligible or candidates)
 
 
 def sample_stage4_task(
@@ -296,11 +348,12 @@ def build_proposer_row(
     actionable questions; evidence + gating stay anchored to raw session text.
     """
     if qtype == "multi_hop":
+        labels = evidence_label_map(spans)
         current = [span for span in spans if span.get("source_kind") == "current"]
-        historical = [span for span in spans if span.get("source_kind") == "historical"]
+        historical = [span for span in spans if span.get("source_kind") != "current"]
         prompt = MULTIHOP_PROMPT.format(
-            current=render_spans(current) or "(empty)",
-            historical=render_spans(historical) or "(empty)",
+            current=render_labeled_spans(current, labels) or "(empty)",
+            historical=render_labeled_spans(historical, labels) or "(empty)",
         )
     else:
         instruction = {**GEN_INSTRUCTIONS, **STAGE4_INSTRUCTIONS}[qtype]
@@ -332,8 +385,17 @@ def parse_candidate_details(
     text: str,
     qtype: Optional[str] = None,
     allowed_evidence_ids: Optional[set] = None,
+    evidence_label_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[str], Optional[str], list]:
-    """Accept only the exact prompted JSON object; never extract or coerce it."""
+    """Accept only the exact prompted JSON object; never extract or coerce it.
+
+    ``evidence_label_map`` resolves the dense ``E#`` labels the multi-hop prompt
+    prints back to exact span IDs. When supplied, the emitted labels must all
+    be keys of that map and the returned evidence IDs are the mapped span IDs,
+    so every downstream gate and artifact keeps working on span IDs unchanged.
+    When it is ``None`` the citation alphabet stays the raw span IDs, which is
+    what the offline factory path and the older tests exercise.
+    """
     try:
         obj = json.loads(text.strip())
     except (json.JSONDecodeError, TypeError):
@@ -352,6 +414,13 @@ def parse_candidate_details(
         evidence_ids = [value.strip() for value in raw_ids]
         if len(set(evidence_ids)) != len(evidence_ids):
             return None, None, []
+        if evidence_label_map is not None:
+            if not set(evidence_ids) <= set(evidence_label_map):
+                return None, None, []
+            evidence_ids = [evidence_label_map[label] for label in evidence_ids]
+            # Two distinct labels must not alias the same underlying turn.
+            if len(set(evidence_ids)) != len(evidence_ids):
+                return None, None, []
         if allowed_evidence_ids is not None and not set(evidence_ids) <= allowed_evidence_ids:
             return None, None, []
     elif set(obj) != {"question", "answer"}:

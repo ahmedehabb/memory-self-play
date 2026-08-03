@@ -57,6 +57,27 @@ def _bm25_document_tokens(text: str, has_timestamp: bool = False) -> List[str]:
     return tokens
 
 
+# Offline audit of step40 val memory banks (w3_reference/w3_no_gate_q, 2026-08-03)
+# found 288-356 entry pairs per run at token-Jaccard >=0.35 -- e.g. "Sam thanked
+# Evan for his support and mentioned it means a lot to him" (m38) restated near-
+# verbatim three steps later as a separate entry (m56, Jaccard 0.93) -- despite
+# the writer prompt already instructing ADD-only-if-truly-new. A prompt
+# instruction alone was not sufficient; this is a hard gate at the same layer
+# as the existing budget/dense-entry-limit checks. Threshold 0.7 is deliberately
+# above the observed 0.35-0.95 near-duplicate band's low end (many genuinely
+# distinct-but-topically-related facts, e.g. two different photos of "a lake
+# with a mountain in the background", sit at 0.6-0.69) to avoid rejecting
+# legitimately new information that merely shares vocabulary.
+NEAR_DUPLICATE_JACCARD_THRESHOLD = 0.7
+
+
+def _jaccard(a: set, b: set) -> float:
+    if not a or not b:
+        return 0.0
+    union = a | b
+    return len(a & b) / len(union) if union else 0.0
+
+
 class EpisodeStore:
     def __init__(self, budget_tokens: int):
         self.budget_tokens = budget_tokens
@@ -103,6 +124,14 @@ class WriteRequest(BaseModel):
     episode_id: str
     entries: List[Union[str, WriteEntry]]
     budget_tokens: Optional[int] = None  # only honored on the episode's first write
+    # The near-duplicate ADD gate shapes a LIVE writer's behavior (discourage it from
+    # creating new restatements); it must not apply when bulk-reseeding an episode with
+    # a memory state that was already legitimately built and accepted elsewhere (e.g.
+    # streaming validation reconstructing a trained writer's final memory bank in one
+    # transaction) -- that reseed is replaying accepted history, not generating content
+    # that needs behavioral shaping, and a false-positive rejection there is a hard
+    # crash, not a learning signal anyone benefits from.
+    skip_near_duplicate_check: bool = False
 
 
 class EpisodeRequest(BaseModel):
@@ -141,14 +170,30 @@ class DenseEncoder:
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True, trust_remote_code=True)
         self.model = AutoModel.from_pretrained(model_path, trust_remote_code=True).to(device).eval()
         self.max_positions = int(getattr(self.model.config, "max_position_embeddings", 0) or 0)
+        # Long memory entries include environment-owned UPDATE history. Blaming
+        # the writer when that rendered document crosses the encoder limit is
+        # incorrect; embed every token in bounded overlapping chunks instead.
+        self.supports_document_chunking = bool(self.max_positions)
         # HF "fast" (Rust-backed) tokenizers are not safe to call concurrently
         # on the same instance -- distinct requests for distinct episodes each
         # take their own EpisodeStore.cache_lock, which only serializes that
         # one store's cache dict, not this shared tokenizer/model across
         # stores. Observed live as `RuntimeError: Already borrowed` once
         # enough arms were running concurrently against one memory server.
-        # One lock around every tokenizer/model touch point in this class,
-        # not at each external call site, so no future caller can forget it.
+        # This lock protects ONLY the tokenizer call, not the model forward
+        # pass: an eval-mode nn.Module under torch.no_grad() (no gradient
+        # state, no train()/eval() toggling after init) is safe for genuinely
+        # concurrent forward calls from multiple threads, the standard
+        # pattern for CPU/GPU inference serving. Locking the whole encode()
+        # call (tokenize + forward) was tried first and observed live to
+        # serialize the CPU-bound BERT forward pass across every concurrent
+        # arm once load grew to 8 -- correct for the crash, but a new
+        # self-inflicted throughput bottleneck (20 requests queued, server
+        # process pinned at 100% CPU on an otherwise ~97%-idle 192-core node,
+        # client requests timing out at the tool's 30s timeout). Narrowing
+        # the lock to just the (fast, ms-scale) tokenizer call lets the
+        # (slow, dominant-cost) forward passes overlap across requests while
+        # still making "Already borrowed" structurally impossible.
         self._lock = threading.Lock()
 
     def token_length(self, text: str) -> int:
@@ -161,11 +206,36 @@ class DenseEncoder:
 
     def encode(self, texts):
         with self._lock:
-            return self._encode_locked(texts)
+            inp = self.tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
+        return self._encode_from_tokenized(inp)
 
-    def _encode_locked(self, texts):
+    def encode_documents(self, texts):
+        """Losslessly encode long documents as bounded overlapping chunks."""
+        if not self.max_positions:
+            encoded = self.encode(texts)
+            encoded = encoded.tolist() if hasattr(encoded, "tolist") else list(encoded)
+            return [[embedding] for embedding in encoded]
+        stride = min(32, max(0, self.max_positions // 8))
+        with self._lock:
+            inp = self.tokenizer(
+                texts,
+                padding=True,
+                truncation=True,
+                max_length=self.max_positions,
+                stride=stride,
+                return_overflowing_tokens=True,
+                return_tensors="pt",
+            )
+        mapping = inp.pop("overflow_to_sample_mapping")
+        embeddings = self._encode_from_tokenized(inp)
+        embeddings = embeddings.tolist() if hasattr(embeddings, "tolist") else list(embeddings)
+        grouped = [[] for _ in texts]
+        for source_index, embedding in zip(mapping.tolist(), embeddings):
+            grouped[int(source_index)].append(embedding)
+        return grouped
+
+    def _encode_from_tokenized(self, inp):
         torch = self.torch
-        inp = self.tokenizer(texts, padding=True, truncation=False, return_tensors="pt")
         max_positions = self.max_positions
         if max_positions and int(inp["input_ids"].shape[-1]) > max_positions:
             raise ValueError(
@@ -225,6 +295,13 @@ def write(req: WriteRequest):
 
         # apply ops to a copy so budget violations leave the store untouched
         staged = dict(store.entries)
+        initial_next_id = store._next_id
+
+        def reject(payload):
+            # ADD ids are part of the transaction too: rejected batches must
+            # not consume ids and create hidden gaps in later memory state.
+            store._next_id = initial_next_id
+            return payload
         results = []
         touched_ids = []
         for raw in req.entries:
@@ -232,56 +309,81 @@ def write(req: WriteRequest):
             op = e.op.lower()
             if op == "add":
                 if not (e.fact or e.text):
-                    return {"ok": False, "error": "add requires text"}
+                    return reject({"ok": False, "error": "add requires text"})
+                if not req.skip_near_duplicate_check:
+                    candidate_tokens = set(_bm25_tokenize(e.fact or e.text or ""))
+                    for existing_id, existing_entry in staged.items():
+                        existing_fact = existing_entry.get("fact") or ""
+                        similarity = _jaccard(candidate_tokens, set(_bm25_tokenize(existing_fact)))
+                        if similarity >= NEAR_DUPLICATE_JACCARD_THRESHOLD:
+                            return reject({
+                                "ok": False,
+                                "error": (
+                                    f"near-duplicate of existing entry {existing_id} "
+                                    f"(token overlap {similarity:.2f}): use op=update on "
+                                    f"{existing_id} instead of add, or omit this entry if it "
+                                    "adds nothing new"
+                                ),
+                                "duplicate_of": existing_id,
+                            })
                 eid = e.id or store.new_id()
                 staged[eid] = normalize_entry({**e.model_dump(), "id": eid})
                 results.append({"op": "add", "id": eid})
                 touched_ids.append(eid)
             elif op == "update":
                 if not e.id or e.id not in staged:
-                    return {"ok": False, "error": f"update: unknown id {e.id!r}"}
+                    return reject({"ok": False, "error": f"update: unknown id {e.id!r}"})
                 if not (e.fact or e.text):
-                    return {"ok": False, "error": "update requires text"}
+                    return reject({"ok": False, "error": "update requires text"})
                 staged[e.id] = merge_structured_entry(staged[e.id], e.model_dump())
                 results.append({"op": "update", "id": e.id})
                 touched_ids.append(e.id)
             elif op == "delete":
                 if not e.id or e.id not in staged:
-                    return {"ok": False, "error": f"delete: unknown id {e.id!r}"}
+                    return reject({"ok": False, "error": f"delete: unknown id {e.id!r}"})
                 del staged[e.id]
                 results.append({"op": "delete", "id": e.id})
             else:
-                return {"ok": False, "error": f"unknown op {op!r}"}
+                return reject({"ok": False, "error": f"unknown op {op!r}"})
 
         # Reject (never truncate) an add/update whose rendered document text
         # would exceed the dense encoder's own architectural limit -- the
         # same check encode() makes later, done here instead so the failure
         # is attributed to the writer that caused it, not to an unrelated
         # solver trajectory's /search call minutes or steps later.
-        if _dense_encoder is not None and getattr(_dense_encoder, "max_positions", 0):
+        if (
+            _dense_encoder is not None
+            and getattr(_dense_encoder, "max_positions", 0)
+            and not getattr(_dense_encoder, "supports_document_chunking", False)
+        ):
             for eid in touched_ids:
+                # A later op in the same transaction can delete an id that an
+                # earlier add/update touched (e.g. ADD m2 then DELETE m2 in
+                # one batch) -- nothing to size-check once it's gone.
+                if eid not in staged:
+                    continue
                 n = _dense_encoder.token_length(solver_view(staged[eid]))
                 if n > _dense_encoder.max_positions:
-                    return {
+                    return reject({
                         "ok": False,
                         "error": "entry too large for dense encoder",
                         "entry_id": eid,
                         "entry_tokens": n,
                         "encoder_max_tokens": _dense_encoder.max_positions,
-                    }
+                    })
 
         total = sum(count_tokens(charged_text(e)) for e in staged.values())
         current = store.total_tokens()
         # reject growth past the budget, but always allow shrinking ops —
         # otherwise a store that arrives full can never be consolidated
         if total > store.budget_tokens and total >= current:
-            return {
+            return reject({
                 "ok": False,
                 "error": "budget exceeded",
                 "budget_tokens": store.budget_tokens,
                 "would_be_tokens": total,
                 "current_tokens": current,
-            }
+            })
 
         store.entries = staged
         return {"ok": True, "results": results, "total_tokens": total,
@@ -316,10 +418,17 @@ def _cached_entry_embeddings(store, ids, texts):
         ]
         if to_embed_idx:
             fresh_texts = [texts[i] for i in to_embed_idx]
-            fresh_embs = _dense_encoder.encode(fresh_texts)
-            fresh_embs = fresh_embs.tolist() if hasattr(fresh_embs, "tolist") else list(fresh_embs)
-            for i, emb in zip(to_embed_idx, fresh_embs):
-                store.dense_cache[ids[i]] = (texts[i], emb)
+            if getattr(_dense_encoder, "supports_document_chunking", False):
+                fresh_groups = _dense_encoder.encode_documents(fresh_texts)
+            else:
+                fresh_embs = _dense_encoder.encode(fresh_texts)
+                fresh_embs = (
+                    fresh_embs.tolist()
+                    if hasattr(fresh_embs, "tolist") else list(fresh_embs)
+                )
+                fresh_groups = [[embedding] for embedding in fresh_embs]
+            for i, embeddings in zip(to_embed_idx, fresh_groups):
+                store.dense_cache[ids[i]] = (texts[i], embeddings)
         # Drop cache entries for ids no longer in the bank (deleted/superseded).
         stale = set(store.dense_cache) - set(ids)
         for eid in stale:
@@ -370,7 +479,10 @@ def search(req: SearchRequest):
             # over a second time here.
             q_emb = _dense_encoder.encode([q])
             q_emb = q_emb.tolist()[0] if hasattr(q_emb, "tolist") else list(q_emb)[0]
-            dense_scores = [_cosine(q_emb, e) for e in entry_embeddings]
+            dense_scores = [
+                max((_cosine(q_emb, chunk) for chunk in chunks), default=0.0)
+                for chunks in entry_embeddings
+            ]
             if req.backend == "dense":
                 scores = dense_scores
             else:
@@ -455,6 +567,9 @@ def status():
         # so the two stay correct if the configured embedding model changes.
         "dense_max_position_tokens": getattr(_dense_encoder, "max_positions", None),
         "dense_encoder_model_path": getattr(_dense_encoder, "model_path", None),
+        "dense_document_chunking_enabled": bool(getattr(
+            _dense_encoder, "supports_document_chunking", False
+        )),
     }
 
 

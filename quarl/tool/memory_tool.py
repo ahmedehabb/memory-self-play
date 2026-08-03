@@ -130,6 +130,9 @@ class MemorySearchTool(_MemoryToolBase):
         self.backend = str(config.get("backend", "bm25"))
         self.min_score = float(config.get("min_score", 0.0))
         self.max_search_calls = int(config.get("max_search_calls", 2))
+        self.near_duplicate_threshold = float(
+            config.get("near_duplicate_threshold", 0.6)
+        )
         if self.topk < 1:
             raise ValueError("topk must be at least 1")
         if self.backend not in {"bm25", "dense", "hybrid"}:
@@ -138,6 +141,8 @@ class MemorySearchTool(_MemoryToolBase):
             raise ValueError("min_score must be nonnegative")
         if self.max_search_calls < 1:
             raise ValueError("max_search_calls must be at least 1")
+        if not 0.0 <= self.near_duplicate_threshold <= 1.0:
+            raise ValueError("near_duplicate_threshold must be in [0, 1]")
         # BM25 has no length ceiling, so only a dense/hybrid backend needs a
         # query-length guard at all. Word/character counts are approximations
         # of what the encoder's own tokenizer would produce and can be wrong
@@ -188,6 +193,23 @@ class MemorySearchTool(_MemoryToolBase):
         """Normalize only surface form; never semantically rewrite a query."""
         return " ".join(re.findall(r"\w+", query.casefold()))
 
+    def _query_terms(self, query: str) -> set[str]:
+        """Content terms used only to reject redundant follow-up searches.
+
+        A light plural fold catches real repetitions such as ``pet names`` vs
+        ``pets names`` without pretending to be a semantic rewriter. The
+        threshold is deliberately the same token-Jaccard family used by the
+        self-play novelty diagnostics.
+        """
+        terms = set()
+        for token in re.findall(r"\w+", query.casefold()):
+            if token in self._stopwords:
+                continue
+            if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+                token = token[:-1]
+            terms.add(token)
+        return terms
+
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> Tuple[ToolResponse, float, dict]:
         state = self._instance_dict.get(instance_id)
         if state is None:
@@ -213,6 +235,7 @@ class MemorySearchTool(_MemoryToolBase):
                 "valid_queries": 0,
                 "invalid_queries": 0,
                 "duplicate_queries": 0,
+                "near_duplicate_queries": 0,
                 "total_results": 0,
                 "new_results": 0,
                 "search_budget_exhausted": 1,
@@ -227,11 +250,15 @@ class MemorySearchTool(_MemoryToolBase):
                 "search_calls_remaining": max(0, self.max_search_calls - call_number),
             })), 0.0, {
                 "query_count": 0, "valid_queries": 0, "invalid_queries": 1,
-                "duplicate_queries": 0, "total_results": 0, "new_results": 0,
+                "duplicate_queries": 0, "near_duplicate_queries": 0,
+                "total_results": 0, "new_results": 0,
                 "search_budget_exhausted": int(call_number >= self.max_search_calls),
             }
 
-        cleaned, normalized_this_call, invalid, duplicates, too_long = [], set(), 0, 0, 0
+        cleaned, normalized_this_call = [], set()
+        accepted_term_sets = []
+        prior_term_sets = state.setdefault("query_term_sets", [])
+        invalid, duplicates, near_duplicates, too_long = 0, 0, 0, 0
         for query in query_list:
             query = str(query).strip()
             normalized = self._normalize_query(query)
@@ -259,9 +286,20 @@ class MemorySearchTool(_MemoryToolBase):
             ):
                 duplicates += 1
                 continue
+            terms = self._query_terms(query)
+            if any(
+                terms and previous
+                and len(terms & previous) / len(terms | previous)
+                >= getattr(self, "near_duplicate_threshold", 0.6)
+                for previous in prior_term_sets + accepted_term_sets
+            ):
+                near_duplicates += 1
+                continue
             normalized_this_call.add(normalized)
             state["normalized_queries"].add(normalized)
+            accepted_term_sets.append(terms)
             cleaned.append(query)
+        prior_term_sets.extend(accepted_term_sets)
         if not cleaned:
             remaining = max(0, self.max_search_calls - call_number)
             if too_long:
@@ -275,6 +313,15 @@ class MemorySearchTool(_MemoryToolBase):
                     "that normalized query was already searched; "
                     + (
                         "use a genuinely different query."
+                        if remaining
+                        else "search budget exhausted; answer now using the information already returned."
+                    )
+                )
+            elif near_duplicates:
+                result = (
+                    "that query is a near-duplicate of one already searched; "
+                    + (
+                        "search a different entity/event or answer from existing evidence."
                         if remaining
                         else "search budget exhausted; answer now using the information already returned."
                     )
@@ -293,6 +340,7 @@ class MemorySearchTool(_MemoryToolBase):
             return ToolResponse(text=text), -0.1, {
                 "query_count": len(query_list), "valid_queries": 0,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
+                "near_duplicate_queries": near_duplicates,
                 "too_long_queries": too_long,
                 "total_results": 0, "new_results": 0,
                 "search_budget_exhausted": int(remaining == 0),
@@ -360,6 +408,7 @@ class MemorySearchTool(_MemoryToolBase):
             return ToolResponse(text=text), 0.0, {
                 "query_count": len(query_list), "valid_queries": len(cleaned),
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
+                "near_duplicate_queries": near_duplicates,
                 "total_results": sum(len(d) for d in hits),
                 "new_results": len(returned),
                 "previously_returned_results_omitted": len(omitted_seen_ids),

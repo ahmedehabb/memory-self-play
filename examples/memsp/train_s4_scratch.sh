@@ -59,11 +59,10 @@ case "$RESUME_MODE" in
 esac
 OUTPUT_DIR=$REPO/outputs/$RUN_NAME
 SAVE_CHECKPOINT_DIR=$OUTPUT_DIR/ckpt
-if [[ "$RESUME_MODE" == disable ]] && {
-    [[ -e "$SAVE_CHECKPOINT_DIR/latest_checkpointed_iteration.txt" ]] ||
-    compgen -G "$SAVE_CHECKPOINT_DIR/global_step_*" >/dev/null;
-}; then
-    echo "FATAL: fresh run would reuse existing checkpoints in $SAVE_CHECKPOINT_DIR; choose a unique RUN_NAME" >&2
+if [[ "$RESUME_MODE" == disable && -d "$OUTPUT_DIR" ]] && \
+   [[ -n "$(find "$OUTPUT_DIR" -mindepth 1 -print -quit)" ]]; then
+    echo "FATAL: fresh run requires an empty evidence directory, but $OUTPUT_DIR is nonempty" >&2
+    echo "Choose a unique RUN_NAME or archive the complete old directory first." >&2
     exit 2
 fi
 export TENSORBOARD_DIR=$OUTPUT_DIR/tb
@@ -209,6 +208,16 @@ TOOL_TOPK=${TOOL_TOPK:-8}
 # ignores this). 0.0 is a no-op, matching every prior run's behavior exactly.
 TOOL_MIN_SCORE=${TOOL_MIN_SCORE:-0.0}
 MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-2}
+# Per-request timeout for the solver's memory-search HTTP call. 90s (was 30s)
+# after a 2026-08-01 hourly-check incident: a single shared memory server
+# under sustained ~8-arm concurrent load can legitimately take longer than
+# 30s per request even while healthy (confirmed via the server's own log
+# showing zero errors and normal 200 OK responses during two separate
+# trainer crashes) -- this is a real capacity/latency tradeoff, not a hung
+# server, so widening the deadline is the correct mitigation, not a bug fix.
+# Does not paper over a genuinely dead server: a truly down/hung service
+# still times out and raises, just later.
+TOOL_TIMEOUT=${TOOL_TIMEOUT:-90}
 # NOTE: use '@' as the sed delimiter here, not '|' -- the replacement text
 # itself contains literal '|' characters (the "bm25 | dense | hybrid" comment),
 # which previously broke the 's|...|...|' expression ("unknown option to `s'")
@@ -219,13 +228,14 @@ sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # bm25 | dense | h
 sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
 sed -i "s|min_score:.*|min_score: ${TOOL_MIN_SCORE}|" "$TOOL_CONFIG"
 sed -i "s|max_search_calls:.*|max_search_calls: ${MAX_SEARCH_CALLS}|" "$TOOL_CONFIG"
+sed -i "s|timeout:.*|timeout: ${TOOL_TIMEOUT}|" "$TOOL_CONFIG"
 python3 - "$TOOL_CONFIG" "$MEMORY_SERVER_URL" "$TOOL_BACKEND" "$TOOL_TOPK" \
-    "$TOOL_MIN_SCORE" "$MAX_SEARCH_CALLS" <<'PY'
+    "$TOOL_MIN_SCORE" "$MAX_SEARCH_CALLS" "$TOOL_TIMEOUT" <<'PY'
 import math
 import sys
 import yaml
 
-path, expected_url, expected_backend, expected_topk, expected_score, expected_calls = sys.argv[1:]
+path, expected_url, expected_backend, expected_topk, expected_score, expected_calls, expected_timeout = sys.argv[1:]
 with open(path, encoding="utf-8") as fh:
     config = yaml.safe_load(fh)
 actual = config["tools"][0]["config"]
@@ -235,6 +245,7 @@ expected = {
     "topk": int(expected_topk),
     "min_score": float(expected_score),
     "max_search_calls": int(expected_calls),
+    "timeout": float(expected_timeout),
 }
 for key, value in expected.items():
     got = actual.get(key)
@@ -263,9 +274,20 @@ PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
 PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-1}
 PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
+PREFIX_REFRESH_JSON_SCHEMA=${PREFIX_REFRESH_JSON_SCHEMA:-true}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.45}
-QPROP_REWARD=${QPROP_REWARD:-one_minus_acc}
+QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}  # ANTIPATTERNS.md #4
+# Requested share of each self-play question type. Empty keeps rl_config.yaml's
+# own default; set it to a Hydra dict literal to make the curriculum an explicit
+# per-arm axis, e.g.
+#   STAGE4_QUOTA='{single_hop:0.25,multi_hop:0.4,temporal:0.25,retention:0.1}'
+# Requested share is not realized share: multi_hop loses ~97% of its candidates
+# to parse/gate attrition, so raising its quota alone does not reach parity.
+STAGE4_QUOTA=${STAGE4_QUOTA:-}
+# judge | solvable | none -- which solver branches reach the optimizer.
+# See memsp.solver_branch_filter in quarl/config/rl_config.yaml.
+SOLVER_BRANCH_FILTER=${SOLVER_BRANCH_FILTER:-frontier}  # ANTIPATTERNS.md #2
 QPROP_ADV_ESTIMATOR=${QPROP_ADV_ESTIMATOR:-reinforce_plus_plus}
 TOTAL_STEPS=${TOTAL_STEPS:-60}
 # Whichever of total_epochs/total_training_steps is hit first stops training.
@@ -285,13 +307,31 @@ MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-8192}
 # Qwen3 native thinking shares this pooled budget with the final JSON/tool
 # output. 4096 avoids the measured unclosed-think/truncated-JSON failure class.
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-4096}
+TRAINABLE_MAX_NEW_TOKENS=${TRAINABLE_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
+PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
-# Each live question is evaluated across four writer alternatives, so two solver
-# samples already provide up to eight outcomes per candidate without doubling
-# the dominant generation cost.
-ROLLOUT_N=${ROLLOUT_N:-2}
+# Solver GRPO group size. The "four writer alternatives already give eight
+# outcomes" argument that justified 2 was wrong: advantage is computed WITHIN a
+# (writer, question) group, so the group size is exactly ROLLOUT_N, and outcomes
+# spread across different writers never share a baseline.
+#
+# Measured at ROLLOUT_N=2 on 2,064 real groups: 73.1% had identical rewards
+# (zero advantage, no gradient at all) and 37.9% were all-zero. Raised to 4 on
+# 2026-08-03. Skill-Self-Play uses 5 solver rollouts plus K=10 probes; 4 is the
+# compromise that bounds the solver-generation cost increase at 2x.
+# See ANTIPATTERNS.md #2.
+ROLLOUT_N=${ROLLOUT_N:-4}
 WRITER_N=${WRITER_N:-4}
+# Use SGLang's own reasoning-aware grammar backend. A model-specific parser is
+# explicit and overridable; no custom token masks/log-prob replay are involved.
+if [[ -z ${SGLANG_REASONING_PARSER+x} ]]; then
+    if [[ $ACTOR_PATH == *Qwen3* ]]; then
+        SGLANG_REASONING_PARSER=qwen3
+    else
+        SGLANG_REASONING_PARSER=null
+    fi
+fi
 # verl's FSDPOptimizerConfig default (1.0) still lets a single bad step move
 # the shared policy far enough to matter - a raw pre-clip grad_norm of 3-4.6
 # was observed on the writer role right before it locked permanently onto
@@ -322,7 +362,13 @@ MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.01}
 WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
 WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
+SOLVER_SEARCH_EFFICIENCY_PENALTY=${SOLVER_SEARCH_EFFICIENCY_PENALTY:-0.0}   # ANTIPATTERNS.md #3
 EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
+ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,solver,qproposer]'}
+ROTATE_ROLE_UPDATE_ORDER=${ROTATE_ROLE_UPDATE_ORDER:-false}
+GRADIENT_ALIGNMENT_PROBE=${GRADIENT_ALIGNMENT_PROBE:-false}
+GRADIENT_ALIGNMENT_SAMPLES=${GRADIENT_ALIGNMENT_SAMPLES:-8192}
+VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
 QPROP_N=${QPROP_N:-16}
 COVERAGE_GAP_ENABLE=${COVERAGE_GAP_ENABLE:-false}
 COVERAGE_GAP_REWARD=${COVERAGE_GAP_REWARD:-0.5}
@@ -398,6 +444,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL:-0.6} \
     actor_rollout_ref.rollout.n=${ROLLOUT_N} \
+    actor_rollout_ref.rollout.engine_kwargs.sglang.reasoning_parser=${SGLANG_REASONING_PARSER} \
     actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
     actor_rollout_ref.ref.strategy=${FSDP_TYPE} \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
@@ -487,14 +534,23 @@ python3 -m quarl.main_rl \
     memsp.writer_delta_f1=${WRITER_DELTA_F1} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
+    memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
     memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
+    memsp.solver_search_efficiency_penalty=${SOLVER_SEARCH_EFFICIENCY_PENALTY} \
     memsp.equal_role_updates=${EQUAL_ROLE_UPDATES} \
+    memsp.role_update_order=${ROLE_UPDATE_ORDER} \
+    memsp.rotate_role_update_order=${ROTATE_ROLE_UPDATE_ORDER} \
+    memsp.gradient_alignment_probe=${GRADIENT_ALIGNMENT_PROBE} \
+    memsp.gradient_alignment_samples=${GRADIENT_ALIGNMENT_SAMPLES} \
+    memsp.validation_fixed_memory_path=${VALIDATION_FIXED_MEMORY_PATH} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.n_candidates=${PREFIX_REFRESH_N_CANDIDATES} \
     memsp.prefix_refresh.temperature=${PREFIX_REFRESH_TEMPERATURE} \
     memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
+    memsp.prefix_refresh.json_schema_constraint=${PREFIX_REFRESH_JSON_SCHEMA} \
+    memsp.prefix_refresh.max_new_tokens=${PREFIX_MAX_NEW_TOKENS} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
     memsp.m7.enable=${LIVE_PROPOSER} \
@@ -508,4 +564,6 @@ python3 -m quarl.main_rl \
     memsp.judge.n_votes=${JUDGE_VOTES} \
     memsp.judge.workers=${JUDGE_WORKERS} \
     memsp.validation_max_batches=${VALIDATION_MAX_BATCHES} \
+    memsp.solver_branch_filter=${SOLVER_BRANCH_FILTER} \
+    ${STAGE4_QUOTA:+memsp.m7.stage4_quota=${STAGE4_QUOTA}} \
     "$@"

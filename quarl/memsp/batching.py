@@ -1,28 +1,57 @@
 """Pure batching helpers for MemSP role construction."""
 
 import random
+import re
 from math import gcd, lcm
-from typing import List
+from typing import Dict, List, Sequence
 
 
-def select_unique_questions(questions: List[dict], limit: int) -> List[dict]:
-    """Keep the first candidate for each exact question, without semantic rewriting.
+def select_unique_questions(
+    questions: List[dict], limit: int, similarity_threshold: float = 0.7
+) -> List[dict]:
+    """Fill the solver slots with distinct questions, without semantic rewriting.
 
     Same-batch proposer siblings may remain valid for proposer credit, but they
-    must not create repeated solver prompt groups. Whitespace normalization is
-    used only to identify exact render variants; question text is not modified.
+    must not create repeated solver prompt groups. Gate D deliberately declines
+    to reject same-batch paraphrases -- doing so would make validity depend on
+    rollout order and corrupt GRPO credit -- and states that same-batch
+    redundancy is instead "handled by live-slot selection", i.e. here.
+
+    2026-08-02: it was not being handled. This function only ever compared
+    whitespace-normalized *exact* strings, so paraphrases sailed through: in
+    ``w2_qprop32``, 86.6% of dialog-steps put at least one near-duplicate pair
+    into the solver batch, e.g. four accepted variants of "When did Maria donate
+    her old car to the homeless shelter?" (pairwise Jaccard 0.60-1.00). Repeated
+    prompt groups make the curriculum easier than it looks and drive solver GRPO
+    groups toward all-correct ties, which is the measured shape of the solver's
+    decaying nonzero-advantage fraction.
+
+    Selection now uses the same token-Jaccard rule and default threshold as gate
+    D's historical novelty check, keeping the first candidate seen. This changes
+    only which questions occupy the limited solver slots -- never a candidate's
+    ``valid`` flag, and therefore never proposer credit or update order.
     """
     if limit < 0:
         raise ValueError("question limit must be nonnegative")
+    if not 0.0 < similarity_threshold <= 1.0:
+        raise ValueError("similarity_threshold must be in (0, 1]")
     if limit == 0:
         return []
     selected: List[dict] = []
-    seen = set()
+    seen_tokens: List[set] = []
+    seen_exact = set()
     for question in questions:
         key = " ".join(str(question.get("q", "")).split())
-        if not key or key in seen:
+        if not key or key in seen_exact:
             continue
-        seen.add(key)
+        tokens = set(re.findall(r"\w+", key.lower()))
+        if any(
+            len(tokens & prev) / max(1, len(tokens | prev)) >= similarity_threshold
+            for prev in seen_tokens
+        ):
+            continue
+        seen_exact.add(key)
+        seen_tokens.append(tokens)
         selected.append(question)
         if len(selected) >= limit:
             break
@@ -92,3 +121,32 @@ def align_question_groups(
         for group_index, group in enumerate(question_groups)
     ]
     return aligned, remove_count
+
+
+def solver_metrics_by_qtype(
+    qtypes: Sequence[str],
+    nonzero_advantage: Sequence[bool],
+    reward_sums: Sequence[float],
+) -> Dict[str, float]:
+    """Per-qtype breakdown of solver's nonzero-advantage rate and mean reward.
+
+    A global ``solver_nonzero_advantage_frac`` can look healthy while a
+    small-share qtype (e.g. multi_hop, ~1-2% of the solver batch in this
+    project) is fully collapsed -- the global mean is dominated by whichever
+    qtype has the most samples. This exists so that dominance can't hide a
+    qtype-specific collapse; see program.md's curriculum-mismatch finding.
+    """
+    if not (len(qtypes) == len(nonzero_advantage) == len(reward_sums)):
+        raise ValueError("qtypes, nonzero_advantage, and reward_sums must be the same length")
+    buckets: Dict[str, List[int]] = {}
+    for index, qtype in enumerate(qtypes):
+        buckets.setdefault(str(qtype), []).append(index)
+    metrics: Dict[str, float] = {}
+    for qtype, indices in buckets.items():
+        metrics[f"solver_nonzero_advantage_frac_by_type_{qtype}"] = sum(
+            1 for i in indices if nonzero_advantage[i]
+        ) / len(indices)
+        metrics[f"solver_reward_mean_by_type_{qtype}"] = sum(
+            reward_sums[i] for i in indices
+        ) / len(indices)
+    return metrics

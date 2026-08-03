@@ -60,6 +60,33 @@ def _span_content_terms(span):
     }
 
 
+# An event-time expression a speaker states about something that happened, as
+# opposed to the session's own recording timestamp. These are exactly the spans
+# LoCoMo's own temporal answers are derived from: "I went to a LGBTQ support
+# group yesterday" recorded 8 May 2023 becomes the gold "7 May 2023". They occur
+# in 9.4% of turns and 22.6% of three-turn windows across the corpus.
+EVENT_TIME_RE = re.compile(
+    r"\b("
+    r"yesterday|today|tonight|tomorrow"
+    r"|last\s+(night|week|weekend|month|year|summer|winter|spring|fall"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+    r"|this\s+(morning|afternoon|evening|week|weekend|month|year)"
+    r"|next\s+(week|month|year)"
+    r"|(a|an|one|two|three|four|five|six|seven|eight|nine|ten|couple\s+of|few|\d+)"
+    r"[\s-]+(day|week|month|year)s?\s+ago"
+    r"|(in|since|back\s+in)\s+(19|20)\d\d"
+    r"|(19|20)\d\d"
+    r"|the\s+other\s+day"
+    r"|earlier\s+this\s+(week|month|year)"
+    r")\b",
+    re.I,
+)
+
+
+def span_has_event_time(span) -> bool:
+    return bool(EVENT_TIME_RE.search(str(span.get("text", ""))))
+
+
 # ---------------------------------------------------------------- span sampling
 
 def sample_spans(sessions, qtype, rng, span_turns=3):
@@ -104,6 +131,27 @@ def sample_spans(sessions, qtype, rng, span_turns=3):
         if scored:
             *_, span1, span2 = max(scored, key=lambda value: value[:3])
             return [span1, span2]
+    if qtype == "temporal":
+        # A uniformly random window usually states no event time at all, and the
+        # generator then has nothing to ask "when" about. Its old instruction let
+        # it fall back to asking when something was *said*, whose answer is just
+        # the session timestamp already stapled to every memory entry: 73.8% of
+        # accepted temporal training questions took that shape, against 1.6% of
+        # LoCoMo's own 321 temporal questions. Draw a bounded candidate set and
+        # prefer windows that actually carry an event-time expression. This is
+        # eligibility sampling exactly like the multi_hop branch above -- the
+        # gates stay authoritative, and a stream with no such window still
+        # yields its random draw rather than failing.
+        candidates = []
+        for si, session in enumerate(sessions):
+            n_starts = max(1, len(session["turns"]) - span_turns + 1)
+            starts = list(range(n_starts))
+            if len(starts) > 8:
+                starts = rng.sample(starts, 8)
+            candidates.extend(make_span(si, start) for start in starts)
+        eligible = [span for span in candidates if span_has_event_time(span)]
+        if eligible:
+            return [rng.choice(eligible)]
     si = rng.randrange(n_sess)
     ti = rng.randrange(max(1, len(sessions[si]["turns"]) - span_turns + 1))
     return [make_span(si, ti)]
@@ -242,12 +290,15 @@ GEN_INSTRUCTIONS = {
         "cannot support such a question without guessing, return empty question and answer strings."
     ),
     "temporal": (
-        "Write ONE precise 'when'-style question. If the text gives an explicit relative time such as "
-        "'three days ago' or 'last year', resolve it against the bracketed session timestamp and ask "
-        "about that event. If no event time is stated, the timestamp supports ONLY when the person "
-        "said, mentioned, discussed, or shared something; ask about that communication act, not when "
-        "the underlying event happened. Never assign the session date to an undated event. The answer "
-        "must be an absolute date, month, or year, never 'recently', 'yesterday', or 'last year'."
+        "Write ONE precise 'when'-style question about WHEN AN EVENT HAPPENED. If the text gives an "
+        "explicit event time, or a relative one such as 'three days ago' or 'last year' that can be "
+        "resolved against the bracketed session timestamp, ask about that event. Never assign the "
+        "session date to an undated event. If no event time is stated at all, do NOT fall back to "
+        "asking when the person said, mentioned, discussed, or shared something -- that only asks "
+        "for the session timestamp, which is attached to every memory entry and tests nothing. In "
+        "that case return empty question and answer strings instead. The answer must be an absolute "
+        "date, month, or year, or a weekday/period anchored to a stated date such as 'the Tuesday "
+        "before 20 July 2023'; never a bare 'recently', 'yesterday', or 'last year'."
     ),
     "retention": (
         "Write ONE factual question about a durable fact in the earlier evidence whose answer is "

@@ -61,6 +61,141 @@ def test_dense_encoder_serializes_concurrent_tokenizer_calls():
     assert concurrent["max"] == 1
 
 
+def test_dense_encoder_encode_only_serializes_tokenization_not_the_forward_pass():
+    # Regression test for a 2026-08-01 throughput incident, discovered right
+    # after the fix above: locking all of encode() (tokenize + model forward)
+    # correctly prevented "Already borrowed" but also fully serialized the
+    # much slower BERT forward pass across every concurrently-running arm --
+    # observed live as 20 queued connections and the memory server process
+    # pinned at 100% CPU on an otherwise ~97%-idle node once load reached 8
+    # concurrent arms, causing real client timeouts (30s) and two trainer
+    # crashes. An eval-mode model under torch.no_grad() is safe for genuinely
+    # concurrent forward calls (no gradient/train-mode state), so only the
+    # tokenizer call itself needs to be inside the lock. This proves both
+    # halves at once with a fake tokenizer and a fake "model": the tokenizer
+    # calls must still serialize (max concurrency 1), but the forward-pass
+    # calls must be able to overlap (max concurrency > 1).
+    enc = memory_server.DenseEncoder.__new__(memory_server.DenseEncoder)
+    enc._lock = threading.Lock()
+    enc.max_positions = 0  # skip the length check, not what's under test here
+    enc.device = "cpu"
+
+    tok_concurrent = {"count": 0, "max": 0}
+    fwd_concurrent = {"count": 0, "max": 0}
+    guard = threading.Lock()
+
+    class _SlowFakeTokenizer:
+        def __call__(self, texts, **kwargs):
+            with guard:
+                tok_concurrent["count"] += 1
+                tok_concurrent["max"] = max(tok_concurrent["max"], tok_concurrent["count"])
+            time.sleep(0.02)
+            with guard:
+                tok_concurrent["count"] -= 1
+            return {"input_ids": _FakeTensor([[0, 1]]), "attention_mask": _FakeTensor([[1, 1]])}
+
+    class _FakeTensor:
+        def __init__(self, data):
+            self.data = data
+
+        @property
+        def shape(self):
+            return (len(self.data), len(self.data[0]) if self.data else 0)
+
+        def to(self, device):
+            return self
+
+        def unsqueeze(self, dim):
+            return self
+
+        def sum(self, dim):
+            return self
+
+        def clamp_min(self, v):
+            return self
+
+        def __mul__(self, other):
+            return self
+
+        def __truediv__(self, other):
+            return self
+
+        def cpu(self):
+            return self
+
+    class _FakeModelOutput:
+        last_hidden_state = _FakeTensor([[[0.0]]])
+
+    class _FakeModel:
+        def __call__(self, **kwargs):
+            with guard:
+                fwd_concurrent["count"] += 1
+                fwd_concurrent["max"] = max(fwd_concurrent["max"], fwd_concurrent["count"])
+            time.sleep(0.05)
+            with guard:
+                fwd_concurrent["count"] -= 1
+            return _FakeModelOutput()
+
+    class _FakeTorch:
+        class no_grad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *a):
+                return False
+
+        class nn:
+            class functional:
+                @staticmethod
+                def normalize(x, dim=-1):
+                    return x
+
+    enc.tokenizer = _SlowFakeTokenizer()
+    enc.model = _FakeModel()
+    enc.torch = _FakeTorch()
+
+    threads = [threading.Thread(target=enc.encode, args=(["text"],)) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert tok_concurrent["max"] == 1, "tokenizer calls must still be fully serialized"
+    assert fwd_concurrent["max"] > 1, "model forward passes must be able to overlap"
+
+
+def test_dense_encoder_groups_all_overflow_chunks_by_source_document():
+    enc = memory_server.DenseEncoder.__new__(memory_server.DenseEncoder)
+    enc._lock = threading.Lock()
+    enc.max_positions = 4
+
+    class _ListWithToList(list):
+        def tolist(self):
+            return list(self)
+
+    class _OverflowTokenizer:
+        def __call__(self, texts, **kwargs):
+            assert kwargs["truncation"] is True
+            assert kwargs["max_length"] == 4
+            assert kwargs["return_overflowing_tokens"] is True
+            return {
+                "overflow_to_sample_mapping": _ListWithToList([0, 0, 1]),
+                "input_ids": "bounded chunks",
+            }
+
+    class _Embeddings(list):
+        def tolist(self):
+            return list(self)
+
+    enc.tokenizer = _OverflowTokenizer()
+    enc._encode_from_tokenized = lambda inp: _Embeddings([
+        [1.0, 0.0], [0.5, 0.5], [0.0, 1.0]
+    ])
+    assert enc.encode_documents(["long first", "second"]) == [
+        [[1.0, 0.0], [0.5, 0.5]], [[0.0, 1.0]]
+    ]
+
+
 def test_budget_enforced(client):
     long_entry = " ".join(["tok"] * 600)  # 600 whitespace tokens > default 512
     r = client.post("/write", json={"episode_id": "e1", "entries": [long_entry]}).json()
@@ -76,6 +211,106 @@ def test_budget_partial_batch_atomic(client):
     r = client.post("/write", json={"episode_id": "e2", "entries": [ok_entry, over_entry]}).json()
     assert r["ok"] is False
     assert client.post("/dump", json={"episode_id": "e2"}).json()["entries"] == []
+
+
+def test_rejected_batch_does_not_consume_add_ids(client):
+    oversized = " ".join(["tok"] * 600)
+    rejected = client.post("/write", json={
+        "episode_id": "id-rollback", "entries": ["temporary", oversized],
+    }).json()
+    assert rejected["ok"] is False
+    accepted = client.post("/write", json={
+        "episode_id": "id-rollback", "entries": ["permanent"],
+    }).json()
+    assert accepted["ok"] is True
+    assert accepted["results"][0]["id"] == "m1"
+
+
+def test_unknown_edit_rejects_all_sibling_operations(client):
+    rejected = client.post("/write", json={
+        "episode_id": "unknown-atomic",
+        "entries": [
+            {"op": "add", "text": "must not survive"},
+            {"op": "delete", "id": "m999"},
+        ],
+    }).json()
+    assert rejected["ok"] is False
+    assert client.post("/dump", json={
+        "episode_id": "unknown-atomic",
+    }).json()["entries"] == []
+
+
+def test_write_rejects_near_duplicate_add(client):
+    first = client.post("/write", json={
+        "episode_id": "dup1",
+        "entries": [{"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"}],
+    }).json()
+    assert first["ok"] is True
+    rejected = client.post("/write", json={
+        "episode_id": "dup1",
+        "entries": [{"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"}],
+    }).json()
+    assert rejected["ok"] is False
+    assert "near-duplicate" in rejected["error"]
+    assert rejected["duplicate_of"] == "m1"
+    # rejected batch must not have consumed a second id or changed the bank
+    dump = client.post("/dump", json={"episode_id": "dup1"}).json()
+    assert len(dump["entries"]) == 1
+
+
+def test_write_skip_near_duplicate_check_allows_reconstructing_prior_state(client):
+    # Bulk-reseeding an episode with a memory state that was already legitimately
+    # built elsewhere (streaming validation, prefix-cache/baseline reconstruction)
+    # must not be blocked by the live-writer near-duplicate gate, even when that
+    # prior state itself contains near-duplicate entries (real writer memory banks
+    # do, per the step40 audit that motivated the gate in the first place).
+    rejected = client.post("/write", json={
+        "episode_id": "reseed1",
+        "entries": [
+            {"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"},
+            {"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"},
+        ],
+    }).json()
+    assert rejected["ok"] is False
+
+    accepted = client.post("/write", json={
+        "episode_id": "reseed1",
+        "skip_near_duplicate_check": True,
+        "entries": [
+            {"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"},
+            {"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"},
+        ],
+    }).json()
+    assert accepted["ok"] is True
+    dump = client.post("/dump", json={"episode_id": "reseed1"}).json()
+    assert len(dump["entries"]) == 2
+
+
+def test_write_accepts_update_of_near_duplicate_content(client):
+    client.post("/write", json={
+        "episode_id": "dup2",
+        "entries": [{"op": "add", "text": "Sam started a new diet and exercise routine last Monday"}],
+    })
+    accepted = client.post("/write", json={
+        "episode_id": "dup2",
+        "entries": [{
+            "op": "update", "id": "m1", "update_kind": "progression",
+            "text": "Sam started a new diet and exercise routine last Monday and it's made a huge difference",
+        }],
+    }).json()
+    assert accepted["ok"] is True
+
+
+def test_write_accepts_genuinely_different_add_despite_shared_vocabulary(client):
+    client.post("/write", json={
+        "episode_id": "dup3",
+        "entries": [{"op": "add", "text": "Evan shared a photo of a lake with a mountain in the background"}],
+    })
+    accepted = client.post("/write", json={
+        "episode_id": "dup3",
+        "entries": [{"op": "add", "text": "Evan suggested going hiking together next weekend"}],
+    }).json()
+    assert accepted["ok"] is True
 
 
 def test_commit_freezes(client):
@@ -277,6 +512,16 @@ class _FixedMaxPositionsDenseEncoder(_FakeDenseEncoder):
         return len(text.split())
 
 
+class _ChunkingFixedMaxPositionsDenseEncoder(_FixedMaxPositionsDenseEncoder):
+    supports_document_chunking = True
+
+    def encode(self, texts):
+        return [[1.0, 0.0] for _ in texts]
+
+    def encode_documents(self, texts):
+        return [[[1.0, 0.0]] for _ in texts]
+
+
 def test_write_rejects_entry_too_large_for_dense_encoder(client, monkeypatch):
     # Regression test: before this fix, an oversized entry was accepted at
     # write time (only the *total* store budget was checked, using the
@@ -303,6 +548,48 @@ def test_write_accepts_entry_within_dense_encoder_limit(client, monkeypatch):
         "episode_id": "dense-small", "entries": [small_entry], "budget_tokens": 4096,
     }).json()
     assert r["ok"] is True
+
+
+def test_write_accepts_long_entry_when_dense_encoder_chunks_losslessly(client, monkeypatch):
+    monkeypatch.setattr(
+        memory_server, "_dense_encoder", _ChunkingFixedMaxPositionsDenseEncoder()
+    )
+    huge_entry = " ".join(["tok"] * 600)
+    r = client.post("/write", json={
+        "episode_id": "dense-chunked", "entries": [huge_entry], "budget_tokens": 4096,
+    }).json()
+    assert r["ok"] is True
+    client.post("/commit", json={"episode_id": "dense-chunked"})
+    hits = client.post("/search", json={
+        "episode_id": "dense-chunked", "queries": ["tok"],
+        "topk": 1, "backend": "dense",
+    }).json()["result"][0]
+    assert len(hits) == 1
+
+
+def test_write_add_then_delete_same_id_in_one_transaction_does_not_crash(client, monkeypatch):
+    # Regression test (2026-08-02): a batch containing an add/update for id
+    # X followed later, in the same transaction, by a delete of X left X in
+    # touched_ids (populated when the add/update was processed) while
+    # already removed from `staged` (by the later delete) -- the dense-encoder
+    # size-check loop then did staged[eid] unconditionally and crashed the
+    # whole ASGI worker with an unhandled KeyError, taking down every trainer
+    # process connected to this server (a single malformed-looking but
+    # legal-per-op-schema transaction should never do that).
+    monkeypatch.setattr(memory_server, "_dense_encoder", _FixedMaxPositionsDenseEncoder())
+    r = client.post("/write", json={
+        "episode_id": "add-then-delete-same-id",
+        "entries": [
+            {"op": "add", "id": "m1", "text": "temporary fact", "source_span_ids": ["s1:1"]},
+            {"op": "delete", "id": "m1"},
+        ],
+        "budget_tokens": 4096,
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    d = client.post("/dump", json={"episode_id": "add-then-delete-same-id"}).json()
+    assert d["entries"] == []
 
 
 def test_dense_search_min_score_filters_irrelevant_entries(client, monkeypatch):

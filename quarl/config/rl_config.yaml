@@ -12,6 +12,11 @@ reward_model:
 
 actor_rollout_ref:
   rollout:
+    engine_kwargs:
+      sglang:
+        # Set to qwen3 by the Qwen3 launcher. Keep the model-agnostic base null:
+        # selecting a parser for a non-Qwen model would be a hidden behavior.
+        reasoning_parser: null
     multi_turn:
       max_assistant_turns: 10 # maximum assistant turns
       format: quark # quark or vllm
@@ -108,15 +113,14 @@ memsp:
   # which is why writer_adv_estimator is an explicit GRPO/REINFORCE++ ablation.
   mu_size_penalty: 0.01
   writer_invalid_penalty: -1.0   # invalid writer contracts cannot inherit reward from cached old memory
-  # parse_ops() keeps well-formed operations even when a sibling operation in
-  # the same response is malformed (envelope-level failures still hit
-  # writer_invalid_penalty above, unchanged). This scales a graduated penalty
-  # by the fraction of attempted operations that were invalid, instead of
-  # discarding the whole response's genuine content when only part of it
-  # was bad. 2026-07-22: added after finding real writer trajectories where a
-  # single malformed operation (e.g. one bad source_span_id) discarded
-  # several other well-formed operations in the same response.
-  writer_partial_invalid_penalty: 0.3
+  # Standard SGLang per-request cap for trainable roles. Zero inherits the
+  # rollout engine's response_length. This can keep the historical training
+  # distribution fixed while giving inference-only prefix writes more room.
+  trainable_max_new_tokens: 0
+  # parse_ops() is atomic and fail-closed: malformed JSON, obsolete XML
+  # wrappers, a wrong top-level schema, or one malformed child operation
+  # invalidates the complete response and executes zero operations. No sibling
+  # salvage, suffix repair, coercion, or graduated partial-operation reward.
   # When true, the writer's per-question F1 component is (post-write solver F1
   # - pre-write solver F1) instead of raw post-write F1 -- isolating THIS
   # turn's causal contribution from facts the memory already had before this
@@ -130,14 +134,97 @@ memsp:
   # sufficiency, averaged uniformly across represented question types.
   writer_grounded_credit: 0.3
   writer_type_balanced_reward: true
-  # All three active roles retain their complete post-filter data but take one
-  # full-role-batch optimizer step each. False restores the old behavior where
-  # a role took one optimizer step per fixed-size PPO mini-batch and therefore
-  # solver trajectory volume implicitly dominated the shared policy.
+  # Solver-only shaping: subtract this amount per search call that returned no
+  # new evidence.
+  #
+  # DISABLED 2026-08-03 (was 0.05). This is a small CONSISTENT penalty competing
+  # against a large NOISY F1 reward (sd 0.41). After GRPO group centering the
+  # low-variance term dominates, so the only thing the solver reliably learned
+  # was "search less": mean search count collapsed 2.0 -> 1.1 within 10 steps in
+  # every w3 arm, while pre-penalty w2 arms held ~1.9-2.1. Retrieval failure is
+  # already 25% of all validation loss, so this actively attacked the second
+  # largest error bucket. Re-enable only as an explicit ablation, never as a
+  # default. See ANTIPATTERNS.md #3.
+  solver_search_efficiency_penalty: 0.0
+  # All three active roles retain their complete post-filter data and take the
+  # SAME number of optimizer steps, so a role with more trajectory volume cannot
+  # implicitly buy more updates. False restores per-fixed-minibatch stepping.
   equal_role_updates: true
+  # Optimizer steps per role per PPO epoch under equal_role_updates. Was
+  # hardcoded to 1 until 2026-08-03, which capped a full 60-step run at 60
+  # updates per role and produced the flat warm-start curves in the archived
+  # ledger. Equal steps and enough steps are separate requirements.
+  role_optimizer_steps: 4
+  # Which solver branches reach the optimizer. The requirement is two-sided:
+  # never train on a question the memory cannot answer, and never reject one it
+  # can.
+  #   judge    - (default, reproduces every row in outputs/results.tsv) trust the
+  #              frozen sufficiency judge's prediction. Measured on w2_qprop32
+  #              over 60 steps / 9,712 solver GRPO groups, it fails both halves:
+  #              it ADMITS 928 all-zero groups (no rollout scored anything, so
+  #              nothing shows the question was answerable) and REJECTS 1,201
+  #              groups that carried real within-group reward variance, +55% more
+  #              gradient-carrying data than the 2,196 it keeps. 6.7% of rejected
+  #              branches were answered at F1>=0.8 from the same memory it called
+  #              insufficient. It also skews the mix -- retention passes at 0.801
+  #              (0% of validation, grows 25.2%->34.4% of trained) versus temporal
+  #              at 0.490 (22.7% of validation, shrinks 28.8%->24.1%) -- selects
+  #              for easy questions (kept branches average 0.557 solver reward
+  #              versus 0.163 discarded), and swings trained rows per step 28.5x
+  #              (12 to 342) on frozen-model behaviour alone.
+  #   solvable - decide from what actually happened: admit a group when at least
+  #              one rollout scored above zero, drop all-zero groups outright.
+  #              Dropping is not redundant with GRPO's zero advantage; per this
+  #              project's own writer rule, entropy/KL gradients can still move
+  #              the policy on retained rows.
+  #   none     - no filter; explicit control, relies on group centering alone.
+  #   frontier - (default since 2026-08-03) Skill-Self-Play's actual curriculum
+  #              rule, which this codebase previously had no equivalent of: admit
+  #              a group only when its empirical solver success rate falls inside
+  #              [frontier_lo, frontier_hi]. All-zero groups (37.9% of measured
+  #              groups) carry no evidence the question was answerable; all-correct
+  #              groups carry no gradient. Both are dropped rather than left to
+  #              contribute zero advantage, because entropy/KL gradients still move
+  #              the policy on retained rows -- the same reasoning this project
+  #              already applies to the writer. See ANTIPATTERNS.md #2.
+  solver_branch_filter: frontier
+  # Skill-SP uses [0.25, 0.75] with K=10 probes. With rollout_n=5 the realizable
+  # success rates are {0, .2, .4, .6, .8, 1}, so this band keeps .2-.8 and drops
+  # only the fully-saturated ends.
+  frontier_lo: 0.05
+  frontier_hi: 0.95
+  # Roles share one model but remain separate PPO/GRPO objectives. The default
+  # preserves historical order. rotate_role_update_order=true cyclically moves
+  # the first/last role by outer step, providing a direct last-mover-interference
+  # test without changing rewards, batches, or estimator settings.
+  role_update_order: [writer, solver, qproposer]
+  rotate_role_update_order: false
+  # Opt-in bounded FSDP gradient sketches. Logs distributed approximate cosine
+  # between each role's accumulated pre-clip gradient in actual update order.
+  # Disabled in the reference to avoid the extra collective until an explicit
+  # interference arm is launched.
+  gradient_alignment_probe: false
+  gradient_alignment_samples: 8192
   validation_max_batches: 999     # clamp to len(val_dataloader): evaluate both held-out conversations fully
+  # Optional saved val/step_NNNN_memory.json. When set, validation skips the
+  # current writer and answers from these identical frozen banks, isolating
+  # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
+  # writer->retriever->solver validation.
+  validation_fixed_memory_path: null
   prefix_refresh:
     enable: true
+    # Prefix/validation rebuilds are inference-only and therefore can use the
+    # SGLang JSON-schema grammar without creating a PPO log-prob mismatch.
+    # For Qwen3, setting rollout.engine_kwargs.sglang.reasoning_parser=qwen3
+    # preserves native thinking and constrains only the post-</think> payload.
+    # Training writer rollouts remain unconstrained and strictly penalized:
+    # their old/new log-probs are computed by the FSDP actor, which does not
+    # currently replay SGLang's grammar mask.
+    json_schema_constraint: true
+    # Zero inherits rollout response_length. Native thinking and exhaustive
+    # atomic JSON share one generation envelope, so production launchers may
+    # reserve a larger inference-only cap while trainable roles stay fixed.
+    max_new_tokens: 0
     max_age_steps: 5              # hard bound; never rely on KL alone
     kl_threshold: 0.02            # refresh earlier when any role drifts this far
     # Best-of-N refresh (2026-07-20): a single temperature=0 greedy rollout
@@ -147,9 +234,10 @@ memsp:
     # never recovered). n_candidates=1 (default) reproduces exact prior
     # behavior (temperature forced to 0.0). n_candidates>1 draws independent
     # full rollouts at `temperature` and keeps, per stream, the richest one
-    # whose own contract-valid rate clears `contract_valid_floor`; falls back
-    # to the previous cache only if every candidate for that stream fails the
-    # floor. Does not change refresh cadence/staleness.
+    # whose own contract-valid rate clears `contract_valid_floor`. If every
+    # candidate for an already-installed stream fails, retain its previous
+    # cache; at step-0 bootstrap, where no safe cache exists, fail loudly and
+    # save raw attempts instead of installing malformed state.
     n_candidates: 1
     temperature: 0.7
     contract_valid_floor: 0.7
@@ -174,6 +262,13 @@ memsp:
   proposer_retrieval_topk: 24
   judge_retrieval_topk: 32         # high-recall writer oracle; solver search is evaluated separately
   memory_server_url: http://localhost:8100
+  memory_server_timeout_s: 90.0   # trainer's own direct write/commit/reset/dump/search
+                                   # calls to the memory server (_mem in memsp_ray_trainer.py)
+                                   # -- separate from the solver search-tool's own timeout
+                                   # (examples/sglang_multiturn/config/tool_config/
+                                   # memory_search_tool_config.yaml / TOOL_TIMEOUT), which
+                                   # this does NOT share. Match that value; both grow the
+                                   # same way as memory banks get larger over training.
   require_memory_tokenizer: true # fail fast unless server uses the policy tokenizer
   questions_per_dialog: 10        # compatibility cap on unique self-play questions per
                                    # dialog; never cycle-pad a shorter accepted set
@@ -198,7 +293,18 @@ memsp:
     sessions_parquet: null        # stage 4: defaults to $REPO_DIR/data/streams/locomo_sessions.parquet
     temperature: 0.9              # proposer sampling temperature
     n_candidates: 16              # enough candidates to fill six live slots at measured pass rates
-    invalid_penalty: -1.0         # below valid difficulty [0,1]; unparseable/gate-rejected only
+    invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
+                                  # CHANGED 2026-08-03 from -1.0. Skill-Self-Play
+                                  # GATES the difficulty reward on validity
+                                  # (1{valid} * difficulty); it does not ADD a
+                                  # penalty larger than the entire difficulty
+                                  # range. With -1.0 and a measured scored_frac of
+                                  # only 0.02-0.14, ~90% of proposer gradient was
+                                  # "avoid the format gates" and <=14% was the
+                                  # actual minimax objective. 0.0 keeps invalid
+                                  # candidates below every valid one under the
+                                  # REINFORCE++ baseline without drowning the
+                                  # objective. See ANTIPATTERNS.md #4.
     coverage_gap_enable: false    # isolated ablation; the reference proposer remains solver-F1-only
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
                                   # memory supports an otherwise valid, slotted question
@@ -211,8 +317,18 @@ memsp:
                                   # reward alone (already SSP-style) keeps quality
                                   # in check, per gate_candidate's own docstring.
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
-    reward_type: one_minus_acc    # 1-s over judge-passing branches (SSP minimax);
-                                  # or intermediate_difficulty = 4*s*(1-s)
+    reward_type: intermediate_difficulty
+                                  # 4*s*(1-s), peaked at s=0.5.
+                                  # CHANGED 2026-08-03 from one_minus_acc (1-s).
+                                  # 1-s is maximized at s->0, i.e. it pays the
+                                  # proposer most for questions the solver can
+                                  # NEVER answer -- the judge gate is the only
+                                  # thing bounding it, and a question can pass the
+                                  # judge and still be unanswerable in practice.
+                                  # Skill-Self-Play uses 1-2|v-0.5|, peaked at 0.5,
+                                  # for exactly this reason. Both are frontier
+                                  # objectives only if the pool is also filtered;
+                                  # see solver_branch_filter: frontier.
     stage4_quota: {single_hop: 0.25, multi_hop: 0.25, temporal: 0.25, retention: 0.25}
                                   # Equal weight across the four active self-play qtypes.
                                   # open_domain is intentionally absent (no generator implemented;

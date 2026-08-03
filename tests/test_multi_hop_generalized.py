@@ -1,16 +1,19 @@
 """Regression tests for exact-turn, retrieval-grounded multi-hop proposals."""
 
 import json
+import re
 import random
 
 from quarl.memsp.live_proposer import (
     build_proposer_row,
     deduplicate_retrieved_memory_ids,
+    evidence_label_map,
     exact_turn_spans,
     historical_spans_from_retrieved_ids,
     parse_candidate,
     parse_candidate_details,
     sample_stage4_task,
+    _temporal_span,
 )
 from quarl.memsp.question_factory import Factory, QTYPES, generation_schema
 
@@ -96,11 +99,78 @@ def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
     prompt = row["prompt"][1]["content"]
     assert "CURRENT SESSION:" in prompt
     assert "RETRIEVED HISTORICAL EVIDENCE:" in prompt
-    assert "s2:1" in prompt and "s2:3" in prompt and "s1:1" in prompt
     assert "relation label" in prompt
     assert '"evidence_ids"' in prompt
     assert "Allowed relations" not in prompt
     assert "fact_from_excerpt" not in prompt
+    # Evidence is cited by dense E# labels; the raw sparse span IDs the
+    # proposer used to mistranscribe are no longer part of its alphabet.
+    labels = evidence_label_map(spans)
+    assert set(labels) == {f"E{i}" for i in range(1, len(spans) + 1)}
+    for label in labels:
+        assert f"[{label} | timestamp=" in prompt
+    for span_id in labels.values():
+        assert span_id not in prompt
+
+
+def test_multihop_labels_follow_prompt_reading_order():
+    """Label numbering must match the order the prompt prints evidence in."""
+    prefix, new, memory = _window()
+    spans = exact_turn_spans(new, "current")
+    spans += historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
+    labels = evidence_label_map(spans)
+    prompt = build_proposer_row("w", "stream", "multi_hop", spans, 0)["prompt"][1]["content"]
+    positions = [prompt.index(f"[{label} |") for label in sorted(labels, key=lambda x: int(x[1:]))]
+    assert positions == sorted(positions)
+    current_ids = {s["span_id"] for s in spans if s.get("source_kind") == "current"}
+    # every current-session span is labelled before any historical one
+    current_labels = {int(k[1:]) for k, v in labels.items() if v in current_ids}
+    assert max(current_labels) == len(current_labels)
+
+
+def test_multihop_answer_length_limit_is_stated_not_just_enforced():
+    """442 of 1,133 real parse rejections were over-long verbatim turn copies."""
+    prefix, new, memory = _window()
+    spans = exact_turn_spans(new, "current")
+    prompt = build_proposer_row("w", "stream", "multi_hop", spans, 0)["prompt"][1]["content"]
+    assert "120 characters" in prompt
+    assert "Speaker:" in prompt
+
+
+def test_multihop_labels_resolve_to_span_ids_and_reject_unknown_labels():
+    prefix, new, memory = _window()
+    spans = exact_turn_spans(new, "current")
+    spans += historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
+    labels = evidence_label_map(spans)
+    first, second = "E1", f"E{len(labels)}"
+    raw = json.dumps({
+        "evidence_ids": [first, second],
+        "question": "What breed is the dog Mel moved with to Munich?",
+        "answer": "husky",
+    })
+    q, a, evidence_ids = parse_candidate_details(
+        raw, "multi_hop", set(labels.values()), labels
+    )
+    assert (q, a) == ("What breed is the dog Mel moved with to Munich?", "husky")
+    # downstream gating/provenance still receives exact span IDs
+    assert evidence_ids == [labels[first], labels[second]]
+
+    beyond = json.dumps({
+        "evidence_ids": ["E1", f"E{len(labels) + 5}"],
+        "question": "q", "answer": "a",
+    })
+    assert parse_candidate_details(
+        beyond, "multi_hop", set(labels.values()), labels
+    ) == (None, None, [])
+
+    # a raw span ID is no longer a citation the proposer may use
+    raw_span = json.dumps({
+        "evidence_ids": [labels["E1"], labels[second]],
+        "question": "q", "answer": "a",
+    })
+    assert parse_candidate_details(
+        raw_span, "multi_hop", set(labels.values()), labels
+    ) == (None, None, [])
 
 
 def test_multihop_schema_and_parser_use_evidence_ids():
@@ -134,6 +204,41 @@ def test_multihop_parser_rejects_bad_evidence_contracts():
         assert parse_candidate_details(
             raw, "multi_hop", {"s1:1", "s2:1"}
         ) == (None, None, [])
+
+
+def test_temporal_instruction_asks_for_event_time_not_the_recording_date():
+    """73.8% of accepted temporal training questions asked when something was
+    *said*, whose answer is just the session timestamp attached to every entry.
+    0% of validation temporal questions are that shape -- the curriculum was
+    training the exact behaviour the metric penalises."""
+    from quarl.memsp.question_factory import GEN_INSTRUCTIONS
+
+    temporal = GEN_INSTRUCTIONS["temporal"]
+    assert "WHEN AN EVENT HAPPENED" in temporal
+    # the undated-event protection must survive, expressed as a decline
+    assert "Never assign the session date to an undated event" in temporal
+    assert "return empty question and answer strings" in temporal
+    assert "do NOT fall back to" in temporal
+    # an anchored weekday answer is explicitly permitted and must not collide
+    # with gate_T's bare-relative-answer rejection
+    assert "the Tuesday before 20 July 2023" in temporal
+    assert not re.search(
+        r"\b(?:today|yesterday|tomorrow|recently|last\s+\w+|next\s+\w+|\d+\s+\w+\s+ago)\b",
+        "the Tuesday before 20 July 2023", re.I,
+    )
+
+
+def test_live_temporal_sampler_prefers_event_time_over_communication_act():
+    sessions = [{
+        "session_id": "s1", "timestamp": "8 May 2023", "turns": [
+            {"speaker": "A", "text": "I mentioned my painting and shared a photo."},
+            {"speaker": "B", "text": "That sounds wonderful."},
+            {"speaker": "A", "text": "I painted the sunrise last year."},
+            {"speaker": "B", "text": "The colors look beautiful."},
+        ],
+    }]
+    span = _temporal_span(sessions, random.Random(0))
+    assert "last year" in span["text"]
 
 
 def test_multihop_can_be_sampled_without_prefix_history():

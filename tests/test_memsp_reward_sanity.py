@@ -20,6 +20,77 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+from quarl.trainer.ppo.memsp_ray_trainer import (
+    _answer_tokens_in_observations,
+    _has_near_duplicate_query,
+    _useful_search_calls,
+    _wasted_search_calls,
+)
+
+
+# Verbatim shapes taken from real w2_qprop32 solver rollouts.
+_REAL_ROLLOUT = (
+    "<think>looking</think>\n"
+    '<search>Melanie pets names</search><information>\n'
+    '[{"id": "m58", "fact": "Melanie\'s family has a dog named Luna and a cat named Oliver"}]'
+    "</information>\n\n"
+    "<search>Melanie pet names</search><information>\n"
+    "no new results; entries returned by earlier searches were omitted</information>\n\n"
+    "<search>Melanie animals</search><information>\n"
+    "search budget exhausted; answer now using the information already returned. "
+    "Do not issue another search.</information>\n\n"
+    "<answer>Luna and Oliver</answer>"
+)
+
+
+def test_search_efficiency_diagnostics_separate_useful_from_wasted_calls():
+    # three search calls, only the first returned an actual memory entry
+    assert _useful_search_calls(_REAL_ROLLOUT) == 1
+    assert _wasted_search_calls(_REAL_ROLLOUT) == 2
+
+
+def test_near_duplicate_query_detection_matches_gate_d_similarity_rule():
+    """Token Jaccard, the same rule and scale gate D uses for novelty.
+
+    Real rollouts include exact repeats ("Audrey dogs explore" twice, 18% of
+    rollouts) which must always flag. "Melanie pets names" -> "Melanie pet
+    names" sits at Jaccard 0.5: a real near-duplicate in substance, below the
+    0.6 default. Both boundaries are asserted so the reported rate is never
+    silently redefined by a threshold change.
+    """
+    repeat = (
+        "<search>Audrey dogs explore</search><information>[{\"id\": \"m1\"}]</information>"
+        "<search>Audrey dogs explore</search><information>no new results</information>"
+        "<answer>parks</answer>"
+    )
+    assert _has_near_duplicate_query(repeat) is True
+    assert _has_near_duplicate_query(_REAL_ROLLOUT) is False
+    assert _has_near_duplicate_query(_REAL_ROLLOUT, threshold=0.5) is True
+
+
+def test_near_duplicate_detection_accepts_a_genuine_reformulation():
+    response = (
+        "<search>Audrey puppy Pixie</search><information>[{\"id\": \"m1\"}]</information>"
+        "<search>dog friendly cafes city</search><information>[{\"id\": \"m2\"}]</information>"
+        "<answer>Pixie</answer>"
+    )
+    assert _has_near_duplicate_query(response) is False
+    assert _useful_search_calls(response) == 2
+    assert _wasted_search_calls(response) == 0
+
+
+def test_evidence_hit_rate_reads_only_retrieved_observations():
+    # gold tokens present in what retrieval returned
+    assert _answer_tokens_in_observations(_REAL_ROLLOUT, "Luna and Oliver") == 1.0
+    # an answer the model produced but retrieval never supplied scores 0 --
+    # this is the split between "never saw it" and "saw it and misread it"
+    assert _answer_tokens_in_observations(_REAL_ROLLOUT, "Rex") == 0.0
+    assert _answer_tokens_in_observations(_REAL_ROLLOUT, "") == 0.0
+    # the model's own <answer> text must not count as evidence
+    assert _answer_tokens_in_observations(
+        "<answer>parks and trails</answer>", "parks and trails"
+    ) == 0.0
 import torch
 from tensordict import TensorDict
 
@@ -65,6 +136,7 @@ def _trainer_stub(
     mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty",
     grounded_credit=0.3, delta_f1=False,
     coverage_gap_enable=False, coverage_gap_reward=0.5,
+    search_efficiency_penalty=0.0,
 ):
     """A bare object carrying only the attributes the two reward functions
     actually read from `self` -- bypasses MemSPRayTrainer.__init__ (Ray/FSDP)
@@ -76,6 +148,8 @@ def _trainer_stub(
         writer_grounded_credit=grounded_credit,
         writer_type_balanced_reward=True,
         writer_delta_f1=delta_f1,
+        solver_search_efficiency_penalty=search_efficiency_penalty,
+        dense_entry_max_tokens=512,
         qprop_invalid_penalty=invalid_penalty,
         qprop_reward_type=reward_type,
         qprop_coverage_gap_enable=coverage_gap_enable,
@@ -169,8 +243,8 @@ def _writer_reward(
     return float(writer_rewards[0, 3]), metrics
 
 
-def _solver_score(response_text, gold, qtype="single_hop"):
-    stub = _trainer_stub()
+def _solver_score(response_text, gold, qtype="single_hop", search_efficiency_penalty=0.0):
+    stub = _trainer_stub(search_efficiency_penalty=search_efficiency_penalty)
     stub.tokenizer = _StubTokenizer([response_text])
     solver_batch = _dp(
         (1, 4),
@@ -439,6 +513,74 @@ def test_solver_no_longer_penalized_for_duplicate_search_queries():
     assert score == pytest.approx(1.0)
 
 
+def test_solver_policy_reward_penalizes_wasted_search_without_changing_raw_f1():
+    response = (
+        "<search>Caroline adoption</search>"
+        "<information>[{\"id\":\"m1\",\"fact\":\"Caroline researched adoption agencies\"}]</information>"
+        "<search>Caroline agencies</search>"
+        "<information>no new results; entries returned earlier were omitted</information>"
+        "<answer>Adoption agencies</answer>"
+    )
+    unshaped = _solver_score(response, "Adoption agencies")
+    shaped = _solver_score(
+        response, "Adoption agencies", search_efficiency_penalty=0.05
+    )
+    assert unshaped == pytest.approx(1.0)
+    assert shaped == pytest.approx(0.95)
+
+
+def test_role_reward_components_are_attached_to_exact_outputs():
+    stub = _trainer_stub(search_efficiency_penalty=0.05)
+    response = (
+        "<search>Caroline adoption</search>"
+        "<information>no results</information>"
+        "<answer>Adoption agencies</answer>"
+    )
+    stub.tokenizer = _StubTokenizer([response])
+    extra = {
+        "answer": "Adoption agencies", "qtype": "single_hop",
+        "writer_idx": 0, "q_idx": 0, "search_mode": 1,
+    }
+    solver_batch = _dp(
+        (1, 4), non_tensor_batch={"extra_info": np.array([extra], dtype=object)}
+    )
+    writer_batch = _dp((1, 4))
+    record = {
+        "n_tokens": 10, "budget": 512, "entries": [{"fact": "x"}],
+        "overflow": False, "contract_valid": True,
+    }
+    _, solver_rewards, _, _ = MemSPRayTrainer._compute_memsp_rewards(
+        stub, writer_batch, solver_batch, [record], [[1]],
+        [[{"kind": "new", "qtype": "single_hop"}]],
+    )
+    assert extra["solver_raw_f1_reward"] == pytest.approx(1.0)
+    assert extra["solver_wasted_search_calls"] == 1
+    assert extra["solver_search_efficiency_penalty"] == pytest.approx(0.05)
+    assert extra["solver_policy_reward"] == pytest.approx(0.95)
+    assert float(solver_rewards[0, 3]) == pytest.approx(0.95)
+    assert record["writer_reward_components"]["final_reward"] == pytest.approx(
+        record["writer_reward_components"]["content_reward"]
+        - record["writer_reward_components"]["size_penalty"]
+    )
+
+
+def test_solver_one_malformed_search_zeroes_reward_even_alongside_a_clean_one():
+    """2026-08-01: the reward gate used to check only 'does at least one
+    valid query exist' (extract_search_queries non-empty) -- a response with
+    one clean search AND a separate malformed/dangling search elsewhere still
+    earned full credit. Real data showed this under-corrected the original
+    malformed-search bug fix (qprop32 step30: 0.3473 loose vs 0.3386 strict).
+    The gate now uses search_contract_valid, matching extract_answer's own
+    fail-the-whole-response-on-any-malformation precedent: one bad attempt
+    must zero the reward even alongside an otherwise-clean one."""
+    score = _solver_score(
+        "<search>where does she live</search><search>dangling with no close"
+        "<answer>Paris</answer>",
+        gold="Paris",
+    )
+    assert score == 0.0
+
+
 def test_solver_temporal_date_format_equivalence():
     score = _solver_score(
         "<search>q</search><answer>20 July 2022</answer>", gold="2022-07-20", qtype="temporal"
@@ -477,6 +619,8 @@ def test_qprop_invalid_candidate_gets_flat_penalty_regardless_of_stage():
     ]
     rewards, _ = _qprop_reward(cands, {}, slotted_ks=[])
     assert rewards == [-1.0, -1.0, -1.0]
+    assert all(cand["proposer_reward"] == -1.0 for cand in cands)
+    assert all(cand["proposer_reward_components"]["trainable"] for cand in cands)
 
 
 def test_qprop_valid_but_unsupported_gets_literal_zero_not_a_penalty():
@@ -579,6 +723,23 @@ def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questio
     assert r_unsolvable[0] > r_calibrated[0]
 
 
+def test_reward_contract_prompts_disclose_exact_role_objectives():
+    stub = _trainer_stub(
+        mu=0.01, invalid_penalty=-1.0, reward_type="one_minus_acc",
+        grounded_credit=0.3, delta_f1=True, search_efficiency_penalty=0.05,
+    )
+    writer = MemSPRayTrainer._writer_reward_contract(stub)
+    solver = MemSPRayTrainer._solver_reward_contract(stub, True)
+    proposer = MemSPRayTrainer._qproposer_reward_contract(stub)
+    assert "0.7 * (post-write minus pre-write solver token-F1)" in writer
+    assert "0.01 * (post-write minus pre-write memory tokens)" in writer
+    assert "retrieval encoder's hard limit of 512 tokens" in writer
+    assert "Only the text inside exactly one complete <answer>" in solver
+    assert "0.05 * wasted search calls" in solver
+    assert "reward = 1 - s" in proposer
+    assert "never repaired, canonicalized, or replaced" in proposer
+
+
 def test_qprop_never_slotted_valid_candidate_filled_to_scored_mean_not_penalized():
     """A valid candidate that never got a live solver slot (capacity, not its
     fault) must not be pushed below the REINFORCE++ baseline like an actual
@@ -598,3 +759,46 @@ def test_qprop_never_slotted_valid_candidate_filled_to_scored_mean_not_penalized
     difficulty_k0 = 4.0 * 0.8 * 0.2  # intermediate_difficulty default
     assert float(vals[0, 3]) == pytest.approx(difficulty_k0)
     assert float(vals[1, 3]) == pytest.approx(difficulty_k0)  # filled to scored mean, not 0
+
+
+def _solver_extra(rows):
+    return [{"writer_idx": w, "q_idx": q, "judge_pass": j} for w, q, j in rows]
+
+
+class _FilterOnly:
+    """Exercise the branch selector without constructing a full trainer."""
+    from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer
+    _select = MemSPRayTrainer._select_solver_update_rows
+
+    def __init__(self, mode):
+        self.solver_branch_filter = mode
+
+    def select(self, extra, acc):
+        return type(self)._select(self, extra, acc)
+
+
+def test_solver_branch_filter_modes_are_two_sided():
+    # group A: judge said no, but a rollout scored -> demonstrably solvable
+    # group B: judge said yes, but every rollout scored zero -> no evidence
+    # group C: judge said yes and a rollout scored -> uncontroversial
+    extra = _solver_extra([(0, 0, 0), (0, 0, 0), (0, 1, 1), (0, 1, 1), (1, 0, 1), (1, 0, 1)])
+    acc = {(0, 0): [0.0, 0.6], (0, 1): [0.0, 0.0], (1, 0): [0.4, 0.9]}
+
+    judge = _FilterOnly("judge").select(extra, acc)
+    # the historical filter rejects the solvable group and admits the unsolvable one
+    assert judge == [2, 3, 4, 5]
+
+    solvable = _FilterOnly("solvable").select(extra, acc)
+    # never reject a question the memory demonstrably answered ...
+    assert 0 in solvable and 1 in solvable
+    # ... and never train on one nothing could answer
+    assert 2 not in solvable and 3 not in solvable
+    assert solvable == [0, 1, 4, 5]
+
+    assert _FilterOnly("none").select(extra, acc) == [0, 1, 2, 3, 4, 5]
+
+
+def test_solver_branch_filter_solvable_handles_empty_accumulator():
+    extra = _solver_extra([(0, 0, 1), (0, 0, 1)])
+    assert _FilterOnly("solvable").select(extra, {}) == []
+    assert _FilterOnly("solvable").select(extra, None) == []

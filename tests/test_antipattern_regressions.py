@@ -1,0 +1,270 @@
+"""Regression tests for the 2026-08-03 root-cause audit.
+
+Each test pins one defect documented in ANTIPATTERNS.md. These are contract
+tests: they exist so a future refactor cannot silently reintroduce a failure
+mode that already cost this project an entire experiment generation.
+"""
+
+import copy
+
+import numpy as np
+import pytest
+
+from quarl.memsp.scoring import (
+    best_token_f1,
+    best_token_f1_canonical,
+    token_bleu,
+    token_f1,
+    token_f1_lenient,
+)
+from quarl.memsp.stage2_prompts import resolve_relative_dates_in_fact
+from quarl.worker.fsdp_worker import role_update_minibatch_size
+
+
+# --------------------------------------------------------------------------
+# #1 optimizer-step starvation
+# --------------------------------------------------------------------------
+
+def test_equal_role_update_takes_more_than_one_optimizer_step():
+    """The historical bug: a whole role batch collapsed to ONE optimizer step.
+
+    256 rows at micro-batch 1 with role_optimizer_steps=4 must yield a
+    mini-batch of 64, i.e. 4 steps -- not 256 (1 step).
+    """
+    assert role_update_minibatch_size(
+        256, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
+    ) == 64
+
+
+def test_equal_role_updates_still_equal_across_uneven_roles():
+    """The property worth keeping: more rows must not buy more optimizer steps."""
+    writer = role_update_minibatch_size(
+        32, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
+    )
+    solver = role_update_minibatch_size(
+        256, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
+    )
+    assert 32 // writer == 256 // solver == 4
+
+
+def test_role_optimizer_steps_degrades_instead_of_raising_on_small_batch():
+    """Retained row counts vary per step; a small batch must never abort a run."""
+    assert role_update_minibatch_size(
+        2, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
+    ) == 1
+
+
+def test_role_optimizer_steps_one_preserves_historical_behavior():
+    assert role_update_minibatch_size(
+        256, 8, 1, full_role_batch_update=True, role_optimizer_steps=1
+    ) == 256
+
+
+def test_non_full_role_update_ignores_role_optimizer_steps():
+    assert role_update_minibatch_size(
+        256, 8, 1, full_role_batch_update=False, role_optimizer_steps=4
+    ) == 8
+
+
+# --------------------------------------------------------------------------
+# #5 extra_info dict aliasing after DataProto.repeat
+# --------------------------------------------------------------------------
+
+def test_np_repeat_on_object_array_aliases_dicts():
+    """Pin the upstream footgun itself, so the fix is never assumed unnecessary."""
+    original = np.array([{"a": 0}], dtype=object)
+    repeated = np.repeat(original, 3, axis=0)
+    repeated[0]["a"] = 99
+    assert repeated[1]["a"] == 99, "np.repeat shares references (this is the bug)"
+
+
+def test_unalias_repeated_dicts_gives_each_rollout_its_own_dict():
+    from quarl.trainer.ppo.memsp_ray_trainer import unalias_repeated_dicts
+
+    class _Batch:
+        def __init__(self, values):
+            self.non_tensor_batch = {"extra_info": values}
+
+    batch = _Batch(np.repeat(np.array([{"a": 0}], dtype=object), 3, axis=0))
+    unalias_repeated_dicts(batch, "extra_info")
+    values = batch.non_tensor_batch["extra_info"]
+    values[0]["a"] = 99
+    assert [v["a"] for v in values] == [99, 0, 0]
+
+
+def test_unalias_repeated_dicts_is_a_noop_for_missing_key():
+    from quarl.trainer.ppo.memsp_ray_trainer import unalias_repeated_dicts
+
+    class _Batch:
+        def __init__(self):
+            self.non_tensor_batch = {}
+
+    batch = _Batch()
+    unalias_repeated_dicts(batch, "extra_info")  # must not raise
+    assert batch.non_tensor_batch == {}
+
+
+# --------------------------------------------------------------------------
+# #6 reported metric must stay paper-comparable
+# --------------------------------------------------------------------------
+
+def test_canonical_token_f1_matches_published_squad_definition():
+    """Byte-compatible with memory-R2's compute_f1: set intersection, no stemming."""
+    # Correct answer the canonical metric is *supposed* to score 0 -- keeping
+    # this exact behaviour is what makes our numbers comparable to the paper.
+    assert token_f1("three", "3") == 0.0
+    assert token_f1("painting", "paint") == 0.0
+    # Standard behaviour.
+    assert token_f1("the cat", "a cat") == 1.0
+    assert token_f1("", "") == 1.0
+    assert token_f1("cat", "") == 0.0
+
+
+def test_canonical_token_f1_uses_set_not_multiset_intersection():
+    # pred repeats a token that also repeats in gold: set counts it once.
+    assert token_f1("cat cat", "cat cat") == 0.5
+
+
+def test_lenient_f1_recovers_number_words_and_morphology():
+    assert token_f1_lenient("three", "3") == 1.0
+    assert token_f1_lenient("3", "three") == 1.0
+    assert token_f1_lenient("running in the mornings", "running in the morning") == 1.0
+
+
+def test_lenient_stemming_does_not_collapse_short_words():
+    """Over-eager stemming would make 'bed'/'bad' or 'is'/'i' collide."""
+    assert token_f1_lenient("bed", "bad") == 0.0
+    assert token_f1_lenient("aged", "age") == 0.0
+
+
+def test_reward_path_is_lenient_and_report_path_is_canonical():
+    assert best_token_f1("three", ["3"]) == 1.0
+    assert best_token_f1_canonical("three", ["3"]) == 0.0
+
+
+def test_token_bleu_applies_brevity_penalty():
+    assert token_bleu("a b c", "a b c") == 1.0
+    assert 0.0 < token_bleu("cat", "cat sat on mat") < 1.0
+    assert token_bleu("", "cat") == 0.0
+
+
+# --------------------------------------------------------------------------
+# #7 writer must not store unresolved relative time
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "fact,timestamp,expected",
+    [
+        (
+            "Caroline attended an LGBTQ support group yesterday",
+            "1:56 pm on 8 May, 2023",
+            "Caroline attended an LGBTQ support group yesterday (7 May 2023)",
+        ),
+        (
+            "Melanie made a plate today",
+            "1:33 pm on 25 August, 2023",
+            "Melanie made a plate today (25 August 2023)",
+        ),
+        (
+            "Sam ran a race 3 days ago",
+            "4:33 pm on 12 July, 2023",
+            "Sam ran a race 3 days ago (9 July 2023)",
+        ),
+    ],
+)
+def test_relative_dates_are_resolved_against_the_session(fact, timestamp, expected):
+    assert resolve_relative_dates_in_fact(fact, timestamp) == expected
+
+
+def test_last_weekday_resolves_to_the_most_recent_earlier_occurrence():
+    # 27 June 2023 is a Tuesday; "last Friday" is 23 June 2023.
+    out = resolve_relative_dates_in_fact("Caroline went last Friday", "27 June, 2023")
+    assert out == "Caroline went last Friday (23 June 2023)"
+
+
+def test_last_weekday_on_the_same_weekday_goes_back_a_full_week():
+    # 27 June 2023 is a Tuesday; "last Tuesday" must be 20 June, not 27 June.
+    out = resolve_relative_dates_in_fact("Sam went last Tuesday", "27 June, 2023")
+    assert out == "Sam went last Tuesday (20 June 2023)"
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [
+        "Melanie shared a painting she painted last year",
+        "Sam went hiking recently",
+        "Evan started lifting weights last month",
+    ],
+)
+def test_non_day_precise_expressions_are_left_alone(fact):
+    """Inventing a specific day for 'last month' would be worse than doing nothing."""
+    assert resolve_relative_dates_in_fact(fact, "8 May, 2023") == fact
+
+
+def test_relative_resolution_is_safe_without_a_timestamp():
+    assert resolve_relative_dates_in_fact("Sam went yesterday", "") == "Sam went yesterday"
+    assert resolve_relative_dates_in_fact("", "8 May, 2023") == ""
+    assert (
+        resolve_relative_dates_in_fact("Sam went yesterday", "not a date")
+        == "Sam went yesterday"
+    )
+
+
+# --------------------------------------------------------------------------
+# #2 frontier filtering of solver groups
+# --------------------------------------------------------------------------
+
+class _FilterHarness:
+    """Minimal stand-in exercising the real selector logic."""
+
+    from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
+        MemSPRayTrainer as _T,
+    )
+    _select = _T._select_solver_update_rows
+
+    def __init__(self, mode, lo=0.05, hi=0.95):
+        self.solver_branch_filter = mode
+        self.frontier_lo = lo
+        self.frontier_hi = hi
+
+    def select(self, extra, acc):
+        return _FilterHarness._select(self, extra, acc)
+
+
+def _extra(n_groups, per_group=2):
+    return [
+        {"writer_idx": g, "q_idx": 0, "judge_pass": 1}
+        for g in range(n_groups)
+        for _ in range(per_group)
+    ]
+
+
+def test_frontier_filter_drops_all_zero_and_all_correct_groups():
+    extra = _extra(3)
+    acc = {
+        (0, 0): [0.0, 0.0],   # unanswerable -> drop
+        (1, 0): [0.0, 1.0],   # frontier     -> keep
+        (2, 0): [1.0, 1.0],   # saturated    -> drop
+    }
+    kept = _FilterHarness("frontier").select(extra, acc)
+    assert {extra[k]["writer_idx"] for k in kept} == {1}
+
+
+def test_solvable_filter_keeps_saturated_groups_that_frontier_drops():
+    extra = _extra(2)
+    acc = {(0, 0): [0.0, 0.0], (1, 0): [1.0, 1.0]}
+    assert {extra[k]["writer_idx"] for k in _FilterHarness("solvable").select(extra, acc)} == {1}
+    assert _FilterHarness("frontier").select(extra, acc) == []
+
+
+def test_none_filter_admits_everything():
+    extra = _extra(2)
+    acc = {(0, 0): [0.0, 0.0], (1, 0): [1.0, 1.0]}
+    assert _FilterHarness("none").select(extra, acc) == list(range(len(extra)))
+
+
+def test_frontier_band_is_configurable():
+    extra = _extra(1)
+    acc = {(0, 0): [1.0, 1.0]}
+    # A band that includes 1.0 must keep the saturated group.
+    assert _FilterHarness("frontier", lo=0.0, hi=1.0).select(extra, acc) == [0, 1]

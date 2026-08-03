@@ -17,6 +17,60 @@ WRITER_OPS_SYSTEM = (
     "across an ongoing conversation while staying within the memory budget."
 )
 
+# One authoritative machine-readable form of the writer contract. The prompt
+# below describes this exact bare JSON object: no XML/Markdown envelope and no
+# second serialization layer. SGLang's native reasoning-parser integration
+# leaves the reasoning prefix unconstrained and applies this schema only after
+# the tokenizer's </think> token; no custom token masks or log-prob handling.
+WRITER_OPS_JSON_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["add", "update", "delete"],
+    "properties": {
+        "add": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["text", "source_span_ids"],
+                "properties": {
+                    "text": {"type": "string", "minLength": 1},
+                    "source_span_ids": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string", "pattern": r"^s\d+:\d+$"},
+                    },
+                },
+            },
+        },
+        "update": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["id", "update_kind", "text", "source_span_ids"],
+                "properties": {
+                    "id": {"type": "string", "pattern": r"^m\d+$"},
+                    "update_kind": {
+                        "type": "string",
+                        "enum": ["progression", "correction", "refinement"],
+                    },
+                    "text": {"type": "string", "minLength": 1},
+                    "source_span_ids": {
+                        "type": "array", "minItems": 1,
+                        "items": {"type": "string", "pattern": r"^s\d+:\d+$"},
+                    },
+                },
+            },
+        },
+        "delete": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["id"],
+                "properties": {"id": {"type": "string", "pattern": r"^m\d+$"}},
+            },
+        },
+    },
+}
+
 WRITER_OPS_TEMPLATE = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
 CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total
@@ -32,8 +86,11 @@ Rules:
   Never replace a specific detail with a broader category (for example, do not rewrite
   "psychology and a counseling certificate" as "mental-health studies"). A fact may exceed
   40 words when that is necessary to remain faithful to its cited spans.
-- Do NOT write one summary of the session. Emit a separate ADD item for every independent durable
-  fact in the new evidence; the typed arrays are intended to hold many items.
+- Do NOT write one summary of the session. Every independent durable fact in the new evidence needs
+  exactly one operation; the typed arrays are intended to hold many items. Choose that operation by
+  checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
+  the fact, UPDATE when one covers the same person and same state/event, and DELETE when one is
+  contradicted or fully subsumed. Do not ADD a fact a retrieved entry already states.
 - SELF-CONTAINED: explicitly name the person the fact is ABOUT and avoid unresolved pronouns
   such as he, she, they, it, this, or that. Ignore greetings, small talk, and generic remarks.
 - TIME IS ANSWER-BEARING: when time is needed to interpret a fact, retain the exact time wording
@@ -41,7 +98,15 @@ Rules:
   mechanically attaches the trusted session timestamp; do not invent or separately list dates.
 - Separate a past event, a current state, and a future intention into different entries.
 - ADD a genuinely new durable fact. An item in the `add` array has exactly
-  `text,source_span_ids`; it never has `op`, `id`, or `update_kind`. Do not add a paraphrase.
+  `text,source_span_ids`; it never has `op`, `id`, or `update_kind`. Never ADD a restatement or
+  paraphrase of a retrieved entry: the bank already carries entries that are word-for-word
+  duplicates of each other, and each one wastes budget and displaces a distinct fact from the
+  solver's bounded retrieval results. If the fact is already present and unchanged, emit no
+  operation for it; if it is present but has moved on, UPDATE that id. THE ENVIRONMENT REJECTS
+  THE ENTIRE TRANSACTION if an ADD is a near-duplicate (high word overlap) of any existing bank
+  entry, even one not shown in your retrieved working set -- this is not just guidance, it is
+  mechanically enforced, so err toward UPDATE or omitting the operation whenever a fact might
+  already be covered.
 - UPDATE when new evidence concerns the SAME person and SAME state/event and progresses, corrects,
   or refines a RETRIEVED entry. An item in the `update` array has exactly
   `id,update_kind,text,source_span_ids`; it never has `op`.
@@ -52,46 +117,51 @@ Rules:
 - DELETE only an explicitly contradicted, exactly duplicated, or fully subsumed RETRIEVED entry.
   An item in the `delete` array has exactly `id`; it never has `op`. Never delete an entry merely
   because it is old.
-- Keep the total memory under {budget} model tokens. Operations apply in order. Perform safe
-  UPDATE/DELETE operations before ADD when space is tight; an ADD exceeding the budget fails.
+- Keep the final memory state under {budget} model tokens. The complete response is one atomic
+  transaction: either every operation applies and the final state fits, or none apply. Array
+  order does not create temporary capacity. Never target one id more than once in a response.
 - Before output, perform a turn-by-turn coverage check over NEW SESSION(S): (1) every durable
   event/state/detail has an operation, (2) its exact names, numbers, relations, reasons, and
   time expressions survive, (3) every entry has an explicit subject, (4) every UPDATE targets the
   same state/event, (5) every DELETE meets the strict rule, and (6) no id was invented.
 - Then perform an operation-level check: (1) split any entry containing independent facts that
-  could answer different questions, (2) remove paraphrase duplicates, (3) every cited value starts
+  could answer different questions, (2) remove paraphrase duplicates, both among your own new
+  operations and against the retrieved working set -- for every remaining ADD, confirm no retrieved
+  entry already states that fact, and convert it to an UPDATE of that id or drop it if one does,
+  (3) every cited value starts
   with `s` and comes verbatim from a displayed NEW SESSION span_id (memory ids start with `m` and
   can never be citations), and (4) every operation has exactly the fields required by its schema.
-- Output ONLY one JSON object inside <memory_ops> and </memory_ops>, with no other tags. ALWAYS
+- Think carefully in the model's native `<think>...</think>` block. After `</think>`, output ONLY
+  one bare JSON object. Do not add XML tags, Markdown fences, prose, or quote the complete object
+  as a string. The first payload character must be `{{` and the final output character must be
+  `}}`. ALWAYS
   include all three keys `add`, `update`, `delete` even when one or more has nothing to report --
   an empty array `[]` for that key, never an omitted key. Do not put an `op` field inside an item:
-  {{"add":[
-    {{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}}
-  ],"update":[
-    {{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}}
-  ],"delete":[
-    {{"id":"m3"}}
-  ]}}
-  Most turns only add: still emit all three keys, with `update`/`delete` as empty arrays, exactly
-  like this:
-  {{"add":[
-    {{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}}
-  ],"update":[],"delete":[]}}
+  {{"add":[{{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}}],"update":[{{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}}],"delete":[{{"id":"m3"}}]}}
+  When a turn genuinely introduces only new facts, still emit all three keys, with `update`/`delete`
+  as empty arrays, exactly like this:
+  {{"add":[{{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}}],"update":[],"delete":[]}}
 - Emit the JSON in compact single-line form without indentation or explanatory whitespace so the
-  complete closing brace and </memory_ops> fit within the response limit. Escape quotes in titles
-  and names using normal valid JSON syntax.
+  complete closing brace fits within the response limit. The JSON syntax itself uses double
+  quotes; avoid copying decorative quotation marks into `text`. Write a title such as Becoming
+  Nicole without surrounding quote characters. If a literal quote is genuinely answer-bearing,
+  escape it as `\\\"` inside the JSON string. Never place a quote after the final closing brace.
 - The typed arrays may contain as many operations as needed. Do not write ids or source_sessions
   inside `text`; ids for ADD and all provenance metadata are assigned by the environment. The hard
   memory-token budget, not an arbitrary operation-count cap, determines which growth can apply.
 - Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic
   fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.
+- TRAINING-FEEDBACK ALIGNMENT: when this response is used for writer learning, the exact JSON
+  transaction you emit is parsed and applied; it is never repaired into a different transaction.
+  Valid outputs are rewarded for improving downstream answer F1 and grounded answer support, and
+  charged for memory-token growth. An invalid transaction receives the configured invalid-output
+  penalty instead of inheriting credit from facts that were already in memory. The trainer appends
+  the exact numeric weights and penalties used by the current run below this task prompt.
 RETRIEVED EXISTING MEMORY WORKING SET:
 {memory}
 
 NEW SESSION(S):
 {sessions}
-
-<memory_ops>
 """
 
 
@@ -144,6 +214,14 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
         # Raw turns remain in the audit corpus and are never copied into the
         # deployable memory bank. The validated span ids are sufficient to pair
         # a compact fact with its source during offline fidelity evaluation.
+        # Resolve day-precise relative wording against the session that produced
+        # it, before the fact is committed. Doing it here (rather than trusting
+        # the solver to subtract) is what makes the attached timestamp actually
+        # usable -- see resolve_relative_dates_in_fact.
+        if sessions:
+            clean_text = resolve_relative_dates_in_fact(
+                clean_text, sessions[0].get("timestamp", "")
+            )
         op["fact"] = clean_text
         op["text"] = clean_text  # legacy transport compatibility
         op["source_sessions"] = [
@@ -173,13 +251,75 @@ def canonicalize_relative_date(answer: str, session_timestamp: str) -> str:
         return answer
     return (base + timedelta(days=days)).date().isoformat()
 
+
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+# Only expressions with an unambiguous day-offset from the session date. "last
+# month"/"last year"/"recently" are deliberately absent: they do not denote a
+# specific day, and inventing one would be worse than leaving the phrase alone.
+_RELATIVE_DAY_RE = re.compile(
+    r"\b(?:(yesterday|today|tomorrow)"
+    r"|(?:the\s+day\s+before\s+yesterday)"
+    r"|(?:(\d+)\s+days?\s+ago)"
+    r"|(?:last\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)))\b",
+    re.IGNORECASE,
+)
+
+
+def resolve_relative_dates_in_fact(fact: str, session_timestamp: str) -> str:
+    """Append the absolute date to day-precise relative wording inside a fact.
+
+    The writer contract intentionally tells the model to keep the original time
+    wording ("yesterday", "last Friday") and relies on the session timestamp
+    being attached alongside. Measured on a real validation bank, that is not
+    sufficient: 13.9% of entries (48/345) carried an unresolved relative
+    expression, the solver retrieved them correctly, and then answered with the
+    SESSION date rather than doing the offset arithmetic. Example: entry
+    "Caroline attended an LGBTQ support group yesterday" recorded at 8 May 2023,
+    gold answer 7 May 2023, model answered "8 May 2023". Temporal questions had
+    the worst writer-side loss of any type (57.1% of them unanswerable from the
+    bank).
+
+    This keeps the original wording -- which is genuinely answer-bearing -- and
+    adds the resolved date next to it, so no arithmetic is required downstream.
+    Unresolvable or non-day-precise phrases are left exactly as written.
+
+    See ANTIPATTERNS.md #7.
+    """
+    if not fact or not session_timestamp:
+        return fact
+    try:
+        base = date_parser.parse(str(session_timestamp), fuzzy=True)
+    except (ValueError, TypeError, OverflowError):
+        return fact
+
+    def _replace(match: "re.Match") -> str:
+        whole = match.group(0)
+        simple, n_days, weekday = match.group(1), match.group(2), match.group(3)
+        if simple:
+            days = {"yesterday": -1, "today": 0, "tomorrow": 1}[simple.lower()]
+        elif n_days:
+            days = -int(n_days)
+        elif weekday:
+            # "last <weekday>" = the most recent strictly-earlier occurrence.
+            delta = (base.weekday() - _WEEKDAYS[weekday.lower()]) % 7
+            days = -(delta or 7)
+        elif "day before yesterday" in whole.lower():
+            days = -2
+        else:
+            return whole
+        resolved = (base + timedelta(days=days)).date()
+        return f"{whole} ({resolved.strftime('%-d %B %Y')})"
+
+    return _RELATIVE_DAY_RE.sub(_replace, fact)
+
 OP_RE = re.compile(
     r"^\s*(?:(ADD)\s*:?\s+(.+)|(UPDATE)\s+(\S+)\s*:\s*(.+)|(DELETE)\s+(\S+)\s*)$",
     re.IGNORECASE,
 )
-OPS_BLOCK_RE = re.compile(r"<memory_ops>(.*?)(?:</memory_ops>|$)", re.DOTALL | re.IGNORECASE)
-
-
 def normalize_entry(entry: dict) -> dict:
     """Normalize legacy serialized entries into the leak-safe structured schema."""
     entry = dict(entry)
@@ -400,15 +540,10 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         return ([], True) if return_status else []
 
     scope = text.strip()
-    # The rendered prompt already ends in <memory_ops>, so the normal completion
-    # is JSON followed by </memory_ops>.  Repeating the matching wrapper is also
-    # schema-equivalent; any other surrounding material is not.
-    if scope.lower().startswith("<memory_ops>"):
-        if not scope.lower().endswith("</memory_ops>"):
-            return reject("unclosed_memory_ops")
-        scope = scope[len("<memory_ops>") : -len("</memory_ops>")].strip()
-    elif scope.lower().endswith("</memory_ops>"):
-        scope = scope[: -len("</memory_ops>")].strip()
+    # There is exactly one wire grammar: a bare JSON object. XML/Markdown
+    # envelopes were removed because the old prompt simultaneously pre-opened
+    # <memory_ops>, showed bare-object examples, and asked the model to close
+    # the tag. Do not normalize that obsolete envelope here.
     if "<" in scope or ">" in scope:
         return reject("unexpected_markup")
 
@@ -491,12 +626,35 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     return (parsed, diagnostics["partial"]) if return_status else parsed
 
 
+def validate_operation_targets(ops: List[dict], addressable_ids) -> str | None:
+    """Validate edit targets against the bank shown before this transaction.
+
+    A response cannot address an ADD it creates itself, invent an unseen id, or
+    apply multiple order-dependent edits to one id. Returns a stable error code
+    so callers can reject the complete response before changing memory.
+    """
+    addressable = {str(value) for value in addressable_ids}
+    targeted = set()
+    for op in ops:
+        if op.get("op") not in ("update", "delete"):
+            continue
+        target = str(op.get("id", ""))
+        if target not in addressable:
+            return f"unknown_target_id:{target}"
+        if target in targeted:
+            return f"conflicting_target_id:{target}"
+        targeted.add(target)
+    return None
+
+
 def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
-                      next_id_start: int, count_tokens=None) -> Tuple[List[dict], int, Dict[str, int]]:
+                      next_id_start: int, count_tokens=None,
+                      entry_token_limit=None, count_entry_tokens=None,
+                      ) -> Tuple[List[dict], int, Dict[str, int]]:
     """Apply ops to a python-side store with the same semantics as memory_server.
 
-    Returns (new_entries, next_id, stats). Ops that would exceed the budget or
-    reference unknown ids are skipped (counted in stats) — mirrors server rejects.
+    Returns (new_entries, next_id, stats). The complete response is one
+    transaction: invalid targets or a final-state budget violation apply none.
     """
     store = {e["id"]: normalize_entry(e) for e in entries}
     # UPDATE/DELETE ids refer to the working set shown to the writer. An id
@@ -504,7 +662,10 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     # earlier in this same response happened to allocate it.
     addressable_ids = frozenset(store)
     next_id = next_id_start
-    stats = {"applied": 0, "skipped_unknown_id": 0, "skipped_budget": 0}
+    stats = {
+        "applied": 0, "skipped_unknown_id": 0, "skipped_conflicting_id": 0,
+        "skipped_budget": 0, "skipped_entry_limit": 0, "transaction_rejected": 0,
+    }
 
     if count_tokens is None:
         count_tokens = lambda text: len(text.split())
@@ -512,26 +673,51 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     def total_tokens(d):
         return sum(count_tokens(charged_text(e)) for e in d.values())
 
+    target_error = validate_operation_targets(ops, addressable_ids)
+    if target_error:
+        key = "skipped_conflicting_id" if target_error.startswith("conflicting") else "skipped_unknown_id"
+        stats[key] = 1
+        stats["transaction_rejected"] = 1
+        return [dict(v, id=k) for k, v in store.items()], next_id, stats
+
+    staged = dict(store)
+    staged_next_id = next_id
+    touched_ids = set()
     for op in ops:
-        staged = dict(store)
         if op["op"] == "add":
-            new_id = f"m{next_id + 1}"
+            staged_next_id += 1
+            new_id = f"m{staged_next_id}"
             staged[new_id] = normalize_entry({**op, "id": new_id})
+            touched_ids.add(new_id)
         elif op["op"] in ("update", "delete"):
-            if op.get("id") not in addressable_ids or op.get("id") not in staged:
-                stats["skipped_unknown_id"] += 1
-                continue
             if op["op"] == "update":
                 staged[op["id"]] = merge_structured_entry(staged[op["id"]], op)
+                touched_ids.add(op["id"])
             else:
                 del staged[op["id"]]
-        if total_tokens(staged) > budget_tokens and total_tokens(staged) >= total_tokens(store):
-            # growth past budget rejected; shrinking ops always allowed
-            stats["skipped_budget"] += 1
-            continue
-        if op["op"] == "add":
-            next_id += 1
-        store = staged
-        stats["applied"] += 1
+
+    # Prefix refresh applies transactions locally instead of through the
+    # memory server. Mirror the server's dense-encoder entry limit here; the
+    # whole-bank budget uses the policy tokenizer and cannot imply that an
+    # individual rendered entry fits a different retrieval tokenizer.
+    if entry_token_limit and count_entry_tokens is not None:
+        for entry_id in touched_ids:
+            if entry_id not in staged:
+                continue
+            if count_entry_tokens(solver_view(staged[entry_id])) > entry_token_limit:
+                stats["skipped_entry_limit"] = 1
+                stats["transaction_rejected"] = 1
+                return [dict(v, id=k) for k, v in store.items()], next_id, stats
+
+    if total_tokens(staged) > budget_tokens and total_tokens(staged) >= total_tokens(store):
+        # Reject the whole growth transaction; a shrinking transaction is
+        # allowed even when inherited state already exceeds today's budget.
+        stats["skipped_budget"] = 1
+        stats["transaction_rejected"] = 1
+        return [dict(v, id=k) for k, v in store.items()], next_id, stats
+
+    store = staged
+    next_id = staged_next_id
+    stats["applied"] = len(ops)
 
     return [dict(v, id=k) for k, v in store.items()], next_id, stats

@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,17 +13,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from quarl.memsp.question_factory import Factory, render_spans
 from quarl.memsp.live_proposer import gate_candidate, parse_candidate
 from quarl.memsp.stage2_prompts import (
-    apply_ops_locally, attach_provenance, canonicalize_relative_date, parse_ops,
-    retrieve_entries,
+    WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally,
+    attach_provenance, canonicalize_relative_date, parse_ops, retrieve_entries,
+    validate_operation_targets, validate_update,
 )
-from quarl.memsp.scoring import extract_answer, normalize_text, token_f1
+from quarl.memsp.scoring import (
+    extract_answer, normalize_text, token_f1, token_f1_lenient,
+)
 from quarl.memsp.scoring import extract_search_queries
+from quarl.memsp.scoring import (
+    is_valid_search_query, search_contract_valid, solver_search_evidence_valid,
+)
 from examples.memsp.build_stage2_dataset import valid_learning_target
 from quarl.memsp.question_factory import sample_spans
 from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
+    fixed_validation_snapshots,
     grouped_stage4_question_sources,
     qproposer_update_indices,
+    role_update_order_for_step,
+    select_prefix_candidate,
     selfplay_dialog_indices,
     stable_int_seed,
     strip_leading_think,
@@ -30,11 +40,15 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
 )
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
 from quarl.worker.rollout.sglang_rollout import (
+    QuarkSGLangRollout,
     restore_confirmed_matched_stop,
     unpad_prompt_tensors,
 )
+from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout
 from quarl.worker.fsdp_worker import (
     count_applied_optimizer_steps,
+    fingerprint_cosine_parts,
+    gradient_fingerprint,
     role_update_minibatch_size,
 )
 from quarl.memsp.plot_curves import plot_curves
@@ -44,6 +58,26 @@ class _CharacterTokenizer:
     def encode(self, text, add_special_tokens=False):
         assert add_special_tokens is False
         return [ord(character) for character in text]
+
+
+def test_quark_rollout_forwards_request_scoped_schema_and_token_cap(monkeypatch):
+    captured = {}
+
+    def fake_generate(self, prompts, **kwargs):
+        captured.update(kwargs)
+        return "generated"
+
+    monkeypatch.setattr(SGLangRollout, "generate_sequences", fake_generate)
+    rollout = object.__new__(QuarkSGLangRollout)
+    prompts = SimpleNamespace(meta_info={
+        "json_schema": '{"type":"object"}',
+        "max_new_tokens": 8192,
+    })
+    assert rollout.generate_sequences(prompts) == "generated"
+    assert captured == {
+        "json_schema": '{"type":"object"}',
+        "max_new_tokens": 8192,
+    }
 
 
 def test_only_explicit_engine_matched_stop_is_restored():
@@ -62,6 +96,57 @@ def test_length_termination_is_never_repaired():
     }
     assert restore_confirmed_matched_stop(output)["text"] == "<answer>Par"
     assert "quark_restored_matched_stop" not in output
+
+
+@pytest.mark.parametrize(
+    "leftover, matched, expected",
+    [
+        ("<search>Melanie pottery workshop </search", "</search>",
+         "<search>Melanie pottery workshop </search>"),
+        ("<search>Caroline summer plans</", "</search>",
+         "<search>Caroline summer plans</search>"),
+        ("<answer>Paris</answer", "</answer>", "<answer>Paris</answer>"),
+        ("<answer>Paris</", "</answer>", "<answer>Paris</answer>"),
+    ],
+)
+def test_partial_matched_stop_is_consumed_not_doubled(leftover, matched, expected):
+    """A half-trimmed delimiter must not become ``</search</search>``.
+
+    Observed on 7-9% of every solver response in Wave1/Wave2 (flat from step 0,
+    so transport rather than learned): the engine returned text still carrying a
+    strict prefix of the matched stop, and re-appending the full delimiter on
+    top produced a doubled tag that ``search_contract_valid`` then rejected,
+    zeroing the reward regardless of answer quality.
+    """
+    output = {
+        "text": leftover,
+        "meta_info": {"finish_reason": {"type": "stop", "matched": matched}},
+    }
+    restored = restore_confirmed_matched_stop(output)
+    assert restored["text"] == expected
+    assert restored["text"].count(matched) == 1
+
+
+def test_partial_stop_repair_keeps_the_response_contract_valid():
+    """The repaired search call must pass the same gate that rejected it live."""
+    output = {
+        "text": "<think>looking</think>\n<search>Melanie pottery workshop </search",
+        "meta_info": {"finish_reason": {"type": "stop", "matched": "</search>"}},
+    }
+    text = restore_confirmed_matched_stop(output)["text"]
+    assert search_contract_valid(text)
+    assert extract_search_queries(text) == ["Melanie pottery workshop"]
+
+
+def test_complete_matched_stop_is_left_exactly_as_received():
+    output = {
+        "text": "<search>clean query</search>",
+        "meta_info": {"finish_reason": {"type": "stop", "matched": "</search>"}},
+    }
+    restored = restore_confirmed_matched_stop(output)
+    assert restored["text"] == "<search>clean query</search>"
+    assert "quark_restored_matched_stop" not in restored
+    assert "quark_trimmed_partial_stop" not in restored
 
 
 def test_matched_stop_without_matching_prefix_remains_invalid_model_output():
@@ -483,8 +568,15 @@ def test_solver_assembly_accepts_validation_questions_without_judge_rationales()
 def test_normalized_token_f1_is_dense_and_counts_duplicates():
     assert normalize_text("The Pottery-class!") == "potteryclass"
     assert token_f1("Melanie joined a pottery class", "pottery class") == 2 / 3
-    assert token_f1("cat cat", "cat cat") == 1.0
     assert token_f1("Munich", "Berlin") == 0.0
+    # Canonical F1 uses SET intersection, matching the memory-R2 LoCoMo
+    # `compute_f1` this project is benchmarked against. A consequence worth
+    # knowing: a prediction with a repeated token cannot reach 1.0 even against
+    # an identical gold. Measured on real validation data this affects 1 row in
+    # 308 (mean F1 impact -0.0002), and comparability with the published numbers
+    # is worth more than that. The reward path uses the multiset variant.
+    assert token_f1("cat cat", "cat cat") == 0.5
+    assert token_f1_lenient("cat cat", "cat cat") == 1.0
     assert extract_answer("<answer>old</answer> x <answer>25 May 2022</answer>") is None
     assert extract_answer("<answer>Marley.</answer</answer>") is None
 
@@ -493,6 +585,34 @@ def test_only_complete_search_calls_count_as_retrieval():
     assert extract_search_queries("<search>Alice Munich</search>") == ["Alice Munich"]
     assert extract_search_queries("<search>Alice Munich<j/search>") == []
     assert extract_search_queries("<search>Alice Munich <information>invented</information>") == []
+
+
+def test_search_extraction_rejects_a_doubled_closing_tag_leaking_into_the_query():
+    # Real example pulled from w2_ppo_epochs2's own validation dump
+    # (2026-08-01): the non-greedy capture used to skip past the broken
+    # first "</search" and match the second, complete "</search>", leaking
+    # the stray fragment into the "query" -- which still executed as a real
+    # tool call and could earn full answer credit.
+    assert extract_search_queries(
+        "<search>Melanie roadtrip family</search</search>"
+    ) == []
+
+
+def test_search_extraction_rejects_an_implausibly_long_swallowed_passage():
+    # An unclosed <search> occasionally absorbs an entire reasoning passage
+    # before matching a much later </search> elsewhere in the response.
+    # Genuine queries never exceeded 53 characters in ~3,900 real samples.
+    long_passage = (
+        "Let me think about this carefully. The user is asking about several "
+        "different events across multiple sessions, so I need to consider "
+        "the timeline and cross-reference multiple facts before I can search "
+        "for the right information here" * 2
+    )
+    assert extract_search_queries(f"<search>{long_passage}</search>") == []
+    # A genuine, moderately long multi-hop query should still survive.
+    assert extract_search_queries(
+        "<search>Melanie camping trip roadtrip children accident last year</search>"
+    ) == ["Melanie camping trip roadtrip children accident last year"]
 
 
 def test_local_ops_accept_exact_token_counter():
@@ -509,7 +629,21 @@ def test_local_ops_accept_exact_token_counter():
     assert stats["skipped_budget"] == 1 and not entries
 
 
-def test_local_ops_cannot_address_an_add_from_the_same_response():
+def test_local_ops_reject_entry_above_retrieval_encoder_limit():
+    entries, next_id, stats = apply_ops_locally(
+        [], [{"op": "add", "text": "one two three four"}],
+        budget_tokens=100, next_id_start=0,
+        entry_token_limit=3,
+        count_entry_tokens=lambda text: len(text.split()),
+    )
+    assert entries == []
+    assert next_id == 0
+    assert stats["applied"] == 0
+    assert stats["skipped_entry_limit"] == 1
+    assert stats["transaction_rejected"] == 1
+
+
+def test_local_ops_reject_complete_transaction_targeting_its_own_add():
     entries, next_id, stats = apply_ops_locally(
         [],
         [
@@ -520,10 +654,40 @@ def test_local_ops_cannot_address_an_add_from_the_same_response():
         budget_tokens=100,
         next_id_start=0,
     )
-    assert next_id == 1
+    assert next_id == 0
+    assert entries == []
+    assert stats["applied"] == 0
+    assert stats["skipped_unknown_id"] == 1
+    assert stats["transaction_rejected"] == 1
+
+
+def test_local_ops_check_final_budget_after_delete_and_add_atomically():
+    old = [{"id": "m1", "text": "one two three four five six"}]
+    entries, next_id, stats = apply_ops_locally(
+        old,
+        [
+            {"op": "add", "text": "Alice moved to Munich."},
+            {"op": "delete", "id": "m1"},
+        ],
+        budget_tokens=5,
+        next_id_start=1,
+    )
+    assert next_id == 2
     assert [entry["fact"] for entry in entries] == ["Alice moved to Munich."]
-    assert stats["applied"] == 1
-    assert stats["skipped_unknown_id"] == 2
+    assert stats["applied"] == 2
+    assert stats["skipped_budget"] == 0
+
+
+def test_writer_target_validation_rejects_unknown_and_conflicting_edits():
+    assert validate_operation_targets(
+        [{"op": "update", "id": "m2"}], {"m1"}
+    ) == "unknown_target_id:m2"
+    assert validate_operation_targets(
+        [{"op": "update", "id": "m1"}, {"op": "delete", "id": "m1"}], {"m1"}
+    ) == "conflicting_target_id:m1"
+    assert validate_operation_targets(
+        [{"op": "add", "text": "new"}, {"op": "delete", "id": "m1"}], {"m1"}
+    ) is None
 
 
 def test_semantically_bad_but_valid_update_executes_for_downstream_reward():
@@ -542,6 +706,16 @@ def test_semantically_bad_but_valid_update_executes_for_downstream_reward():
     assert new[0]["fact"] != old[0]["fact"]
     assert "adoption agencies" in new[0]["fact"]
 
+    # The semantic heuristic is deliberately shadow-only: it flags the risky
+    # append/consolidation, but the environment still executes it so real
+    # delta-F1 and retention probes—not a lexical veto—decide its reward.
+    valid, reason = validate_update(old[0], {
+        "op": "update", "id": "m1", "update_kind": "progression",
+        "fact": new[0]["fact"],
+    })
+    assert valid is False
+    assert reason == "append_consolidation"
+
 
 def test_writer_working_set_is_bounded_and_query_relevant():
     entries = [
@@ -559,9 +733,81 @@ def test_writer_ops_parser_rejects_unprompted_line_format_atomically():
     ) == []
 
 
+def test_writer_prompt_and_schema_define_only_bare_json():
+    assert "<memory_ops>" not in WRITER_OPS_TEMPLATE
+    assert "</memory_ops>" not in WRITER_OPS_TEMPLATE
+    assert "bare JSON object" in WRITER_OPS_TEMPLATE
+    assert WRITER_OPS_JSON_SCHEMA["required"] == ["add", "update", "delete"]
+
+    # Validate the examples after Python formatting, exactly as the model sees
+    # them. A malformed in-context example would teach the failure mode while
+    # the standalone schema test above still passed.
+    rendered = WRITER_OPS_TEMPLATE.format(
+        bank_tokens=0, budget=100, bank_entries=0, shown_entries=0,
+        memory="- (empty)", sessions="[span_id=s1:1] Alice: I moved.",
+    )
+    examples = re.findall(r"^  (\{\"add\":.*\})$", rendered, re.MULTILINE)
+    assert len(examples) == 2
+    for example in examples:
+        payload = json.loads(example)
+        assert set(payload) == {"add", "update", "delete"}
+    assert r'escape it as `\"`' in rendered
+
+
+def test_prefix_candidate_floor_is_enforced_not_observational():
+    assert select_prefix_candidate([(0, 0.69, 1000), (1, 0.5, 2000)], 0.7) is None
+    assert select_prefix_candidate([(0, 0.8, 1000), (1, 0.7, 2000)], 0.7) == 1
+
+
+def test_role_update_order_can_rotate_without_dropping_a_role():
+    base = ["writer", "solver", "qproposer"]
+    assert role_update_order_for_step(base, 0, True) == base
+    assert role_update_order_for_step(base, 1, True) == ["solver", "qproposer", "writer"]
+    assert role_update_order_for_step(base, 2, True) == ["qproposer", "writer", "solver"]
+    with pytest.raises(ValueError, match="exactly once"):
+        role_update_order_for_step(["writer", "solver", "solver"], 0, False)
+
+
+def test_gradient_fingerprint_is_bounded_and_cosine_parts_preserve_sign():
+    import torch
+
+    positive = SimpleNamespace(grad=torch.arange(1.0, 101.0))
+    negative = SimpleNamespace(grad=-torch.arange(1.0, 101.0))
+    left = gradient_fingerprint([positive], max_samples=10)
+    right = gradient_fingerprint([negative], max_samples=10)
+    assert 1 <= left.numel() <= 10
+    dot, left_sq, right_sq = fingerprint_cosine_parts(left, right)
+    assert dot < 0
+    assert left_sq > 0
+    assert right_sq > 0
+
+
+def test_fixed_validation_memory_requires_every_held_out_stream():
+    timelines = {"locomo_conv-26": [{"session_id": "s1"}, {"session_id": "s2"}]}
+    payload = {"locomo_conv-26": {"entries": [{"id": "m1", "fact": "Alice moved."}]}}
+    snapshots = fixed_validation_snapshots(
+        payload, timelines, ["locomo_conv-26"]
+    )
+    assert snapshots["locomo_conv-26"] == {
+        1: [{"id": "m1", "fact": "Alice moved."}]
+    }
+    with pytest.raises(ValueError, match="missing stream"):
+        fixed_validation_snapshots(payload, timelines, ["locomo_conv-49"])
+
+
+def test_writer_ops_parser_rejects_obsolete_xml_wrapper():
+    wrapped = (
+        '<memory_ops>{"add":[{"text":"Alice moved.",'
+        '"source_span_ids":["s1:1"]}],"update":[],"delete":[]}</memory_ops>'
+    )
+    ops, diagnostics = parse_ops(wrapped, return_diagnostics=True)
+    assert ops == []
+    assert diagnostics["error"] == "unexpected_markup"
+
+
 def test_writer_ops_parser_rejects_truncated_json_atomically():
     text = (
-        '<memory_ops>{"add":['
+        '{"add":['
         '{"text":"Alice moved to Munich.","source_span_ids":["s1:2"]},'
         '{"text":"Bob adopted a dog"'
     )
@@ -572,9 +818,9 @@ def test_writer_ops_parser_rejects_truncated_json_atomically():
 
 def test_writer_ops_parser_rejects_one_bad_operation_atomically():
     text = (
-        '<memory_ops>{"add":[{"text":"Alice moved to Munich.","source_span_ids":["s1:1"]}],'
+        '{"add":[{"text":"Alice moved to Munich.","source_span_ids":["s1:1"]}],'
         '"update":[{"id":"","update_kind":"progression","text":"Bob adopted a dog.","source_span_ids":["s1:2"]}],'
-        '"delete":[]}</memory_ops>'
+        '"delete":[]}'
     )
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
     assert ops == []
@@ -589,11 +835,13 @@ def test_writer_ops_parser_rejects_one_bad_operation_atomically():
 
 
 def test_writer_ops_parser_envelope_failures_still_reject_atomically():
-    """Broken JSON / wrong schema is still an all-or-nothing environment
-    failure -- only individual, well-formed-envelope operations get
-    partial credit, never a genuinely malformed response."""
+    """Broken JSON / wrong schema is an all-or-nothing environment failure.
+
+    Diagnostics may identify a complete prefix, but no operation is executed
+    and no partial contract credit is awarded.
+    """
     truncated = (
-        '<memory_ops>{"add":['
+        '{"add":['
         '{"text":"Alice moved to Munich.","source_span_ids":["s1:2"]},'
         '{"text":"Bob adopted a dog"'
     )
@@ -605,7 +853,7 @@ def test_writer_ops_parser_envelope_failures_still_reject_atomically():
 
 def test_writer_ops_parser_marks_truncation_before_first_complete_object():
     text = (
-        '<memory_ops>{"add":['
+        '{"add":['
         '{"text":"Alice moved to Munich and then'
     )
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
@@ -616,9 +864,9 @@ def test_writer_ops_parser_marks_truncation_before_first_complete_object():
 
 def test_writer_ops_parser_accepts_all_memory_operations():
     ops = parse_ops(
-        '<memory_ops>{"add":[{"text":"Alice adopted Max.","source_span_ids":["s2:3"]}],'
+        '{"add":[{"text":"Alice adopted Max.","source_span_ids":["s2:3"]}],'
         '"update":[{"id":"m2","update_kind":"progression","text":"Bob moved to Munich.","source_span_ids":["s2:4"]}],'
-        '"delete":[{"id":"m3"}]}</memory_ops>'
+        '"delete":[{"id":"m3"}]}'
     )
     assert ops == [
         {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"],
@@ -663,7 +911,11 @@ def test_provenance_and_relative_date_are_mechanical():
     ]}]
     op = attach_provenance({"op": "add", "text": "Gina heard back today.",
                             "source_span_ids": ["s2:1"]}, sessions)
-    assert op["fact"] == "Gina heard back today."
+    # Since 2026-08-03 the original wording is KEPT and the resolved absolute
+    # date is appended, so no downstream role has to do the arithmetic. Storing
+    # bare relative wording made temporal the worst question type in the bank
+    # (57.1% of temporal answers were unrecoverable). See ANTIPATTERNS.md #7.
+    assert op["fact"] == "Gina heard back today (25 May 2022)."
     assert op["source_sessions"] == [
         {"session_id": "s2", "timestamp": "25 May 2022"}
     ]
@@ -713,7 +965,11 @@ def test_writer_keeps_temporal_wording_in_fact_text():
         "op": "add", "text": "Gina adopted Max yesterday.",
         "source_span_ids": ["s3:1"],
     }, sessions)
-    assert op["fact"] == "Gina adopted Max yesterday."
+    # The original temporal wording is still present verbatim -- that is what
+    # this test guards. The resolved date is added beside it, never instead of
+    # it, so both "when did Gina adopt Max" phrasings remain answerable.
+    assert "yesterday" in op["fact"]
+    assert op["fact"] == "Gina adopted Max yesterday (25 May 2022)."
 
 
 def test_rendered_spans_expose_citable_ids():
@@ -860,3 +1116,109 @@ def test_full_dialog_audit_rejects_unknown_support_span():
         {"speaker": "Alice", "text": "I live in Berlin."}]}]
     verdict, _, _ = factory.gate_b("Where does Alice live?", "Berlin", [], sessions, None)
     assert verdict == "reject"
+
+
+def test_mem_helper_uses_configured_timeout_not_a_hardcoded_value(monkeypatch):
+    # Regression: _mem's HTTP calls to the memory server (write/commit/reset/
+    # dump/search/status -- the writer's own direct memory path, separate
+    # from the solver search-tool's own timeout) were hardcoded to 30s,
+    # independent of memsp.memory_server_timeout_s, and crashed arms
+    # (w2_coverage_gap, 2026-08-01) that the solver-tool-timeout fix never
+    # touched. This asserts every real call site uses the configured value.
+    stub = SimpleNamespace(
+        memory_server_url="http://example.invalid:8104",
+        memory_server_timeout_s=123.0,
+    )
+    stub._mem = MemSPRayTrainer._mem.__get__(stub)
+
+    seen_timeouts = []
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"ok": True}
+
+    def _fake_get(url, timeout=None):
+        seen_timeouts.append(timeout)
+        return _FakeResponse()
+
+    def _fake_post(url, json=None, timeout=None):
+        seen_timeouts.append(timeout)
+        return _FakeResponse()
+
+    monkeypatch.setattr("quarl.trainer.ppo.memsp_ray_trainer.requests.get", _fake_get)
+    monkeypatch.setattr("quarl.trainer.ppo.memsp_ray_trainer.requests.post", _fake_post)
+
+    stub._mem("status", {})
+    stub._mem("write", {"episode_id": "e1"})
+
+    assert seen_timeouts == [123.0, 123.0]
+
+
+def test_live_rollout_parser_rejects_malformed_search_the_same_way_reward_does():
+    # 2026-08-01: the live tool-call parser used to execute a malformed
+    # <search> as a real tool call (injecting real evidence and letting the
+    # eventual answer earn full credit) even though quarl.memsp.scoring's
+    # extract_search_queries already rejected the identical text as
+    # malformed. Same is_valid_search_query check now gates both -- this
+    # proves the rejection actually happens in the live parsing path, not
+    # only in reward computation.
+    import quarl.worker.rollout.sglang_rollout as rollout_module
+
+    detector = rollout_module.QuarkSearchDetector()
+    result = detector.detect_and_parse(
+        "<search>Alice Munich</search</search>", tools=[]
+    )
+    assert result.calls == []
+
+
+def test_is_valid_search_query_rejects_stray_brackets_and_implausible_length():
+    assert is_valid_search_query("Alice Munich") is True
+    assert is_valid_search_query("") is False
+    assert is_valid_search_query("   ") is False
+    assert is_valid_search_query("Alice Munich</search") is False
+    assert is_valid_search_query("Alice <information>x</information>") is False
+    assert is_valid_search_query("x" * 151) is False
+    assert is_valid_search_query("x" * 150) is True
+
+
+def test_search_contract_valid_is_vacuously_true_with_no_search_attempt():
+    assert search_contract_valid("<answer>Berlin</answer>, no search here") is True
+
+
+def test_search_contract_valid_accepts_multiple_well_formed_searches():
+    assert search_contract_valid(
+        "<search>Alice Munich</search> then <search>Bob Berlin</search>"
+    ) is True
+
+
+def test_search_contract_valid_rejects_a_doubled_closing_tag():
+    assert search_contract_valid("<search>Alice Munich</search</search>") is False
+
+
+def test_search_contract_valid_rejects_unpaired_tag_counts():
+    # An extra unmatched <search> anywhere is itself a contract violation,
+    # even though the one complete pair captures cleanly on its own.
+    assert search_contract_valid(
+        "<search>dangling with no close ever <search>Alice Munich</search>"
+    ) is False
+
+
+def test_search_contract_valid_rejects_one_bad_search_even_alongside_a_good_one():
+    assert search_contract_valid(
+        "<search>Alice Munich</search> and <search>" + ("x" * 200) + "</search>"
+    ) is False
+
+
+def test_solver_search_evidence_gate_is_shared_and_not_vacuously_true():
+    assert solver_search_evidence_valid("<answer>Berlin</answer>", search_mode=1) is False
+    assert solver_search_evidence_valid("<answer>Berlin</answer>", search_mode=0) is True
+    assert solver_search_evidence_valid(
+        "<search>Alice city</search><answer>Berlin</answer>", search_mode=1
+    ) is True
+    assert solver_search_evidence_valid(
+        "<search>Alice city</search><search>dangling<answer>Berlin</answer>",
+        search_mode=1,
+    ) is False

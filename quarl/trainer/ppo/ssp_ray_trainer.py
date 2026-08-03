@@ -28,6 +28,8 @@ import torch
 import verl.utils.torch_functional as verl_F
 from omegaconf import OmegaConf, open_dict
 from tqdm import tqdm
+
+from quarl.memsp.batching import solver_metrics_by_qtype
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.trainer.ppo import core_algos
@@ -1620,6 +1622,21 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             metrics[f"{role}_nonzero_advantage_frac"] = float(
                 nonzero_rows.float().mean().item()
             )
+            # Solver's aggregate nonzero-advantage-frac can look fine while
+            # hiding a severe imbalance across qtypes (multi_hop/open_domain
+            # are a small fraction of the batch -- see program.md's
+            # curriculum-mismatch finding); break it down per qtype so a
+            # global number can't mask a qtype-specific collapse.
+            if role == "solver" and "extra_info" in gen_batch.non_tensor_batch:
+                qtypes = [
+                    str(e.get("qtype", "unknown"))
+                    for e in gen_batch.non_tensor_batch["extra_info"]
+                ]
+                nonzero_list = nonzero_rows.cpu().tolist()
+                reward_sums = gen_batch.batch["token_level_scores"].sum(-1).cpu().tolist()
+                metrics.update(
+                    solver_metrics_by_qtype(qtypes, nonzero_list, reward_sums)
+                )
 
         if self.use_critic:
             with marked_timer(f"{role}_update_critic", timing_raw, color="pink"):
@@ -1633,6 +1650,16 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                 gen_batch.meta_info["full_role_batch_update"] = bool(
                     getattr(self, "equal_role_updates", False)
                     and role in {"writer", "solver", "qproposer"}
+                )
+                gen_batch.meta_info["memsp_role"] = role
+                gen_batch.meta_info["role_optimizer_steps"] = int(
+                    getattr(self, "role_optimizer_steps", 1)
+                )
+                gen_batch.meta_info["gradient_alignment_probe"] = bool(
+                    getattr(self, "gradient_alignment_probe", False)
+                )
+                gen_batch.meta_info["gradient_alignment_samples"] = int(
+                    getattr(self, "gradient_alignment_samples", 8192)
                 )
                 actor_output = self.actor_rollout_wg.update_actor(gen_batch)
             actor_metrics = reduce_metrics(actor_output.meta_info["metrics"])

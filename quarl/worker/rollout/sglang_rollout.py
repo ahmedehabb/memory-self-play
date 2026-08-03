@@ -51,6 +51,7 @@ from verl.workers.rollout.schemas import (
 from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout
 from verl.workers.rollout.sglang_rollout.utils import broadcast_pyobj
 
+from quarl.memsp.scoring import is_valid_search_query
 from quarl.utils.chat_template import QuarkChatTemplate as QSCT
 from quarl.utils.llm_as_a_judge import get_global_judge
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
@@ -70,6 +71,19 @@ def restore_confirmed_matched_stop(output: dict) -> dict:
     not require the model to have emitted the matching opening delimiter here;
     malformed model output belongs to downstream contract scoring and must not
     crash the rollout worker.
+
+    2026-08-02: the engine does not always hand back the text with the *whole*
+    matched stop string removed -- a strict prefix of it (``</`` or
+    ``</search``) is sometimes left on the tail.  Appending the full delimiter
+    on top of that leftover produced ``<search>q</search</search>``, which
+    ``is_valid_search_query``/``search_contract_valid`` then correctly rejected:
+    7-9% of every solver response across all Wave1/Wave2 arms, flat from step 0
+    (transport, never learned).  Those rollouts scored zero regardless of answer
+    quality, so the noise also entered the solver's GRPO advantages.  Consume a
+    trailing partial prefix before re-appending so the delimiter appears exactly
+    once.  This never touches well-formed output (nothing to consume) and can
+    only remove characters that are themselves an incomplete copy of the
+    delimiter we are about to write.
     """
     finish_reason = output.get("meta_info", {}).get("finish_reason", {}) or {}
     if finish_reason.get("type") != "stop":
@@ -78,9 +92,15 @@ def restore_confirmed_matched_stop(output: dict) -> dict:
     if matched not in {QSCT.search_suffix, QSCT.answer_suffix}:
         return output
     content = output.get("text", "")
-    if not content.endswith(matched):
-        output["text"] = content + matched
-        output["quark_restored_matched_stop"] = matched
+    if content.endswith(matched):
+        return output
+    for size in range(len(matched) - 1, 0, -1):
+        if content.endswith(matched[:size]):
+            content = content[:-size]
+            output["quark_trimmed_partial_stop"] = matched[:size]
+            break
+    output["text"] = content + matched
+    output["quark_restored_matched_stop"] = matched
     return output
 
 
@@ -152,6 +172,22 @@ class QuarkSearchDetector(Qwen25Detector):
         match_result_list = re.findall(pattern, text, re.DOTALL)
         # print(f"[Debug SearchDetector.detect_and_parse]: check regex match = {match_result_list}")
         for match_result in match_result_list:
+            # 2026-08-01: the non-greedy capture above can leak a stray
+            # </search fragment (a doubled/nested closing tag) or swallow a
+            # whole reasoning passage as the "query" when <search> is left
+            # unclosed for a long stretch -- confirmed on ~6-11% of real
+            # validation responses, present at step0, not learned. Both used
+            # to still execute as a real tool call and inject real evidence.
+            # Same validity rule as reward/logging (quarl.memsp.scoring) --
+            # a malformed attempt must fail closed here too, not just fail
+            # to earn credit later.
+            if not is_valid_search_query(match_result):
+                logger.warning(
+                    f"[QuarkSearchDetector] rejecting malformed search query "
+                    f"(stray tag fragment or implausible length): "
+                    f"{match_result.strip()[:200]!r}"
+                )
+                continue
             try:
                 match_result_jsons = json.dumps({"name": "search", "arguments": {"query_list": [match_result.strip()]}})
                 parsed_call = json.loads(match_result_jsons)
@@ -214,6 +250,22 @@ class QuarkFunctionCallParser(FunctionCallParser):
 
 
 class QuarkSGLangRollout(SGLangRollout):
+    def generate_sequences(self, prompts: DataProto, **kwargs) -> DataProto:
+        """Forward an optional trainer-selected grammar to SGLang.
+
+        The upstream worker API does not accept per-call rollout kwargs, but
+        DataProto metadata survives dispatch.  Reading the schema here keeps
+        the constraint request-scoped instead of mutating shared sampling
+        parameters that would leak into solver/qproposer generation.
+        """
+        json_schema = prompts.meta_info.get("json_schema")
+        if json_schema is not None:
+            kwargs = {**kwargs, "json_schema": json_schema}
+        max_new_tokens = prompts.meta_info.get("max_new_tokens")
+        if max_new_tokens is not None:
+            kwargs = {**kwargs, "max_new_tokens": int(max_new_tokens)}
+        return super().generate_sequences(prompts, **kwargs)
+
     def _init_sampling_params(self, **kwargs):
         super()._init_sampling_params(**kwargs)
 

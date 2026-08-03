@@ -129,6 +129,21 @@ def test_repeated_normalized_query_consumes_budget_without_server_call():
     assert len(calls) == 1
 
 
+def test_near_duplicate_query_is_rejected_without_server_call():
+    tool, calls = _tool([
+        [[{"id": "m1", "fact": "Melanie has a dog and a cat."}]],
+    ])
+
+    _execute(tool, ["Melanie pets names"])
+    duplicate, metrics = _execute(tool, ["Melanie pet names"])
+
+    assert "near-duplicate" in duplicate["result"]
+    assert metrics["near_duplicate_queries"] == 1
+    assert metrics["search_budget_exhausted"] == 1
+    assert metrics["force_answer"] == 1
+    assert len(calls) == 1
+
+
 def test_over_budget_search_returns_answer_now_observation():
     tool, calls = _tool([
         [[]],
