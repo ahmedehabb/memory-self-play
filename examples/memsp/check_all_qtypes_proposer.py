@@ -2,11 +2,12 @@
 """Side-by-side proposer check across ALL self-play qtypes (2026-07-27).
 
 Runs single_hop, temporal, retention, and exact-turn multi_hop
-through the SAME production pipeline (span selection -> generation ->
+through the SAME production pipeline (evidence pool -> generation ->
 gate_candidate) on the SAME set of real training windows, so their pass
 rates are directly comparable, not confounded by different data. multi_hop
-uses batched solver-equivalent /search retrieval; the other three use the
-existing sample_stage4_task path unchanged.
+uses batched solver-equivalent /search retrieval; the other three use
+stage4_evidence_pool, i.e. the whole session with the proposer citing the
+turns it used (2026-08-05).
 """
 import argparse
 import json
@@ -22,8 +23,8 @@ import pandas as pd
 
 from quarl.memsp.question_factory import Factory
 from quarl.memsp.live_proposer import (
-    build_proposer_row, parse_candidate, parse_candidate_details,
-    sample_stage4_task, gate_candidate,
+    build_proposer_row, evidence_label_map, parse_candidate_details,
+    stage4_evidence_pool, gate_candidate,
 )
 from quarl.memsp.stage2_prompts import render_memory
 from check_multi_hop_proposer import retrieve_exact_evidence
@@ -62,31 +63,39 @@ def run_one(factory, streams, ei, entries, seed, retrieval_cfg, qtype):
         if len(spans) < 2:
             rec["stage"] = "insufficient_evidence"
             return rec
+        context_spans = None
     else:
-        _qt, spans, _dist = sample_stage4_task(prefix, new, {qtype: 1.0}, r, memory_entries=entries)
+        _qt, spans, context_spans, _dist = stage4_evidence_pool(
+            prefix, new, qtype, r, memory_entries=entries
+        )
         if _qt != qtype:
             rec["stage"] = f"qtype_downgraded_to_{_qt}"
             return rec
 
     memory_text = None if qtype == "multi_hop" else render_memory(entries[:12])
     row = build_proposer_row(ei["window_id"], sid, qtype, spans, 0,
-                             memory_text=memory_text)
+                             memory_text=memory_text, context_spans=context_spans)
     try:
         out = factory.chat(row["prompt"], temperature=0.9, max_tokens=400)
     except Exception as e:
         rec["stage"] = f"gen_error:{type(e).__name__}"
         return rec
+    # Every qtype cites its own evidence now, so gating always runs on the
+    # cited turns rather than on whatever pool the prompt happened to offer.
+    span_by_id = {span["span_id"]: span for span in spans}
+    labels = evidence_label_map(spans)
+    q, a, evidence_ids = parse_candidate_details(
+        out, qtype, set(span_by_id), labels, require_evidence=True
+    )
+    if q:
+        spans = [span_by_id[span_id] for span_id in evidence_ids]
+        if qtype == "multi_hop" and not any(
+            span.get("source_kind") == "current" for span in spans
+        ):
+            q, a = None, None
     if qtype == "multi_hop":
-        span_by_id = {span["span_id"]: span for span in spans}
-        q, a, evidence_ids = parse_candidate_details(out, qtype, set(span_by_id))
-        if q:
-            spans = [span_by_id[span_id] for span_id in evidence_ids]
-            if not any(span.get("source_kind") == "current" for span in spans):
-                q, a = None, None
         rec["retrieved_memory_ids"] = memory_ids
-        rec["selected_evidence_ids"] = evidence_ids
-    else:
-        q, a = parse_candidate(out, qtype)
+    rec["selected_evidence_ids"] = evidence_ids
     if not q:
         rec["stage"] = "parse_fail"
         return rec

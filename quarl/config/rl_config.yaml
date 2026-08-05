@@ -133,6 +133,11 @@ memsp:
   # Writer reward = (1-w)*delta solver token-F1 + w*delta grounded-memory
   # sufficiency, averaged uniformly across represented question types.
   writer_grounded_credit: 0.3
+  # Experimental, arm-scoped: skip the near-duplicate write gate for this
+  # arm's live writer commits. Added 2026-08-04 to disentangle the gate's
+  # own causal contribution from the antipattern-4 fix it shipped bundled
+  # with (see memory_server.py's near_duplicate_gate_disabled field).
+  disable_near_duplicate_gate: false
   writer_type_balanced_reward: true
   # Solver-only shaping: subtract this amount per search call that returned no
   # new evidence.
@@ -270,8 +275,11 @@ memsp:
                                    # this does NOT share. Match that value; both grow the
                                    # same way as memory banks get larger over training.
   require_memory_tokenizer: true # fail fast unless server uses the policy tokenizer
-  questions_per_dialog: 10        # compatibility cap on unique self-play questions per
-                                   # dialog; never cycle-pad a shorter accepted set
+  questions_per_dialog: 16        # ceiling on unique self-play questions per dialog;
+                                   # never cycle-pad a shorter accepted set. Match
+                                   # m7.n_candidates: capping below it discards accepted
+                                   # candidates, and one that gets no solver slot earns
+                                   # no proposer gradient (see m7.live_questions_max)
   solver_search_threshold_words: 0     # 0 = solver ALWAYS searches (uniform modality
                                        # across memory sizes — no in-context/search
                                        # confound along the stream's temporal axis)
@@ -292,7 +300,12 @@ memsp:
     train_updates: true           # false keeps live-question generation/rewards but freezes proposer optimization
     sessions_parquet: null        # stage 4: defaults to $REPO_DIR/data/streams/locomo_sessions.parquet
     temperature: 0.9              # proposer sampling temperature
-    n_candidates: 16              # enough candidates to fill six live slots at measured pass rates
+    n_candidates: 16              # independent proposer prompts per dialog per step, one
+                                  # rollout each -- each redraws its own qtype from
+                                  # stage4_quota and sees the whole session, so a window's
+                                  # candidates span the quota instead of being N samples of
+                                  # one narrow task (see _propose_questions). Keep
+                                  # live_questions_max equal to it.
     invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
                                   # CHANGED 2026-08-03 from -1.0. Skill-Self-Play
                                   # GATES the difficulty reward on validity
@@ -309,13 +322,37 @@ memsp:
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
                                   # memory supports an otherwise valid, slotted question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
-    enable_gate_q: true           # 2026-07-27: gate_Q is a subjective LLM-taste
-                                  # audit, unlike gate_A/C/MH's functional evidence
-                                  # tests; dominant rejection reason and a major
-                                  # driver of judge compute cost. False = test
-                                  # whether the downstream minimax solver-accuracy
-                                  # reward alone (already SSP-style) keeps quality
-                                  # in check, per gate_candidate's own docstring.
+    enable_gate_q: false           # LLM-taste audit (atomic/unambiguous/lexical-
+                                  # anchors), not a sufficiency/correctness check.
+                                  # Dropped 2026-08-04: dominant rejection reason,
+                                  # major driver of judge compute cost, and absent
+                                  # from Skill-Self-Play's own validity gate (which
+                                  # uses zero LLM-judge audits -- schema/contract
+                                  # checks plus empirical solver-rollout
+                                  # consistency instead). See gate_candidate's
+                                  # docstring (live_proposer.py) for the full
+                                  # rationale. True = restore a pre-2026-08-04 recipe.
+    enable_gate_mh: false          # Multi-hop LABEL-accuracy audit (leave-one-out:
+                                  # is the answer still derivable from one span?),
+                                  # not a correctness/solvability check either.
+                                  # Dropped 2026-08-04 for the same reason as
+                                  # enable_gate_q -- a mislabeled question is
+                                  # already self-correcting via the downstream
+                                  # difficulty-shaped reward. True = restore it.
+    enable_solver_verification: false  # Empirical alternative to gate_A's LLM-
+                                  # judge call: have the current solver policy
+                                  # actually attempt the candidate given only
+                                  # its own evidence spans + distractor noise,
+                                  # matching Search Self-Play's real RAG-
+                                  # verification mechanism (arXiv 2510.18821)
+                                  # instead of a frozen judge's opinion. False
+                                  # by default -- needs live-run validation
+                                  # first (unlike enable_gate_q/mh, this can't
+                                  # be checked with an offline judge-call test).
+    verification_distractors: 4  # noise spans sampled alongside the candidate's
+                                  # own evidence for the verification bank
+    verification_f1_threshold: 0.3  # min solver F1 against the proposer's
+                                  # claimed answer to count as "passed"
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
     reward_type: intermediate_difficulty
                                   # 4*s*(1-s), peaked at s=0.5.
@@ -341,5 +378,16 @@ memsp:
       retrieval_topk: 8
       global_retrieval_topk: 24
       retrieval_backend: bm25
-    live_questions_max: 10        # cap on unique accepted live questions per dialog;
-                                  # shorter sets remain variable length
+    live_questions_max: 16        # cap on unique accepted live questions per dialog;
+                                  # shorter sets remain variable length. Kept equal to
+                                  # n_candidates (2026-08-05): a valid candidate denied a
+                                  # solver slot is excluded from the proposer optimizer
+                                  # entirely (excluded_no_solver_slot -- not penalized,
+                                  # but not trained on either), so a lower cap silently
+                                  # discards signal. It used to default to
+                                  # questions_per_dialog//2 because the other half of the
+                                  # slots was reserved for offline-pool questions; that
+                                  # pool is gone, so the halving has no meaning left.
+                                  # Lower it only to buy back solver generation time:
+                                  # each question costs writer_n*rollout_n post-write
+                                  # solver rollouts plus rollout_n baseline ones.

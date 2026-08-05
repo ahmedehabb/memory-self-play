@@ -372,11 +372,20 @@ VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
 QPROP_N=${QPROP_N:-16}
 COVERAGE_GAP_ENABLE=${COVERAGE_GAP_ENABLE:-false}
 COVERAGE_GAP_REWARD=${COVERAGE_GAP_REWARD:-0.5}
-QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-10}
-# 2026-07-27: no offline pool anymore (user directive -- self-play only).
-# Both values are caps on unique live questions. A dialog with fewer accepted
-# questions stays shorter; the trainer never repeats questions to fill the cap.
-LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-10}
+# 2026-07-27: no offline pool anymore (user directive -- self-play only), so
+# both values are caps on unique LIVE questions and there is no longer a second
+# source to reserve slots for. They default to QPROP_N (2026-08-05) so the cap
+# is exactly what the proposer can produce and never silently discards accepted
+# candidates: a valid candidate that misses a solver slot earns no proposer
+# gradient at all (excluded_no_solver_slot), so a cap below QPROP_N throws away
+# real training signal. Before whole-session prompts most candidates were
+# paraphrases and the cap rarely bound; now they are distinct and it would.
+# Cost: each selected question generates WRITER_N*ROLLOUT_N post-write solver
+# trajectories plus ROLLOUT_N baseline ones, so lowering these is the knob for
+# cutting solver generation time. A dialog with fewer accepted questions stays
+# shorter; the trainer never repeats questions to fill the cap.
+QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-$QPROP_N}
+LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-$QPROP_N}
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
 # SGLang's torch_memory_saver sleep/wake path intermittently faults while
 # restoring static state on H200 (CUDA illegal memory access).  The 7B policy

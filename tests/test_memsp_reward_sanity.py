@@ -154,6 +154,14 @@ def _trainer_stub(
         qprop_reward_type=reward_type,
         qprop_coverage_gap_enable=coverage_gap_enable,
         qprop_coverage_gap_reward=coverage_gap_reward,
+        # config is the authority on which qtypes exist, so the requested-vs-
+        # realized metrics report a row per configured qtype even when a step
+        # requested none of it -- an absent row and a genuine 0.0 must not look
+        # the same on a curve.
+        stage4_quota={
+            "single_hop": 0.25, "multi_hop": 0.25,
+            "temporal": 0.25, "retention": 0.25,
+        },
         stage=4,
     )
     # both reward functions call self._place_last_token(...) internally --

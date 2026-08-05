@@ -12,8 +12,7 @@ from quarl.memsp.live_proposer import (
     historical_spans_from_retrieved_ids,
     parse_candidate,
     parse_candidate_details,
-    sample_stage4_task,
-    _temporal_span,
+    sample_stage4_qtype,
 )
 from quarl.memsp.question_factory import Factory, QTYPES, generation_schema
 
@@ -228,35 +227,13 @@ def test_temporal_instruction_asks_for_event_time_not_the_recording_date():
     )
 
 
-def test_live_temporal_sampler_prefers_event_time_over_communication_act():
-    sessions = [{
-        "session_id": "s1", "timestamp": "8 May 2023", "turns": [
-            {"speaker": "A", "text": "I mentioned my painting and shared a photo."},
-            {"speaker": "B", "text": "That sounds wonderful."},
-            {"speaker": "A", "text": "I painted the sunrise last year."},
-            {"speaker": "B", "text": "The colors look beautiful."},
-        ],
-    }]
-    span = _temporal_span(sessions, random.Random(0))
-    assert "last year" in span["text"]
-
-
-def test_multihop_can_be_sampled_without_prefix_history():
-    _, new, _ = _window()
-    qtype, _, _ = sample_stage4_task(
-        [], new, {"multi_hop": 1.0}, random.Random(0), memory_entries=[]
-    )
-    assert qtype == "multi_hop"
-
-
-def test_retention_still_requires_prewrite_memory_provenance():
-    prefix, new, memory = _window()
-    qtype, spans, distance = sample_stage4_task(
-        prefix, new, {"retention": 1.0}, random.Random(0), memory_entries=memory
-    )
-    assert qtype == "retention"
-    assert spans[0]["session_id"] == "s1"
-    assert distance == 1
+def test_multihop_does_not_require_prefix_history():
+    """A stream's very first window has no prefix, and multi_hop must still be
+    drawable there -- its evidence pool starts from the current session's own
+    turns, with retrieved history as a bonus."""
+    assert sample_stage4_qtype(
+        {"multi_hop": 1.0}, random.Random(0), {"single_hop", "multi_hop"}
+    ) == "multi_hop"
 
 
 class _JudgeFactory(Factory):

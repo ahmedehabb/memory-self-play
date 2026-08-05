@@ -21,8 +21,35 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from quarl.memsp.question_factory import Factory, sample_distractors
-from quarl.memsp.live_proposer import sample_stage4_task
+from quarl.memsp.question_factory import Factory, sample_distractors, sample_spans
+from quarl.memsp.live_proposer import provenance_turn_ids
+
+
+def _stage4_excerpt(prefix, new, qtype, rng, memory_entries):
+    """Excerpt + realized qtype for the OFFLINE factory generator.
+
+    This diagnostic generates through `Factory.generate_details`, which prompts
+    from a 3-turn excerpt. The live proposer no longer works that way -- it sees
+    whole sessions and cites its own turns (`stage4_evidence_pool`) -- so this
+    keeps its own excerpt sampling rather than pretending to mirror production.
+    Retention still may only probe a memory-backed prefix turn, degrading to
+    single_hop when the episode has none.
+    """
+    if qtype == "retention" and prefix:
+        provenance = provenance_turn_ids(memory_entries)
+        eligible = [
+            session for session in prefix
+            if any(
+                f"{session['session_id']}:{turn}" in provenance
+                for turn in range(1, len(session.get("turns", [])) + 1)
+            )
+        ]
+        if eligible:
+            return "retention", sample_spans(
+                [rng.choice(eligible)], "single_hop", rng
+            )
+        qtype = "single_hop"
+    return qtype, sample_spans(new, qtype, rng)
 
 
 def sessions_from_locomo(row):
@@ -63,9 +90,9 @@ def evaluate_one(factory, item, mode, seed, generator=None):
     sessions = sessions_from_locomo(item["row"])
     if mode == "stage4":
         k = item["k"]
-        actual_qtype, spans, _ = sample_stage4_task(
-            sessions[:k], sessions[k:k + 1], {item["qtype"]: 1.0}, rng,
-            memory_entries=item.get("memory_entries", []),
+        actual_qtype, spans = _stage4_excerpt(
+            sessions[:k], sessions[k:k + 1], item["qtype"], rng,
+            item.get("memory_entries", []),
         )
         item = dict(item, qtype=actual_qtype)
     else:
