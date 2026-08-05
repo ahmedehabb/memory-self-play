@@ -125,3 +125,11 @@ wandb/
 # Claude Code auto-memory (personal, machine-local, relocated off $HOME quota)
 .claude/memory/
 .claude/settings.local.json
+
+# LongMemEval raw datasets: public downloads, not repo content. longmemeval_m is
+# 2.6 GB, over GitHub's 2 GB per-file LFS ceiling, so tracking it made `git push`
+# fail with LFS [422] for every commit built on top of it (2026-08-05). Removed
+# from history; see data/raw/longmemeval/README.md for how to re-fetch.
+data/raw/longmemeval/longmemeval_m
+data/raw/longmemeval/longmemeval_oracle
+data/raw/longmemeval/longmemeval_s
