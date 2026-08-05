@@ -132,6 +132,16 @@ class WriteRequest(BaseModel):
     # that needs behavioral shaping, and a false-positive rejection there is a hard
     # crash, not a learning signal anyone benefits from.
     skip_near_duplicate_check: bool = False
+    # Distinct from skip_near_duplicate_check above: that flag exists for bulk
+    # reconstruction of already-accepted state (see its docstring) and must
+    # never apply to a live writer commit. This flag is the opposite case --
+    # an explicit, arm-scoped experimental control letting a specific training
+    # run's LIVE writer commits skip the gate on purpose, to isolate the
+    # gate's own causal contribution from the other reward/config changes
+    # bundled with it (2026-08-04 gate-vs-antipattern-4-fix disentangling).
+    # Defaults to False (gate active) for every arm that doesn't explicitly
+    # opt out.
+    near_duplicate_gate_disabled: bool = False
 
 
 class EpisodeRequest(BaseModel):
@@ -304,28 +314,36 @@ def write(req: WriteRequest):
             return payload
         results = []
         touched_ids = []
+        # Near-duplicate ADDs are skipped individually, not treated as a
+        # whole-transaction failure (changed 2026-08-04): the near-dup check
+        # is a content-quality signal about ONE proposed entry, not a format
+        # contract violation like a malformed op or an unknown id -- an
+        # otherwise-good 10-op batch should not lose all 10 ops (and get
+        # scored as a full contract failure, see memsp_ray_trainer.py) over
+        # one accidental restatement. Every other op in the same transaction
+        # still applies normally.
+        skipped_near_duplicates = []
         for raw in req.entries:
             e = WriteEntry(text=raw) if isinstance(raw, str) else raw
             op = e.op.lower()
             if op == "add":
                 if not (e.fact or e.text):
                     return reject({"ok": False, "error": "add requires text"})
-                if not req.skip_near_duplicate_check:
+                if not req.skip_near_duplicate_check and not req.near_duplicate_gate_disabled:
                     candidate_tokens = set(_bm25_tokenize(e.fact or e.text or ""))
+                    duplicate_of, best_similarity = None, 0.0
                     for existing_id, existing_entry in staged.items():
                         existing_fact = existing_entry.get("fact") or ""
                         similarity = _jaccard(candidate_tokens, set(_bm25_tokenize(existing_fact)))
-                        if similarity >= NEAR_DUPLICATE_JACCARD_THRESHOLD:
-                            return reject({
-                                "ok": False,
-                                "error": (
-                                    f"near-duplicate of existing entry {existing_id} "
-                                    f"(token overlap {similarity:.2f}): use op=update on "
-                                    f"{existing_id} instead of add, or omit this entry if it "
-                                    "adds nothing new"
-                                ),
-                                "duplicate_of": existing_id,
-                            })
+                        if similarity >= NEAR_DUPLICATE_JACCARD_THRESHOLD and similarity > best_similarity:
+                            duplicate_of, best_similarity = existing_id, similarity
+                    if duplicate_of is not None:
+                        skipped_near_duplicates.append({
+                            "duplicate_of": duplicate_of,
+                            "similarity": best_similarity,
+                            "fact": e.fact or e.text,
+                        })
+                        continue
                 eid = e.id or store.new_id()
                 staged[eid] = normalize_entry({**e.model_dump(), "id": eid})
                 results.append({"op": "add", "id": eid})
@@ -387,7 +405,8 @@ def write(req: WriteRequest):
 
         store.entries = staged
         return {"ok": True, "results": results, "total_tokens": total,
-                "budget_tokens": store.budget_tokens, "n_entries": len(staged)}
+                "budget_tokens": store.budget_tokens, "n_entries": len(staged),
+                "near_duplicates_skipped": skipped_near_duplicates}
 
 
 @app.post("/commit")

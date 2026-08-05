@@ -150,3 +150,21 @@ def solver_metrics_by_qtype(
             reward_sums[i] for i in indices
         ) / len(indices)
     return metrics
+
+
+def resolve_role_optimizer_steps(
+    role_optimizer_steps_by_role: Dict[str, int] | None,
+    role_optimizer_steps: int,
+    role: str,
+) -> int:
+    """Per-role optimizer-step count, falling back to the uniform default.
+
+    Lets a role (e.g. solver, per Skill-Self-Play arXiv 2607.22529's ~3x
+    solver:proposer ratio) take more optimizer steps per PPO epoch than the
+    others without changing behavior for any config that doesn't set an
+    override -- an absent or role-missing dict is indistinguishable from the
+    old single-value behavior.
+    """
+    if role_optimizer_steps_by_role and role in role_optimizer_steps_by_role:
+        return int(role_optimizer_steps_by_role[role])
+    return int(role_optimizer_steps)

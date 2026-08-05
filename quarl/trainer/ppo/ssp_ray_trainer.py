@@ -29,7 +29,7 @@ import verl.utils.torch_functional as verl_F
 from omegaconf import OmegaConf, open_dict
 from tqdm import tqdm
 
-from quarl.memsp.batching import solver_metrics_by_qtype
+from quarl.memsp.batching import resolve_role_optimizer_steps, solver_metrics_by_qtype
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.trainer.ppo import core_algos
@@ -1652,8 +1652,10 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     and role in {"writer", "solver", "qproposer"}
                 )
                 gen_batch.meta_info["memsp_role"] = role
-                gen_batch.meta_info["role_optimizer_steps"] = int(
-                    getattr(self, "role_optimizer_steps", 1)
+                gen_batch.meta_info["role_optimizer_steps"] = resolve_role_optimizer_steps(
+                    getattr(self, "role_optimizer_steps_by_role", None),
+                    getattr(self, "role_optimizer_steps", 1),
+                    role,
                 )
                 gen_batch.meta_info["gradient_alignment_probe"] = bool(
                     getattr(self, "gradient_alignment_probe", False)

@@ -212,22 +212,37 @@ def support_ids_are_covered(support_ids, spans, span_turns=3):
     Judges sometimes cite the specific inner turn (s3:10) when the displayed
     three-turn chunk is labelled by its start (s3:9). This is valid provenance,
     not an invented citation.
+
+    They also sometimes cite the session as a whole (s3, no turn number) rather
+    than a specific inner turn -- equally valid provenance for a claim the
+    session's rendered spans support, just coarser. Found 2026-08-04 auditing
+    gate_A rejections directly: multiple candidates with a unanimous or
+    majority "supported" verdict (matching canonical_answer across all votes)
+    were still failing this coverage check and getting rejected, because the
+    judge cited a bare session id and the old strict `s(\\d+):(\\d+)` pattern
+    required a turn number, silently discarding an otherwise-correct vote.
     """
     ranges = []
+    sessions = set()
     for span in spans:
         match = re.fullmatch(r"s(\d+):(\d+)", span["span_id"], re.I)
         if match:
             ranges.append((int(match.group(1)), int(match.group(2)),
                            int(match.group(2)) + span_turns))
+            sessions.add(int(match.group(1)))
     if not support_ids:
         return False
     for support_id in support_ids:
-        match = re.search(r"\bs?(\d+):(\d+)\b", str(support_id), re.I)
-        if not match:
-            return False
-        session_num, turn_num = int(match.group(1)), int(match.group(2))
-        if not any(s == session_num and start <= turn_num < end for s, start, end in ranges):
-            return False
+        turn_match = re.search(r"\bs?(\d+):(\d+)\b", str(support_id), re.I)
+        if turn_match:
+            session_num, turn_num = int(turn_match.group(1)), int(turn_match.group(2))
+            if not any(s == session_num and start <= turn_num < end for s, start, end in ranges):
+                return False
+            continue
+        session_only_match = re.fullmatch(r"\s*s?(\d+)\s*", str(support_id), re.I)
+        if session_only_match and int(session_only_match.group(1)) in sessions:
+            continue
+        return False
     return True
 
 

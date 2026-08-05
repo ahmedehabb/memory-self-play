@@ -206,8 +206,12 @@ def test_budget_enforced(client):
 
 
 def test_budget_partial_batch_atomic(client):
-    ok_entry = " ".join(["tok"] * 400)
-    over_entry = " ".join(["tok"] * 200)
+    # Distinct vocabulary in each entry is deliberate: identical repeated-word
+    # filler (e.g. two entries of just "tok") would trigger the near-duplicate
+    # gate (Jaccard 1.0 on a one-word token set) before the budget check ever
+    # runs, testing the wrong mechanism.
+    ok_entry = " ".join(["alpha"] * 400)
+    over_entry = " ".join(["zeta"] * 200)
     r = client.post("/write", json={"episode_id": "e2", "entries": [ok_entry, over_entry]}).json()
     assert r["ok"] is False
     assert client.post("/dump", json={"episode_id": "e2"}).json()["entries"] == []
@@ -240,41 +244,53 @@ def test_unknown_edit_rejects_all_sibling_operations(client):
     }).json()["entries"] == []
 
 
-def test_write_rejects_near_duplicate_add(client):
+def test_write_skips_near_duplicate_add_without_failing_the_transaction(client):
+    # Changed 2026-08-04: a near-duplicate ADD is skipped individually, not
+    # treated as a whole-transaction failure -- it's a content-quality signal
+    # on the one offending entry, not a format contract violation, and must
+    # not cost the writer every other (good) op submitted alongside it.
     first = client.post("/write", json={
         "episode_id": "dup1",
         "entries": [{"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"}],
     }).json()
     assert first["ok"] is True
-    rejected = client.post("/write", json={
+    result = client.post("/write", json={
         "episode_id": "dup1",
-        "entries": [{"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"}],
+        "entries": [
+            {"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"},
+            {"op": "add", "text": "Evan suggested going hiking together next weekend"},
+        ],
     }).json()
-    assert rejected["ok"] is False
-    assert "near-duplicate" in rejected["error"]
-    assert rejected["duplicate_of"] == "m1"
-    # rejected batch must not have consumed a second id or changed the bank
+    assert result["ok"] is True
+    assert len(result["near_duplicates_skipped"]) == 1
+    assert result["near_duplicates_skipped"][0]["duplicate_of"] == "m1"
+    # the near-dup was skipped, but the genuinely different sibling op still applied
     dump = client.post("/dump", json={"episode_id": "dup1"}).json()
-    assert len(dump["entries"]) == 1
+    assert len(dump["entries"]) == 2
+    facts = {e["fact"] for e in dump["entries"]}
+    assert "Evan suggested going hiking together next weekend" in facts
 
 
 def test_write_skip_near_duplicate_check_allows_reconstructing_prior_state(client):
     # Bulk-reseeding an episode with a memory state that was already legitimately
     # built elsewhere (streaming validation, prefix-cache/baseline reconstruction)
-    # must not be blocked by the live-writer near-duplicate gate, even when that
-    # prior state itself contains near-duplicate entries (real writer memory banks
-    # do, per the step40 audit that motivated the gate in the first place).
-    rejected = client.post("/write", json={
+    # must not be blocked by the live-writer near-duplicate gate at all, even
+    # when that prior state itself contains near-duplicate entries (real writer
+    # memory banks do, per the step40 audit that motivated the gate in the
+    # first place) -- unlike the default per-op skip above, this path must
+    # faithfully replay every entry, including ones near-dup of each other.
+    partial = client.post("/write", json={
         "episode_id": "reseed1",
         "entries": [
             {"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"},
             {"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"},
         ],
     }).json()
-    assert rejected["ok"] is False
+    assert partial["ok"] is True
+    assert len(partial["near_duplicates_skipped"]) == 1
 
     accepted = client.post("/write", json={
-        "episode_id": "reseed1",
+        "episode_id": "reseed2",
         "skip_near_duplicate_check": True,
         "entries": [
             {"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"},
@@ -282,7 +298,7 @@ def test_write_skip_near_duplicate_check_allows_reconstructing_prior_state(clien
         ],
     }).json()
     assert accepted["ok"] is True
-    dump = client.post("/dump", json={"episode_id": "reseed1"}).json()
+    dump = client.post("/dump", json={"episode_id": "reseed2"}).json()
     assert len(dump["entries"]) == 2
 
 

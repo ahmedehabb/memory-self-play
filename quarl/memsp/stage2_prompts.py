@@ -481,6 +481,35 @@ def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
     return True, "ok"
 
 
+def update_retention_score(old_entry: dict, new_op: dict) -> float:
+    """Fraction of the OLD entry's content words that survive into the new text.
+
+    ``validate_update``'s overlap check divides by ``min(old, new)``: if the new
+    text is a strict subset of the old text's words, that ratio hits 1.0 no
+    matter how much detail was dropped -- it can only catch an update that
+    introduces unrelated content, never one that quietly compresses away
+    detail. This is the complementary, recall-oriented measure: it divides by
+    the OLD content-word count instead, so a short new fact that keeps only a
+    fraction of the old fact's specifics scores low regardless of what those
+    surviving words are. 1.0 means every old content word is still present
+    somewhere in the new text; 0.0 means none of it survived.
+
+    Diagnostic only -- correction-kind updates legitimately replace wrong
+    information and are expected to score low; this function does not know
+    the update_kind and callers should interpret the score in that context
+    rather than gate on it directly.
+    """
+    old, new = normalize_entry(old_entry), normalize_entry(new_op)
+    old_norm = re.sub(r"\W+", " ", old["fact"].strip().lower()).strip()
+    new_norm = re.sub(r"\W+", " ", new["fact"].strip().lower()).strip()
+    content = lambda words: {w for w in words if len(w) > 2 and w not in _UPDATE_STOP}
+    old_content = content(old_norm.split())
+    if not old_content:
+        return 1.0
+    new_content = content(new_norm.split())
+    return len(old_content & new_content) / len(old_content)
+
+
 def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[dict]:
     """Return a bounded lexical working set while keeping the full bank external.
 

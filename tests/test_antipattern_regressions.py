@@ -17,6 +17,7 @@ from quarl.memsp.scoring import (
     token_f1,
     token_f1_lenient,
 )
+from quarl.memsp.batching import resolve_role_optimizer_steps
 from quarl.memsp.stage2_prompts import resolve_relative_dates_in_fact
 from quarl.worker.fsdp_worker import role_update_minibatch_size
 
@@ -64,6 +65,35 @@ def test_non_full_role_update_ignores_role_optimizer_steps():
     assert role_update_minibatch_size(
         256, 8, 1, full_role_batch_update=False, role_optimizer_steps=4
     ) == 8
+
+
+# --------------------------------------------------------------------------
+# Per-role optimizer-step override (2026-08-05, Skill-Self-Play-motivated:
+# arXiv 2607.22529 gives its solver ~3x its proposer's optimizer steps).
+# The earlier w3_equal_role_updates_false result that looked like it
+# supported an asymmetric ratio was confounded by defect #1 above (the
+# baseline it beat was stuck at 1 step/role, not a clean equal-vs-unequal
+# comparison) -- this is the first genuinely clean version of that test.
+# --------------------------------------------------------------------------
+
+def test_resolve_role_optimizer_steps_defaults_uniformly_when_no_override():
+    """No per-role dict at all -- every role must fall back to the uniform value,
+    identical to the pre-existing single-value behavior."""
+    for role in ("writer", "solver", "qproposer"):
+        assert resolve_role_optimizer_steps(None, 4, role) == 4
+
+
+def test_resolve_role_optimizer_steps_uses_override_only_for_its_own_role():
+    by_role = {"writer": 4, "solver": 12, "qproposer": 4}
+    assert resolve_role_optimizer_steps(by_role, 4, "solver") == 12
+    assert resolve_role_optimizer_steps(by_role, 4, "writer") == 4
+    assert resolve_role_optimizer_steps(by_role, 4, "qproposer") == 4
+
+
+def test_resolve_role_optimizer_steps_falls_back_for_role_missing_from_dict():
+    """A partial dict (e.g. built by hand in a test) must not KeyError --
+    a role absent from the override dict gets the uniform default."""
+    assert resolve_role_optimizer_steps({"solver": 12}, 4, "writer") == 4
 
 
 # --------------------------------------------------------------------------

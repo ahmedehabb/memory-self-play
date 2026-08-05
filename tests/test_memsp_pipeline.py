@@ -15,7 +15,7 @@ from quarl.memsp.live_proposer import gate_candidate, parse_candidate
 from quarl.memsp.stage2_prompts import (
     WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally,
     attach_provenance, canonicalize_relative_date, parse_ops, retrieve_entries,
-    validate_operation_targets, validate_update,
+    update_retention_score, validate_operation_targets, validate_update,
 )
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
@@ -717,6 +717,44 @@ def test_semantically_bad_but_valid_update_executes_for_downstream_reward():
     assert reason == "append_consolidation"
 
 
+def test_update_retention_score_full_retention_scores_one():
+    old = {"id": "m1", "fact": "Evan enjoys hiking on weekends.",
+           "source_sessions": [], "source_span_ids": [], "history": []}
+    new = {"op": "update", "id": "m1", "fact": "Evan enjoys hiking on weekends with his dog."}
+    assert update_retention_score(old, new) == 1.0
+
+
+def test_update_retention_score_catches_detail_stripping_validate_update_misses():
+    # Real case traced from w3_nogrounded's step30->step50 crash (2026-08-04):
+    # a detailed fact compressed down to a bare event mention. validate_update's
+    # min(old,new)-normalized overlap scores this near-perfectly (the surviving
+    # words are all shared), which is exactly the blind spot this function
+    # exists to close.
+    old = {
+        "id": "m16",
+        "fact": (
+            "Evan's trip was relaxing - fresh air, peacefulness and a cozy cabin "
+            "surrounded by mountains and forests made it feel like a real retreat."
+        ),
+        "source_sessions": [], "source_span_ids": [], "history": [],
+    }
+    new = {"op": "update", "id": "m16",
+           "fact": "Evan took his family on a road trip to Jasper last weekend."}
+
+    valid, reason = validate_update(old, new)
+    assert valid is True  # confirms the blind spot: the existing gate sees nothing wrong
+
+    retention = update_retention_score(old, new)
+    assert retention < 0.3  # the new function does catch it
+
+
+def test_update_retention_score_unrelated_replacement_scores_near_zero():
+    old = {"id": "m1", "fact": "Caroline joined a mentorship program for LGBTQ youth.",
+           "source_sessions": [], "source_span_ids": [], "history": []}
+    new = {"op": "update", "id": "m1", "fact": "Sam bought a new bicycle yesterday."}
+    assert update_retention_score(old, new) == 0.0
+
+
 def test_writer_working_set_is_bounded_and_query_relevant():
     entries = [
         {"id": "m1", "text": "Alice adopted a dog named Max."},
@@ -1062,10 +1100,12 @@ class _GateQRejectingFactory(Factory):
 
 
 def test_gate_q_toggle_bypasses_the_subjective_audit_when_disabled():
-    """Regression for the 2026-07-27 gate_Q experiment: enable_gate_q=False
-    must skip the subjective quality audit and reach the functional gates
-    (gate_A etc.) instead, while the default (True) preserves prior behavior
-    -- a candidate gate_q would reject must still be rejected at gate_Q."""
+    """Regression for the 2026-07-27 gate_Q experiment. enable_gate_q defaults
+    to False as of 2026-08-04 (dropped -- LLM-taste audit, not a sufficiency/
+    correctness check, per gate_candidate's own docstring): a candidate
+    gate_q would reject must reach the functional gates (gate_A etc.)
+    instead, unaffected, under the new default. enable_gate_q=True still
+    restores the old behavior for anyone reproducing a pre-2026-08-04 recipe."""
     factory = _GateQRejectingFactory()
     sessions = [{"session_id": "s1", "timestamp": "", "turns": [
         {"speaker": "Alice", "text": "I live in Berlin."}]}]
@@ -1076,14 +1116,14 @@ def test_gate_q_toggle_bypasses_the_subjective_audit_when_disabled():
         factory, sessions, "stream", "Where does Alice live?", "Berlin",
         spans, "single_hop", rng, skip_dedup=True,
     )
-    assert default_rec["valid"] is False
-    assert default_rec["reject_stage"] == "gate_Q"
+    assert default_rec["reject_stage"] != "gate_Q"
 
-    bypassed_rec = gate_candidate(
+    restored_rec = gate_candidate(
         factory, sessions, "stream", "Where does Alice live?", "Berlin",
-        spans, "single_hop", rng, skip_dedup=True, enable_gate_q=False,
+        spans, "single_hop", rng, skip_dedup=True, enable_gate_q=True,
     )
-    assert bypassed_rec["reject_stage"] != "gate_Q"
+    assert restored_rec["valid"] is False
+    assert restored_rec["reject_stage"] == "gate_Q"
 
 
 def test_full_dialog_audit_revalidates_correction():
