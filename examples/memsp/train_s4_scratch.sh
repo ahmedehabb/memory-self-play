@@ -72,9 +72,15 @@ export WANDB_CACHE_DIR=${WANDB_CACHE_DIR:-$WS/cache/wandb-cache}
 mkdir -p $OUTPUT_DIR/logs $OUTPUT_DIR/val $OUTPUT_DIR/rollout $OUTPUT_DIR/tb \
     "$WANDB_DIR" "$WANDB_DATA_DIR" "$WANDB_CACHE_DIR"
 
-# Frozen external judge. Override these for a stronger OpenAI-compatible server,
-# e.g. GPT-OSS-120B, without changing the shared trainable Qwen policy.
-JUDGE_BASE_URL=${JUDGE_BASE_URL:-http://hkn1956:5000/v1}
+# Frozen external judge -- OPTIONAL as of 2026-08-07. Gates A/B/C and the
+# writer's dense reward are all empirical self-play checks against the
+# CURRENT solver policy by default now (see memsp_ray_trainer.py's
+# _solver_verify_candidates / _solver_verify_gate_b_candidates /
+# _solver_verify_gate_c_candidates / _solver_sufficiency_check); a normal
+# launch needs no judge server at all. Leave JUDGE_BASE_URL unset (the
+# default). Set it explicitly only to fall back to the pre-2026-08-07
+# judge-based gates via memsp.m7.enable_solver_verification=false.
+JUDGE_BASE_URL=${JUDGE_BASE_URL:-}
 # Equivalent judge replicas, comma-separated. Independent requests are sharded
 # round-robin; a logical vote is still exactly one request, never broadcast to
 # all replicas. Example for four GPUs:
@@ -109,19 +115,22 @@ SEARCH_IP=${SEARCH_IP:-hkn1956}
 MEMORY_SERVER_URL=${MEMORY_SERVER_URL:-${MEMORY_URL:-http://${SEARCH_IP}:8101}}
 
 # Fail before allocating Ray/FSDP state when any configured replica is wrong.
-IFS=',' read -ra JUDGE_ENDPOINTS <<<"$JUDGE_BASE_URLS"
-for JUDGE_ENDPOINT in "${JUDGE_ENDPOINTS[@]}"; do
-    JUDGE_ENDPOINT=${JUDGE_ENDPOINT//[[:space:]]/}
-    JUDGE_MODELS_JSON=$(curl -fsS --max-time 10 "${JUDGE_ENDPOINT%/}/models") || {
-        echo "Judge service is unreachable: ${JUDGE_ENDPOINT}" >&2
-        exit 2
-    }
-    grep -Fq "\"id\":\"${JUDGE_MODEL}\"" <<<"$JUDGE_MODELS_JSON" || {
-        echo "Judge model '${JUDGE_MODEL}' is not served by ${JUDGE_ENDPOINT}" >&2
-        echo "Available models: ${JUDGE_MODELS_JSON}" >&2
-        exit 2
-    }
-done
+# Skipped entirely when no judge is configured (the default -- see above).
+if [[ -n "$JUDGE_BASE_URLS" ]]; then
+    IFS=',' read -ra JUDGE_ENDPOINTS <<<"$JUDGE_BASE_URLS"
+    for JUDGE_ENDPOINT in "${JUDGE_ENDPOINTS[@]}"; do
+        JUDGE_ENDPOINT=${JUDGE_ENDPOINT//[[:space:]]/}
+        JUDGE_MODELS_JSON=$(curl -fsS --max-time 10 "${JUDGE_ENDPOINT%/}/models") || {
+            echo "Judge service is unreachable: ${JUDGE_ENDPOINT}" >&2
+            exit 2
+        }
+        grep -Fq "\"id\":\"${JUDGE_MODEL}\"" <<<"$JUDGE_MODELS_JSON" || {
+            echo "Judge model '${JUDGE_MODEL}' is not served by ${JUDGE_ENDPOINT}" >&2
+            echo "Available models: ${JUDGE_MODELS_JSON}" >&2
+            exit 2
+        }
+    done
+fi
 curl -fsS --max-time 10 "${MEMORY_SERVER_URL%/}/openapi.json" >/dev/null || {
     echo "Memory service is unreachable: ${MEMORY_SERVER_URL}" >&2
     exit 2
@@ -198,16 +207,41 @@ sed -i "s|http://[0-9a-zA-Z.]*:8000/retrieve|http://${SEARCH_IP}:8000/retrieve|g
 # tool silently points at a dead node. Keep it in lockstep with the trainer's
 # own memsp.memory_server_url.
 sed -i "s|memory_service_url:.*|memory_service_url: \"${MEMORY_SERVER_URL}\"|" "$TOOL_CONFIG"
-# Overridable retrieval backend/topk. bm25 (default) matches every prior run;
-# dense/hybrid require the target memory server to have been started with
-# --embedding_model, or its /search calls raise (see memory_server.py).
-TOOL_BACKEND=${TOOL_BACKEND:-bm25}
+# Overridable retrieval backend/topk. By standing experiment policy, training
+# uses hybrid or dense only; hybrid is the fail-safe default when a launcher
+# omits the setting. Both require the target memory server to have been started
+# with --embedding_model, or its /search calls raise (see memory_server.py).
+TOOL_BACKEND=${TOOL_BACKEND:-hybrid}
+case "$TOOL_BACKEND" in
+    hybrid|dense) ;;
+    *)
+        echo "FATAL: BM25 training is disabled by standing experiment policy; TOOL_BACKEND must be hybrid or dense, got '$TOOL_BACKEND'" >&2
+        exit 2
+        ;;
+esac
 TOOL_TOPK=${TOOL_TOPK:-8}
 # dense/hybrid only: minimum cosine similarity an entry must clear to be
 # eligible for top-k ranking (bm25 keeps its own lexical-overlap gate and
 # ignores this). 0.0 is a no-op, matching every prior run's behavior exactly.
 TOOL_MIN_SCORE=${TOOL_MIN_SCORE:-0.0}
-MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-2}
+MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-3}
+if ! [[ "$MAX_SEARCH_CALLS" =~ ^[0-9]+$ ]]; then
+    echo "FATAL: MAX_SEARCH_CALLS must be a non-negative integer, got: $MAX_SEARCH_CALLS" >&2
+    exit 2
+fi
+# Keep the rollout horizon coupled to the tool budget.  A solver may use every
+# legal search turn, then needs one final-answer turn.  Reserve one additional
+# recovery turn so that a mistaken extra search is actually executed and the
+# tool can return its force-answer/budget-exhausted observation before the last
+# answer generation.  This makes search-3 -> 5 turns and search-4 -> 6 turns;
+# an independent hardcoded turn cap previously made both use four turns.
+MAX_TURNS=$(( MAX_SEARCH_CALLS + 2 ))
+if (( MAX_TURNS != MAX_SEARCH_CALLS + 2 )); then
+    echo "FATAL: rollout/search budget mismatch: max_search_calls=${MAX_SEARCH_CALLS}, max_assistant_turns=${MAX_TURNS}; expected $(( MAX_SEARCH_CALLS + 2 ))" >&2
+    exit 2
+fi
+readonly MAX_SEARCH_CALLS MAX_TURNS
+echo "[MemSP] coupled rollout budget: max_search_calls=${MAX_SEARCH_CALLS}, max_assistant_turns=${MAX_TURNS} (one recovery + one final answer)"
 # Per-request timeout for the solver's memory-search HTTP call. 90s (was 30s)
 # after a 2026-08-01 hourly-check incident: a single shared memory server
 # under sustained ~8-arm concurrent load can legitimately take longer than
@@ -255,9 +289,6 @@ for key, value in expected.items():
 print("[MemSP] verified resolved tool config:", expected)
 PY
 
-# Two real searches, one possible over-budget observation, and one reserved
-# answer generation.  The search tool itself owns the independent call budget.
-MAX_TURNS=4
 TRAIN_METHOD=grpo
 # Stage 4 is three-player self-play by default. Controls must explicitly set
 # LIVE_PROPOSER=false so a missing environment override cannot silently turn a
@@ -288,6 +319,8 @@ STAGE4_QUOTA=${STAGE4_QUOTA:-}
 # judge | solvable | none -- which solver branches reach the optimizer.
 # See memsp.solver_branch_filter in quarl/config/rl_config.yaml.
 SOLVER_BRANCH_FILTER=${SOLVER_BRANCH_FILTER:-frontier}  # ANTIPATTERNS.md #2
+FRONTIER_LO=${FRONTIER_LO:-0.05}
+FRONTIER_HI=${FRONTIER_HI:-0.95}
 QPROP_ADV_ESTIMATOR=${QPROP_ADV_ESTIMATOR:-reinforce_plus_plus}
 TOTAL_STEPS=${TOTAL_STEPS:-60}
 # Whichever of total_epochs/total_training_steps is hit first stops training.
@@ -305,9 +338,14 @@ MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
 N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-4}
 MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-8192}
 # Qwen3 native thinking shares this pooled budget with the final JSON/tool
-# output. 4096 avoids the measured unclosed-think/truncated-JSON failure class.
-MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-4096}
-TRAINABLE_MAX_NEW_TOKENS=${TRAINABLE_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
+# output. Live w8 still truncated most writer JSON at 4096, so the engine
+# reserves 6144 while per-role caps below keep solver/proposer at 4096.
+MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-6144}
+# Solver/proposer rarely need more than 4096; reserve the larger shared engine
+# envelope for the exhaustive writer JSON that was visibly truncating.
+TRAINABLE_MAX_NEW_TOKENS=${TRAINABLE_MAX_NEW_TOKENS:-4096}
+WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
+WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
 PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
@@ -346,6 +384,7 @@ GRAD_CLIP=${GRAD_CLIP:-1.0}
 GRAD_NORM_SKIP_THRESHOLD=${GRAD_NORM_SKIP_THRESHOLD:-}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
 LEARNING_RATE=${LEARNING_RATE:-1e-6}
+LR_WARMUP_STEPS=${LR_WARMUP_STEPS:-5}
 KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # GRPO is the reference writer recipe.  REINFORCE++ must be an explicit
 # ablation: the no-GRPO arm collapsed after step 20 when the old default was
@@ -358,34 +397,51 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 LOGGER=${LOGGER:-console,tensorboard,wandb}
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
 WRITER_DELTA_F1=${WRITER_DELTA_F1:-true}
-MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.01}
+MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
 WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
+WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--1.0}
+WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
 WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
 SOLVER_SEARCH_EFFICIENCY_PENALTY=${SOLVER_SEARCH_EFFICIENCY_PENALTY:-0.0}   # ANTIPATTERNS.md #3
 EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
+# A tiny retained role batch cannot be split into more optimizer steps without
+# replaying trajectories. Expose the existing trainer controls so ladder runs
+# can request one exact step for every active role instead of claiming equality
+# while the large solver batch silently takes 4--6 times as many steps.
+ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-4}
+ROLE_OPTIMIZER_STEPS_WRITER=${ROLE_OPTIMIZER_STEPS_WRITER:-$ROLE_OPTIMIZER_STEPS}
+ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-$ROLE_OPTIMIZER_STEPS}
+ROLE_OPTIMIZER_STEPS_QPROPOSER=${ROLE_OPTIMIZER_STEPS_QPROPOSER:-$ROLE_OPTIMIZER_STEPS}
 ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,solver,qproposer]'}
 ROTATE_ROLE_UPDATE_ORDER=${ROTATE_ROLE_UPDATE_ORDER:-false}
 GRADIENT_ALIGNMENT_PROBE=${GRADIENT_ALIGNMENT_PROBE:-false}
 GRADIENT_ALIGNMENT_SAMPLES=${GRADIENT_ALIGNMENT_SAMPLES:-8192}
 VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
 QPROP_N=${QPROP_N:-16}
+QPROP_VERIFICATION_BATCH_SIZE=${QPROP_VERIFICATION_BATCH_SIZE:-64}
+VERIFICATION_ROLLOUT_N=${VERIFICATION_ROLLOUT_N:-1}
+VERIFICATION_TEMPERATURE=${VERIFICATION_TEMPERATURE:-0.0}
+if ! [[ $VERIFICATION_ROLLOUT_N =~ ^[1-9][0-9]*$ ]]; then
+    echo "FATAL: VERIFICATION_ROLLOUT_N must be a positive integer; got '$VERIFICATION_ROLLOUT_N'" >&2
+    exit 2
+fi
+# Do not let inference-only verification silently inherit solver GRPO n=4.
+# An override remains possible only when explicitly requested for an ablation.
+readonly VERIFICATION_ROLLOUT_N VERIFICATION_TEMPERATURE
 COVERAGE_GAP_ENABLE=${COVERAGE_GAP_ENABLE:-false}
 COVERAGE_GAP_REWARD=${COVERAGE_GAP_REWARD:-0.5}
 # 2026-07-27: no offline pool anymore (user directive -- self-play only), so
 # both values are caps on unique LIVE questions and there is no longer a second
-# source to reserve slots for. They default to QPROP_N (2026-08-05) so the cap
-# is exactly what the proposer can produce and never silently discards accepted
-# candidates: a valid candidate that misses a solver slot earns no proposer
-# gradient at all (excluded_no_solver_slot), so a cap below QPROP_N throws away
-# real training signal. Before whole-session prompts most candidates were
-# paraphrases and the cap rarely bound; now they are distinct and it would.
+# source to reserve slots for. Keep the default proposal supply equal to the 16
+# live slots: no implicit oversampling, refill, retry, or replacement. A launch
+# may explicitly override QPROP_N for a controlled cost/quality experiment.
 # Cost: each selected question generates WRITER_N*ROLLOUT_N post-write solver
 # trajectories plus ROLLOUT_N baseline ones, so lowering these is the knob for
 # cutting solver generation time. A dialog with fewer accepted questions stays
 # shorter; the trainer never repeats questions to fill the cap.
-QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-$QPROP_N}
-LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-$QPROP_N}
+QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-16}
+LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-$QUESTIONS_PER_DIALOG}
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
 # SGLang's torch_memory_saver sleep/wake path intermittently faults while
 # restoring static state on H200 (CUDA illegal memory access).  The 7B policy
@@ -404,6 +460,8 @@ FSDP_TYPE=fsdp
 # versions (Sentinel deepcopy failure) and is unnecessary for a single-node run.
 ray stop --force >/dev/null 2>&1 || true
 
+# Standard SGLang SPMD rollout below. The old `sglang_async` name is only a
+# deprecated alias for this same QuarkSGLangRollout implementation.
 python3 -m quarl.main_rl \
     quark.task_type=quark_deep_search \
     algorithm.adv_estimator=grpo \
@@ -420,7 +478,7 @@ python3 -m quarl.main_rl \
     data.custom_cls.name=null \
     actor_rollout_ref.model.path=${ACTOR_PATH} \
     actor_rollout_ref.actor.optim.lr=${LEARNING_RATE} \
-    actor_rollout_ref.actor.optim.lr_warmup_steps=5 \
+    actor_rollout_ref.actor.optim.lr_warmup_steps=${LR_WARMUP_STEPS} \
     actor_rollout_ref.actor.grad_clip=${GRAD_CLIP} \
     $( [ -n "${GRAD_NORM_SKIP_THRESHOLD}" ] && echo "actor_rollout_ref.actor.grad_norm_skip_threshold=${GRAD_NORM_SKIP_THRESHOLD}" ) \
     actor_rollout_ref.model.use_remove_padding=True \
@@ -440,7 +498,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.fsdp_config.offload_policy=True \
     actor_rollout_ref.actor.clip_ratio_high=0.285 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
-    actor_rollout_ref.rollout.name=sglang_async \
+    actor_rollout_ref.rollout.name=sglang \
     actor_rollout_ref.rollout.enforce_eager=${ROLLOUT_ENFORCE_EAGER} \
     actor_rollout_ref.rollout.free_cache_engine=${FREE_CACHE_ENGINE} \
     actor_rollout_ref.rollout.multi_turn.format=quark \
@@ -481,9 +539,6 @@ python3 -m quarl.main_rl \
     reward_model.reward_manager=quark \
     +custom_reward_functions.quark_score.labels=['unknown'] \
     +custom_reward_functions.quark_score.integration=sum \
-    quark.diff_val_reward_fn_config.reward_model.reward_manager=naive_with_prompt \
-    quark.diff_val_reward_fn_config.custom_reward_function.path=$REPO/quarl/reward/score/search_eval_score.py \
-    quark.diff_val_reward_fn_config.custom_reward_function.name=compute_score \
     trainer.critic_warmup=0 \
     "trainer.logger=[$(echo "$LOGGER" | sed "s/,/','/g" | sed "s/^/'/;s/\$/'/")]" \
     trainer.project_name=memsp \
@@ -512,7 +567,7 @@ python3 -m quarl.main_rl \
     self_play.enable=True \
     self_play.lang=en \
     self_play.save_freq=5 \
-    self_play.use_rag_filter=True \
+    self_play.use_rag_filter=False \
     self_play.noisy_RAG_materials=4 \
     self_play.proposer.enable=True \
     self_play.proposer.warm_up_steps=-1 \
@@ -543,11 +598,19 @@ python3 -m quarl.main_rl \
     memsp.writer_delta_f1=${WRITER_DELTA_F1} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
+    memsp.writer_transaction_rejected_penalty=${WRITER_TRANSACTION_REJECTED_PENALTY} \
     memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
+    memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
+    memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
+    memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
     memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
     memsp.solver_search_efficiency_penalty=${SOLVER_SEARCH_EFFICIENCY_PENALTY} \
-    memsp.equal_role_updates=${EQUAL_ROLE_UPDATES} \
+    memsp.equal_role_optimizer_steps=${EQUAL_ROLE_UPDATES} \
+    memsp.role_optimizer_steps=${ROLE_OPTIMIZER_STEPS} \
+    memsp.role_optimizer_steps_writer=${ROLE_OPTIMIZER_STEPS_WRITER} \
+    memsp.role_optimizer_steps_solver=${ROLE_OPTIMIZER_STEPS_SOLVER} \
+    memsp.role_optimizer_steps_qproposer=${ROLE_OPTIMIZER_STEPS_QPROPOSER} \
     memsp.role_update_order=${ROLE_UPDATE_ORDER} \
     memsp.rotate_role_update_order=${ROTATE_ROLE_UPDATE_ORDER} \
     memsp.gradient_alignment_probe=${GRADIENT_ALIGNMENT_PROBE} \
@@ -569,10 +632,15 @@ python3 -m quarl.main_rl \
     memsp.m7.coverage_gap_enable=${COVERAGE_GAP_ENABLE} \
     memsp.m7.coverage_gap_reward=${COVERAGE_GAP_REWARD} \
     memsp.m7.n_candidates=${QPROP_N} \
+    memsp.m7.verification_batch_size=${QPROP_VERIFICATION_BATCH_SIZE} \
+    memsp.m7.verification_rollout_n=${VERIFICATION_ROLLOUT_N} \
+    memsp.m7.verification_temperature=${VERIFICATION_TEMPERATURE} \
     memsp.m7.live_questions_max=${LIVE_QUESTIONS_MAX} \
     memsp.judge.n_votes=${JUDGE_VOTES} \
     memsp.judge.workers=${JUDGE_WORKERS} \
     memsp.validation_max_batches=${VALIDATION_MAX_BATCHES} \
     memsp.solver_branch_filter=${SOLVER_BRANCH_FILTER} \
+    memsp.frontier_lo=${FRONTIER_LO} \
+    memsp.frontier_hi=${FRONTIER_HI} \
     ${STAGE4_QUOTA:+memsp.m7.stage4_quota=${STAGE4_QUOTA}} \
     "$@"

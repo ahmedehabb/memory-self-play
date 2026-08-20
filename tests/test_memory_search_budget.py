@@ -7,7 +7,7 @@ import pytest
 from verl.tools.schemas import OpenAIFunctionParametersSchema, OpenAIFunctionSchema, OpenAIFunctionToolSchema
 
 from quarl.tool import memory_tool
-from quarl.tool.memory_tool import MemorySearchTool, MemoryServiceError
+from quarl.tool.memory_tool import MemorySearchTool, MemoryServiceError, MemoryWriteTool
 from quarl.utils.openai_pool import RoundRobinOpenAI, parse_base_urls
 
 
@@ -72,6 +72,8 @@ def _tool(results):
     tool._instance_dict = {
         "request": {
             "episode_id": "episode",
+            "memory_store_id": None,
+            "memory_revision": None,
             "response": "",
             "reward": [],
             "search_calls": 0,
@@ -83,7 +85,13 @@ def _tool(results):
 
     def post(endpoint, payload):
         calls.append((endpoint, payload))
-        return {"result": results[len(calls) - 1]}
+        return {
+            "ok": True,
+            "committed": True,
+            "store_id": "a" * 32,
+            "revision": 3,
+            "result": results[len(calls) - 1],
+        }
 
     tool._post = post
     return tool, calls
@@ -112,6 +120,72 @@ def test_search_deduplicates_stable_ids_across_different_queries():
     assert second_metrics["new_results"] == 1
     assert second_metrics["force_answer"] == 1
     assert len(calls) == 2
+
+
+def test_search_fails_if_store_identity_or_revision_changes_mid_trajectory():
+    tool, _calls = _tool([
+        [[{"id": "m1", "fact": "Alice moved."}]],
+        [[{"id": "m2", "fact": "Alice works."}]],
+    ])
+    original_post = tool._post
+    count = 0
+
+    def changing_post(endpoint, payload):
+        nonlocal count
+        response = original_post(endpoint, payload)
+        count += 1
+        if count == 2:
+            response["revision"] += 1
+        return response
+
+    tool._post = changing_post
+    _execute(tool, ["Alice move"])
+    with pytest.raises(MemoryServiceError, match="memory search service failed"):
+        _execute(tool, ["Alice employment"])
+
+
+def test_write_tool_binds_store_identity_and_rejects_revision_jump():
+    tool = object.__new__(MemoryWriteTool)
+    tool._instance_dict = {
+        "request": {
+            "episode_id": "episode",
+            "memory_store_id": None,
+            "memory_revision": None,
+            "reward": [],
+        }
+    }
+    calls = []
+    revisions = iter([1, 2, 4])
+
+    def post(endpoint, payload):
+        calls.append((endpoint, payload))
+        return {
+            "ok": True,
+            "store_id": "b" * 32,
+            "revision": next(revisions),
+            "n_entries": 1,
+            "total_tokens": 1,
+            "budget_tokens": 10,
+            "results": [{"op": "add", "id": "m1"}],
+        }
+
+    tool._post = post
+    asyncio.run(tool.execute("request", {"entries": ["one"]}))
+    asyncio.run(tool.execute("request", {"entries": ["two"]}))
+    assert "store_id" not in calls[0][1]
+    assert calls[1][1]["store_id"] == "b" * 32
+    with pytest.raises(MemoryServiceError, match="memory write service failed"):
+        asyncio.run(tool.execute("request", {"entries": ["three"]}))
+
+
+def test_tool_create_rejects_partial_or_malformed_lifecycle_metadata(monkeypatch):
+    tool = _real_search_tool({"backend": "dense"}, monkeypatch)
+    with pytest.raises(ValueError, match="provided together"):
+        asyncio.run(tool.create("request", episode_id="e", store_id="a" * 32))
+    with pytest.raises(ValueError, match="canonical"):
+        asyncio.run(
+            tool.create("request", episode_id="e", store_id="not-a-store", revision=0)
+        )
 
 
 def test_repeated_normalized_query_consumes_budget_without_server_call():

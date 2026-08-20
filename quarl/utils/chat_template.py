@@ -190,10 +190,16 @@ class QuarkChatTemplate:
                 prompt += cls.user_prefix + msg["content"]
 
             elif msg["role"] == "assistant":
-                if i - 1 >= 0 and not messages[i - 1]["role"] == "user":
-                    prompt += msg["content"]
-                else:
+                # A tool response closes its turn. Runtime continuation starts
+                # a fresh assistant turn via generation_prompt_ids, so static
+                # histories (notably solver ICL demonstrations) must serialize
+                # the same assistant marker after a tool. Omitting it made the
+                # demonstration structurally different from live search and
+                # failed to teach post-retrieval synthesis.
+                if i == 0 or messages[i - 1]["role"] in {"user", "tool", "function"}:
                     prompt += cls.assist_prefix + msg["content"]
+                else:
+                    prompt += msg["content"]
 
                 if isinstance(msg.get("tool_calls", None), list) and len(msg["tool_calls"]) > 0:
                     search_calls = [
@@ -233,7 +239,7 @@ class QuarkChatTemplate:
 
             else:
                 raise ValueError("no such role!!!", msg["role"])
-        if add_generation_prompt and messages[-1]["role"] == "user":
+        if add_generation_prompt and messages[-1]["role"] in {"user", "tool", "function"}:
             prompt = prompt + cls.assist_prefix
 
         return prompt

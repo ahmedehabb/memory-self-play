@@ -284,12 +284,66 @@ def retrieve_audit_spans(question, answer, evidence_spans, sessions, limit=20):
     return sorted(chosen.values(), key=order)
 
 
+def rank_memory_lines_by_overlap(memory_text, question, top_k=10):
+    """Fixed, non-learned lexical ranking of rendered memory lines against a
+    QUESTION only (never the answer -- same anti-leakage rule as
+    `retrieve_audit_spans`). Used by the writer's self-play sufficiency
+    check (2026-08-07) to hand the solver a narrowed, evidence-relevant
+    hint set instead of the full bank, without involving the solver's own
+    learned retrieval/search behavior -- keeping the writer's reward close
+    to the retrieval-independent property the judge-based version had.
+
+    Returns `memory_text` unchanged if it already has `top_k` lines or
+    fewer (narrowing a bank that small has no effect worth the reordering).
+    """
+    lines = [ln for ln in memory_text.split("\n") if ln.strip()]
+    if len(lines) <= top_k:
+        return memory_text
+    q_terms = {
+        t for t in re.findall(r"\w+", question.lower())
+        if t not in _AUDIT_STOP and len(t) > 2
+    }
+    scored = []
+    for pos, line in enumerate(lines):
+        line_terms = set(re.findall(r"\w+", line.lower()))
+        overlap = len(q_terms & line_terms)
+        scored.append((overlap, pos, line))
+    top = sorted(scored, key=lambda x: (-x[0], x[1]))[:top_k]
+    top.sort(key=lambda x: x[1])
+    return "\n".join(line for _, _, line in top)
+
+
 def render_spans(spans):
     # IDs are part of the verifier protocol: the closed-corpus auditor must cite
     # evidence that we can check mechanically. They are metadata, never answers.
     return "\n".join(
         f"[span_id={sp['span_id']} | timestamp={sp['timestamp']}] {sp['text']}" for sp in spans
     )
+
+
+def render_search_result_json(spans, search_calls_remaining=0):
+    """Render direct gate evidence in the real search-tool response shape."""
+    if not spans:
+        result = "no results"
+    else:
+        result = [
+            {
+                "id": f"m{i + 1}",
+                "fact": sp["text"],
+                "timestamps": [sp.get("timestamp", "unknown")],
+                "history": [],
+            }
+            for i, sp in enumerate(spans)
+        ]
+    payload = {
+        "result": result,
+        "search_calls_remaining": int(search_calls_remaining),
+    }
+    if search_calls_remaining == 0:
+        payload["instruction"] = (
+            "answer now using the information already returned; do not search again"
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- generation
@@ -347,12 +401,30 @@ def generation_schema(qtype, n_facts=2):
 
 
 class Factory:
-    def __init__(self, base_url, model, api_key="none", n_votes=3, distractors=4,
+    """Gate_D (token-Jaccard dedup) is plain Python and needs no LLM at all.
+
+    Gates A/B/C used to route through this class's judge-calling methods
+    (`gate_a_details`/`gate_b_details`/`gate_c_details` etc.) below; as of
+    2026-08-07 the live self-play trainer replaces all three with empirical
+    solver-verification (see memsp_ray_trainer.py's
+    `_solver_verify_gates_abc`, one batched call for all three) and never
+    calls them. They remain
+    here only for the legacy offline `process_window`/CLI pool builder at
+    the bottom of this file (explicitly documented as diagnostic/backward-
+    compatible, not loaded by the trainer) -- `base_url`/`model` are
+    therefore optional now, and the OpenAI client pool is constructed
+    lazily on first real `chat()` call rather than eagerly at __init__, so
+    the live trainer can build a `Factory` for gate_D alone with no judge
+    endpoint configured at all.
+    """
+
+    def __init__(self, base_url=None, model=None, api_key="none", n_votes=3, distractors=4,
                  necessity_samples=4, dedup_threshold=0.7, timeout=60):
-        self.client_pool = RoundRobinOpenAI(
-            base_url, api_key=api_key, timeout=timeout, max_retries=2
-        )
-        self.client = self.client_pool.clients[0]
+        self._base_url = base_url
+        self._api_key = api_key
+        self._timeout = timeout
+        self.client_pool = None
+        self.client = None
         self.model = model
         self.n_votes = n_votes
         self.distractors = distractors
@@ -361,6 +433,20 @@ class Factory:
         self.dedup_buffers = {}  # stream_id -> [token sets]
 
     def chat(self, messages, temperature=0.7, max_tokens=200):
+        if self.client_pool is None:
+            if not self._base_url or not self.model:
+                raise RuntimeError(
+                    "Factory.chat() called with no judge endpoint configured "
+                    "(base_url/model). The live self-play trainer no longer "
+                    "calls any judge-based gate; this Factory instance was "
+                    "only constructed for gate_D's dedup state. If you "
+                    "reached this from the legacy offline pool builder, pass "
+                    "--base-url/--model explicitly."
+                )
+            self.client_pool = RoundRobinOpenAI(
+                self._base_url, api_key=self._api_key, timeout=self._timeout, max_retries=2
+            )
+            self.client = self.client_pool.clients[0]
         is_gptoss = "gpt-oss" in self.model.lower()
         r = self.client_pool.chat_completion_create(
             model=self.model,

@@ -106,17 +106,41 @@ memsp:
   enable: false
   stage: 4                        # stage 4 only — earlier stages retired (trainer asserts)
   memory_budget_tokens: 512       # B; sweep {256, 512, 1024}
+  # Training-only answer reward. `exact_match` is standard normalized EM and
+  # is an explicit sparse-reward ablation; neither option changes canonical
+  # validation token-F1 or the token-F1 gate comparator.
+  answer_reward_metric: token_f1  # token_f1 | exact_match
+  # Independent scopes: ladder training may stop after session N while
+  # validation rebuilds the complete conversation. Null means no cutoff.
+  training_session_cutoff: null
+  validation_session_cutoff: null
   # A contract-valid writer receives mean downstream solver F1 minus
   # mu*tokens/budget. Contract-invalid output receives writer_invalid_penalty
   # instead: it must not inherit high F1 from old facts already in the cached
   # prefix. Uniformly invalid GRPO groups still have zero relative advantage,
   # which is why writer_adv_estimator is an explicit GRPO/REINFORCE++ ablation.
-  mu_size_penalty: 0.01
+  # General compactness objective: one complete budget of net growth costs
+  # 0.1 reward, a meaningful scale beside solver/grounded delta-F1.
+  mu_size_penalty: 0.1
   writer_invalid_penalty: -1.0   # invalid writer contracts cannot inherit reward from cached old memory
+  # A valid-looking transaction can still be atomically rejected by the exact
+  # budget/entry limits shown in the prompt. It applies zero operations and must
+  # not look like a neutral deliberate no-op to PPO.
+  writer_transaction_rejected_penalty: -1.0
   # Standard SGLang per-request cap for trainable roles. Zero inherits the
   # rollout engine's response_length. This can keep the historical training
   # distribution fixed while giving inference-only prefix writes more room.
   trainable_max_new_tokens: 0
+  # Writer JSON is much larger than a solver answer/proposer object. Live w8
+  # showed 60--67% invalid_json because the closing brace was truncated at the
+  # shared 4096-token cap. Zero inherits rollout response_length; production
+  # launchers reserve 6144 for writer while keeping other roles at 4096.
+  writer_max_new_tokens: 0
+  # Train-time writer sampling is independent from question-proposer sampling.
+  # Null preserves the historical fallback to self_play.proposer.temperature;
+  # launchers can lower only the writer temperature when exact JSON is the
+  # bottleneck without collapsing proposer diversity.
+  writer_temperature: null
   # parse_ops() is atomic and fail-closed: malformed JSON, obsolete XML
   # wrappers, a wrong top-level schema, or one malformed child operation
   # invalidates the complete response and executes zero operations. No sibling
@@ -133,12 +157,17 @@ memsp:
   # Writer reward = (1-w)*delta solver token-F1 + w*delta grounded-memory
   # sufficiency, averaged uniformly across represented question types.
   writer_grounded_credit: 0.3
-  # Experimental, arm-scoped: skip the near-duplicate write gate for this
-  # arm's live writer commits. Added 2026-08-04 to disentangle the gate's
-  # own causal contribution from the antipattern-4 fix it shipped bundled
-  # with (see memory_server.py's near_duplicate_gate_disabled field).
-  disable_near_duplicate_gate: false
+  # Let downstream memory utility minus the general token-budget cost teach
+  # redundancy/compactness. The lexical detector remains available for legacy
+  # matched controls, but live writer commits do not hard-skip ADDs by default.
+  disable_near_duplicate_gate: true
   writer_type_balanced_reward: true
+  # Every session in a configured training conversation must have a row whose
+  # window starts there. Stage-4 creates questions live, so an obsolete offline
+  # probe pool must never remove late or hard-to-probe sessions. Set false only
+  # for an intentional sparse-window overfit diagnostic; raw timelines remain
+  # complete in either mode.
+  require_full_training_windows: true
   # Solver-only shaping: subtract this amount per search call that returned no
   # new evidence.
   #
@@ -151,15 +180,29 @@ memsp:
   # largest error bucket. Re-enable only as an explicit ablation, never as a
   # default. See ANTIPATTERNS.md #3.
   solver_search_efficiency_penalty: 0.0
-  # All three active roles retain their complete post-filter data and take the
-  # SAME number of optimizer steps, so a role with more trajectory volume cannot
-  # implicitly buy more updates. False restores per-fixed-minibatch stepping.
-  equal_role_updates: true
-  # Optimizer steps per role per PPO epoch under equal_role_updates. Was
-  # hardcoded to 1 until 2026-08-03, which capped a full 60-step run at 60
+  # All three active roles retain their complete post-filter data and target
+  # the same number of optimizer steps (role_optimizer_steps below), achieved
+  # by splitting each role's batch into equal-sized mini-batches, NOT by
+  # accumulating everything into one averaged update (that was the
+  # pre-2026-08-03 behavior this flag no longer has now that
+  # role_optimizer_steps is configurable; renamed 2026-08-07 from
+  # equal_role_updates, which read as "one update per role" and no longer
+  # described what this does -- see ANTIPATTERNS.md #1). A role cannot take
+  # more distinct steps than its local retained rows, and non-divisible larger
+  # batches may round to an extra step. Small-data ladders therefore use one,
+  # the only exact balance without trajectory replay. False restores per-fixed-
+  # minibatch stepping (no per-role equalization at all).
+  equal_role_optimizer_steps: true
+  # Optimizer steps per role per PPO epoch under equal_role_optimizer_steps.
+  # Was hardcoded to 1 until 2026-08-03, which capped a full 60-step run at 60
   # updates per role and produced the flat warm-start curves in the archived
   # ledger. Equal steps and enough steps are separate requirements.
   role_optimizer_steps: 4
+  # Optional explicit per-role targets. Keeping them in the structured config
+  # makes the already-supported trainer controls launchable through Hydra.
+  role_optimizer_steps_writer: 4
+  role_optimizer_steps_solver: 4
+  role_optimizer_steps_qproposer: 4
   # Which solver branches reach the optimizer. The requirement is two-sided:
   # never train on a question the memory cannot answer, and never reject one it
   # can.
@@ -211,6 +254,11 @@ memsp:
   gradient_alignment_probe: false
   gradient_alignment_samples: 8192
   validation_max_batches: 999     # clamp to len(val_dataloader): evaluate both held-out conversations fully
+  # Qwen3-native mode switch for the structured writer only. False appends the
+  # model's documented /no_think instruction; it never injects reasoning tags
+  # or changes solver reasoning/search. Keep true as the reference until the
+  # matched transport arm demonstrates lower invalid JSON without semantic loss.
+  writer_native_thinking: true
   # Optional saved val/step_NNNN_memory.json. When set, validation skips the
   # current writer and answers from these identical frozen banks, isolating
   # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
@@ -275,11 +323,9 @@ memsp:
                                    # this does NOT share. Match that value; both grow the
                                    # same way as memory banks get larger over training.
   require_memory_tokenizer: true # fail fast unless server uses the policy tokenizer
-  questions_per_dialog: 16        # ceiling on unique self-play questions per dialog;
-                                   # never cycle-pad a shorter accepted set. Match
-                                   # m7.n_candidates: capping below it discards accepted
-                                   # candidates, and one that gets no solver slot earns
-                                   # no proposer gradient (see m7.live_questions_max)
+  questions_per_dialog: 16        # ceiling on post-gate, type/evidence-diverse probes;
+                                   # the default proposer supply is also 16 and rejected
+                                   # slots remain empty (no refill/replacement)
   solver_search_threshold_words: 0     # 0 = solver ALWAYS searches (uniform modality
                                        # across memory sizes — no in-context/search
                                        # confound along the stream's temporal axis)
@@ -290,6 +336,7 @@ memsp:
   gates:
     distractor_spans: 4
     necessity_samples: 4
+    enable_gate_d: false         # lexical novelty is not answer validity; explicit ablation only
     dedup_sim_threshold: 0.7
     supersession: relabel_latest  # or reject
   m7:                             # plan M7: live gated proposer (self-play, mandatory)
@@ -304,8 +351,8 @@ memsp:
                                   # rollout each -- each redraws its own qtype from
                                   # stage4_quota and sees the whole session, so a window's
                                   # candidates span the quota instead of being N samples of
-                                  # one narrow task (see _propose_questions). Keep
-                                  # live_questions_max equal to it.
+                                  # one narrow task (see _propose_questions). Rejected
+                                  # attempts are not refilled or replaced.
     invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
                                   # CHANGED 2026-08-03 from -1.0. Skill-Self-Play
                                   # GATES the difficulty reward on validity
@@ -332,27 +379,46 @@ memsp:
                                   # consistency instead). See gate_candidate's
                                   # docstring (live_proposer.py) for the full
                                   # rationale. True = restore a pre-2026-08-04 recipe.
-    enable_gate_mh: false          # Multi-hop LABEL-accuracy audit (leave-one-out:
-                                  # is the answer still derivable from one span?),
-                                  # not a correctness/solvability check either.
-                                  # Dropped 2026-08-04 for the same reason as
-                                  # enable_gate_q -- a mislabeled question is
-                                  # already self-correcting via the downstream
-                                  # difficulty-shaped reward. True = restore it.
-    enable_solver_verification: false  # Empirical alternative to gate_A's LLM-
-                                  # judge call: have the current solver policy
-                                  # actually attempt the candidate given only
-                                  # its own evidence spans + distractor noise,
+    enable_gate_mh: true           # Current-solver leave-one-cited-span-out check.
+                                  # Every ablation sees remaining evidence directly and
+                                  # must fail, otherwise the "multi-hop" label did not
+                                  # actually train composition. No external judge.
+    enable_solver_verification: true  # Empirical alternative to gates A/B/C's
+                                  # LLM-judge calls: have the current solver
+                                  # policy actually attempt each candidate
+                                  # (own evidence+distractors for gate_A, the
+                                  # lexically-retrieved audit corpus for
+                                  # gate_B, an empty bank for gate_C),
                                   # matching Search Self-Play's real RAG-
                                   # verification mechanism (arXiv 2510.18821)
-                                  # instead of a frozen judge's opinion. False
-                                  # by default -- needs live-run validation
-                                  # first (unlike enable_gate_q/mh, this can't
-                                  # be checked with an offline judge-call test).
+                                  # instead of a frozen judge's opinion.
+                                  # Default flipped false->true 2026-08-07
+                                  # once gate_B/gate_C and the writer's dense
+                                  # reward got self-play equivalents too (see
+                                  # program.md's "External LLM judge removed"
+                                  # entry) -- self-play is now the standard,
+                                  # not an opt-in; set false only to fall back
+                                  # to a configured external judge.
     verification_distractors: 4  # noise spans sampled alongside the candidate's
                                   # own evidence for the verification bank
-    verification_f1_threshold: 0.3  # min solver F1 against the proposer's
-                                  # claimed answer to count as "passed"
+    verification_batch_size: 64  # max synthetic gate episodes per solver dispatch,
+                                  # Verification has its own n below and never
+                                  # inherits the solver's GRPO rollout.n.
+    verification_rollout_n: 1    # inference-only A/B/C/MH and writer-sufficiency
+                                  # samples per episode; solver training remains n=4
+    verification_temperature: 0.0  # deterministic current-policy verification
+    verification_f1_threshold: 0.5  # min mean narrow answer-equivalence score.
+    gate_a_hard_reject: true   # current shared solver judges the proposed
+                               # answer against cited evidence directly;
+                               # malformed verdicts are inconclusive, not rejects
+    gate_b_hard_reject: true   # same candidate-aware check over the closed-
+                               # dialog audit corpus catches contradictions
+                               # without lexical answer matching
+    gate_ab_joint_contradiction_hard_reject: false
+                               # diagnostic only: even two mutually agreeing
+                               # answers can be a date-format false negative
+                                  # Deprecated shadow compatibility field; the
+                                  # candidate-aware A/B checks supersede this heuristic.
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
     reward_type: intermediate_difficulty
                                   # 4*s*(1-s), peaked at s=0.5.
@@ -379,15 +445,10 @@ memsp:
       global_retrieval_topk: 24
       retrieval_backend: bm25
     live_questions_max: 16        # cap on unique accepted live questions per dialog;
-                                  # shorter sets remain variable length. Kept equal to
-                                  # n_candidates (2026-08-05): a valid candidate denied a
-                                  # solver slot is excluded from the proposer optimizer
-                                  # entirely (excluded_no_solver_slot -- not penalized,
-                                  # but not trained on either), so a lower cap silently
-                                  # discards signal. It used to default to
-                                  # questions_per_dialog//2 because the other half of the
-                                  # slots was reserved for offline-pool questions; that
-                                  # pool is gone, so the halving has no meaning left.
-                                  # Lower it only to buy back solver generation time:
+                                  # shorter sets remain variable length. The production
+                                  # n_candidates default is also 16: no refill, replacement,
+                                  # or implicit oversampling after gate rejection. Selection
+                                  # still round-robins qtypes and evidence sets. Lower only
+                                  # to buy back solver generation time:
                                   # each question costs writer_n*rollout_n post-write
                                   # solver rollouts plus rollout_n baseline ones.

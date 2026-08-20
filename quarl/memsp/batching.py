@@ -58,6 +58,89 @@ def select_unique_questions(
     return selected
 
 
+def select_diverse_questions(
+    questions: List[dict], limit: int, qtype_order: Sequence[str],
+    similarity_threshold: float = 0.7,
+) -> List[dict]:
+    """Select post-gate solver probes round-robin by type and evidence.
+
+    Pre-gate balanced sampling does not imply a balanced accepted curriculum:
+    type-specific parse/gate rates previously left a dialog with 4--7 usable
+    questions, often concentrated on one type or one evidence span. This
+    selector operates *after* all gates. Its first pass takes at most one copy
+    of an exact evidence set while cycling over qtypes; a second pass may reuse
+    evidence only when doing so is necessary to fill otherwise-empty slots.
+    Question-level exact/Jaccard dedup remains global in both passes.
+
+    More candidates are still needed to refill rejected slots; this function
+    controls which survivors occupy them rather than pretending selection can
+    manufacture candidates that failed upstream.
+    """
+    if limit < 0:
+        raise ValueError("question limit must be nonnegative")
+    if not 0.0 < similarity_threshold <= 1.0:
+        raise ValueError("similarity_threshold must be in (0, 1]")
+    if limit == 0:
+        return []
+
+    ordered_types = list(dict.fromkeys(qtype_order))
+    for qtype in (str(q.get("qtype", "")) for q in questions):
+        if qtype not in ordered_types:
+            ordered_types.append(qtype)
+    by_type = {
+        qtype: [(index, question) for index, question in enumerate(questions)
+                if str(question.get("qtype", "")) == qtype]
+        for qtype in ordered_types
+    }
+    selected: List[dict] = []
+    selected_indices = set()
+    seen_exact, seen_tokens, seen_evidence = set(), [], set()
+
+    def evidence_key(question: dict) -> tuple:
+        return tuple(sorted(map(str, question.get("evidence_ids") or [])))
+
+    def maybe_take(index: int, question: dict, *, allow_evidence_reuse: bool) -> bool:
+        key = " ".join(str(question.get("q", "")).split())
+        if not key or key in seen_exact:
+            return False
+        tokens = set(re.findall(r"\w+", key.lower()))
+        if any(
+            len(tokens & previous) / max(1, len(tokens | previous))
+            >= similarity_threshold
+            for previous in seen_tokens
+        ):
+            return False
+        evidence = evidence_key(question)
+        if evidence and evidence in seen_evidence and not allow_evidence_reuse:
+            return False
+        selected_indices.add(index)
+        seen_exact.add(key)
+        seen_tokens.append(tokens)
+        if evidence:
+            seen_evidence.add(evidence)
+        selected.append(question)
+        return True
+
+    for allow_evidence_reuse in (False, True):
+        while len(selected) < limit:
+            made_progress = False
+            for qtype in ordered_types:
+                for index, question in by_type[qtype]:
+                    if index in selected_indices:
+                        continue
+                    if maybe_take(
+                        index, question,
+                        allow_evidence_reuse=allow_evidence_reuse,
+                    ):
+                        made_progress = True
+                        break
+                if len(selected) >= limit:
+                    break
+            if not made_progress:
+                break
+    return selected
+
+
 def shuffle_solver_prompt_rows(rows: List[dict], seed: int) -> List[dict]:
     """Return a deterministic global shuffle of complete solver prompt rows.
 

@@ -6,7 +6,6 @@ import random
 import re
 import time
 from contextlib import contextmanager
-from copy import deepcopy
 from functools import partial
 from json import JSONDecodeError
 from types import MethodType
@@ -51,9 +50,8 @@ from verl.workers.rollout.schemas import (
 from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout
 from verl.workers.rollout.sglang_rollout.utils import broadcast_pyobj
 
-from quarl.memsp.scoring import is_valid_search_query
+from quarl.memsp.scoring import is_valid_search_query, mask_native_thinking
 from quarl.utils.chat_template import QuarkChatTemplate as QSCT
-from quarl.utils.llm_as_a_judge import get_global_judge
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
 
 logger = logging.getLogger(__file__)
@@ -116,15 +114,22 @@ def unpad_prompt_tensors(
     tensors is missing. Keep the trainer-built prompt and truncation identical
     through generation and log-prob computation. Keep a batch dimension because
     subsequent request updates concatenate 2-D token blocks.
+
+    Each row must also own compact storage. A slice alone remains a view backed
+    by the full distributed prompt batch. The async TP path pickles completed
+    request objects for broadcast, and PyTorch's standard pickle reduction can
+    serialize that full backing storage once per row view. A 256-record gate
+    chunk therefore expanded to 728--741 GiB of host RAM in w9. ``clone``
+    preserves the exact row values while severing the parent storage.
     """
     non_pad = torch.nonzero(input_ids != pad_token_id, as_tuple=False)
     if not len(non_pad):
         raise ValueError("rollout prompt contains only padding")
     start = int(non_pad[0, 0].item())
     return (
-        input_ids[start:].unsqueeze(0),
-        attention_mask[start:].unsqueeze(0),
-        position_ids[..., start:].unsqueeze(0),
+        input_ids[start:].clone().unsqueeze(0),
+        attention_mask[start:].clone().unsqueeze(0),
+        position_ids[..., start:].clone().unsqueeze(0),
     )
 
 
@@ -147,7 +152,8 @@ class QuarkSearchDetector(Qwen25Detector):
         """
         # print(f"[Debug SearchDetector]: check text = {text}")
         # print(f"[Debug SearchDetector]: check has_tool_call = {self.bot_token in text or self.bosch_token in text}")
-        return self.bot_token in text or self.bosch_token in text
+        protocol_text = mask_native_thinking(text)
+        return self.bot_token in protocol_text or self.bosch_token in protocol_text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
@@ -157,21 +163,28 @@ class QuarkSearchDetector(Qwen25Detector):
         :param tools: List of available tools.
         :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
         """
-        non_search_results = super().detect_and_parse(text=text, tools=tools)
+        protocol_text = mask_native_thinking(text)
+        non_search_results = super().detect_and_parse(text=protocol_text, tools=tools)
         # print(f"[Debug SearchDetector.detect_and_parse]: check non_search_results = {non_search_results}")
 
         normal_text, calls = non_search_results.normal_text, non_search_results.calls
 
-        idx = normal_text.find(self.bosch_token)
-        normal_text = normal_text[:idx] if idx != -1 else text
-        if self.bosch_token not in text:
+        pattern = rf"{re.escape(self.bosch_token)}((?:(?!{re.escape(self.bosch_token)}).)*?){re.escape(self.eosch_token)}"
+        match_result_list = list(re.finditer(pattern, protocol_text, re.DOTALL))
+        idx = match_result_list[0].start() if match_result_list else -1
+        # `protocol_text` preserves length, so the external call begins at the
+        # same index in the original response. Keep native reasoning in the
+        # assistant message while excluding it from tool-call detection.
+        normal_text = text[:idx] if idx != -1 else text
+        if self.bosch_token not in protocol_text:
             return non_search_results
 
-        # Find all <tool_call>\n...\n</tool_call> blocks
-        pattern = rf"{re.escape(self.bosch_token)}(.*?){re.escape(self.eosch_token)}"
-        match_result_list = re.findall(pattern, text, re.DOTALL)
+        # Pair each closing tag with the nearest opening tag. This prevents a
+        # literal delimiter mention in native reasoning from swallowing the
+        # actual query that follows it.
         # print(f"[Debug SearchDetector.detect_and_parse]: check regex match = {match_result_list}")
-        for match_result in match_result_list:
+        for match in match_result_list:
+            match_result = match.group(1)
             # 2026-08-01: the non-greedy capture above can leak a stray
             # </search fragment (a doubled/nested closing tag) or swallow a
             # whole reasoning passage as the "query" when <search> is left
@@ -455,7 +468,15 @@ class QuarkSGLangRollout(SGLangRollout):
         **kwargs,
     ) -> AsyncRolloutRequest:
         assert self._tp_rank == 0, "only the master process can call this function"
-        _req = deepcopy(req)
+        # Every item in ``req_list`` is constructed independently and dispatched
+        # to exactly one coroutine below.  Deep-copying it here is both
+        # unnecessary and dangerous: its prompt tensors are CUDA views backed by
+        # the full generation batch, so Tensor.__deepcopy__ clones that entire
+        # backing storage once per in-flight request.  Gate verification can
+        # contain hundreds of requests, making a nominal 250--500 MiB batch grow
+        # until the GPU OOMs before generation.  Mutate the coroutine-owned
+        # request in place; no other coroutine or caller reuses it.
+        _req = req
         finish_reason_type = None
         output = None
 
@@ -476,7 +497,10 @@ class QuarkSGLangRollout(SGLangRollout):
                     "n": 1,
                     "presence_penalty": 0.0,
                     "frequency_penalty": 0.0,
-                    "repetition_penalty": 1.0,
+                    # Greedy decoding has no randomness to break a token-repeat loop
+                    # (observed: writer validation rebuild looping inside an
+                    # unclosed <think> block until the budget ran out, 0 ops emitted).
+                    "repetition_penalty": 1.1,
                     "temperature": 0,
                     "top_p": 1,
                     "top_k": -1,

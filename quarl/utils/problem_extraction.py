@@ -48,8 +48,23 @@ class ProblemExtractor:
 
         self.information_pattern = r"<information>\s*(.*?)\s*</information>"
 
-        self.llm_judge = get_global_judge(
-            base_url=os.getenv("QUARK_BASE_URL"), api_key="dummy_api_key", model=os.getenv("QUARK_MODEL")
+        # 2026-08-07: was unconditional regardless of use_rag_filter -- the
+        # only consumer of self.llm_judge (below, `if self.llm_judge and
+        # self.use_rag_filter`). MemSPRayTrainer (which now runs with no
+        # judge configured by default; gates A/B/C and the writer's dense
+        # reward are self-play, see memsp_ray_trainer.py) inherits from the
+        # same base trainer that constructs a ProblemExtractor, so
+        # constructing a judge client here unconditionally crashed a live
+        # launch the moment QUARK_BASE_URL resolved to an empty string
+        # (RoundRobinOpenAI requires at least one non-empty base URL).
+        # Construct lazily only when the RAG filter is actually enabled.
+        self.llm_judge = (
+            get_global_judge(
+                base_url=os.getenv("QUARK_BASE_URL"), api_key="dummy_api_key",
+                model=os.getenv("QUARK_MODEL"),
+            )
+            if use_rag_filter and os.getenv("QUARK_BASE_URL")
+            else None
         )
 
         self.use_rag_filter = use_rag_filter

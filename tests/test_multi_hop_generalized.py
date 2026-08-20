@@ -4,6 +4,8 @@ import json
 import re
 import random
 
+import pytest
+
 from quarl.memsp.live_proposer import (
     build_proposer_row,
     deduplicate_retrieved_memory_ids,
@@ -84,10 +86,26 @@ def test_mapping_deduplicates_turns_but_does_no_semantic_selection():
     memory.append({
         "id": "m9",
         "fact": "A duplicate memory representation",
-        "source_span_ids": ["s1:1", "unknown:2"],
+        "source_span_ids": ["s1:1"],
     })
     spans = historical_spans_from_retrieved_ids(prefix, memory, ["m7", "m9"])
     assert [span["span_id"] for span in spans] == ["s1:1"]
+
+
+def test_retrieval_identity_and_provenance_corruption_fail_loudly():
+    prefix, _, memory = _window()
+    with pytest.raises(ValueError, match="invalid entry id"):
+        deduplicate_retrieved_memory_ids([[{"id": "m0"}]])
+    with pytest.raises(ValueError, match="unknown memory id"):
+        historical_spans_from_retrieved_ids(prefix, memory, ["m99"])
+
+    duplicate = memory + [{**memory[0], "fact": "hidden replacement"}]
+    with pytest.raises(ValueError, match="duplicate memory id"):
+        historical_spans_from_retrieved_ids(prefix, duplicate, ["m7"])
+
+    bad_provenance = [{**memory[0], "source_span_ids": ["missing:1"]}, memory[1]]
+    with pytest.raises(ValueError, match="unknown source span"):
+        historical_spans_from_retrieved_ids(prefix, bad_provenance, ["m7"])
 
 
 def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():

@@ -31,7 +31,8 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, canonicalize_relative_date, charged_text,
-    render_memory, render_sessions, retrieve_entries,
+    render_memory, render_sessions, retrieve_entries_multiquery, session_turn_queries,
+    validate_memory_state,
 )
 
 WID_RE = re.compile(r"_w1_(\d+)$")
@@ -63,6 +64,23 @@ def valid_learning_target(row):
     return True
 
 
+def stage4_window_schedule(n_sessions, rng):
+    """Return one writer-training window starting at every session.
+
+    Stage 4 replaces every cached prompt/memory online and generates its probes
+    with the live proposer, so an obsolete offline question pool must not decide
+    which session starts exist in the training distribution.  Keeping one row
+    for every ``k`` also makes the last session trainable; the old ``range(n-1)``
+    silently omitted it for every conversation.
+    """
+    if n_sessions < 0:
+        raise ValueError("n_sessions must be nonnegative")
+    return [
+        (k, rng.choice([1, 2]) if k < n_sessions - 1 else 1)
+        for k in range(n_sessions)
+    ]
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sessions-parquet", default=str(REPO / "data/streams/locomo_sessions.parquet"))
@@ -80,6 +98,18 @@ def main():
                          "seeing the identical --n-new questions on every visit")
     p.add_argument("--n-retention-pool", type=int, default=6,
                     help="store up to this many retention candidates per episode (>= --n-retention), same reason as --n-new-pool")
+    p.add_argument(
+        "--stream-ids", default="",
+        help="optional comma-separated stream ids; empty builds every stream",
+    )
+    p.add_argument(
+        "--require-stored-probes", action="store_true",
+        help=(
+            "legacy stage-2 behavior: omit a window unless the offline pool has "
+            "--n-new probes. Stage-4 self-play must leave this disabled because "
+            "its live proposer ignores stored probes"
+        ),
+    )
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--output", default=str(REPO / "data/streams/stage2_episodes.parquet"))
     args = p.parse_args()
@@ -89,18 +119,35 @@ def main():
     # per-(stream, session) question pool
     pool = {}
     rejected_targets = 0
-    for line in open(args.pool):
-        r = json.loads(line)
-        if not valid_learning_target(r):
-            rejected_targets += 1
-            continue
-        m = WID_RE.search(r["window_id"])
-        if not m:
-            continue
-        r["session_idx"] = int(m.group(1))
-        pool.setdefault((r["stream_id"], r["session_idx"]), []).append(r)
+    pool_path = Path(args.pool)
+    if args.require_stored_probes and not pool_path.exists():
+        raise FileNotFoundError(
+            f"--require-stored-probes needs an existing pool: {pool_path}"
+        )
+    if pool_path.exists():
+        for line in pool_path.open():
+            r = json.loads(line)
+            if not valid_learning_target(r):
+                rejected_targets += 1
+                continue
+            m = WID_RE.search(r["window_id"])
+            if not m:
+                continue
+            r["session_idx"] = int(m.group(1))
+            pool.setdefault((r["stream_id"], r["session_idx"]), []).append(r)
 
     df = pd.read_parquet(args.sessions_parquet)
+    requested_streams = {
+        value.strip() for value in args.stream_ids.split(",") if value.strip()
+    }
+    if requested_streams:
+        available_streams = set(map(str, df["stream_id"].unique()))
+        missing_streams = requested_streams - available_streams
+        if missing_streams:
+            raise ValueError(
+                f"unknown --stream-ids in {args.sessions_parquet}: {sorted(missing_streams)}"
+            )
+        df = df[df["stream_id"].isin(requested_streams)]
     rows = []
     for sid, grp in df.groupby("stream_id"):
         cache_file = Path(args.prefix_cache) / f"{sid}.json"
@@ -114,13 +161,12 @@ def main():
         sessions = {int(r.session_idx): json.loads(r.sessions)[0] for r in grp.itertuples()}
         n = max(sessions) + 1
 
-        for k in range(0, n - 1):
-            j = rng.choice([1, 2]) if k < n - 2 else 1
+        for k, j in stage4_window_schedule(n, rng):
             new_idx = [k + d for d in range(j) if (k + d) in sessions]
             if not new_idx:
                 continue
             new_qs = [q for i in new_idx for q in pool.get((sid, i), [])]
-            if len(new_qs) < args.n_new:
+            if args.require_stored_probes and len(new_qs) < args.n_new:
                 continue
             old_idx = [i for i in range(k) if (sid, i) in pool]
             ret_qs = []
@@ -133,8 +179,17 @@ def main():
                 for i in picks:
                     ret_qs.append(rng.choice(pool[(sid, i)]))
 
-            mk = snapshots.get(k - 1, []) if k > 0 else []
-            next_id_start = max([int(e["id"][1:]) for e in mk if e["id"].startswith("m")] or [0])
+            # Stage 4 replaces this placeholder with a current-policy prefix
+            # before generation. Do not bake a large stale cache into the
+            # dataset prompt merely to have the dataloader tokenize and discard
+            # it; legacy stored-probe rows retain their historical cache.
+            mk = (
+                snapshots.get(k - 1, []) if k > 0 else []
+            ) if args.require_stored_probes else []
+            # Validate cached identity before it reaches either the writer
+            # prompt or the allocator metadata.  The old max-only scan could
+            # silently accept duplicate IDs and malformed spellings.
+            _, next_id_start = validate_memory_state(mk)
             # per-episode budget: constant per-session compression pressure
             last_new = k + j - 1
             if last_new in cached_stats:
@@ -147,8 +202,8 @@ def main():
                 budget_words = min(args.budget_cap, scheduled) if args.budget_cap > 0 else scheduled
                 memory_target_tokens = budget_words
             new_sessions = [sessions[i] for i in new_idx]
-            working = retrieve_entries(
-                mk, render_sessions(new_sessions), args.writer_topk
+            working = retrieve_entries_multiquery(
+                mk, session_turn_queries(new_sessions), args.writer_topk
             )
             # No tokenizer available in this offline dataset builder; word count
             # is an approximation consistent with the budget schedule's own
@@ -201,6 +256,18 @@ def main():
 
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
+    starts_by_stream = {}
+    for row in rows:
+        info = row["extra_info"]
+        starts_by_stream.setdefault(info["stream_id"], set()).add(int(info["k"]))
+    if not args.require_stored_probes:
+        for sid, grp in df.groupby("stream_id"):
+            expected = set(range(len(grp)))
+            missing = sorted(expected - starts_by_stream.get(sid, set()))
+            if missing:
+                raise RuntimeError(
+                    f"stage-4 dataset lost session starts for {sid}: {missing}"
+                )
     pd.DataFrame(rows).to_parquet(out, index=False)
     n_ret = sum(1 for r in rows for q in json.loads(r["extra_info"]["questions"]) if q["kind"] == "retention")
     print(f"stage-2 episodes: {len(rows)} ({n_ret} retention probes, "

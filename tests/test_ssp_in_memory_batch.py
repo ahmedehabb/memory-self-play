@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from omegaconf import OmegaConf
+from verl import DataProto
 
 from quarl.trainer.ppo.ssp_ray_trainer import SSPRayPPOTrainer
 
@@ -78,3 +80,73 @@ def test_dynamic_solving_batch_is_built_in_memory(monkeypatch):
         "memory-maintenance",
         "memory-maintenance",
     ]
+
+
+def test_solver_generation_pads_odd_inference_batch_only_for_dispatch():
+    """Verifier n=1 batches need not be divisible by rollout DP/world size.
+
+    The dispatch receives an aligned copy, while the returned batch must contain
+    exactly the seven real trajectories so padding cannot affect gate scores or
+    optimizer data.
+    """
+    n_rows = 7
+    solver_batch = DataProto.from_dict(
+        tensors={
+            "input_ids": torch.ones((n_rows, 2), dtype=torch.long),
+            "attention_mask": torch.ones((n_rows, 2), dtype=torch.long),
+            "position_ids": torch.arange(2).repeat(n_rows, 1),
+        },
+        non_tensors={
+            "raw_prompt_ids": np.array([[1, 2]] * n_rows, dtype=object),
+            "extra_info": np.array(
+                [{"row": index} for index in range(n_rows)], dtype=object
+            ),
+        },
+    )
+
+    class _RolloutWorkerGroup:
+        world_size = 4
+
+        def __init__(self):
+            self.received = None
+
+        def generate_sequences(self, batch):
+            self.received = len(batch)
+            size = len(batch)
+            return DataProto.from_dict(
+                tensors={
+                    "prompts": torch.ones((size, 2), dtype=torch.long),
+                    "responses": torch.ones((size, 1), dtype=torch.long),
+                    "input_ids": torch.ones((size, 3), dtype=torch.long),
+                    "attention_mask": torch.ones((size, 3), dtype=torch.long),
+                    "position_ids": torch.arange(3).repeat(size, 1),
+                },
+                meta_info={"timing": {"dispatch": 1.0}},
+            )
+
+    worker_group = _RolloutWorkerGroup()
+    trainer = SimpleNamespace(
+        global_steps=1,
+        sp_config={"solver": {"do_sample": False, "temperature": 0.0}},
+        config=OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 4}}}),
+        rollout_n=4,
+        async_rollout_mode=False,
+        actor_rollout_wg=worker_group,
+    )
+    timing = {}
+
+    result = SSPRayPPOTrainer._generate_solver_trajectories(
+        trainer,
+        solver_batch,
+        timing,
+        rollout_n=1,
+        do_sample=False,
+        temperature=0.0,
+    )
+
+    assert worker_group.received == 8
+    assert len(result) == 7
+    assert [extra["row"] for extra in result.non_tensor_batch["extra_info"]] == list(
+        range(7)
+    )
+    assert timing == {"dispatch": 1.0}

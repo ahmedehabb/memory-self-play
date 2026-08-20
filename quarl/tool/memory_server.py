@@ -10,7 +10,7 @@ Endpoints:
                  are rejected: this mechanically enforces the temporal firewall (risk #3).
   POST /search  {episode_id, queries[], topk?}           - BM25 over the episode's entries.
   POST /dump    {episode_id}                              - full memory (for the sufficiency judge).
-  POST /reset   {episode_id?}                             - clear one episode, or all.
+  POST /reset   {episode_id}                              - clear exactly one episode.
   GET  /status
 
 Entries may be plain strings (op=add) or {op: add|update|delete, id?, text?} —
@@ -23,16 +23,20 @@ The count must match what the trainer uses for the size penalty; keep them in sy
 import argparse
 import re
 import threading
+import uuid
 from typing import Dict, List, Literal, Optional, Union
 
 import uvicorn
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 from quarl.memsp.stage2_prompts import (
     charged_text, merge_structured_entry, normalize_entry, solver_view,
+    validate_memory_state,
 )
 
 _WORD_RE = re.compile(r"\S+")
+_CANONICAL_MEMORY_ID_RE = re.compile(r"m([1-9]\d*)\Z")
+_CANONICAL_STORE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 
 _tokenizer = None  # set in __main__ when --tokenizer is given
 _tokenizer_name = None
@@ -84,6 +88,11 @@ class EpisodeStore:
         self.entries: Dict[str, dict] = {}  # structured, insertion-ordered
         self.committed = False
         self._next_id = 0
+        # Distinguishes a recreated episode from an older store that happened
+        # to use the same human-readable episode_id. Returned on every state
+        # response so clients can detect lifecycle/namespace races.
+        self.store_id = uuid.uuid4().hex
+        self.revision = 0
         # Per-entry-id dense-embedding cache, keyed on the exact solver_view
         # text last embedded. Without this, dense/hybrid search re-embeds the
         # entire bank on every call -- fine for a small local encoder, but
@@ -101,29 +110,51 @@ class EpisodeStore:
         # every other store's writes, behind one search's embedding-API call.
         self.cache_lock = threading.Lock()
 
-    def new_id(self) -> str:
-        self._next_id += 1
-        return f"m{self._next_id}"
+    def observe_id(self, entry_id: str) -> None:
+        """Advance the allocator past an explicitly restored ``mN`` id.
+
+        Prefix-cache and validation reconstruction seed entries with their
+        original ids.  Those writes used to bypass ``new_id()``, leaving the
+        counter at zero; the next id-less ADD then allocated ``m1`` and silently
+        replaced the restored ``m1`` entry in the dict-backed store.
+        """
+        match = _CANONICAL_MEMORY_ID_RE.fullmatch(entry_id)
+        if match:
+            self._next_id = max(self._next_id, int(match.group(1)))
+
+    def new_id(self, occupied_ids=()) -> str:
+        """Allocate an id above restored ids and never reuse an occupied key."""
+        occupied = set(occupied_ids)
+        while True:
+            self._next_id += 1
+            entry_id = f"m{self._next_id}"
+            if entry_id not in occupied:
+                return entry_id
 
     def total_tokens(self) -> int:
         return sum(count_tokens(charged_text(e)) for e in self.entries.values())
 
 
 class WriteEntry(BaseModel):
-    op: str = "add"  # add | update | delete
+    model_config = ConfigDict(extra="forbid")
+
+    op: Literal["add", "update", "delete"] = "add"
     id: Optional[str] = None
     text: Optional[str] = None
     fact: Optional[str] = None
-    source_sessions: List[dict] = []
-    source_span_ids: List[str] = []
-    history: List[dict] = []
-    update_kind: str = "progression"
+    source_sessions: List[dict] = Field(default_factory=list)
+    source_span_ids: List[str] = Field(default_factory=list)
+    history: List[dict] = Field(default_factory=list)
+    update_kind: Literal["progression", "correction", "refinement"] = "progression"
 
 
 class WriteRequest(BaseModel):
-    episode_id: str
+    model_config = ConfigDict(extra="forbid")
+
+    episode_id: str = Field(min_length=1, pattern=r".*\S.*")
+    store_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     entries: List[Union[str, WriteEntry]]
-    budget_tokens: Optional[int] = None  # only honored on the episode's first write
+    budget_tokens: Optional[int] = Field(default=None, gt=0)
     # The near-duplicate ADD gate shapes a LIVE writer's behavior (discourage it from
     # creating new restatements); it must not apply when bulk-reseeding an episode with
     # a memory state that was already legitimately built and accepted elsewhere (e.g.
@@ -145,15 +176,27 @@ class WriteRequest(BaseModel):
 
 
 class EpisodeRequest(BaseModel):
-    episode_id: str
+    model_config = ConfigDict(extra="forbid")
+
+    episode_id: str = Field(min_length=1, pattern=r".*\S.*")
+    store_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class ResetRequest(BaseModel):
-    episode_id: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
+
+    # Global reset used to be selected merely by omitting this field. A typo
+    # could therefore erase every concurrent arm's memories while returning
+    # HTTP 200. Production cleanup is deliberately exact and idempotent now.
+    episode_id: str = Field(min_length=1, pattern=r".*\S.*")
+    store_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class SearchRequest(BaseModel):
-    episode_id: str
+    model_config = ConfigDict(extra="forbid")
+
+    episode_id: str = Field(min_length=1, pattern=r".*\S.*")
+    store_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     queries: List[str]
     topk: int = Field(default=3, gt=0)
     return_scores: bool = False
@@ -289,22 +332,103 @@ DEFAULT_BUDGET = 512
 _dense_encoder = None
 
 
-def _get_store(episode_id: str, budget: Optional[int] = None) -> EpisodeStore:
-    with _lock:
-        if episode_id not in _stores:
-            _stores[episode_id] = EpisodeStore(budget or DEFAULT_BUDGET)
-        return _stores[episode_id]
+def _validate_entry_map(entries: Dict[str, dict]) -> None:
+    """Refuse corrupted/ambiguous identity state instead of masking it.
+
+    Values are intentionally checked against their dictionary keys.  `/dump`
+    used to overwrite the value's id with the key while rendering, which could
+    make an internal mismatch look healthy to every downstream audit.
+    """
+    for entry_id, entry in entries.items():
+        if not _CANONICAL_MEMORY_ID_RE.fullmatch(entry_id):
+            raise RuntimeError(f"non-canonical memory id in store: {entry_id!r}")
+        if entry.get("id") != entry_id:
+            raise RuntimeError(
+                f"memory entry key/id mismatch: key={entry_id!r}, "
+                f"value_id={entry.get('id')!r}"
+            )
+    try:
+        validate_memory_state(list(entries.values()))
+    except ValueError as exc:
+        raise RuntimeError(f"invalid memory store state: {exc}") from exc
+
+
+def _validate_store(store: EpisodeStore, entries: Optional[Dict[str, dict]] = None) -> None:
+    """Check lifecycle and allocator invariants at every observable boundary."""
+    entries = store.entries if entries is None else entries
+    _validate_entry_map(entries)
+    max_observed_id = max(
+        (int(entry_id[1:]) for entry_id in entries), default=0
+    )
+    if not isinstance(store._next_id, int) or store._next_id < max_observed_id:
+        raise RuntimeError(
+            "memory allocator is behind stored ids: "
+            f"next={store._next_id!r}, max_stored={max_observed_id}"
+        )
+    if not _CANONICAL_STORE_ID_RE.fullmatch(store.store_id):
+        raise RuntimeError(f"invalid memory store identity: {store.store_id!r}")
+    if not isinstance(store.revision, int) or store.revision < 0:
+        raise RuntimeError(f"invalid memory store revision: {store.revision!r}")
+    if not isinstance(store.budget_tokens, int) or store.budget_tokens <= 0:
+        raise RuntimeError(f"invalid memory store budget: {store.budget_tokens!r}")
+
+
+def _store_metadata(store: EpisodeStore, entries: Optional[Dict[str, dict]] = None) -> dict:
+    entries = store.entries if entries is None else entries
+    _validate_store(store, entries)
+    return {
+        "store_id": store.store_id,
+        "revision": store.revision,
+        "n_entries": len(entries),
+        "budget_tokens": store.budget_tokens,
+        "committed": store.committed,
+    }
+
+
+def _require_store_id(requested_store_id: Optional[str], store: EpisodeStore) -> None:
+    if requested_store_id is not None and requested_store_id != store.store_id:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "memory store identity changed; refusing stale lifecycle operation "
+                f"(expected {requested_store_id}, current {store.store_id})"
+            ),
+        )
 
 
 @app.post("/write")
 def write(req: WriteRequest):
-    store = _get_store(req.episode_id, req.budget_tokens)
     with _lock:
+        store = _stores.get(req.episode_id)
+        if store is None:
+            if req.store_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="memory store disappeared; refusing stale write",
+                )
+            store = EpisodeStore(
+                req.budget_tokens if req.budget_tokens is not None else DEFAULT_BUDGET
+            )
+            _stores[req.episode_id] = store
+        elif (
+            req.budget_tokens is not None
+            and req.budget_tokens != store.budget_tokens
+        ):
+            return {
+                "ok": False,
+                "error": "budget mismatch for existing episode",
+                "requested_budget_tokens": req.budget_tokens,
+                **_store_metadata(store),
+            }
+        _require_store_id(req.store_id, store)
         if store.committed:
             return {"ok": False, "error": "episode is committed; writes rejected"}
 
         # apply ops to a copy so budget violations leave the store untouched
-        staged = dict(store.entries)
+        initial_entries = store.entries
+        _validate_store(store, initial_entries)
+        staged = dict(initial_entries)
+        addressable_ids = frozenset(initial_entries)
         initial_next_id = store._next_id
 
         def reject(payload):
@@ -314,6 +438,7 @@ def write(req: WriteRequest):
             return payload
         results = []
         touched_ids = []
+        edited_ids = set()
         # Near-duplicate ADDs are skipped individually, not treated as a
         # whole-transaction failure (changed 2026-08-04): the near-dup check
         # is a content-quality signal about ONE proposed entry, not a format
@@ -325,12 +450,40 @@ def write(req: WriteRequest):
         skipped_near_duplicates = []
         for raw in req.entries:
             e = WriteEntry(text=raw) if isinstance(raw, str) else raw
-            op = e.op.lower()
+            op = e.op
             if op == "add":
-                if not (e.fact or e.text):
+                fact = str(e.fact).strip() if e.fact is not None else ""
+                text = str(e.text).strip() if e.text is not None else ""
+                if not (fact or text):
                     return reject({"ok": False, "error": "add requires text"})
+                if fact and text and fact != text:
+                    return reject({
+                        "ok": False,
+                        "error": "add has conflicting fact and text fields",
+                    })
+                if e.id:
+                    if not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
+                        return reject({
+                            "ok": False,
+                            "error": f"add: non-canonical id {e.id!r}",
+                        })
+                    if not req.skip_near_duplicate_check:
+                        return reject({
+                            "ok": False,
+                            "error": "explicit add ids are reconstruction-only",
+                        })
+                    if initial_entries:
+                        return reject({
+                            "ok": False,
+                            "error": "explicit add ids require an empty reconstruction store",
+                        })
+                if e.history and not (req.skip_near_duplicate_check and e.id):
+                    return reject({
+                        "ok": False,
+                        "error": "history is server-owned outside explicit reconstruction",
+                    })
                 if not req.skip_near_duplicate_check and not req.near_duplicate_gate_disabled:
-                    candidate_tokens = set(_bm25_tokenize(e.fact or e.text or ""))
+                    candidate_tokens = set(_bm25_tokenize(fact or text))
                     duplicate_of, best_similarity = None, 0.0
                     for existing_id, existing_entry in staged.items():
                         existing_fact = existing_entry.get("fact") or ""
@@ -344,25 +497,59 @@ def write(req: WriteRequest):
                             "fact": e.fact or e.text,
                         })
                         continue
-                eid = e.id or store.new_id()
+                if e.id:
+                    eid = e.id
+                    if eid in staged:
+                        return reject({
+                            "ok": False,
+                            "error": f"add: duplicate id {eid!r}",
+                        })
+                    store.observe_id(eid)
+                else:
+                    eid = store.new_id(staged)
                 staged[eid] = normalize_entry({**e.model_dump(), "id": eid})
                 results.append({"op": "add", "id": eid})
                 touched_ids.append(eid)
             elif op == "update":
-                if not e.id or e.id not in staged:
+                if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
+                    return reject({"ok": False, "error": f"update: invalid id {e.id!r}"})
+                if e.id not in addressable_ids:
                     return reject({"ok": False, "error": f"update: unknown id {e.id!r}"})
-                if not (e.fact or e.text):
+                if e.id in edited_ids:
+                    return reject({"ok": False, "error": f"conflicting target id {e.id!r}"})
+                fact = str(e.fact).strip() if e.fact is not None else ""
+                text = str(e.text).strip() if e.text is not None else ""
+                if not (fact or text):
                     return reject({"ok": False, "error": "update requires text"})
+                if fact and text and fact != text:
+                    return reject({
+                        "ok": False,
+                        "error": "update has conflicting fact and text fields",
+                    })
+                if e.history:
+                    return reject({
+                        "ok": False,
+                        "error": "update history is server-owned",
+                    })
                 staged[e.id] = merge_structured_entry(staged[e.id], e.model_dump())
+                edited_ids.add(e.id)
                 results.append({"op": "update", "id": e.id})
                 touched_ids.append(e.id)
             elif op == "delete":
-                if not e.id or e.id not in staged:
+                if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
+                    return reject({"ok": False, "error": f"delete: invalid id {e.id!r}"})
+                if e.id not in addressable_ids:
                     return reject({"ok": False, "error": f"delete: unknown id {e.id!r}"})
+                if e.id in edited_ids:
+                    return reject({"ok": False, "error": f"conflicting target id {e.id!r}"})
+                if e.fact or e.text or e.source_sessions or e.source_span_ids or e.history:
+                    return reject({
+                        "ok": False,
+                        "error": "delete contains ignored content fields",
+                    })
                 del staged[e.id]
+                edited_ids.add(e.id)
                 results.append({"op": "delete", "id": e.id})
-            else:
-                return reject({"ok": False, "error": f"unknown op {op!r}"})
 
         # Reject (never truncate) an add/update whose rendered document text
         # would exceed the dense encoder's own architectural limit -- the
@@ -375,9 +562,7 @@ def write(req: WriteRequest):
             and not getattr(_dense_encoder, "supports_document_chunking", False)
         ):
             for eid in touched_ids:
-                # A later op in the same transaction can delete an id that an
-                # earlier add/update touched (e.g. ADD m2 then DELETE m2 in
-                # one batch) -- nothing to size-check once it's gone.
+                # Nothing remains to size-check if a touched entry is absent.
                 if eid not in staged:
                     continue
                 n = _dense_encoder.token_length(solver_view(staged[eid]))
@@ -403,18 +588,33 @@ def write(req: WriteRequest):
                 "current_tokens": current,
             })
 
+        _validate_store(store, staged)
+        if staged != initial_entries:
+            store.revision += 1
         store.entries = staged
-        return {"ok": True, "results": results, "total_tokens": total,
-                "budget_tokens": store.budget_tokens, "n_entries": len(staged),
-                "near_duplicates_skipped": skipped_near_duplicates}
+        return {
+            "ok": True,
+            "results": results,
+            "total_tokens": total,
+            "near_duplicates_skipped": skipped_near_duplicates,
+            **_store_metadata(store),
+        }
 
 
 @app.post("/commit")
 def commit(req: EpisodeRequest):
-    store = _get_store(req.episode_id)
     with _lock:
+        store = _stores.get(req.episode_id)
+        if store is None:
+            raise HTTPException(status_code=404, detail="unknown episode")
+        _require_store_id(req.store_id, store)
+        _validate_store(store)
         store.committed = True
-        return {"ok": True, "n_entries": len(store.entries), "total_tokens": store.total_tokens()}
+        return {
+            "ok": True,
+            "total_tokens": store.total_tokens(),
+            **_store_metadata(store),
+        }
 
 
 def _cosine(a, b):
@@ -459,14 +659,27 @@ def _cached_entry_embeddings(store, ids, texts):
 def search(req: SearchRequest):
     from rank_bm25 import BM25Okapi
 
-    store = _stores.get(req.episode_id)
-    if store is None or not store.entries:
-        return {"result": [[] for _ in req.queries]}
+    # Snapshot the exact immutable-by-convention dictionary reference under
+    # the lifecycle lock. Writes replace `store.entries` atomically; repeatedly
+    # dereferencing it here used to mix ids from one revision with values from
+    # another revision during a concurrent reset/write.
+    with _lock:
+        store = _stores.get(req.episode_id)
+        if store is None:
+            raise HTTPException(status_code=404, detail="unknown episode")
+        _require_store_id(req.store_id, store)
+        if not store.committed:
+            raise HTTPException(status_code=409, detail="episode is not committed")
+        entries = store.entries
+        metadata = _store_metadata(store, entries)
 
-    ids = list(store.entries)
-    texts = [solver_view(store.entries[i]) for i in ids]
+    if not entries:
+        return {"ok": True, "result": [[] for _ in req.queries], **metadata}
+
+    ids = list(entries)
+    texts = [solver_view(entries[i]) for i in ids]
     document_tokens = [
-        _bm25_document_tokens(t, bool(store.entries[i].get("source_sessions")))
+        _bm25_document_tokens(t, bool(entries[i].get("source_sessions")))
         for i, t in zip(ids, texts)
     ]
     document_token_sets = [set(tokens) for tokens in document_tokens]
@@ -531,7 +744,7 @@ def search(req: SearchRequest):
         ranked = sorted(eligible, key=lambda i: float(scores[i]), reverse=True)[: req.topk]
         hits = []
         for i in ranked:
-            entry = store.entries[ids[i]]
+            entry = entries[ids[i]]
             doc = {
                 "id": ids[i], "title": ids[i], "fact": entry["fact"],
                 "timestamps": [s.get("timestamp", "unknown")
@@ -541,39 +754,56 @@ def search(req: SearchRequest):
             }
             hits.append({"document": doc, "score": float(scores[i])} if req.return_scores else doc)
         resp.append(hits)
-    return {"result": resp}
+    return {"ok": True, "result": resp, **metadata}
 
 
 @app.post("/dump")
 def dump(req: EpisodeRequest):
-    store = _stores.get(req.episode_id)
-    if store is None:
-        return {"ok": False, "error": "unknown episode"}
+    with _lock:
+        store = _stores.get(req.episode_id)
+        if store is None:
+            raise HTTPException(status_code=404, detail="unknown episode")
+        _require_store_id(req.store_id, store)
+        entries = store.entries
+        metadata = _store_metadata(store, entries)
     return {
         "ok": True,
-        "entries": [dict(e, id=i) for i, e in store.entries.items()],
-        "total_tokens": store.total_tokens(),
-        "committed": store.committed,
+        "entries": [dict(e) for e in entries.values()],
+        "total_tokens": sum(count_tokens(charged_text(e)) for e in entries.values()),
+        **metadata,
     }
 
 
 @app.post("/reset")
 def reset(req: ResetRequest):
     with _lock:
-        if req.episode_id is None:
-            n = len(_stores)
-            _stores.clear()
-        else:
-            n = int(req.episode_id in _stores)
-            _stores.pop(req.episode_id, None)
-    return {"ok": True, "cleared": n}
+        current = _stores.get(req.episode_id)
+        if current is not None:
+            _require_store_id(req.store_id, current)
+        elif req.store_id is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="memory store disappeared; refusing stale reset",
+            )
+        n = int(req.episode_id in _stores)
+        removed = _stores.pop(req.episode_id, None)
+    return {
+        "ok": True,
+        "cleared": n,
+        "removed_store_id": removed.store_id if removed is not None else None,
+    }
 
 
 @app.get("/status")
 def status():
+    with _lock:
+        stores = list(_stores.values())
+        for store in stores:
+            _validate_store(store)
     return {
         "ok": True,
-        "episodes": len(_stores),
+        "episodes": len(stores),
+        "integrity_checks_enabled": True,
         "tokenizer_enabled": _tokenizer is not None,
         "tokenizer_name": _tokenizer_name,
         "default_budget_tokens": DEFAULT_BUDGET,
@@ -610,6 +840,8 @@ if __name__ == "__main__":
                              "bank on every /search call -- real per-call latency/cost.")
     args = parser.parse_args()
 
+    if args.default_budget <= 0:
+        parser.error("--default_budget must be positive")
     DEFAULT_BUDGET = args.default_budget
     if args.tokenizer:
         from transformers import AutoTokenizer

@@ -47,7 +47,7 @@ WRITER_OPS_JSON_SCHEMA = {
                 "type": "object", "additionalProperties": False,
                 "required": ["id", "update_kind", "text", "source_span_ids"],
                 "properties": {
-                    "id": {"type": "string", "pattern": r"^m\d+$"},
+                    "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
                     "update_kind": {
                         "type": "string",
                         "enum": ["progression", "correction", "refinement"],
@@ -65,11 +65,51 @@ WRITER_OPS_JSON_SCHEMA = {
             "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["id"],
-                "properties": {"id": {"type": "string", "pattern": r"^m\d+$"}},
+                "properties": {
+                    "id": {"type": "string", "pattern": r"^m[1-9]\d*$"}
+                },
             },
         },
     },
 }
+
+# A real chat-history demonstration teaches the response boundary more directly
+# than another prose warning inside the task.  It is deliberately unrelated to
+# LoCoMo and contains no hidden/reasoning tags: the model may reason natively on
+# the actual task, but the demonstrated assistant turn itself starts with `{`
+# and ends with `}`.  Parsing remains strict; this never repairs a rollout.
+WRITER_OPS_DEMO_USER = """Format demonstration for an unrelated memory bank.
+RETRIEVED EXISTING MEMORY WORKING SET:
+(empty)
+
+NEW SESSION(S):
+[Session s900 — 10:00 am on 8 May, 2023]
+[span_id=s900:1] Ava: I started a pottery class last Sunday.
+
+Emit the memory transaction as one bare JSON object."""
+
+WRITER_OPS_DEMO_ASSISTANT = (
+    '{"add":[{"text":"Ava started a pottery class last Sunday",'
+    '"source_span_ids":["s900:1"]}],"update":[],"delete":[]}'
+)
+
+
+def writer_ops_messages(task_prompt: str, *, native_thinking: bool = True) -> List[dict]:
+    """Build one native few-shot writer chat without fabricating output tokens.
+
+    ``/no_think`` is Qwen3's own user-prompt mode switch, not a fabricated
+    reasoning prefix or output repair.  It is opt-in so a matched full-self-play
+    arm can test whether native monologues are causing JSON truncation while the
+    solver keeps its normal native reasoning and search behavior.
+    """
+    if not native_thinking:
+        task_prompt = f"{task_prompt.rstrip()}\n\n/no_think"
+    return [
+        {"role": "system", "content": WRITER_OPS_SYSTEM},
+        {"role": "user", "content": WRITER_OPS_DEMO_USER},
+        {"role": "assistant", "content": WRITER_OPS_DEMO_ASSISTANT},
+        {"role": "user", "content": task_prompt},
+    ]
 
 WRITER_OPS_TEMPLATE = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
@@ -89,10 +129,20 @@ Rules:
 - Do NOT write one summary of the session. Every independent durable fact in the new evidence needs
   exactly one operation; the typed arrays are intended to hold many items. Choose that operation by
   checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
-  the fact, UPDATE when one covers the same person and same state/event, and DELETE when one is
-  contradicted or fully subsumed. Do not ADD a fact a retrieved entry already states.
+  the fact, UPDATE when one covers the same person and the exact same state/event, and DELETE only
+  under the narrow retraction/duplicate rule below. Do not ADD a fact a retrieved entry already states.
+- STATE/IDENTITY KEY: before UPDATE, name the exact key being changed (for example `Andrew.pet_count`,
+  `Dave.Mustang_restoration_status`, or `Maria.shelter_volunteering_status`). Sharing a broad theme,
+  person, charity, job, hobby, or photo is not the same key. Concurrent roles and activities coexist:
+  joining a fire brigade does not replace a job; a new community project does not replace an older
+  project; a new photo/event does not refine an older photo/event. ADD those distinct facts.
 - SELF-CONTAINED: explicitly name the person the fact is ABOUT and avoid unresolved pronouns
-  such as he, she, they, it, this, or that. Ignore greetings, small talk, and generic remarks.
+  such as he, she, they, it, this, or that. Ignore a turn only when it contains no durable
+  information after resolving it against adjacent turns. Short wording, a question mark,
+  acknowledgement, encouragement, emotion, advice, or abstract language does NOT by itself make a
+  turn disposable: preserve any durable event, relationship, preference, reason, belief, support,
+  intention, or state that it introduces, presupposes, confirms, or clarifies. A question may carry
+  a durable premise even when its surface form asks rather than states.
 - TIME IS ANSWER-BEARING: when time is needed to interpret a fact, retain the exact time wording
   in that fact (for example, "yesterday", "last Sunday", or "two months ago"). The environment
   mechanically attaches the trusted session timestamp; do not invent or separately list dates.
@@ -102,21 +152,26 @@ Rules:
   paraphrase of a retrieved entry: the bank already carries entries that are word-for-word
   duplicates of each other, and each one wastes budget and displaces a distinct fact from the
   solver's bounded retrieval results. If the fact is already present and unchanged, emit no
-  operation for it; if it is present but has moved on, UPDATE that id. THE ENVIRONMENT REJECTS
-  THE ENTIRE TRANSACTION if an ADD is a near-duplicate (high word overlap) of any existing bank
-  entry, even one not shown in your retrieved working set -- this is not just guidance, it is
-  mechanically enforced, so err toward UPDATE or omitting the operation whenever a fact might
-  already be covered.
+  operation for it; if it is present but has moved on, UPDATE that id. The environment does not
+  semantically deduplicate the bank for you: assume every ADD consumes memory budget and competes
+  with distinct answer-bearing facts. Err toward UPDATE of a displayed same-key entry or omitting
+  an unchanged fact whenever it is already covered.
 - UPDATE when new evidence concerns the SAME person and SAME state/event and progresses, corrects,
   or refines a RETRIEVED entry. An item in the `update` array has exactly
   `id,update_kind,text,source_span_ids`; it never has `op`.
-  Use `update_kind` = `progression`, `correction`, or `refinement`. The environment preserves the
-  old version in history, so `text` contains only the new fact. Only displayed memory ids are valid.
+  Use `progression` for a real state transition (applied -> accepted -> started; injured -> recovered),
+  `correction` only when new evidence says the earlier claim was wrong, and `refinement` only when it
+  adds detail about the exact same event/state without dropping any still-valid detail. The environment
+  preserves the old version with its timestamp in searchable history, so questions about the old state
+  remain answerable; `text` is the complete new current fact, not a lossy summary. Only displayed ids
+  are valid. A repeated unchanged fact needs no operation.
 - When RETRIEVED EXISTING MEMORY WORKING SET is `(empty)`, there are no addressable ids:
   `update` and `delete` must both be empty arrays. Never guess that an id such as `m0` exists.
-- DELETE only an explicitly contradicted, exactly duplicated, or fully subsumed RETRIEVED entry.
-  An item in the `delete` array has exactly `id`; it never has `op`. Never delete an entry merely
-  because it is old.
+- DELETE only (a) an exact duplicate entry whose complete answer-bearing content survives in another
+  bank entry, or (b) a claim the speaker explicitly retracts as false/never having happened. A normal
+  state change or contradiction uses UPDATE so the old dated state survives in history. "Same broad
+  topic," "old," "less detailed," and "could be consolidated" are never sufficient. Never mass-delete.
+  An item in the `delete` array has exactly `id`; it never has `op`.
 - Keep the final memory state under {budget} model tokens. The complete response is one atomic
   transaction: either every operation applies and the final state fits, or none apply. Array
   order does not create temporary capacity. Never target one id more than once in a response.
@@ -131,21 +186,17 @@ Rules:
   (3) every cited value starts
   with `s` and comes verbatim from a displayed NEW SESSION span_id (memory ids start with `m` and
   can never be citations), and (4) every operation has exactly the fields required by its schema.
-- Think carefully in the model's native `<think>...</think>` block. After `</think>`, output ONLY
-  one bare JSON object. Do not add XML tags, Markdown fences, prose, or quote the complete object
-  as a string. The first payload character must be `{{` and the final output character must be
-  `}}`. ALWAYS
-  include all three keys `add`, `update`, `delete` even when one or more has nothing to report --
-  an empty array `[]` for that key, never an omitted key. Do not put an `op` field inside an item:
+- Check coverage and operation choice once, then emit the transaction without drafting it repeatedly.
+- OUTPUT CONTRACT: after any native reasoning, emit exactly one bare JSON object and end the response
+  immediately after its closing brace. Do not add XML, Markdown, prose, a span ledger, or a second
+  serialization around it. ALWAYS include all three keys `add`, `update`, `delete`; use `[]` when a
+  key has no operations. Do not put an `op` field inside an item:
   {{"add":[{{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}}],"update":[{{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}}],"delete":[{{"id":"m3"}}]}}
   When a turn genuinely introduces only new facts, still emit all three keys, with `update`/`delete`
   as empty arrays, exactly like this:
   {{"add":[{{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}}],"update":[],"delete":[]}}
-- Emit the JSON in compact single-line form without indentation or explanatory whitespace so the
-  complete closing brace fits within the response limit. The JSON syntax itself uses double
-  quotes; avoid copying decorative quotation marks into `text`. Write a title such as Becoming
-  Nicole without surrounding quote characters. If a literal quote is genuinely answer-bearing,
-  escape it as `\\\"` inside the JSON string. Never place a quote after the final closing brace.
+- Emit compact single-line JSON. The JSON syntax uses double quotes; avoid decorative quotation
+  marks inside `text`. If a literal quote is answer-bearing, escape it as `\\\"` in the string.
 - The typed arrays may contain as many operations as needed. Do not write ids or source_sessions
   inside `text`; ids for ADD and all provenance metadata are assigned by the environment. The hard
   memory-token budget, not an arbitrary operation-count cap, determines which growth can apply.
@@ -355,6 +406,69 @@ def normalize_entry(entry: dict) -> dict:
             "source_span_ids": list(dict.fromkeys(spans)), "history": []}
 
 
+def validate_memory_state(entries: List[dict]) -> Tuple[Dict[str, dict], int]:
+    """Validate and normalize a serialized memory bank without losing IDs.
+
+    Dict comprehensions previously made duplicate IDs look valid by retaining
+    only the final value.  Every cache/dataset/local-replay boundary should use
+    this helper so malformed state fails before it can influence a prompt or
+    an allocator cursor.  Returns the insertion-ordered normalized store and
+    the largest observed numeric ID.
+    """
+    if not isinstance(entries, list):
+        raise ValueError("memory state must be a list")
+    store: Dict[str, dict] = {}
+    max_observed_id = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("memory state entries must be objects")
+        raw_fact = str(entry.get("fact") or "").strip()
+        raw_text = str(entry.get("text") or "").strip()
+        if raw_fact and raw_text and raw_fact != raw_text:
+            raise ValueError("memory entry has conflicting fact and text fields")
+        entry_id = entry.get("id")
+        match = re.fullmatch(r"m([1-9]\d*)", str(entry_id or ""))
+        if not match:
+            raise ValueError(f"non-canonical memory id in local store: {entry_id!r}")
+        if entry_id in store:
+            raise ValueError(f"duplicate memory id in local store: {entry_id!r}")
+        normalized = normalize_entry(entry)
+        if normalized.get("id") != entry_id:
+            raise ValueError(
+                f"local memory key/id mismatch for {entry_id!r}: "
+                f"{normalized.get('id')!r}"
+            )
+        if not normalized["fact"].strip():
+            raise ValueError(f"memory entry {entry_id!r} has empty fact text")
+        if any(not isinstance(source, dict) for source in normalized["source_sessions"]):
+            raise ValueError(f"memory entry {entry_id!r} has malformed source sessions")
+        if any(
+            not isinstance(span_id, str)
+            or re.fullmatch(r".+:\d+", span_id) is None
+            for span_id in normalized["source_span_ids"]
+        ):
+            raise ValueError(f"memory entry {entry_id!r} has malformed source span ids")
+        for version in normalized["history"]:
+            if not isinstance(version, dict) or not str(version.get("fact") or "").strip():
+                raise ValueError(f"memory entry {entry_id!r} has malformed history")
+            if version.get("status", "superseded") not in {"superseded", "retracted"}:
+                raise ValueError(f"memory entry {entry_id!r} has invalid history status")
+            if not isinstance(version.get("source_sessions", []), list) or any(
+                not isinstance(source, dict)
+                for source in version.get("source_sessions", [])
+            ):
+                raise ValueError(f"memory entry {entry_id!r} has malformed history sources")
+            if not isinstance(version.get("source_span_ids", []), list) or any(
+                not isinstance(span_id, str)
+                or re.fullmatch(r".+:\d+", span_id) is None
+                for span_id in version.get("source_span_ids", [])
+            ):
+                raise ValueError(f"memory entry {entry_id!r} has malformed history spans")
+        store[entry_id] = normalized
+        max_observed_id = max(max_observed_id, int(match.group(1)))
+    return store, max_observed_id
+
+
 def solver_view(entry: dict) -> str:
     """Only this answer-bearing representation is exposed to solver/judge."""
     e = normalize_entry(entry)
@@ -517,7 +631,10 @@ def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[di
     as the memory server.  Empty/non-lexical queries return the newest entries so
     the writer can still inspect recent state without rendering the whole bank.
     """
-    if not entries or topk <= 0:
+    if not entries:
+        return []
+    validate_memory_state(entries)
+    if topk <= 0:
         return []
     if len(entries) <= topk:
         return [dict(e) for e in entries]
@@ -535,6 +652,61 @@ def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[di
     # No overlap is safer as an empty working set than unrelated memories that
     # encourage destructive UPDATE/DELETE operations.
     return [dict(entries[i]) for i in ranked]
+
+
+def retrieve_entries_multiquery(
+    entries: List[dict], queries: List[str], topk: int = 24,
+    per_query_topk: int = 4,
+) -> List[dict]:
+    """Rank-interleave a bounded working set across individual new turns.
+
+    Concatenating a two-session ingestion window into one giant BM25 query
+    lets frequent names/common words dominate and can hide the one old entry
+    that a specific new turn should UPDATE. The global near-duplicate gate then
+    sees the hidden match only after generation and can merely skip the ADD;
+    the writer never had its id and therefore could not choose UPDATE.
+
+    Retrieve a short list per turn, take every rank-1 hit before rank-2 hits,
+    and deduplicate ids under the same global cap. This is deterministic and
+    changes only which existing entries the writer is allowed to address; the
+    complete bank remains external.
+    """
+    if not entries:
+        return []
+    validate_memory_state(entries)
+    if topk <= 0 or per_query_topk <= 0:
+        return []
+    if len(entries) <= topk:
+        return [dict(entry) for entry in entries]
+    ranked_per_query = [
+        retrieve_entries(entries, str(query), per_query_topk)
+        for query in queries if str(query).strip()
+    ]
+    selected, seen = [], set()
+    max_rank = max((len(items) for items in ranked_per_query), default=0)
+    for rank in range(max_rank):
+        for items in ranked_per_query:
+            if rank >= len(items):
+                continue
+            entry = items[rank]
+            entry_id = str(entry.get("id", ""))
+            if not entry_id or entry_id in seen:
+                continue
+            seen.add(entry_id)
+            selected.append(dict(entry))
+            if len(selected) >= topk:
+                return selected
+    return selected
+
+
+def session_turn_queries(sessions: List[dict]) -> List[str]:
+    """One lexical writer-retrieval query per raw new-session turn."""
+    return [
+        f"{turn.get('speaker', '')}: {turn.get('text', '')}"
+        for session in sessions
+        for turn in session.get("turns", [])
+        if str(turn.get("text", "")).strip()
+    ]
 
 
 def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
@@ -617,7 +789,8 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         if error is None and set(raw) != required:
             error = f"operation_{index}_invalid_fields"
         if error is None and kind in ("update", "delete") and (
-            not isinstance(raw["id"], str) or not re.fullmatch(r"m\d+", raw["id"])
+            not isinstance(raw["id"], str)
+            or not re.fullmatch(r"m[1-9]\d*", raw["id"])
         ):
             error = f"operation_{index}_invalid_id"
         if error is None and kind in ("add", "update"):
@@ -685,12 +858,17 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     Returns (new_entries, next_id, stats). The complete response is one
     transaction: invalid targets or a final-state budget violation apply none.
     """
-    store = {e["id"]: normalize_entry(e) for e in entries}
+    if not isinstance(next_id_start, int) or next_id_start < 0:
+        raise ValueError("next_id_start must be a nonnegative integer")
+    store, max_observed_id = validate_memory_state(entries)
     # UPDATE/DELETE ids refer to the working set shown to the writer. An id
     # invented by the model must not accidentally become valid because an ADD
     # earlier in this same response happened to allocate it.
     addressable_ids = frozenset(store)
-    next_id = next_id_start
+    # Cached/reconstructed callers occasionally supply a stale allocator
+    # cursor. Derive a collision-free floor from the actual bank rather than
+    # trusting it and overwriting m1/m2 again in the Python-side path.
+    next_id = max(next_id_start, max_observed_id)
     stats = {
         "applied": 0, "skipped_unknown_id": 0, "skipped_conflicting_id": 0,
         "skipped_budget": 0, "skipped_entry_limit": 0, "transaction_rejected": 0,
@@ -714,8 +892,11 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     touched_ids = set()
     for op in ops:
         if op["op"] == "add":
-            staged_next_id += 1
-            new_id = f"m{staged_next_id}"
+            while True:
+                staged_next_id += 1
+                new_id = f"m{staged_next_id}"
+                if new_id not in staged:
+                    break
             staged[new_id] = normalize_entry({**op, "id": new_id})
             touched_ids.add(new_id)
         elif op["op"] in ("update", "delete"):
@@ -738,11 +919,17 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
                 stats["transaction_rejected"] = 1
                 return [dict(v, id=k) for k, v in store.items()], next_id, stats
 
-    if total_tokens(staged) > budget_tokens and total_tokens(staged) >= total_tokens(store):
+    staged_tokens = total_tokens(staged)
+    current_tokens = total_tokens(store)
+    if staged_tokens > budget_tokens and staged_tokens >= current_tokens:
         # Reject the whole growth transaction; a shrinking transaction is
         # allowed even when inherited state already exceeds today's budget.
         stats["skipped_budget"] = 1
         stats["transaction_rejected"] = 1
+        stats["budget_tokens"] = budget_tokens
+        stats["would_be_tokens"] = staged_tokens
+        stats["current_tokens"] = current_tokens
+        stats["overage_tokens"] = staged_tokens - budget_tokens
         return [dict(v, id=k) for k, v in store.items()], next_id, stats
 
     store = staged

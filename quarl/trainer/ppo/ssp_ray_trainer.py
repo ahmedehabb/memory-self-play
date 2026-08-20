@@ -56,6 +56,23 @@ if SELF_PLAY_DEBUG:
     logger.setLevel(logging.DEBUG)
 
 
+def unalias_repeated_dicts(batch, key: str) -> None:
+    """Deep-copy object dictionaries after ``DataProto.repeat``.
+
+    ``DataProto.repeat`` uses ``np.repeat`` for non-tensor arrays, so repeated
+    rows otherwise share the same mutable dictionary. Per-rollout diagnostics
+    then overwrite sibling rows even though their tensor rewards remain
+    independent.
+    """
+    values = batch.non_tensor_batch.get(key)
+    if values is None:
+        return
+    batch.non_tensor_batch[key] = np.array(
+        [deepcopy(value) if isinstance(value, dict) else value for value in values],
+        dtype=object,
+    )
+
+
 class SSPRayPPOTrainer(RayPPOTrainer):
     """
     Self-Play Ray PPO Trainer that implements the dual-phase training process.
@@ -1235,7 +1252,15 @@ class SSPRayPPOTrainer(RayPPOTrainer):
 
         return solver_batch
 
-    def _generate_solver_trajectories(self, solver_batch: DataProto, timing_raw: Dict) -> DataProto:
+    def _generate_solver_trajectories(
+        self,
+        solver_batch: DataProto,
+        timing_raw: Dict,
+        *,
+        rollout_n=None,
+        do_sample=None,
+        temperature=None,
+    ) -> DataProto:
         print(f"=== Step 3: Solver Generation at step {self.global_steps} ===")
 
         if SELF_PLAY_DEBUG:
@@ -1263,23 +1288,66 @@ class SSPRayPPOTrainer(RayPPOTrainer):
 
         gen_batch.meta_info["global_steps"] = self.global_steps
         gen_batch.meta_info["phase"] = "solver"
-        gen_batch.meta_info["do_sample"] = self.sp_config.get("solver", {}).get("do_sample", True)
-        gen_batch.meta_info["temperature"] = self.sp_config.get("solver", {}).get("temperature", 0.7)
+        solver_cfg = self.sp_config.get("solver", {})
+        configured_rollout_n = int(self.config.actor_rollout_ref.rollout.n)
+        effective_rollout_n = (
+            configured_rollout_n if rollout_n is None else int(rollout_n)
+        )
+        if effective_rollout_n < 1:
+            raise ValueError("solver rollout_n must be at least 1")
+        gen_batch.meta_info["do_sample"] = (
+            solver_cfg.get("do_sample", True)
+            if do_sample is None else bool(do_sample)
+        )
+        gen_batch.meta_info["temperature"] = (
+            solver_cfg.get("temperature", 0.7)
+            if temperature is None else float(temperature)
+        )
 
-        self.rollout_n = self.config.actor_rollout_ref.rollout.n
+        # Keep the training group size available to the reward/update path.
+        # Inference-only callers (validation and MemSP verification gates) may
+        # request one deterministic sample without mutating this global GRPO
+        # setting or multiplying their SGLang workload by the training n.
+        self.rollout_n = configured_rollout_n
 
         if SELF_PLAY_DEBUG:
-            logger.debug(f"gen_batch size before repeat: {len(gen_batch)}, rollout_n: {self.rollout_n}")
+            logger.debug(
+                f"gen_batch size before repeat: {len(gen_batch)}, "
+                f"rollout_n: {effective_rollout_n}"
+            )
 
-        gen_batch = gen_batch.repeat(repeat_times=self.rollout_n, interleave=True)
+        gen_batch = gen_batch.repeat(repeat_times=effective_rollout_n, interleave=True)
 
         if SELF_PLAY_DEBUG:
             logger.debug(f"gen_batch size after repeat: {len(gen_batch)}")
 
+        # The rollout worker group dispatches over its data-parallel mesh and
+        # requires equal chunks. Training usually hid this requirement because
+        # rollout.n=4 made every repeated batch divisible by four. Inference-only
+        # MemSP verification uses request-scoped n=1, however, and naturally
+        # produces variable odd batch sizes (for example 7 or 107 accepted gate
+        # episodes). Pad only the dispatch copy after rollout expansion, then
+        # remove the generated padding before unioning with the real solver rows;
+        # padded trajectories therefore never reach scoring, rewards, or updates.
+        size_divisor = (
+            self.actor_rollout_wg.world_size
+            if not self.async_rollout_mode
+            else self.config.actor_rollout_ref.rollout.agent.num_workers
+        )
+        gen_batch_padded, pad_size = pad_dataproto_to_divisor(
+            gen_batch, size_divisor
+        )
         if not self.async_rollout_mode:
-            gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
+            gen_batch_output_padded = self.actor_rollout_wg.generate_sequences(
+                gen_batch_padded
+            )
         else:
-            gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch)
+            gen_batch_output_padded = self.async_rollout_manager.generate_sequences(
+                gen_batch_padded
+            )
+        gen_batch_output = unpad_dataproto(
+            gen_batch_output_padded, pad_size=pad_size
+        )
 
         timing_raw.update(gen_batch_output.meta_info.get("timing", {}))
         gen_batch_output.meta_info.pop("timing", None)
@@ -1287,7 +1355,12 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         solver_batch.non_tensor_batch["uid"] = np.array(
             [str(uuid.uuid4()) for _ in range(len(solver_batch.batch))], dtype=object
         )
-        solver_batch = solver_batch.repeat(repeat_times=self.rollout_n, interleave=True)
+        solver_batch = solver_batch.repeat(repeat_times=effective_rollout_n, interleave=True)
+        # Repeated object-array rows alias the same ``extra_info`` dictionary.
+        # Reward computation writes rollout-specific F1/search diagnostics
+        # into those dictionaries, so unalias before union/scoring or the last
+        # sibling silently wins in trajectory JSONL artifacts.
+        unalias_repeated_dicts(solver_batch, "extra_info")
         solver_batch = solver_batch.union(gen_batch_output)
 
         for key in solver_batch.batch.keys():
@@ -1648,7 +1721,7 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             with marked_timer(f"{role}_update_actor", timing_raw, color="red"):
                 gen_batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                 gen_batch.meta_info["full_role_batch_update"] = bool(
-                    getattr(self, "equal_role_updates", False)
+                    getattr(self, "equal_role_optimizer_steps", False)
                     and role in {"writer", "solver", "qproposer"}
                 )
                 gen_batch.meta_info["memsp_role"] = role

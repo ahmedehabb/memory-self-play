@@ -136,7 +136,7 @@ def _trainer_stub(
     mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty",
     grounded_credit=0.3, delta_f1=False,
     coverage_gap_enable=False, coverage_gap_reward=0.5,
-    search_efficiency_penalty=0.0,
+    search_efficiency_penalty=0.0, answer_reward_metric="token_f1",
 ):
     """A bare object carrying only the attributes the two reward functions
     actually read from `self` -- bypasses MemSPRayTrainer.__init__ (Ray/FSDP)
@@ -145,10 +145,12 @@ def _trainer_stub(
         mu=mu,
         memory_budget=512,
         writer_invalid_penalty=invalid_penalty,
+        writer_transaction_rejected_penalty=invalid_penalty,
         writer_grounded_credit=grounded_credit,
         writer_type_balanced_reward=True,
         writer_delta_f1=delta_f1,
         solver_search_efficiency_penalty=search_efficiency_penalty,
+        answer_reward_metric=answer_reward_metric,
         dense_entry_max_tokens=512,
         qprop_invalid_penalty=invalid_penalty,
         qprop_reward_type=reward_type,
@@ -175,6 +177,7 @@ def _writer_reward(
     judge_passes=None, grounded_credit=0.3,
     baseline_answers=None, baseline_judge_passes=None, baseline_n_tokens=0,
     delta_f1=False, baseline_same_memory=False,
+    answer_reward_metric="token_f1",
 ):
     """One writer (i=0) with len(solver_answers) questions, each answered by
     exactly one solver rollout. Returns the writer's scalar reward.
@@ -185,6 +188,7 @@ def _writer_reward(
     stub = _trainer_stub(
         grounded_credit=grounded_credit,
         delta_f1=delta_f1,
+        answer_reward_metric=answer_reward_metric,
     )
     n_q = len(solver_answers)
     solver_batch = _dp(
@@ -251,28 +255,66 @@ def _writer_reward(
     return float(writer_rewards[0, 3]), metrics
 
 
-def _solver_score(response_text, gold, qtype="single_hop", search_efficiency_penalty=0.0):
-    stub = _trainer_stub(search_efficiency_penalty=search_efficiency_penalty)
+def _solver_score(
+    response_text, gold, qtype="single_hop", search_efficiency_penalty=0.0,
+    answer_reward_metric="token_f1", return_details=False,
+):
+    stub = _trainer_stub(
+        search_efficiency_penalty=search_efficiency_penalty,
+        answer_reward_metric=answer_reward_metric,
+    )
     stub.tokenizer = _StubTokenizer([response_text])
+    extra = {
+        "answer": gold,
+        "qtype": qtype,
+        "writer_idx": 0,
+        "q_idx": 0,
+    }
     solver_batch = _dp(
         (1, 4),
         non_tensor_batch={
-            "extra_info": np.array(
-                [{"answer": gold, "qtype": qtype, "writer_idx": 0, "q_idx": 0}], dtype=object
-            )
+            "extra_info": np.array([extra], dtype=object)
         },
     )
     writer_batch = _dp((1, 4))
     rec = {"n_tokens": 10, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}
     c = [[1]]
     questions_per_mem = [[{"kind": "new"}]]
-    _, solver_rewards, _, _ = MemSPRayTrainer._compute_memsp_rewards(
+    _, solver_rewards, metrics, _ = MemSPRayTrainer._compute_memsp_rewards(
         stub, writer_batch, solver_batch, [rec], c, questions_per_mem
     )
-    return float(solver_rewards[0, 3])
+    score = float(solver_rewards[0, 3])
+    return (score, extra, metrics) if return_details else score
 
 
 # --------------------------------------------------------------- writer reward
+
+def test_exact_match_axis_removes_partial_solver_and_writer_credit():
+    response = "<search>capital</search><answer>Paris France</answer>"
+    assert 0.0 < _solver_score(response, "Paris", answer_reward_metric="token_f1") < 1.0
+    exact_score, exact_extra, exact_metrics = _solver_score(
+        response, "Paris", answer_reward_metric="exact_match", return_details=True
+    )
+    assert exact_score == 0.0
+    assert 0.0 < exact_extra["solver_lexical_token_f1"] < 1.0
+    assert exact_extra["solver_raw_f1_reward"] == pytest.approx(
+        exact_extra["solver_lexical_token_f1"]
+    )
+    assert exact_extra["solver_raw_answer_reward"] == 0.0
+    assert exact_extra["solver_answer_reward_metric"] == "exact_match"
+    assert exact_metrics["memsp/solver_f1_all"] > 0.0
+    assert exact_metrics["memsp/solver_answer_reward_all"] == 0.0
+
+    common = dict(
+        mem_records=[{"n_tokens": 0, "budget": 512, "entries": [], "overflow": False}],
+        solver_answers=[response],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+    )
+    dense_reward, _ = _writer_reward(**common, answer_reward_metric="token_f1")
+    exact_reward, _ = _writer_reward(**common, answer_reward_metric="exact_match")
+    assert dense_reward > 0.0
+    assert exact_reward == 0.0
 
 def test_writer_perfect_memory_scores_near_one():
     reward, _ = _writer_reward(
@@ -341,6 +383,30 @@ def test_invalid_writer_cannot_inherit_perfect_solver_credit_from_cached_memory(
     )
     assert reward == pytest.approx(-1.0)
     assert metrics["memsp/writer_invalid_reward_override_rate"] == 1.0
+
+
+def test_budget_rejected_writer_gets_explicit_penalty_not_neutral_noop_reward():
+    reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 300,
+            "budget": 512,
+            "entries": [{"fact": "Old cached memory already contains Paris."}],
+            "overflow": True,
+            "contract_valid": True,
+            "transaction_rejected": True,
+            "transaction_rejection": {
+                "reason": "budget_exceeded",
+                "budget_tokens": 512,
+                "would_be_tokens": 520,
+                "overage_tokens": 8,
+            },
+        }],
+        solver_answers=["<search>capital</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+    )
+
+    assert reward == pytest.approx(-1.0)
+    assert metrics["memsp/writer_transaction_rejected_rate"] == 1.0
 
 
 def test_writer_copy_everything_reward_hacking_is_suppressed_by_size_penalty():
@@ -557,7 +623,7 @@ def test_role_reward_components_are_attached_to_exact_outputs():
         "n_tokens": 10, "budget": 512, "entries": [{"fact": "x"}],
         "overflow": False, "contract_valid": True,
     }
-    _, solver_rewards, _, _ = MemSPRayTrainer._compute_memsp_rewards(
+    _, solver_rewards, metrics, _ = MemSPRayTrainer._compute_memsp_rewards(
         stub, writer_batch, solver_batch, [record], [[1]],
         [[{"kind": "new", "qtype": "single_hop"}]],
     )
@@ -565,6 +631,8 @@ def test_role_reward_components_are_attached_to_exact_outputs():
     assert extra["solver_wasted_search_calls"] == 1
     assert extra["solver_search_efficiency_penalty"] == pytest.approx(0.05)
     assert extra["solver_policy_reward"] == pytest.approx(0.95)
+    assert metrics["memsp/solver_wasted_search_calls_mean"] == pytest.approx(1.0)
+    assert metrics["memsp/solver_wasted_search_call_rate"] == pytest.approx(1.0)
     assert float(solver_rewards[0, 3]) == pytest.approx(0.95)
     assert record["writer_reward_components"]["final_reward"] == pytest.approx(
         record["writer_reward_components"]["content_reward"]
@@ -589,11 +657,19 @@ def test_solver_one_malformed_search_zeroes_reward_even_alongside_a_clean_one():
     assert score == 0.0
 
 
-def test_solver_temporal_date_format_equivalence():
-    score = _solver_score(
-        "<search>q</search><answer>20 July 2022</answer>", gold="2022-07-20", qtype="temporal"
-    )
-    assert score == pytest.approx(1.0)
+@pytest.mark.parametrize(
+    ("answer", "gold"),
+    [
+        ("20 July 2022", "2022-07-20"),
+        ("17 July 2022", "20 July 2022"),
+        ("20 July 2022", "20 July 2022 at 11:01 AM"),
+    ],
+)
+def test_solver_temporal_reward_uses_the_same_token_f1_as_other_types(answer, gold):
+    response = f"<search>q</search><answer>{answer}</answer>"
+    temporal_score = _solver_score(response, gold=gold, qtype="temporal")
+    ordinary_score = _solver_score(response, gold=gold, qtype="single_hop")
+    assert temporal_score == pytest.approx(ordinary_score)
 
 
 # ------------------------------------------------------------- qproposer reward
@@ -731,7 +807,7 @@ def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questio
     assert r_unsolvable[0] > r_calibrated[0]
 
 
-def test_reward_contract_prompts_disclose_exact_role_objectives():
+def test_solver_prompt_exposes_only_interface_not_reward_formula():
     stub = _trainer_stub(
         mu=0.01, invalid_penalty=-1.0, reward_type="one_minus_acc",
         grounded_credit=0.3, delta_f1=True, search_efficiency_penalty=0.05,
@@ -742,8 +818,10 @@ def test_reward_contract_prompts_disclose_exact_role_objectives():
     assert "0.7 * (post-write minus pre-write solver token-F1)" in writer
     assert "0.01 * (post-write minus pre-write memory tokens)" in writer
     assert "retrieval encoder's hard limit of 512 tokens" in writer
-    assert "Only the text inside exactly one complete <answer>" in solver
-    assert "0.05 * wasted search calls" in solver
+    assert "Interface contract" in solver
+    assert "one non-empty final answer inside <answer>" in solver
+    assert "EXACT TRAINING REWARD" not in solver
+    assert "0.05 * wasted search calls" not in solver
     assert "reward = 1 - s" in proposer
     assert "never repaired, canonicalized, or replaced" in proposer
 

@@ -7,10 +7,43 @@ import pytest
 
 from quarl.memsp.batching import (
     align_question_groups,
+    select_diverse_questions,
     select_unique_questions,
     shuffle_solver_prompt_rows,
     solver_metrics_by_qtype,
 )
+from quarl.memsp.stage2_prompts import retrieve_entries_multiquery
+
+
+def test_post_gate_selection_balances_qtypes_and_evidence_before_refill():
+    questions = [
+        {"q": "Single one?", "qtype": "single_hop", "evidence_ids": ["s1:1"], "_prop_k": 0},
+        {"q": "Single two?", "qtype": "single_hop", "evidence_ids": ["s1:1"], "_prop_k": 1},
+        {"q": "Single three?", "qtype": "single_hop", "evidence_ids": ["s1:2"], "_prop_k": 2},
+        {"q": "When event?", "qtype": "temporal", "evidence_ids": ["s2:1"], "_prop_k": 3},
+        {"q": "Retained fact?", "qtype": "retention", "evidence_ids": ["s0:1"], "_prop_k": 4},
+    ]
+    selected = select_diverse_questions(
+        questions, limit=4,
+        qtype_order=["single_hop", "multi_hop", "temporal", "retention"],
+        similarity_threshold=1.0,
+    )
+    # First cycle takes one survivor from every available type; only then can
+    # the dominant single-hop bucket receive another slot.
+    assert [question["_prop_k"] for question in selected] == [0, 3, 4, 2]
+    assert len({tuple(question["evidence_ids"]) for question in selected}) == 4
+
+
+def test_writer_working_set_rank_interleaves_turn_queries():
+    entries = [
+        {"id": "m1", "fact": "Alice runs marathons."},
+        {"id": "m2", "fact": "Bob cooks ramen."},
+        {"id": "m3", "fact": "Alice adopted a dog."},
+    ]
+    selected = retrieve_entries_multiquery(
+        entries, ["Alice dog", "Bob ramen"], topk=2, per_query_topk=1
+    )
+    assert [entry["id"] for entry in selected] == ["m3", "m2"]
 
 
 def test_unique_question_selection_never_cycle_pads_or_rewrites():

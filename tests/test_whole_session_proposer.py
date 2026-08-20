@@ -14,6 +14,7 @@ import pytest
 from quarl.memsp.live_proposer import (
     WHOLE_SESSION_QTYPES,
     build_proposer_row,
+    choose_coverage_target,
     evidence_label_map,
     feasible_stage4_qtypes,
     min_evidence_ids,
@@ -115,6 +116,56 @@ def test_prompt_prints_the_whole_session_with_context_turns_unlabelled():
     assert "[E1 |" in prompt
     assert prompt.count("[-- |") == 4
     assert '"evidence_ids"' in prompt
+
+
+def test_temporal_prompt_demonstrates_shared_natural_date_style():
+    prefix, new, memory = _window()
+    citable, context, _ = stage4_evidence_pool(
+        prefix, new, "temporal", random.Random(0), memory_entries=memory
+    )
+    prompt = build_proposer_row(
+        "s2::k1j1", "s2", "temporal", citable, index=0,
+        context_spans=context,
+    )["prompt"][1]["content"]
+
+    assert '"answer":"16 December 2022"' in prompt
+    assert 'not an ISO/numeric rewrite such as "2022-12-16"' in prompt
+    assert "shortest COMPLETE evidence-grounded phrase or list" in prompt
+    assert "Match the answer's precision to the evidence" in prompt
+    assert "Never invent a day, month, year" in prompt
+
+
+def test_coverage_targets_spread_slots_across_span_identity_without_content_rules():
+    spans = [
+        {"span_id": f"s2:{index}", "source_kind": "current"}
+        for index in range(1, 6)
+    ]
+    usage = {}
+    targets = [
+        choose_coverage_target(spans, usage, random.Random(slot))[0]
+        for slot in range(5)
+    ]
+
+    assert set(targets) == {span["span_id"] for span in spans}
+    assert set(usage.values()) == {1}
+
+
+def test_proposer_prompt_requires_its_assigned_coverage_label():
+    prefix, new, memory = _window()
+    citable, context, _ = stage4_evidence_pool(
+        prefix, new, "single_hop", random.Random(0), memory_entries=memory
+    )
+    row = build_proposer_row(
+        "s2::k1j1", "s2", "single_hop", citable, index=0,
+        context_spans=context, required_evidence_ids=["s2:5"],
+    )
+
+    prompt = row["prompt"][1]["content"]
+    labels = evidence_label_map(citable)
+    required_label = next(label for label, span_id in labels.items() if span_id == "s2:5")
+    assert f"COVERAGE TARGET:" in prompt
+    assert f"[{required_label}]" in prompt
+    assert row["extra_info"]["required_evidence_ids"] == ["s2:5"]
 
 
 def test_whole_session_candidates_are_judged_on_the_turns_they_cite():

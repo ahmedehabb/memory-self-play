@@ -10,12 +10,14 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from quarl.memsp.question_factory import Factory, render_spans
+from quarl.memsp.question_factory import Factory, render_search_result_json, render_spans
 from quarl.memsp.live_proposer import gate_candidate, parse_candidate
 from quarl.memsp.stage2_prompts import (
-    WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally,
+    WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE,
+    apply_ops_locally,
     attach_provenance, canonicalize_relative_date, parse_ops, retrieve_entries,
     update_retention_score, validate_operation_targets, validate_update,
+    writer_ops_messages,
 )
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
@@ -28,12 +30,20 @@ from examples.memsp.build_stage2_dataset import valid_learning_target
 from quarl.memsp.question_factory import sample_spans
 from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
+    SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER,
+    SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP,
+    SOLVER_SEARCH_DEMO_TOOL,
+    SOLVER_SEARCH_DEMO_TOOL_2,
+    _gate_answer_scores,
+    _parse_candidate_verdict,
+    _parse_question_quality_verdict,
     fixed_validation_snapshots,
     grouped_stage4_question_sources,
     qproposer_update_indices,
     role_update_order_for_step,
     select_prefix_candidate,
     selfplay_dialog_indices,
+    solver_search_messages,
     stable_int_seed,
     strip_leading_think,
     writer_update_indices,
@@ -47,6 +57,7 @@ from quarl.worker.rollout.sglang_rollout import (
 from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout
 from quarl.worker.fsdp_worker import (
     count_applied_optimizer_steps,
+    count_optimizer_step_attempts,
     fingerprint_cosine_parts,
     gradient_fingerprint,
     role_update_minibatch_size,
@@ -58,6 +69,41 @@ class _CharacterTokenizer:
     def encode(self, text, add_special_tokens=False):
         assert add_special_tokens is False
         return [ord(character) for character in text]
+
+
+def test_locomo_conv41_maria_beach_provenance_points_to_her_statement():
+    locomo_path = Path(__file__).resolve().parents[1] / "data/raw/locomo10.json"
+    samples = json.loads(locomo_path.read_text(encoding="utf-8"))
+    sample = next(item for item in samples if item["sample_id"] == "conv-41")
+    qa = next(
+        item for item in sample["qa"]
+        if item["question"] == "When did Maria go to the beach?"
+    )
+    assert qa["evidence"] == ["D3:14"]
+    turn = next(
+        item for item in sample["conversation"]["session_3"]
+        if item["dia_id"] == qa["evidence"][0]
+    )
+    assert turn["speaker"] == "Maria"
+    assert "beach last month" in turn["text"]
+
+
+def test_locomo_conv41_early_questions_use_the_cited_sessions_year():
+    locomo_path = Path(__file__).resolve().parents[1] / "data/raw/locomo10.json"
+    samples = json.loads(locomo_path.read_text(encoding="utf-8"))
+    sample = next(item for item in samples if item["sample_id"] == "conv-41")
+    questions = {item["question"]: item for item in sample["qa"]}
+    expected = {
+        "What type of workout class did Maria start doing in December 2022?":
+            ["D1:3"],
+        "What did Maria donate to a homeless shelter in December 2022?":
+            ["D2:1"],
+    }
+    assert all(question in questions for question in expected)
+    assert all(questions[question]["evidence"] == evidence
+               for question, evidence in expected.items())
+    assert sample["conversation"]["session_1_date_time"].endswith("2022")
+    assert sample["conversation"]["session_2_date_time"].endswith("2022")
 
 
 def test_quark_rollout_forwards_request_scoped_schema_and_token_cap(monkeypatch):
@@ -193,6 +239,12 @@ def test_applied_optimizer_step_count_respects_safety_gates():
     assert count_applied_optimizer_steps([float("nan"), float("inf")], None) == 0
 
 
+def test_optimizer_step_attempt_count_uses_observed_minibatches():
+    assert count_optimizer_step_attempts([1.0, 2.0, float("nan")]) == 3
+    assert count_optimizer_step_attempts(1.0) == 1
+    assert count_optimizer_step_attempts(None) == 0
+
+
 def test_role_survival_plot_is_written(tmp_path):
     csv_path = tmp_path / "curves.csv"
     pd.DataFrame([{
@@ -283,6 +335,16 @@ def test_async_request_preserves_unpadded_prompt_and_position_ids():
     assert ids.tolist() == [[101, 102, 201, 202]]
     assert mask.tolist() == [[1, 1, 1, 1]]
     assert pos.tolist() == [[0, 1, 2, 3]]
+    # The request rows are pickled for TP broadcast. They must not retain the
+    # padded parent batch's storage, or every serialized row can carry the full
+    # batch and exhaust node RAM during large gate-verification dispatches.
+    for compact, parent in (
+        (ids, input_ids), (mask, attention), (pos, positions),
+    ):
+        assert compact.untyped_storage().data_ptr() != parent.untyped_storage().data_ptr()
+        assert compact.untyped_storage().nbytes() == (
+            compact.numel() * compact.element_size()
+        )
 
 
 def test_async_preprocessor_does_not_retokenize_toolless_row(
@@ -355,6 +417,72 @@ def test_async_preprocessor_does_not_retokenize_toolless_row(
     assert captured[0]["prompt_position_ids"].tolist() == [[0, 1, 2, 3]]
 
 
+def test_async_rollout_mutates_exclusively_owned_request_without_deepcopy():
+    """Verifier batches must not clone the CUDA-backed batch per request."""
+    import asyncio
+    from verl.workers.rollout.schemas import (
+        AsyncRolloutRequestStateEnum, FinishReasonTypeEnum,
+    )
+
+    class FakeRequest:
+        state = AsyncRolloutRequestStateEnum.PENDING
+        messages = [SimpleNamespace(role="user", content="question")]
+        multi_modal_data = None
+        interaction_kwargs = {}
+        tools_kwargs = {}
+        request_id = "owned-request"
+
+        def __deepcopy__(self, memo):
+            raise AssertionError("an exclusively owned rollout request was deep-copied")
+
+        def get_generation_prompt_ids(self, processing_class):
+            return [1]
+
+        def add_assistant_message(self, processing_class, content, tool_calls=None):
+            self.messages.append(
+                SimpleNamespace(role="assistant", content=content, tool_calls=tool_calls)
+            )
+
+        def finalize(self, processing_class, rewards, finish_reason):
+            self.state = AsyncRolloutRequestStateEnum.COMPLETED
+            self.finish_reason = finish_reason
+
+    async def fake_pending(request):
+        return None
+
+    async def fake_engine(request, sampling_params, image_data=None):
+        return {
+            "text": "<answer>Rex</answer>",
+            "meta_info": {"finish_reason": {"type": "stop"}},
+        }
+
+    rollout = SimpleNamespace(
+        _tp_rank=0,
+        sampling_params={},
+        config=SimpleNamespace(
+            response_length=32,
+            max_model_len=64,
+            multi_turn=SimpleNamespace(
+                max_assistant_turns=1,
+                max_user_turns=0,
+            ),
+        ),
+        _handle_pending_state=fake_pending,
+        _handle_engine_call=fake_engine,
+        _function_call_parser=None,
+        interaction_map={},
+        _tool_map={},
+        processing_class=object(),
+    )
+    request = FakeRequest()
+    result = asyncio.run(
+        QuarkSGLangRollout._async_rollout_a_request(rollout, request)
+    )
+
+    assert result is request
+    assert request.finish_reason == FinishReasonTypeEnum.STOP
+
+
 @pytest.mark.skipif(
     __import__("torch").cuda.device_count() == 0,
     reason="request-device regression requires a compute GPU",
@@ -377,6 +505,41 @@ def test_async_request_moves_cpu_message_tokens_to_cuda_before_append():
     )
     assert request.input_ids.device.type == "cuda"
     assert request.input_ids.tolist() == [[101, 102, 201, 202]]
+
+
+def test_rollout_schema_does_not_override_tool_results_with_reasoning_tokens():
+    """Tool results must be ordinary environment messages.
+
+    Reasoning is elicited by the solver prompt and generated by the policy;
+    the rollout runtime must never splice an empty or half-open think block
+    into the response token stream.
+    """
+    assert "add_tool_response_messages" not in QuarkAsyncRolloutRequest.__dict__
+    assert "apply_seeded_search_turn" not in QuarkAsyncRolloutRequest.__dict__
+    assert "direct_search_first" not in QuarkAsyncRolloutRequest.model_fields
+
+
+def test_tool_result_starts_fresh_assistant_turn_without_injecting_reasoning():
+    import torch
+    from verl.workers.rollout.schemas import Message
+
+    request = QuarkAsyncRolloutRequest.model_construct(
+        messages=[Message(role="tool", content="returned evidence")],
+        input_ids=torch.tensor([[101, 201]], dtype=torch.long),
+        attention_mask=torch.ones((1, 2), dtype=torch.long),
+        position_ids=torch.tensor([[0, 1]], dtype=torch.long),
+        loss_mask=torch.tensor([[False, False]]),
+        generation_prompt_ids=torch.tensor([[102]], dtype=torch.long),
+        multi_modal_inputs={},
+        use_inference_chat_template=False,
+    )
+
+    first = request.get_generation_prompt_ids(_CharacterTokenizer())
+    second = request.get_generation_prompt_ids(_CharacterTokenizer())
+
+    assert first == [101, 201, 102]
+    assert second == first
+    assert request.loss_mask.tolist() == [[False, False, False]]
 
 
 def test_get_generation_prompt_ids_rejects_emptied_generation_prompt():
@@ -432,35 +595,969 @@ def test_stable_seed_is_repeatable_and_input_sensitive():
     )
 
 
-def test_sufficiency_judge_deduplicates_cycle_padding_and_can_preserve_rationale():
-    calls = []
+def test_solver_sufficiency_check_deduplicates_cycle_padding_and_can_preserve_rationale():
+    # 2026-08-07: self-play replacement for the old judge-based
+    # `_judge_sufficiency` (see MemSPRayTrainer._solver_sufficiency_check).
+    # Mocks the same three collaborators `_solver_verify_candidates` uses
+    # (`_mem`, `_assemble_solver_branches`, `_generate_solver_trajectories`)
+    # rather than an HTTP judge client.
+    state = {}
 
-    class Judge:
-        def sufficiency_check(self, memory, question, answer, **kwargs):
-            calls.append((memory, question, answer))
-            return {"sufficient": True, "details": ["post-write evidence"]}
+    def fake_mem(endpoint, payload):
+        return {"ok": True}
+
+    def fake_assemble(
+        mem_records, questions_per_mem, c, shuffle_seed=None,
+        force_in_context=False,
+    ):
+        state["n"] = len(mem_records)
+        state["force_in_context"] = force_in_context
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        state["generation_kwargs"] = kwargs
+        n = state["n"]
+        return SimpleNamespace(
+            batch={"responses": ["<answer>Rex</answer>"] * n},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
 
     trainer = SimpleNamespace(
-        judge=Judge(),
-        judge_n_votes=3,
-        judge_method="direct",
-        judge_workers=2,
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_verification_f1_threshold=0.3,
+        tokenizer=FakeTokenizer(),
+        _mem=fake_mem,
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
         _last_judge_rationale=[["keep post rationale"]],
     )
-    trainer._judge_sufficiency = MemSPRayTrainer._judge_sufficiency.__get__(trainer)
+    trainer._solver_sufficiency_check = (
+        MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    )
     records = [{"memory_text": "Rex is her dog."}]
     repeated = [[
         {"q": "What is her dog's name?", "a": "Rex"},
         {"q": "What is her dog's name?", "a": "Rex"},
     ]]
 
-    verdicts = trainer._judge_sufficiency(
-        records, repeated, store_rationale=False
+    verdicts = trainer._solver_sufficiency_check(
+        records, repeated, {}, store_rationale=False
     )
 
+    # Deduplicated to ONE solver-generation row (state["n"] == 1) despite two
+    # cycle-padded slots asking the identical (memory, q, a) triple; both
+    # slots still receive the same fanned-out verdict.
+    assert state["n"] == 1
+    assert state["force_in_context"] is True
+    assert state["generation_kwargs"] == {
+        "rollout_n": 1,
+        "do_sample": False,
+        "temperature": 0.0,
+    }
     assert verdicts == [[1, 1]]
-    assert calls == [("Rex is her dog.", "What is her dog's name?", "Rex")]
     assert trainer._last_judge_rationale == [["keep post rationale"]]
+
+
+def test_solver_sufficiency_check_treats_empty_memory_as_insufficient_without_generation():
+    generate_calls = []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        generate_calls.append(batch)
+        raise AssertionError("must not generate for an all-empty-memory batch")
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_verification_f1_threshold=0.3,
+        tokenizer=None,
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("must not assemble a batch for empty memory")
+        ),
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_sufficiency_check = (
+        MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    )
+    verdicts = trainer._solver_sufficiency_check(
+        [{"memory_text": ""}], [[{"q": "q?", "a": "a"}]], {}, store_rationale=False
+    )
+    assert verdicts == [[0]]
+    assert generate_calls == []
+
+
+def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
+    # 2026-08-07: gates A/B/C used to be three separate sequential
+    # _generate_solver_trajectories calls; merged into _solver_verify_gates_abc
+    # for step-time (one Ray/SGLang round trip instead of three). This test
+    # covers the merge/split logic directly: candidate k=0 gets a CORRECT
+    # answer on all three synthetic episodes (gate_A/B should pass; gate_C
+    # must REJECT since answering right with nothing means the question
+    # doesn't need memory), k=1 gets correct on A/B but WRONG on the empty-
+    # bank episode (gate_C must PASS -- the solver genuinely needed memory).
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        if state["phase"] == "evidence":
+            direct_evidence = kwargs["direct_evidence_jsons"]
+            assert "seed_search_turns" not in kwargs
+            assert len(direct_evidence) == len(mem_records)
+            for information_json in direct_evidence:
+                json.loads(information_json)
+        state["n"] = len(mem_records)
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        state["generation_kwargs"] = kwargs
+        n = state["n"]
+        assert n == 6
+        if state["phase"] == "evidence":
+            # Per-k order is (a, b, c). A/B answer independently; C is
+            # answerable without evidence only for k=0.
+            responses = [
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<answer>Unknown</answer>",
+            ]
+        else:
+            responses = [
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Incorrect</answer>",
+            ]
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_enable_solver_verification=True,
+        qprop_verification_distractors=2,
+        qprop_verification_f1_threshold=0.3,
+        tokenizer=FakeTokenizer(),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+
+    span = {"span_id": "s1:1", "text": "Rex is the dog.", "session_id": "s1", "timestamp": "t"}
+    parsed = {
+        0: {"q": "What is the dog's name?", "a": "Rex", "spans": [span],
+            "sessions": [], "stream_id": "stream", "rng": random.Random(0)},
+        1: {"q": "What is the dog's name?", "a": "Rex", "spans": [span],
+            "sessions": [], "stream_id": "stream", "rng": random.Random(1)},
+    }
+
+    gate_a, gate_b, gate_c, gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert state["n"] == 6
+    assert state["generation_kwargs"] == {
+        "rollout_n": 1,
+        "do_sample": False,
+        "temperature": 0.0,
+    }
+    assert gate_a[0]["verification_rollout_n"] == 1
+    assert gate_a[0]["candidate_verdict"] == "correct"
+    assert gate_b[0]["candidate_verdict"] == "correct"
+    assert gate_c[0]["candidate_support_verdict_samples"] == ["correct"]
+    assert gate_c[1]["candidate_support_verdict_samples"] == ["incorrect"]
+    assert gate_a[0]["passed"] is True and gate_a[1]["passed"] is True
+    assert gate_b[0]["passed"] is True and gate_b[1]["passed"] is True
+    assert gate_c[0]["passed"] is False  # answered right with nothing -> reject
+    assert gate_c[1]["passed"] is True   # answered wrong with nothing -> pass
+    assert gate_mh == {}
+
+
+def test_gate_direct_evidence_rows_are_toolless_and_do_not_require_search():
+    """Regression for stage0's gate-A collapse.
+
+    Gate evidence used to be installed as a synthetic completed search while
+    the same row retained the live search schema, direct-search-first prefix,
+    and search-required reward contract.  The model then searched again and
+    answered from the nearer budget-exhausted notice instead of the gold
+    evidence.  Oracle verification rows must contain the familiar information
+    JSON while making another search structurally unavailable and unnecessary.
+    """
+    captured = {}
+
+    def prepare(rows):
+        captured["rows"] = rows
+        return rows
+
+    trainer = SimpleNamespace(
+        SOLVER_SYSTEM=MemSPRayTrainer.SOLVER_SYSTEM,
+        SOLVER_TEMPLATE=MemSPRayTrainer.SOLVER_TEMPLATE,
+        SOLVER_SEARCH_TEMPLATE=MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE,
+        SOLVER_VERIFICATION_TEMPLATE=MemSPRayTrainer.SOLVER_VERIFICATION_TEMPLATE,
+        SOLVER_CANDIDATE_VERIFICATION_TEMPLATE=(
+            MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
+        ),
+        solver_search_threshold=0,
+        _last_judge_rationale=None,
+        _judge_rationale_at=lambda _rationales, _writer_idx, _question_idx: "",
+        _prepare_solving_batch_from_data=prepare,
+    )
+    trainer._assemble_solver_branches = (
+        MemSPRayTrainer._assemble_solver_branches.__get__(trainer)
+    )
+    information_json = render_search_result_json([{
+        "span_id": "s1:1",
+        "text": "Rex is the dog.",
+        "timestamp": "2023-01-01",
+    }])
+
+    batch, rows = trainer._assemble_solver_branches(
+        [{"episode_id": "gate-a", "memory_text": "Rex is the dog."}],
+        [[{"q": "What is the dog's name?", "a": "Rex"}]],
+        [[1]],
+        direct_evidence_jsons=[information_json],
+    )
+
+    assert batch == rows == captured["rows"]
+    assert len(rows) == 1
+    row = rows[0]
+    user = row["prompt"][1]["content"]
+    assert "<information>" in user
+    assert information_json in user
+    assert "there is no search tool" in user.lower()
+    assert "EXACT TRAINING REWARD" not in user
+    assert "too large to show in full" not in user
+    assert row["extra_info"]["search_mode"] == 0
+    assert row["extra_info"]["need_tools_kwargs"] is False
+    assert row["extra_info"]["tools_kwargs"] == {}
+
+
+def test_solver_search_demo_is_chat_history_not_injected_generation():
+    messages = solver_search_messages("solver system", "ACTUAL SEARCH TASK")
+
+    assert [message["role"] for message in messages] == [
+        "system", "user", "assistant", "tool", "assistant", "tool",
+        "assistant", "user",
+    ]
+    assert messages[-1] == {"role": "user", "content": "ACTUAL SEARCH TASK"}
+    assert json.loads(SOLVER_SEARCH_DEMO_TOOL)["result"][0]["id"] == "demo-m1"
+    assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["id"] == "demo-m2"
+    assert "<search>Nia instruments learned</search>" in (
+        SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP
+    )
+    synthesis = SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER
+    assert synthesis.split("<answer>", 1)[0].strip().startswith("Evidence synthesis:")
+    assert "<think>" not in synthesis
+    assert "<answer>16 December 2022; piano and violin</answer>" in synthesis
+    assert "ACTUAL SEARCH TASK" not in " ".join(
+        message["content"] for message in messages[:-1]
+    )
+
+
+def test_solver_search_demo_matches_live_assistant_turn_after_tool():
+    from quarl.utils.chat_template import QuarkChatTemplate
+
+    previous = QuarkChatTemplate.get_current_template()
+    try:
+        QuarkChatTemplate.set_template("qwen3_think")
+        rendered = QuarkChatTemplate.apply_chat_template(
+            solver_search_messages("solver system", "ACTUAL SEARCH TASK")
+        )
+    finally:
+        QuarkChatTemplate.set_template(previous)
+
+    first_result_end = rendered.index("</information>") + len("</information>")
+    continuation = rendered[first_result_end:]
+    assistant_marker = QuarkChatTemplate.TEMPLATES["qwen3_think"]["assist_prefix"]
+    assert continuation.lstrip().startswith(assistant_marker)
+    assert continuation.index(assistant_marker) < continuation.index("Evidence check:")
+    # The example encourages reasoning but must not prefill or inject it.
+    assert "<think>" not in continuation.split("<search>", 1)[0]
+
+
+def test_candidate_gate_rows_judge_meaning_without_search_or_injected_thinking():
+    captured = {}
+
+    def prepare(rows):
+        captured["rows"] = rows
+        return rows
+
+    trainer = SimpleNamespace(
+        SOLVER_SYSTEM=MemSPRayTrainer.SOLVER_SYSTEM,
+        SOLVER_TEMPLATE=MemSPRayTrainer.SOLVER_TEMPLATE,
+        SOLVER_SEARCH_TEMPLATE=MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE,
+        SOLVER_VERIFICATION_TEMPLATE=MemSPRayTrainer.SOLVER_VERIFICATION_TEMPLATE,
+        SOLVER_CANDIDATE_VERIFICATION_TEMPLATE=(
+            MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
+        ),
+        solver_search_threshold=0,
+        _last_judge_rationale=None,
+        _judge_rationale_at=lambda _rationales, _writer_idx, _question_idx: "",
+        _prepare_solving_batch_from_data=prepare,
+    )
+    trainer._assemble_solver_branches = (
+        MemSPRayTrainer._assemble_solver_branches.__get__(trainer)
+    )
+    information_json = render_search_result_json([{
+        "span_id": "s1:1", "text": "Rex is the dog.", "timestamp": "2023-01-01",
+    }])
+
+    _batch, rows = trainer._assemble_solver_branches(
+        [{"episode_id": "gate-a", "memory_text": "Rex is the dog."}],
+        [[{"q": "What is the dog's name?", "a": "Rex"}]],
+        [[1]],
+        direct_evidence_jsons=[information_json],
+        direct_verification_candidates=["Rex"],
+    )
+
+    user = rows[0]["prompt"][1]["content"]
+    assert "Candidate answer: Rex" in user
+    assert "Question quality is audited separately" in user
+    assert "do not demand finer detail than the evidence provides" in user
+    assert "meaning rather than token overlap" in user
+    assert "there is no search tool" in user.lower()
+    assert "<think>" not in user
+    assert rows[0]["extra_info"]["candidate_verification"] == 1
+    assert rows[0]["extra_info"]["search_mode"] == 0
+    assert rows[0]["extra_info"]["tools_kwargs"] == {}
+
+
+def test_candidate_hidden_quality_and_support_rows_are_toolless():
+    trainer = SimpleNamespace(
+        SOLVER_SYSTEM=MemSPRayTrainer.SOLVER_SYSTEM,
+        SOLVER_TEMPLATE=MemSPRayTrainer.SOLVER_TEMPLATE,
+        SOLVER_SEARCH_TEMPLATE=MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE,
+        SOLVER_VERIFICATION_TEMPLATE=MemSPRayTrainer.SOLVER_VERIFICATION_TEMPLATE,
+        SOLVER_CANDIDATE_VERIFICATION_TEMPLATE=(
+            MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
+        ),
+        SOLVER_QUESTION_QUALITY_TEMPLATE=(
+            MemSPRayTrainer.SOLVER_QUESTION_QUALITY_TEMPLATE
+        ),
+        solver_search_threshold=0,
+        _last_judge_rationale=None,
+        _judge_rationale_at=lambda _rationales, _writer_idx, _question_idx: "",
+        _prepare_solving_batch_from_data=lambda rows: rows,
+    )
+    trainer._assemble_solver_branches = (
+        MemSPRayTrainer._assemble_solver_branches.__get__(trainer)
+    )
+    information_json = render_search_result_json([{
+        "span_id": "s1:1", "text": "Rex is the dog.", "timestamp": "2023-01-01",
+    }])
+    records = [{"episode_id": "gate-a", "memory_text": "Rex is the dog."}]
+    questions = [[{"q": "What is the dog's name?", "a": "Rex"}]]
+
+    _batch, quality_rows = trainer._assemble_solver_branches(
+        records, questions, [[1]], direct_evidence_jsons=[information_json],
+        direct_question_quality_flags=[True],
+    )
+    quality_user = quality_rows[0]["prompt"][1]["content"]
+    assert "proposer answer is deliberately hidden" in quality_user.lower()
+    assert "Candidate answer:" not in quality_user
+    assert quality_rows[0]["extra_info"]["question_quality_verification"] == 1
+    assert quality_rows[0]["extra_info"]["need_tools_kwargs"] is False
+
+    _batch, support_rows = trainer._assemble_solver_branches(
+        records, questions, [[1]], direct_evidence_jsons=[information_json],
+        direct_verification_candidates=["Rex"],
+    )
+    support_user = support_rows[0]["prompt"][1]["content"]
+    assert "Candidate answer: Rex" in support_user
+    assert "Question quality is audited separately" in support_user
+    assert support_rows[0]["extra_info"]["candidate_verification"] == 1
+    assert support_rows[0]["extra_info"]["search_mode"] == 0
+    assert support_rows[0]["extra_info"]["tools_kwargs"] == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Correct", "correct"),
+        ("correct.", "correct"),
+        ("Incorrect", "incorrect"),
+        ("The candidate is correct", None),
+        ("not correct", None),
+        ("", None),
+    ],
+)
+def test_candidate_verdict_contract_is_tiny_and_malformed_is_inconclusive(text, expected):
+    assert _parse_candidate_verdict(text) == expected
+
+
+def test_candidate_hidden_question_quality_contract():
+    assert _parse_question_quality_verdict(
+        "reasoning <verdict>Valid</verdict><answer>Rex</answer>"
+    ) == "valid"
+    assert _parse_question_quality_verdict(
+        "<verdict>Invalid</verdict><answer>Unknown</answer>"
+    ) == "invalid"
+    assert _parse_question_quality_verdict("<answer>Rex</answer>") is None
+
+
+def test_candidate_hidden_gate_prompt_never_exposes_proposer_answer():
+    user = MemSPRayTrainer.SOLVER_QUESTION_QUALITY_TEMPLATE.format(
+        information_json='[{"fact":"Rex is the dog"}]',
+        question="What is the dog's name?",
+    )
+    assert "proposer answer is deliberately hidden" in user.lower()
+    assert "Candidate answer:" not in user
+    assert "Rex" in user  # evidence is visible
+    assert "<search>" not in user
+    assert "<think>" not in user
+    assert "<verdict>Valid</verdict>" in user
+
+def test_search_solver_uses_prompted_post_evidence_reasoning_not_token_injection():
+    prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(question="Where did Mira go?")
+    assert "fresh native assistant turn" in prompt
+    assert "reason about how the returned facts answer" in prompt
+    assert "runtime does not supply reasoning text or reasoning tags" in prompt
+    assert "generate a new, concise <think>...</think> block" not in prompt
+    assert "<think>The retrieved fact directly states Mira's choice.</think>" not in prompt
+    assert "newly reopened <think>" not in prompt
+    assert "Your first action must be the search itself" not in prompt
+
+
+def test_solver_verify_gates_abc_microbatches_without_losing_global_indices():
+    chunk_sizes = []
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        chunk_sizes.append(len(mem_records))
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        n = chunk_sizes[-1]
+        return SimpleNamespace(
+            batch={"responses": [
+                (
+                    "<answer>Correct</answer>"
+                    if state["phase"] == "support"
+                    else "<verdict>Valid</verdict><answer>Rex</answer>"
+                )
+                for i in range(n)
+            ]},
+            non_tensor_batch={
+                "extra_info": [{"writer_idx": i} for i in range(n)]
+            },
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="test", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True,
+        qprop_enable_gate_mh=False,
+        qprop_verification_distractors=0,
+        qprop_verification_f1_threshold=0.5,
+        qprop_verification_batch_size=4,
+        tokenizer=FakeTokenizer(),
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    span = {
+        "span_id": "s1:1", "text": "Rex is the dog.",
+        "session_id": "s1", "timestamp": "t",
+    }
+    parsed = {
+        k: {
+            "q": "What is the dog's name?", "a": "Rex",
+            "spans": [span], "sessions": [], "stream_id": f"stream-{k}",
+            "rng": random.Random(k),
+        }
+        for k in range(3)
+    }
+
+    gate_a, gate_b, gate_c, gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert chunk_sizes == [4, 4, 1, 4, 4, 1]
+    assert set(gate_a) == set(gate_b) == set(gate_c) == set(parsed)
+    assert gate_mh == {}
+
+
+def test_solver_verify_gates_abc_does_not_touch_external_memory_server():
+    # Verification evidence is rendered directly in-context. A stale/committed
+    # server episode therefore cannot corrupt Gate A/B/C and the shared dense
+    # service is not part of the verifier's critical path.
+    state = {"n": None, "write_calls": 0}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["n"] = len(mem_records)
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        n = state["n"]
+        return SimpleNamespace(
+            batch={"responses": [
+                (
+                    "<answer>Correct</answer>"
+                    if state["phase"] == "support"
+                    else "<verdict>Valid</verdict><answer>Rex</answer>"
+                )
+                for i in range(n)
+            ]},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    def fake_mem(endpoint, payload):
+        if endpoint == "write":
+            state["write_calls"] += 1
+            # First write attempt across the whole batch (gate_A for k=0)
+            # is rejected as already-committed; every other write succeeds.
+            if state["write_calls"] == 1:
+                return {"ok": False, "error": "episode is committed; writes rejected"}
+        return {"ok": True}
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_enable_solver_verification=True,
+        qprop_verification_distractors=2,
+        qprop_verification_f1_threshold=0.3,
+        tokenizer=FakeTokenizer(),
+        _mem=fake_mem,
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+
+    span = {"span_id": "s1:1", "text": "Rex is the dog.", "session_id": "s1", "timestamp": "t"}
+    parsed = {
+        0: {"q": "What is the dog's name?", "a": "Rex", "spans": [span],
+            "sessions": [], "stream_id": "stream", "rng": random.Random(0)},
+    }
+
+    # Must not call fake_mem at all.
+    gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert state["n"] == 3
+    assert state["write_calls"] == 0
+    assert 0 in gate_a and 0 in gate_b and 0 in gate_c
+    assert gate_a[0]["passed"] is True
+    assert gate_a[0]["gold_evidence_in_prompt"] is True
+    assert gate_a[0]["verification_mode"] == (
+        "candidate_hidden_quality_plus_direct_support"
+    )
+
+
+def test_solver_verify_gates_abc_aggregates_candidate_votes_and_keeps_c_best_of_n():
+    # A/B aggregate explicit candidate-correctness labels. A tie is
+    # inconclusive rather than a rejection. C remains a capability check, so
+    # one successful empty-evidence answer is enough to reject the candidate.
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["n"] = len(mem_records)
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        # Two rollouts per gate record, interleaved like DataProto.repeat.
+        # A unanimously accepts; B disagrees; C is wrong then right.
+        if state["phase"] == "evidence":
+            responses = [
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Invalid</verdict><answer>Unknown</answer>",
+                "<answer>wrong</answer>", "<answer>Rex</answer>",
+            ]
+            writer_indices = [0, 0, 1, 1, 2, 2]
+        else:
+            responses = [
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Incorrect</answer>",
+                "<answer>Incorrect</answer>",
+                "<answer>Correct</answer>",
+            ]
+            writer_indices = list(range(6))
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [
+                {"writer_idx": writer_idx} for writer_idx in writer_indices
+            ]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="run-a",
+        global_steps=1,
+        data_seed=1,
+        qprop_enable_solver_verification=True,
+        qprop_verification_distractors=2,
+        qprop_verification_f1_threshold=0.6,
+        tokenizer=FakeTokenizer(),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    span = {
+        "span_id": "s1:1", "text": "Rex is the dog.",
+        "session_id": "s1", "timestamp": "t",
+    }
+    parsed = {
+        0: {
+            "q": "What is the dog's name?", "a": "Rex", "spans": [span],
+            "sessions": [], "stream_id": "stream", "rng": random.Random(0),
+        },
+    }
+
+    gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert gate_a[0]["passed"] is True
+    assert gate_b[0]["passed"] is True
+    assert gate_a[0]["candidate_verdict"] == "correct"
+    assert gate_b[0]["candidate_verdict"] == "inconclusive"
+    assert gate_c[0]["passed"] is False
+    assert gate_a[0]["empirical_candidate_support_score"] == 1.0
+    assert gate_a[0]["empirical_candidate_support_mean"] == 1.0
+    assert gate_a[0]["empirical_f1_samples"] == [1.0, 1.0]
+    assert gate_a[0]["supporting_span_ids"] == ["s1:1"]
+
+
+def test_gate_answer_scores_use_uniform_token_f1_for_all_question_types():
+    lexical, equivalent, reason = _gate_answer_scores(
+        "save a family from a burning building", "burning building", "single_hop"
+    )
+    assert lexical == equivalent
+    assert reason == "token_f1"
+
+    lexical, equivalent, reason = _gate_answer_scores(
+        "2023-04-16", "16 April 2023", "temporal"
+    )
+    assert lexical == equivalent
+    assert reason == "token_f1"
+
+    lexical, equivalent, reason = _gate_answer_scores(
+        "17 December, 2022", "16 December, 2022", "temporal"
+    )
+    assert lexical > 0.5
+    assert lexical == equivalent
+    assert reason == "token_f1"
+
+
+def test_solver_verify_multihop_requires_every_cited_span():
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["records"] = mem_records
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        # A/B accept the candidate, C fails as required, and both leave-one-out
+        # MH reads fail.
+        responses = (
+            [
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<answer>wrong</answer>", "<answer>wrong</answer>",
+                "<answer>wrong</answer>",
+            ]
+            if state["phase"] == "evidence" else
+            [
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Incorrect</answer>",
+                "<answer>Incorrect</answer>",
+                "<answer>Incorrect</answer>",
+            ]
+        )
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [
+                {"writer_idx": i} for i in range(len(responses))
+            ]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="run-a", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
+        qprop_verification_distractors=0,
+        qprop_verification_f1_threshold=0.5,
+        tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    spans = [
+        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
+    ]
+    parsed = {0: {
+        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "spans": spans, "sessions": [], "stream_id": "stream",
+        "rng": random.Random(0),
+    }}
+
+    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert len(state["records"]) == 5
+    assert mh[0]["passed"] is True
+    assert mh[0]["all_ablation_answer_contracts_valid"] is True
+    assert len(mh[0]["ablations"]) == 2
+
+
+def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity():
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        if state["phase"] == "evidence":
+            responses = [
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<answer>wrong</answer>", "<think>never finished",
+                "<answer>wrong</answer>",
+            ]
+        else:
+            responses = [
+                "<answer>Correct</answer>",
+                "<answer>Correct</answer>",
+                "<answer>Incorrect</answer>",
+                "<answer>malformed</answer>",
+                "<answer>Incorrect</answer>",
+            ]
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [
+                {"writer_idx": i} for i in range(len(responses))
+            ]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="run-a", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
+        qprop_verification_distractors=0,
+        qprop_verification_f1_threshold=0.5,
+        tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    spans = [
+        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
+    ]
+    parsed = {0: {
+        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "spans": spans, "sessions": [], "stream_id": "stream",
+        "rng": random.Random(0),
+    }}
+
+    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert mh[0]["passed"] is False
+    assert mh[0]["all_ablation_answer_contracts_valid"] is False
+
+
+def test_solver_verify_gate_a_preserves_cited_provenance_when_passed():
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        responses = (
+            ["<answer>Correct</answer>"] * 3
+            if state["phase"] == "support" else [
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
+                "<answer>Rex</answer>",
+            ]
+        )
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [
+                {"writer_idx": 0}, {"writer_idx": 1}, {"writer_idx": 2},
+            ]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="run-a", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True,
+        qprop_verification_distractors=2,
+        qprop_verification_f1_threshold=0.6,
+        tokenizer=FakeTokenizer(),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    spans = [
+        {"span_id": "s1:1", "text": "Rex is the dog.",
+         "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:4", "text": "Rex won a prize.",
+         "session_id": "s2", "timestamp": "t2"},
+    ]
+    parsed = {0: {
+        "q": "What is the dog's name?", "a": "Rex", "spans": spans,
+        "sessions": [{
+            "session_id": "s3", "timestamp": "t3",
+            "turns": [{"speaker": "Pat", "text": "Rex is also the winner."}],
+        }], "stream_id": "stream", "rng": random.Random(0),
+    }}
+
+    gate_a, _gate_b, _gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert gate_a[0]["passed"] is True
+    assert gate_a[0]["supporting_span_ids"] == ["s1:1", "s2:4"]
+    assert gate_a[0]["verification_span_ids"] == ["s1:1", "s2:4"]
+
+
+def test_solver_verify_gates_abc_ignores_external_memory_budget():
+    # A gate-B audit corpus can exceed an episode's write budget. Direct
+    # in-context verification has no external-store budget and must still
+    # cover the candidate.
+    state = {"n": None}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["n"] = len(mem_records)
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        n = state["n"]
+        return SimpleNamespace(
+            batch={"responses": [
+                (
+                    "<answer>Correct</answer>"
+                    if state["phase"] == "support"
+                    else "<verdict>Valid</verdict><answer>Rex</answer>"
+                )
+                for i in range(n)
+            ]},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    def fake_mem(endpoint, payload):
+        # gate_B's write (the second seed() call for k=0) is the only one
+        # that fails, with a non-"committed" reason.
+        if endpoint == "write" and payload["episode_id"].startswith("qpropverifyB::"):
+            return {"ok": False, "error": "budget exceeded"}
+        return {"ok": True}
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_enable_solver_verification=True,
+        qprop_verification_distractors=2,
+        qprop_verification_f1_threshold=0.3,
+        tokenizer=FakeTokenizer(),
+        _mem=fake_mem,
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+
+    span = {"span_id": "s1:1", "text": "Rex is the dog.", "session_id": "s1", "timestamp": "t"}
+    parsed = {
+        0: {"q": "What is the dog's name?", "a": "Rex", "spans": [span],
+            "sessions": [], "stream_id": "stream", "rng": random.Random(0)},
+    }
+
+    # fake_mem would reject Gate B if the verifier still tried to seed it.
+    gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert state["n"] == 3
+    assert 0 in gate_a and 0 in gate_b and 0 in gate_c  # coverage check: nothing left missing
+    assert gate_b[0]["passed"] is True
+    assert gate_b[0]["verification_mode"] == (
+        "candidate_hidden_quality_plus_direct_support"
+    )
+
+
+def test_solver_verify_gates_abc_disabled_returns_four_empty_dicts():
+    trainer = SimpleNamespace(qprop_enable_solver_verification=False)
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    a, b, c, mh = trainer._solver_verify_gates_abc({0: {}}, {})
+    assert a == {} and b == {} and c == {} and mh == {}
 
 
 def test_writer_grpo_alternatives_share_one_sampled_probe_set():
@@ -500,13 +1597,22 @@ def test_grouped_stage4_leaves_an_empty_dialog_empty_not_cross_dialog_borrowed()
     assert sources[2] == sources[3] == [{"q": "live from dialog 1", "a": "a", "kind": "live"}]
 
 
-def test_grouped_stage4_raises_when_entire_batch_has_zero_valid_questions():
+def test_grouped_stage4_degrades_to_full_noop_when_entire_batch_has_zero_valid_questions():
     """No offline pool backstop anymore: if every dialog in the batch failed
-    to produce a single valid live question, fail loudly (proposer collapse)
-    rather than silently padding from a static pool."""
+    to produce a single valid live question, this used to raise (2026-08-10),
+    crashing the whole multi-hour process over one unlucky step -- often step
+    1, before any checkpoint exists, so the entire relaunch was lost, not just
+    "a step" (see program.md 2026-08-11 06:11, the W13 fleet's gate_A
+    batch-collapse crash). Corrected 2026-08-11: this degrades to the same
+    per-dialog empty-question handling every partial case already uses --
+    every dialog's source list is empty, so the caller's
+    `writer_update_indices` excludes the whole batch from the actor loss
+    (full no-op writer step), not a crash. The proposer's own candidates are
+    still scored normally (gate rejections are ordinary GRPO reward signal,
+    not a special case), only the writer side degrades."""
     extras = [{"questions": json.dumps([])} for _ in range(2)]
-    with pytest.raises(RuntimeError, match="zero valid questions"):
-        grouped_stage4_question_sources(extras, [[]], writer_n=2)
+    sources = grouped_stage4_question_sources(extras, [[]], writer_n=2)
+    assert sources == [[], []]
 
 
 def test_selfplay_dialog_selection_never_depends_on_legacy_question_pool():
@@ -587,6 +1693,47 @@ def test_only_complete_search_calls_count_as_retrieval():
     assert extract_search_queries("<search>Alice Munich <information>invented</information>") == []
 
 
+def test_protocol_parsers_ignore_tag_mentions_inside_native_thinking():
+    response = (
+        "<think>I should use <search> tags, then perhaps write "
+        "<answer> if evidence is sufficient.</think>"
+        "<search>John school photo</search>"
+        "<information>[]</information>"
+        "<think>The evidence is empty.</think><answer>Unknown</answer>"
+    )
+    assert extract_search_queries(response) == ["John school photo"]
+    assert search_contract_valid(response) is True
+    assert extract_answer(response) == "Unknown"
+
+
+def test_unclosed_native_thinking_cannot_execute_a_protocol_tag():
+    response = "<think>I might mention the <search> delimiter without making a call"
+    assert extract_search_queries(response) == []
+    assert solver_search_evidence_valid(response, search_mode=1) is False
+    assert extract_answer(
+        "<think>I must eventually use the format <answer>...</answer>"
+    ) is None
+
+
+def test_answer_parser_accepts_fresh_post_tool_turn_after_interrupted_thinking():
+    response = (
+        "<think>I need evidence <search>John politics</search>"
+        "<information>[{\"fact\":\"John focuses on education\"}]</information>"
+        "\nassistant\n<think>The evidence answers it.</think>"
+        "<answer>education</answer>"
+    )
+    assert extract_answer(response) == "education"
+
+
+def test_unclosed_native_thinking_uses_nearest_opening_tag_for_real_call():
+    response = (
+        "<think>I need to use <search> tags. I will now issue "
+        "<search>John school photo</search>"
+    )
+    assert extract_search_queries(response) == ["John school photo"]
+    assert search_contract_valid(response) is True
+
+
 def test_search_extraction_rejects_a_doubled_closing_tag_leaking_into_the_query():
     # Real example pulled from w2_ppo_epochs2's own validation dump
     # (2026-08-01): the non-greedy capture used to skip past the broken
@@ -641,6 +1788,35 @@ def test_local_ops_reject_entry_above_retrieval_encoder_limit():
     assert stats["applied"] == 0
     assert stats["skipped_entry_limit"] == 1
     assert stats["transaction_rejected"] == 1
+
+
+def test_local_ops_advance_stale_allocator_past_reconstructed_ids():
+    old = [
+        {"id": "m2", "text": "early fact"},
+        {"id": "m7", "text": "later fact"},
+    ]
+    entries, next_id, stats = apply_ops_locally(
+        old,
+        [{"op": "add", "text": "new fact"}],
+        budget_tokens=100,
+        next_id_start=0,
+    )
+    assert stats["applied"] == 1
+    assert next_id == 8
+    assert [entry["id"] for entry in entries] == ["m2", "m7", "m8"]
+
+
+def test_local_ops_reject_duplicate_or_noncanonical_initial_ids():
+    with pytest.raises(ValueError, match="duplicate memory id"):
+        apply_ops_locally(
+            [{"id": "m1", "text": "first"}, {"id": "m1", "text": "replacement"}],
+            [], budget_tokens=100, next_id_start=1,
+        )
+    with pytest.raises(ValueError, match="non-canonical memory id"):
+        apply_ops_locally(
+            [{"id": "m01", "text": "ambiguous"}],
+            [], budget_tokens=100, next_id_start=1,
+        )
 
 
 def test_local_ops_reject_complete_transaction_targeting_its_own_add():
@@ -774,8 +1950,16 @@ def test_writer_ops_parser_rejects_unprompted_line_format_atomically():
 def test_writer_prompt_and_schema_define_only_bare_json():
     assert "<memory_ops>" not in WRITER_OPS_TEMPLATE
     assert "</memory_ops>" not in WRITER_OPS_TEMPLATE
+    assert "<think>" not in WRITER_OPS_TEMPLATE
+    assert "span ledger in the native think block" not in WRITER_OPS_TEMPLATE
     assert "bare JSON object" in WRITER_OPS_TEMPLATE
     assert WRITER_OPS_JSON_SCHEMA["required"] == ["add", "update", "delete"]
+    update_id_pattern = WRITER_OPS_JSON_SCHEMA["properties"]["update"]["items"][
+        "properties"
+    ]["id"]["pattern"]
+    assert re.fullmatch(update_id_pattern, "m1")
+    assert re.fullmatch(update_id_pattern, "m0") is None
+    assert re.fullmatch(update_id_pattern, "m01") is None
 
     # Validate the examples after Python formatting, exactly as the model sees
     # them. A malformed in-context example would teach the failure mode while
@@ -792,9 +1976,56 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     assert r'escape it as `\"`' in rendered
 
 
+def test_writer_few_shot_teaches_boundary_without_repair_or_think_tags():
+    messages = writer_ops_messages("ACTUAL WRITER TASK")
+
+    assert [message["role"] for message in messages] == [
+        "system", "user", "assistant", "user"
+    ]
+    assert messages[-1]["content"] == "ACTUAL WRITER TASK"
+    assert messages[2]["content"] == WRITER_OPS_DEMO_ASSISTANT
+    assert WRITER_OPS_DEMO_ASSISTANT.startswith("{")
+    assert WRITER_OPS_DEMO_ASSISTANT.endswith("}")
+    assert "<think>" not in WRITER_OPS_DEMO_ASSISTANT
+    assert set(json.loads(WRITER_OPS_DEMO_ASSISTANT)) == {
+        "add", "update", "delete"
+    }
+    parsed, diagnostics = parse_ops(
+        WRITER_OPS_DEMO_ASSISTANT, return_diagnostics=True
+    )
+    assert len(parsed) == 1
+    assert diagnostics["contract_valid"] is True
+
+
+def test_writer_can_use_native_nothink_mode_without_injected_reasoning_tags():
+    messages = writer_ops_messages("ACTUAL WRITER TASK", native_thinking=False)
+
+    assert messages[-1]["content"] == "ACTUAL WRITER TASK\n\n/no_think"
+    assert "<think>" not in messages[-1]["content"]
+    assert messages[2]["content"] == WRITER_OPS_DEMO_ASSISTANT
+
+
+def test_solver_prompts_request_reasoning_without_forcing_think_tags():
+    assert "inside <think>" not in MemSPRayTrainer.SOLVER_TEMPLATE
+    assert "does not require or insert reasoning tags" in MemSPRayTrainer.SOLVER_TEMPLATE
+    assert "runtime does not supply reasoning text or reasoning tags" in (
+        MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE
+    )
+
+
 def test_prefix_candidate_floor_is_enforced_not_observational():
-    assert select_prefix_candidate([(0, 0.69, 1000), (1, 0.5, 2000)], 0.7) is None
-    assert select_prefix_candidate([(0, 0.8, 1000), (1, 0.7, 2000)], 0.7) == 1
+    assert select_prefix_candidate(
+        [(0, 0.69, 0, 1000), (1, 0.5, 0, 2000)], 0.7
+    ) is None
+    assert select_prefix_candidate(
+        [(0, 0.8, 0, 1000), (1, 0.7, 0, 2000)], 0.7
+    ) == 1
+
+
+def test_prefix_candidate_prefers_no_atomic_rejections_before_token_volume():
+    assert select_prefix_candidate(
+        [(0, 0.9, 1, 3000), (1, 0.8, 0, 1800)], 0.7
+    ) == 1
 
 
 def test_role_update_order_can_rotate_without_dropping_a_role():
@@ -829,8 +2060,24 @@ def test_fixed_validation_memory_requires_every_held_out_stream():
     assert snapshots["locomo_conv-26"] == {
         1: [{"id": "m1", "fact": "Alice moved."}]
     }
+    cutoff_snapshots = fixed_validation_snapshots(
+        payload, timelines, ["locomo_conv-26"], session_cutoff=1
+    )
+    assert cutoff_snapshots["locomo_conv-26"] == {
+        0: [{"id": "m1", "fact": "Alice moved."}]
+    }
+    with pytest.raises(ValueError, match="outside.*timeline"):
+        fixed_validation_snapshots(
+            payload, timelines, ["locomo_conv-26"], session_cutoff=3
+        )
     with pytest.raises(ValueError, match="missing stream"):
         fixed_validation_snapshots(payload, timelines, ["locomo_conv-49"])
+    corrupt = {"locomo_conv-26": {"entries": [
+        {"id": "m1", "fact": "first"},
+        {"id": "m1", "fact": "hidden replacement"},
+    ]}}
+    with pytest.raises(ValueError, match="invalid identity state.*duplicate memory id"):
+        fixed_validation_snapshots(corrupt, timelines, ["locomo_conv-26"])
 
 
 def test_writer_ops_parser_rejects_obsolete_xml_wrapper():
@@ -870,6 +2117,23 @@ def test_writer_ops_parser_rejects_one_bad_operation_atomically():
     assert diagnostics["valid_operation_frac"] == 0.0
     assert diagnostics["error"] == "operation_1_invalid_id"
     assert diagnostics["operation_errors"] == ["operation_1_invalid_id"]
+
+
+@pytest.mark.parametrize("entry_id", ["m0", "m01", "M1", "m-1"])
+def test_writer_ops_parser_rejects_noncanonical_memory_ids(entry_id):
+    text = json.dumps({
+        "add": [],
+        "update": [{
+            "id": entry_id,
+            "update_kind": "progression",
+            "text": "Alice moved.",
+            "source_span_ids": ["s1:1"],
+        }],
+        "delete": [],
+    })
+    ops, diagnostics = parse_ops(text, return_diagnostics=True)
+    assert ops == []
+    assert diagnostics["error"] == "operation_0_invalid_id"
 
 
 def test_writer_ops_parser_envelope_failures_still_reject_atomically():
@@ -1172,13 +2436,14 @@ def test_mem_helper_uses_configured_timeout_not_a_hardcoded_value(monkeypatch):
     stub._mem = MemSPRayTrainer._mem.__get__(stub)
 
     seen_timeouts = []
+    seen_payloads = []
 
     class _FakeResponse:
         def raise_for_status(self):
             pass
 
         def json(self):
-            return {"ok": True}
+            return {"ok": True, "store_id": "a" * 32, "revision": 1}
 
     def _fake_get(url, timeout=None):
         seen_timeouts.append(timeout)
@@ -1186,6 +2451,7 @@ def test_mem_helper_uses_configured_timeout_not_a_hardcoded_value(monkeypatch):
 
     def _fake_post(url, json=None, timeout=None):
         seen_timeouts.append(timeout)
+        seen_payloads.append((url.rsplit("/", 1)[-1], dict(json or {})))
         return _FakeResponse()
 
     monkeypatch.setattr("quarl.trainer.ppo.memsp_ray_trainer.requests.get", _fake_get)
@@ -1193,8 +2459,43 @@ def test_mem_helper_uses_configured_timeout_not_a_hardcoded_value(monkeypatch):
 
     stub._mem("status", {})
     stub._mem("write", {"episode_id": "e1"})
+    stub._mem("commit", {"episode_id": "e1"})
+    stub._mem("reset", {"episode_id": "e1"})
 
-    assert seen_timeouts == [123.0, 123.0]
+    assert seen_timeouts == [123.0, 123.0, 123.0, 123.0]
+    assert "store_id" not in seen_payloads[0][1]
+    assert seen_payloads[1][1]["store_id"] == "a" * 32
+    assert seen_payloads[2][1]["store_id"] == "a" * 32
+    assert stub._memory_store_ids == {}
+    assert stub._memory_store_revisions == {}
+
+
+def test_mem_helper_rejects_unexpected_same_store_revision_jump(monkeypatch):
+    stub = SimpleNamespace(
+        memory_server_url="http://example.invalid:8104",
+        memory_server_timeout_s=10.0,
+    )
+    stub._mem = MemSPRayTrainer._mem.__get__(stub)
+    revisions = iter([1, 2])
+
+    class _FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "ok": True,
+                "store_id": "c" * 32,
+                "revision": next(revisions),
+            }
+
+    monkeypatch.setattr(
+        "quarl.trainer.ppo.memsp_ray_trainer.requests.post",
+        lambda *args, **kwargs: _FakeResponse(),
+    )
+    stub._mem("write", {"episode_id": "e1"})
+    with pytest.raises(RuntimeError, match="revision changed unexpectedly"):
+        stub._mem("commit", {"episode_id": "e1"})
 
 
 def test_live_rollout_parser_rejects_malformed_search_the_same_way_reward_does():
@@ -1212,6 +2513,24 @@ def test_live_rollout_parser_rejects_malformed_search_the_same_way_reward_does()
         "<search>Alice Munich</search</search>", tools=[]
     )
     assert result.calls == []
+
+
+def test_live_rollout_parser_ignores_search_mentions_inside_native_thinking():
+    import quarl.worker.rollout.sglang_rollout as rollout_module
+
+    detector = rollout_module.QuarkSearchDetector()
+    parsed_calls = []
+    detector.parse_base_json = lambda parsed, _tools: parsed_calls.append(parsed) or []
+    text = (
+        "<think>I need to use <search> tags, but this mention is not a call."
+        "</think><search>John school photo</search>"
+    )
+    assert detector.has_tool_call("<think>mention <search> only</think>") is False
+    assert detector.has_tool_call(text) is True
+    result = detector.detect_and_parse(text, tools=[])
+    assert result.normal_text == text[: text.rfind("<search>")]
+    assert result.calls == []
+    assert parsed_calls[0]["arguments"]["query_list"] == ["John school photo"]
 
 
 def test_is_valid_search_query_rejects_stray_brackets_and_implausible_length():

@@ -83,8 +83,9 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
                 "a verified assistant marker"
             )
 
-        if has_generation_prompt_ids and self.messages[-1].role in ["tool", "assistant"]:
-            # 如果是工具调用，不加generation_prefix
+        if has_generation_prompt_ids and self.messages[-1].role == "assistant":
+            # Continuing an already-open assistant message must not create a
+            # second assistant turn.
             if self.input_ids[..., -self.generation_prompt_ids.shape[-1] :].eq(self.generation_prompt_ids).all():
                 self.input_ids = self.input_ids[..., : -self.generation_prompt_ids.shape[-1]]
 
@@ -93,7 +94,11 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
             if self.input_ids[..., -self.generation_prompt_ids.shape[-1] :].eq(self.generation_prompt_ids).all()
             else self.generation_prompt_ids
         )
-        if generation_prompt_ids is not None and not self.messages[-1].role in ["tool", "assistant"]:
+        # A tool result ends the tool turn.  Start a normal new assistant turn
+        # with the tokenizer's generation marker, exactly as for a user turn.
+        # The marker contains no model reasoning: Qwen generates any
+        # <think>...</think> content itself from this point onward.
+        if generation_prompt_ids is not None and self.messages[-1].role != "assistant":
             self._update_input_ids(processing_class, generation_prompt_ids, attention_mask=True, loss_mask=False)
 
         if self.use_inference_chat_template:

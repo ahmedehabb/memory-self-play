@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from quarl.memsp.scoring import (
+    answer_reward_score,
+    best_exact_match,
     best_token_f1,
     best_token_f1_canonical,
     token_bleu,
@@ -37,7 +39,7 @@ def test_equal_role_update_takes_more_than_one_optimizer_step():
     ) == 64
 
 
-def test_equal_role_updates_still_equal_across_uneven_roles():
+def test_equal_role_optimizer_steps_still_equal_across_uneven_roles():
     """The property worth keeping: more rows must not buy more optimizer steps."""
     writer = role_update_minibatch_size(
         32, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
@@ -53,6 +55,15 @@ def test_role_optimizer_steps_degrades_instead_of_raising_on_small_batch():
     assert role_update_minibatch_size(
         2, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
     ) == 1
+
+
+def test_role_optimizer_steps_is_a_ceiling_for_indivisible_batch():
+    """An indivisible batch must never overshoot its optimizer-step budget."""
+    mini = role_update_minibatch_size(
+        21, 8, 1, full_role_batch_update=True, role_optimizer_steps=4
+    )
+    assert mini == 6
+    assert (21 + mini - 1) // mini == 4
 
 
 def test_role_optimizer_steps_one_preserves_historical_behavior():
@@ -122,6 +133,20 @@ def test_unalias_repeated_dicts_gives_each_rollout_its_own_dict():
     assert [v["a"] for v in values] == [99, 0, 0]
 
 
+def test_base_solver_unalias_helper_gives_each_rollout_its_own_dict():
+    from quarl.trainer.ppo.ssp_ray_trainer import unalias_repeated_dicts
+
+    class _Batch:
+        def __init__(self, values):
+            self.non_tensor_batch = {"extra_info": values}
+
+    batch = _Batch(np.repeat(np.array([{"a": 0}], dtype=object), 3, axis=0))
+    unalias_repeated_dicts(batch, "extra_info")
+    values = batch.non_tensor_batch["extra_info"]
+    values[0]["a"] = 99
+    assert [v["a"] for v in values] == [99, 0, 0]
+
+
 def test_unalias_repeated_dicts_is_a_noop_for_missing_key():
     from quarl.trainer.ppo.memsp_ray_trainer import unalias_repeated_dicts
 
@@ -170,6 +195,13 @@ def test_lenient_stemming_does_not_collapse_short_words():
 def test_reward_path_is_lenient_and_report_path_is_canonical():
     assert best_token_f1("three", ["3"]) == 1.0
     assert best_token_f1_canonical("three", ["3"]) == 0.0
+
+
+def test_exact_match_reward_axis_is_standard_normalized_and_sparse():
+    assert best_exact_match("The Paris.", ["paris"]) == 1.0
+    assert best_exact_match("Paris, France", ["Paris"]) == 0.0
+    assert answer_reward_score("Paris, France", ["Paris"], "token_f1") > 0.0
+    assert answer_reward_score("Paris, France", ["Paris"], "exact_match") == 0.0
 
 
 def test_token_bleu_applies_brevity_penalty():

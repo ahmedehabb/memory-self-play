@@ -134,6 +134,30 @@ def best_token_f1_canonical(prediction: str, truths: Iterable[str]) -> float:
     return max((token_f1(prediction, truth) for truth in truths), default=0.0)
 
 
+def exact_match(prediction: str, truth: str) -> float:
+    """Standard normalized exact match, with no semantic/type-specific rules."""
+    return float(normalize_text(prediction) == normalize_text(truth))
+
+
+def best_exact_match(prediction: str, truths: Iterable[str]) -> float:
+    """Best standard normalized exact match over accepted gold answers."""
+    return max((exact_match(prediction, truth) for truth in truths), default=0.0)
+
+
+def answer_reward_score(
+    prediction: str, truths: Iterable[str], metric: str = "token_f1"
+) -> float:
+    """Selectable training-only answer reward; reporting metrics stay fixed."""
+    if metric == "token_f1":
+        return best_token_f1(prediction, truths)
+    if metric == "exact_match":
+        return best_exact_match(prediction, truths)
+    raise ValueError(
+        "answer reward metric must be 'token_f1' or 'exact_match'; "
+        f"got {metric!r}"
+    )
+
+
 def best_token_bleu(prediction: str, truths: Iterable[str]) -> float:
     return max((token_bleu(prediction, truth) for truth in truths), default=0.0)
 
@@ -145,9 +169,62 @@ def best_token_bleu(prediction: str, truths: Iterable[str]) -> float:
 # <search> swallows a whole reasoning passage.
 MAX_PLAUSIBLE_QUERY_CHARS = 150
 
-_SEARCH_PAIR_RE = re.compile(r"<search>(.*?)</search>", re.DOTALL | re.IGNORECASE)
+# Pair a closing delimiter with the nearest opening delimiter. A plain
+# non-greedy ``.*?`` starts at the first opening tag instead, so native
+# reasoning like ``use <search> tags; now <search>John</search>`` swallows the
+# prose mention into the query. The tempered body skips that outer opening and
+# matches the innermost/actual call.
+_SEARCH_PAIR_RE = re.compile(
+    r"<search>((?:(?!<search>).)*?)</search>", re.DOTALL | re.IGNORECASE
+)
 _SEARCH_OPEN_RE = re.compile(r"<search>", re.IGNORECASE)
 _SEARCH_CLOSE_RE = re.compile(r"</search>", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+
+
+def mask_native_thinking(text: str) -> str:
+    """Hide native reasoning from external protocol-tag parsers.
+
+    Qwen may legitimately discuss syntax such as ``<search>`` while reasoning
+    inside ``<think>``. Those literal mentions are text, not tool calls. Replace
+    complete think blocks with whitespace while preserving string length, so
+    live dispatch can still map the real external call's index back to the
+    original response. An unclosed block remains visible: Qwen sometimes emits
+    its intended search before ``</think>``, and the nearest-pair parser below
+    must still be able to dispatch that call.
+    """
+    response = str(text or "")
+    masked = list(response)
+    depth = 0
+    block_start = 0
+
+    def hide(start: int, end: int) -> None:
+        for idx in range(start, end):
+            if masked[idx] not in "\r\n":
+                masked[idx] = " "
+
+    for match in _THINK_TAG_RE.finditer(response):
+        is_close = match.group(0).lower().startswith("</")
+        if not is_close:
+            if depth == 0:
+                block_start = match.start()
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+            if depth == 0:
+                hide(block_start, match.end())
+    return "".join(masked)
+
+
+def _inside_open_thinking(text: str, position: int) -> bool:
+    """Whether ``position`` lies after an unmatched native-think opener."""
+    depth = 0
+    for match in _THINK_TAG_RE.finditer(text, 0, position):
+        if match.group(0).lower().startswith("</"):
+            depth = max(0, depth - 1)
+        else:
+            depth += 1
+    return depth > 0
 
 
 def is_valid_search_query(query: str) -> bool:
@@ -190,8 +267,9 @@ def extract_search_queries(response: str) -> List[str]:
     "query" before matching a much later ``</search>``. Both still executed
     as a real tool call and earned full answer credit under the old regex.
     """
+    protocol_text = mask_native_thinking(response)
     return [
-        q.strip() for q in _SEARCH_PAIR_RE.findall(str(response))
+        q.strip() for q in _SEARCH_PAIR_RE.findall(protocol_text)
         if is_valid_search_query(q)
     ]
 
@@ -200,25 +278,34 @@ def search_contract_valid(response: str) -> bool:
     """True iff every ``<search>`` attempt in this response is well-formed.
 
     Vacuously true when the response contains no ``<search>`` attempt at
-    all (nothing to violate). Mirrors ``extract_answer``'s exact-count
-    discipline: raw ``<search>``/``</search>`` counts must match (an
-    unpaired tag anywhere is itself a contract violation, even if every
-    matched pair looks clean), every non-greedy capture between them must
-    independently pass ``is_valid_search_query``, and no capture may have
-    been silently dropped from the paired count. Backs
+    all (nothing to violate). Every closing tag must terminate one
+    nearest-opening pair and every query must pass ``is_valid_search_query``.
+    An earlier unmatched opening delimiter is ignored only when it is a native
+    reasoning mention followed by a real paired call; dangling external calls
+    still fail. Backs
     ``memsp/solver_search_contract_valid_rate``.
     """
-    response = str(response)
+    response = mask_native_thinking(response)
     open_count = len(_SEARCH_OPEN_RE.findall(response))
     close_count = len(_SEARCH_CLOSE_RE.findall(response))
     if open_count == 0 and close_count == 0:
         return True
-    if open_count != close_count:
+    raw_matches = list(_SEARCH_PAIR_RE.finditer(response))
+    # Every closer must terminate one nearest-open pair. Earlier unmatched
+    # opening-tag mentions are tolerated only inside native reasoning and only
+    # when a later real pair exists; dangling external calls still fail closed.
+    if len(raw_matches) != close_count:
         return False
-    raw_matches = _SEARCH_PAIR_RE.findall(response)
-    if len(raw_matches) != open_count:
-        return False
-    return all(is_valid_search_query(m) for m in raw_matches)
+    paired_starts = {match.start() for match in raw_matches}
+    pair_starts = sorted(paired_starts)
+    for opening in _SEARCH_OPEN_RE.finditer(response):
+        if opening.start() in paired_starts:
+            continue
+        if not _inside_open_thinking(response, opening.start()):
+            return False
+        if not any(pair_start > opening.start() for pair_start in pair_starts):
+            return False
+    return all(is_valid_search_query(match.group(1)) for match in raw_matches)
 
 
 def solver_search_evidence_valid(response: str, search_mode: int = 1) -> bool:
@@ -235,6 +322,28 @@ def solver_search_evidence_valid(response: str, search_mode: int = 1) -> bool:
 
 
 def extract_answer(response: str) -> Optional[str]:
+    response = str(response or "")
+    # A live tool call can interrupt Qwen's native pre-search reasoning before
+    # it emits ``</think>``. SGLang then appends the tool result and starts a
+    # fresh assistant continuation; the concatenated audit transcript contains
+    # an unmatched OLD opener even when the final continuation has a perfectly
+    # closed reasoning block and one valid answer. Only the segment after the
+    # last completed tool observation can contain the final protocol answer.
+    # This also prevents answer-tag examples in pre-search reasoning or tool
+    # output from being mistaken for the answer, without fabricating any tags.
+    information_closes = list(re.finditer(
+        r"</information>", response, re.IGNORECASE
+    ))
+    if information_closes:
+        response = response[information_closes[-1].end():]
+    response = mask_native_thinking(response)
+    # Complete native-reasoning blocks were blanked above. Any think delimiter
+    # still present is therefore unmatched/malformed, so an apparent answer
+    # tag after it is reasoning text (often the literal example
+    # ``<answer>...</answer>``), not a protocol answer. Fail closed instead of
+    # awarding the ellipsis or other tag mention as the model's prediction.
+    if _THINK_TAG_RE.search(response):
+        return None
     matches = re.findall(r"<answer>(.*?)</answer>", response, re.DOTALL | re.IGNORECASE)
     # The solver contract requires exactly one complete answer element. Never
     # select a last answer or repair malformed/nested closing tags.

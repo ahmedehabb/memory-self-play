@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from quarl.memsp.stage2_prompts import apply_ops_locally
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quarl/tool"))
 import memory_server  # noqa: E402
 
@@ -230,6 +232,133 @@ def test_rejected_batch_does_not_consume_add_ids(client):
     assert accepted["results"][0]["id"] == "m1"
 
 
+def test_reseeded_explicit_ids_advance_allocator_without_overwriting(client):
+    seeded = client.post("/write", json={
+        "episode_id": "restored-ids",
+        "skip_near_duplicate_check": True,
+        "entries": [
+            {"op": "add", "id": "m1", "text": "Alice moved to Berlin"},
+            {"op": "add", "id": "m2", "text": "Alice works at TUM"},
+        ],
+    }).json()
+    assert seeded["ok"] is True
+
+    added = client.post("/write", json={
+        "episode_id": "restored-ids",
+        "entries": [{"op": "add", "text": "Alice adopted a dog"}],
+        "near_duplicate_gate_disabled": True,
+    }).json()
+    assert added["ok"] is True
+    assert added["results"][0]["id"] == "m3"
+
+    dump = client.post("/dump", json={"episode_id": "restored-ids"}).json()
+    assert [(entry["id"], entry["fact"]) for entry in dump["entries"]] == [
+        ("m1", "Alice moved to Berlin"),
+        ("m2", "Alice works at TUM"),
+        ("m3", "Alice adopted a dog"),
+    ]
+
+
+def test_reseeded_gapped_ids_advance_allocator_to_maximum(client):
+    seeded = client.post("/write", json={
+        "episode_id": "restored-gapped-ids",
+        "skip_near_duplicate_check": True,
+        "entries": [
+            {"op": "add", "id": "m2", "text": "early fact"},
+            {"op": "add", "id": "m7", "text": "later fact"},
+        ],
+    }).json()
+    assert seeded["ok"] is True
+
+    added = client.post("/write", json={
+        "episode_id": "restored-gapped-ids",
+        "entries": [{"op": "add", "text": "new fact"}],
+        "near_duplicate_gate_disabled": True,
+    }).json()
+    assert added["ok"] is True
+    assert added["results"][0]["id"] == "m8"
+
+
+def test_reseeded_add_does_not_redirect_sibling_update(client):
+    assert client.post("/write", json={
+        "episode_id": "restored-add-update",
+        "skip_near_duplicate_check": True,
+        "entries": [
+            {"op": "add", "id": "m1", "text": "Alice lives in Berlin"},
+            {"op": "add", "id": "m2", "text": "Bob lives in Paris"},
+        ],
+    }).json()["ok"]
+
+    result = client.post("/write", json={
+        "episode_id": "restored-add-update",
+        "near_duplicate_gate_disabled": True,
+        "entries": [
+            {"op": "add", "text": "Caroline lives in Rome"},
+            {"op": "update", "id": "m1", "text": "Alice moved to Munich"},
+        ],
+    }).json()
+    assert result["ok"] is True
+    assert result["results"][0]["id"] == "m3"
+
+    dump = client.post("/dump", json={"episode_id": "restored-add-update"}).json()
+    assert {entry["id"]: entry["fact"] for entry in dump["entries"]} == {
+        "m1": "Alice moved to Munich",
+        "m2": "Bob lives in Paris",
+        "m3": "Caroline lives in Rome",
+    }
+
+
+def test_duplicate_explicit_add_id_rejects_transaction_without_overwrite(client):
+    rejected = client.post("/write", json={
+        "episode_id": "duplicate-explicit-id",
+        "entries": [
+            {"op": "add", "id": "m1", "text": "original fact"},
+            {"op": "add", "id": "m1", "text": "replacement fact"},
+            {"op": "add", "id": "m9", "text": "sibling fact"},
+        ],
+        "skip_near_duplicate_check": True,
+    }).json()
+    assert rejected["ok"] is False
+    assert "duplicate id" in rejected["error"]
+
+    dump = client.post("/dump", json={"episode_id": "duplicate-explicit-id"}).json()
+    assert dump["entries"] == []
+
+
+def test_explicit_add_ids_are_reconstruction_only_and_require_empty_store(client):
+    live = client.post("/write", json={
+        "episode_id": "explicit-id-guard",
+        "entries": [{"op": "add", "id": "m7", "text": "hidden replacement"}],
+    }).json()
+    assert live["ok"] is False
+    assert "reconstruction-only" in live["error"]
+
+    assert client.post("/write", json={
+        "episode_id": "explicit-id-guard",
+        "entries": ["ordinary live fact"],
+    }).json()["ok"]
+    incremental_restore = client.post("/write", json={
+        "episode_id": "explicit-id-guard",
+        "entries": [{"op": "add", "id": "m9", "text": "late seed"}],
+        "skip_near_duplicate_check": True,
+    }).json()
+    assert incremental_restore["ok"] is False
+    assert "empty reconstruction store" in incremental_restore["error"]
+    dump = client.post("/dump", json={"episode_id": "explicit-id-guard"}).json()
+    assert [entry["fact"] for entry in dump["entries"]] == ["ordinary live fact"]
+
+
+@pytest.mark.parametrize("entry_id", ["m0", "m01", "M1", "m-1", "memory1", " m1"])
+def test_noncanonical_explicit_memory_ids_are_rejected(client, entry_id):
+    response = client.post("/write", json={
+        "episode_id": f"invalid-id-{entry_id}",
+        "entries": [{"op": "add", "id": entry_id, "text": "fact"}],
+        "skip_near_duplicate_check": True,
+    })
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+
+
 def test_unknown_edit_rejects_all_sibling_operations(client):
     rejected = client.post("/write", json={
         "episode_id": "unknown-atomic",
@@ -353,6 +482,115 @@ def test_search_is_episode_scoped(client):
     assert not any("Whiskers" in h["text"] for h in hits_b)
 
 
+def test_store_identity_and_revision_are_visible_and_stable_after_commit(client):
+    written = client.post("/write", json={
+        "episode_id": "observable-state", "entries": ["Alice moved to Berlin"],
+    }).json()
+    assert written["ok"] is True
+    assert written["revision"] == 1
+    assert written["n_entries"] == 1
+    assert written["committed"] is False
+    assert written["store_id"]
+
+    committed = client.post("/commit", json={"episode_id": "observable-state"}).json()
+    searched = client.post("/search", json={
+        "episode_id": "observable-state", "queries": ["Alice Berlin"],
+    }).json()
+    dumped = client.post("/dump", json={"episode_id": "observable-state"}).json()
+    for response in (committed, searched, dumped):
+        assert response["store_id"] == written["store_id"]
+        assert response["revision"] == 1
+        assert response["n_entries"] == 1
+        assert response["committed"] is True
+
+
+def test_status_detects_allocator_cursor_behind_stored_ids(client):
+    assert client.post("/write", json={
+        "episode_id": "allocator-invariant",
+        "skip_near_duplicate_check": True,
+        "entries": [{"op": "add", "id": "m7", "text": "restored fact"}],
+    }).json()["ok"]
+    # Simulate the exact historical defect: restored IDs exist but the
+    # allocator still believes none have been assigned. This must be visible
+    # immediately at a health/audit boundary, never wait for a later ADD.
+    memory_server._stores["allocator-invariant"]._next_id = 0
+    with pytest.raises(RuntimeError, match="allocator is behind stored ids"):
+        client.get("/status")
+
+
+def test_lifecycle_token_must_be_exact_canonical_identity(client):
+    written = client.post("/write", json={
+        "episode_id": "strict-store-id", "entries": ["fact"],
+    }).json()
+    response = client.post("/commit", json={
+        "episode_id": "strict-store-id",
+        "store_id": written["store_id"] + "suffix",
+    })
+    assert response.status_code == 422
+
+
+def test_stale_lifecycle_token_cannot_touch_recreated_episode(client):
+    first = client.post("/write", json={
+        "episode_id": "recreated", "entries": ["old fact"],
+    }).json()
+    old_store_id = first["store_id"]
+    assert client.post("/reset", json={
+        "episode_id": "recreated", "store_id": old_store_id,
+    }).json()["ok"]
+
+    second = client.post("/write", json={
+        "episode_id": "recreated", "entries": ["new fact"],
+    }).json()
+    assert second["store_id"] != old_store_id
+
+    stale_calls = [
+        ("/write", {"episode_id": "recreated", "store_id": old_store_id,
+                    "entries": ["stale writer fact"]}),
+        ("/commit", {"episode_id": "recreated", "store_id": old_store_id}),
+        ("/dump", {"episode_id": "recreated", "store_id": old_store_id}),
+        ("/search", {"episode_id": "recreated", "store_id": old_store_id,
+                     "queries": ["fact"]}),
+        ("/reset", {"episode_id": "recreated", "store_id": old_store_id}),
+    ]
+    for endpoint, payload in stale_calls:
+        assert client.post(endpoint, json=payload).status_code == 409
+
+    dump = client.post("/dump", json={
+        "episode_id": "recreated", "store_id": second["store_id"],
+    }).json()
+    assert [entry["fact"] for entry in dump["entries"]] == ["new fact"]
+
+
+def test_search_uses_one_entry_snapshot_if_store_pointer_changes_mid_request(client, monkeypatch):
+    assert client.post("/write", json={
+        "episode_id": "snapshot-search",
+        "entries": ["Alice owns a red bicycle", "Alice adopted a blue parrot"],
+    }).json()["ok"]
+    assert client.post("/commit", json={"episode_id": "snapshot-search"}).json()["ok"]
+
+    store = memory_server._stores["snapshot-search"]
+    original_solver_view = memory_server.solver_view
+    swapped = False
+
+    def swap_pointer_after_snapshot(entry):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            store.entries = {
+                "m9": memory_server.normalize_entry({
+                    "id": "m9", "text": "replacement from another lifecycle",
+                })
+            }
+        return original_solver_view(entry)
+
+    monkeypatch.setattr(memory_server, "solver_view", swap_pointer_after_snapshot)
+    response = client.post("/search", json={
+        "episode_id": "snapshot-search", "queries": ["Alice"], "topk": 5,
+    })
+    assert response.status_code == 200
+    assert {entry["id"] for entry in response.json()["result"][0]} == {"m1", "m2"}
+
+
 def test_empty_and_zero_signal_search_return_no_arbitrary_docs(client):
     client.post("/write", json={"episode_id": "search-safe", "entries": ["Alice lives in Berlin"]})
     client.post("/commit", json={"episode_id": "search-safe"})
@@ -373,9 +611,10 @@ def test_provenance_is_retrievable_with_natural_date_vocabulary(client):
         "queries": ["What was the conversation recording date?"],
     }).json()["result"][0]
     assert hits and "25 May, 2022" in hits[0]["text"]
-    assert client.post("/search", json={
+    unknown = client.post("/search", json={
         "episode_id": "search-safe", "queries": ["unrelated-zebra-token"], "topk": 3
-    }).json()["result"] == [[]]
+    })
+    assert unknown.status_code == 404
 
 
 def test_update_delete_ops(client):
@@ -390,6 +629,44 @@ def test_update_delete_ops(client):
     assert client.post("/dump", json={"episode_id": "e4"}).json()["entries"] == []
     # bad ops
     assert client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": "nope", "text": "x"}]}).json()["ok"] is False
+
+
+def test_server_and_local_replay_keep_identical_ids_and_state(client):
+    """Guard parity between live training writes and prefix-cache replay."""
+    batches = [
+        [
+            {"op": "add", "text": "Alice moved to Berlin"},
+            {"op": "add", "text": "Bob works in Paris"},
+        ],
+        [{"op": "update", "id": "m1", "text": "Alice moved to Munich"}],
+        [
+            {"op": "delete", "id": "m2"},
+            {"op": "add", "text": "Caroline lives in Rome"},
+        ],
+        [{"op": "add", "text": "David studies in London"}],
+    ]
+    local_entries, next_id = [], 0
+    for ops in batches:
+        written = client.post("/write", json={
+            "episode_id": "server-local-parity",
+            "entries": ops,
+            "budget_tokens": 200,
+            "near_duplicate_gate_disabled": True,
+        }).json()
+        assert written["ok"] is True
+        local_entries, next_id, stats = apply_ops_locally(
+            local_entries,
+            ops,
+            budget_tokens=200,
+            next_id_start=next_id,
+            count_tokens=lambda text: len(text.split()),
+        )
+        assert stats["transaction_rejected"] == 0
+        dumped = client.post("/dump", json={
+            "episode_id": "server-local-parity",
+        }).json()
+        assert dumped["entries"] == local_entries
+        assert memory_server._stores["server-local-parity"]._next_id == next_id
 
 
 def test_update_unions_trusted_lineage(client):
@@ -472,6 +749,67 @@ def test_reset(client):
     client.post("/reset", json={"episode_id": "e6"})
     r = client.post("/write", json={"episode_id": "e6", "entries": ["fresh"]}).json()
     assert r["ok"] is True
+
+
+def test_reset_requires_exact_episode_and_cannot_clear_everything_by_omission(client):
+    assert client.post("/write", json={
+        "episode_id": "must-survive", "entries": ["important fact"],
+    }).json()["ok"]
+    response = client.post("/reset", json={})
+    assert response.status_code == 422
+    assert client.post("/dump", json={"episode_id": "must-survive"}).json()["n_entries"] == 1
+
+
+def test_unknown_and_uncommitted_search_fail_closed(client):
+    assert client.post("/search", json={
+        "episode_id": "missing", "queries": ["anything"],
+    }).status_code == 404
+    assert client.post("/commit", json={"episode_id": "missing"}).status_code == 404
+
+    assert client.post("/write", json={
+        "episode_id": "not-yet-committed", "entries": ["Alice moved"],
+    }).json()["ok"]
+    assert client.post("/search", json={
+        "episode_id": "not-yet-committed", "queries": ["Alice"],
+    }).status_code == 409
+
+
+def test_existing_episode_rejects_silent_budget_change(client):
+    first = client.post("/write", json={
+        "episode_id": "budget-identity", "budget_tokens": 20, "entries": ["one two"],
+    }).json()
+    assert first["ok"] is True
+    changed = client.post("/write", json={
+        "episode_id": "budget-identity", "budget_tokens": 30, "entries": ["three four"],
+    }).json()
+    assert changed["ok"] is False
+    assert "budget mismatch" in changed["error"]
+    dump = client.post("/dump", json={"episode_id": "budget-identity"}).json()
+    assert dump["budget_tokens"] == 20
+    assert [entry["fact"] for entry in dump["entries"]] == ["one two"]
+
+
+def test_conflicting_fields_and_repeated_targets_reject_atomically(client):
+    conflicting = client.post("/write", json={
+        "episode_id": "conflicting-content",
+        "entries": [{"op": "add", "fact": "Alice moved", "text": "Bob moved"}],
+    }).json()
+    assert conflicting["ok"] is False
+    assert client.post("/dump", json={"episode_id": "conflicting-content"}).json()["entries"] == []
+
+    assert client.post("/write", json={
+        "episode_id": "repeated-target", "entries": ["original"],
+    }).json()["ok"]
+    repeated = client.post("/write", json={
+        "episode_id": "repeated-target",
+        "entries": [
+            {"op": "update", "id": "m1", "text": "first update"},
+            {"op": "delete", "id": "m1"},
+        ],
+    }).json()
+    assert repeated["ok"] is False
+    assert "conflicting target" in repeated["error"]
+    assert client.post("/dump", json={"episode_id": "repeated-target"}).json()["entries"][0]["fact"] == "original"
 
 
 @pytest.mark.parametrize("field,value", [
@@ -583,7 +921,7 @@ def test_write_accepts_long_entry_when_dense_encoder_chunks_losslessly(client, m
     assert len(hits) == 1
 
 
-def test_write_add_then_delete_same_id_in_one_transaction_does_not_crash(client, monkeypatch):
+def test_write_add_then_delete_same_id_in_one_transaction_rejects_without_crash(client, monkeypatch):
     # Regression test (2026-08-02): a batch containing an add/update for id
     # X followed later, in the same transaction, by a delete of X left X in
     # touched_ids (populated when the add/update was processed) while
@@ -600,10 +938,11 @@ def test_write_add_then_delete_same_id_in_one_transaction_does_not_crash(client,
             {"op": "delete", "id": "m1"},
         ],
         "budget_tokens": 4096,
+        "skip_near_duplicate_check": True,
     })
     assert r.status_code == 200
     body = r.json()
-    assert body["ok"] is True
+    assert body["ok"] is False
     d = client.post("/dump", json={"episode_id": "add-then-delete-same-id"}).json()
     assert d["entries"] == []
 

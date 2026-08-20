@@ -25,6 +25,7 @@ from quarl.memsp.question_factory import (
     sample_distractors,
     span_has_event_time,
 )
+from quarl.memsp.stage2_prompts import validate_memory_state
 
 PROPOSER_SYSTEM = (
     "You write questions about durable long-term-memory facts. Target the underlying event, state, "
@@ -59,14 +60,18 @@ WHOLE_SESSION_QTYPES = ("single_hop", "temporal", "retention")
 WHOLE_SESSION_INSTRUCTIONS = {
     "single_hop": (
         "Write ONE factual question about the conversation below whose answer is exactly determined "
-        "by the turns you cite. The answer must be a short span: an entity, name, place, object, "
-        "activity, or number."
+        "by the turns you cite. The answer must be the shortest complete evidence-grounded phrase: "
+        "an entity, name, place, object, activity, number, cause, or consequence. Preserve every "
+        "qualifier needed to identify the answer."
     ),
     "temporal": (
         "Write ONE question about WHEN something happened in the conversation below, whose answer is "
         "exactly determined by the turns you cite. Ask about the time of the underlying event, never "
-        "about when something was said. The answer must be an absolute date or time expression as "
-        "stated in the cited turns, never a relative one such as \"yesterday\" or \"last week\"."
+        "about when something was said. Match the answer's precision to the evidence: use an explicit "
+        "date or time when given; resolve a relative expression only when the cited timestamp determines "
+        "it uniquely; otherwise preserve the shortest anchored period or relation that is supported. "
+        "The timestamp is context, not automatically the event date. Never invent a day, month, year, "
+        "or finer precision that the cited turns do not determine."
     ),
     "retention": (
         "Write ONE factual question about a durable long-term-memory fact in the EARLIER conversation "
@@ -91,12 +96,22 @@ ask about; you are not restricted to any one part of it.
 Citable turns carry a short label in square brackets, such as [E7]. Turns printed with [--] are
 context only: read them freely, but the answer must not depend on them.
 
+{coverage_requirement}
+
 Rules:
+- The ONLY valid citation labels are the E-number labels printed in the CONVERSATION below. Never
+  cite a memory id such as m12, a session id, a turn number, or [--].
 - Cite by label, copied exactly as printed, every turn the answer depends on.
 - The question must be self-contained: name the people explicitly (no "he/she/they").
 - The question must have a single, unambiguous answer determined by the turns you cite.
 - Do NOT include the answer in the question.
-- Answer with a short span only (entity/date/number), not a sentence.
+- Answer with the shortest COMPLETE evidence-grounded phrase or list, not a sentence. Preserve every
+  item, cause, consequence, and identifying qualifier requested; do not shorten a specific answer
+  such as "community gardening club" to merely "community".
+- For an absolute calendar date, spell out the month in the evidence's natural style. Example:
+  a turn recorded on 17 December 2022 that says "returned yesterday" should produce
+  {{"evidence_ids":["E1"],"question":"When did Nia return?","answer":"16 December 2022"}},
+  not an ISO/numeric rewrite such as "2022-12-16" and not the recording date.
 - Never write a broad summary question such as "What did they discuss?".
 - Never mention turns, labels, excerpts, or the evidence format in the question. Ask naturally about
   the people, events, and time periods.
@@ -116,7 +131,13 @@ current turn against the pre-write memory bank. Memory retrieval only selected c
 turns below, not a memory summary, are the evidence.
 
 Every evidence unit carries a short label in square brackets, such as [E7]. Cite evidence only by
-these labels, copied exactly as printed.
+these labels, copied exactly as printed. The ONLY valid citation labels are E-number labels; never
+cite a memory id such as m12, a session id, or a turn number.
+
+COMPOSITION MODE FOR THIS CANDIDATE:
+{composition_requirement}
+
+{coverage_requirement}
 
 Requirements:
 - Select at least two distinct evidence labels, including at least one CURRENT SESSION label. They
@@ -124,13 +145,19 @@ Requirements:
   genuine composition.
 - The answer must require every selected label. Removing any selected label must make the answer
   impossible from the remaining selected evidence.
+- Every selected label must state an answer-bearing fact. A turn that merely asks for the missing
+  fact, greets someone, or acknowledges another turn is not evidence for that fact.
 - Let the evidence determine the connection. Do not emit or predict a relation label.
 - Do not staple independent questions together and do not invent a connection.
 - Ask naturally without mentioning evidence, labels, turns, retrieval, or conversations.
 - Use an explicit person/entity and enough concrete anchors for memory search.
-- The answer must be one short canonical span: under 120 characters, and normally only a few words.
-  Never copy a whole turn, and never include the bracketed label, the timestamp, or the leading
-  "Speaker:" prefix in the answer. The answer must not appear in the question.
+- The answer must directly and completely answer every clause in the question. For example, if a
+  question asks "which activity and why," an answer naming only the activity is INVALID; include
+  both the activity and the reason, or ask a one-part question instead.
+- Keep the complete answer concise and under 120 characters. A short list or clause is allowed; do
+  not truncate away a requested component merely to make it a few words. Never copy a whole turn,
+  and never include the bracketed label, the timestamp, or the leading "Speaker:" prefix in the
+  answer. The answer must not appear in the question.
 - If no genuine composition exists, return empty question and answer strings and an empty
   evidence_ids list.
 
@@ -147,6 +174,18 @@ MEMORY_CONTEXT_TEMPLATE = (
     "Your current memory of the conversation so far (facts you may reference; questions should be "
     "answerable using this memory plus the recent conversation):\n{memory}\n\n"
 )
+
+MULTIHOP_COMPOSITION_REQUIREMENTS = {
+    "bridge": (
+        "BRIDGE/COMPARISON: connect the cited facts into one answer. The connection, comparison, "
+        "or conclusion must genuinely require every cited turn."
+    ),
+    "aggregation": (
+        "COMPLETE AGGREGATION: ask for a complete short list, set, or count assembled from the "
+        "cited turns. Every cited turn must contribute at least one answer item; deduplicate "
+        "equivalent items and put the complete canonical result in answer."
+    ),
+}
 
 
 def multihop_evidence_order(spans: list) -> list:
@@ -184,6 +223,20 @@ def evidence_label_map(spans: list) -> Dict[str, str]:
         f"E{index}": span["span_id"]
         for index, span in enumerate(multihop_evidence_order(spans), 1)
     }
+
+
+def _coverage_requirement(required_span_ids: list[str], labels: Dict[str, str]) -> str:
+    if not required_span_ids:
+        return "No evidence label is pre-assigned for this candidate."
+    label_by_span = {span_id: label for label, span_id in labels.items()}
+    required_labels = [label_by_span[span_id] for span_id in required_span_ids]
+    rendered = ", ".join(f"[{label}]" for label in required_labels)
+    return (
+        f"COVERAGE TARGET: the question and answer must genuinely depend on {rendered}, "
+        "and every target must appear in evidence_ids. You may cite additional labels. "
+        "If the target cannot support a valid durable-memory question of the requested "
+        "type, return the specified empty JSON instead of switching to an easier turn."
+    )
 
 
 def render_labeled_spans(spans: list, labels: Dict[str, str]) -> str:
@@ -291,6 +344,33 @@ def sample_stage4_qtype(
     return rng.choices(list(weights), weights=list(weights.values()))[0]
 
 
+def choose_coverage_target(
+    spans: list, usage: Dict[str, int], rng: random.Random, *, current_only: bool = False,
+) -> list[str]:
+    """Assign one least-used evidence span to a proposer slot.
+
+    Independent whole-session generations otherwise converge on the same long,
+    concrete, easy-to-question turns.  This is content-agnostic coverage: it
+    uses only span identity, never benchmark labels or a handcrafted durability
+    classifier.  The proposer may decline when the assigned turn truly cannot
+    support a valid durable-memory question.
+    """
+    candidates = [
+        str(span["span_id"]) for span in spans
+        if span.get("span_id")
+        and (not current_only or span.get("source_kind") == "current")
+    ]
+    if not candidates:
+        raise ValueError("coverage targeting needs at least one eligible evidence span")
+    minimum = min(usage.get(span_id, 0) for span_id in candidates)
+    least_used = sorted({
+        span_id for span_id in candidates if usage.get(span_id, 0) == minimum
+    })
+    selected = rng.choice(least_used)
+    usage[selected] = usage.get(selected, 0) + 1
+    return [selected]
+
+
 def stage4_evidence_pool(
     prefix_sessions: list, new_sessions: list, qtype: str, rng: random.Random,
     memory_entries: Optional[list] = None,
@@ -370,25 +450,35 @@ def historical_spans_from_retrieved_ids(
     performs no lexical or semantic filtering; it only follows trusted
     ``source_span_ids`` back to raw turns and deduplicates exact turn IDs.
     """
-    sessions = {str(session["session_id"]): session for session in prefix_sessions}
-    entries = {
-        str(entry.get("id")): entry
-        for entry in memory_entries or []
-        if entry.get("id") is not None
-    }
+    sessions = {}
+    for session in prefix_sessions:
+        session_id = str(session.get("session_id", ""))
+        if not session_id or session_id in sessions:
+            raise ValueError(f"invalid or duplicate prefix session id: {session_id!r}")
+        sessions[session_id] = session
+    entries, _ = validate_memory_state(memory_entries or [])
     spans, seen = [], set()
     for memory_id in retrieved_memory_ids:
-        entry = entries.get(str(memory_id))
+        memory_id = str(memory_id)
+        if re.fullmatch(r"m[1-9]\d*", memory_id) is None:
+            raise ValueError(f"retrieval returned non-canonical memory id: {memory_id!r}")
+        entry = entries.get(memory_id)
         if entry is None:
-            continue
+            raise ValueError(f"retrieval returned unknown memory id: {memory_id!r}")
         for source_id in entry.get("source_span_ids", []) or []:
             match = re.fullmatch(r"(.+):(\d+)", str(source_id))
-            if not match or str(source_id) in seen:
+            if not match:
+                raise ValueError(
+                    f"memory {memory_id} has invalid source span id: {source_id!r}"
+                )
+            if str(source_id) in seen:
                 continue
             session = sessions.get(match.group(1))
             turn_index = int(match.group(2))
             if session is None or not (1 <= turn_index <= len(session.get("turns", []))):
-                continue
+                raise ValueError(
+                    f"memory {memory_id} references unknown source span: {source_id!r}"
+                )
             turn = session["turns"][turn_index - 1]
             seen.add(str(source_id))
             spans.append({
@@ -413,6 +503,10 @@ def deduplicate_retrieved_memory_ids(search_results: list, limit: Optional[int] 
     if limit is not None and limit <= 0:
         return []
     query_results = search_results or []
+    if not isinstance(query_results, list) or any(
+        not isinstance(hits, list) for hits in query_results
+    ):
+        raise ValueError("malformed batched memory search results")
     retrieved, seen = [], set()
     max_rank = max((len(hits) for hits in query_results), default=0)
     for rank in range(max_rank):
@@ -422,7 +516,11 @@ def deduplicate_retrieved_memory_ids(search_results: list, limit: Optional[int] 
             hit = query_hits[rank]
             document = hit.get("document", hit) if isinstance(hit, dict) else {}
             memory_id = str(document.get("id", "")).strip()
-            if memory_id and memory_id not in seen:
+            if re.fullmatch(r"m[1-9]\d*", memory_id) is None:
+                raise ValueError(
+                    f"memory search returned invalid entry id: {memory_id!r}"
+                )
+            if memory_id not in seen:
                 seen.add(memory_id)
                 retrieved.append(memory_id)
                 if limit is not None and len(retrieved) >= limit:
@@ -433,22 +531,41 @@ def deduplicate_retrieved_memory_ids(search_results: list, limit: Optional[int] 
 def build_proposer_row(
     window_id: str, stream_id: str, qtype: str, spans: list, index: int,
     memory_text: Optional[str] = None, context_spans: Optional[list] = None,
+    composition_mode: str = "bridge",
+    required_evidence_ids: Optional[list[str]] = None,
 ) -> dict:
     """RLHFDataset-compatible row for one proposer generation prompt.
 
-    memory_text (stage 4): M_k shown as CONTEXT so the proposer learns to ask
-    actionable questions; evidence + gating stay anchored to raw session text.
+    ``memory_text`` is retained as a compatibility argument but deliberately
+    not rendered. Earlier stage-4 prompts prepended ``[mN]`` memory entries to
+    a citable ``[EN]`` conversation. The proposer then cited the visually
+    adjacent memory ids (especially for temporal questions), even though every
+    parser/gate accepts only E labels. Retention feasibility is already derived
+    from M_k provenance before this function is called, and post-write
+    actionability is tested downstream, so the summarized bank adds no needed
+    information here and only leaks a second citation namespace.
 
     context_spans: the full set of turns to SHOW, of which ``spans`` is the
     citable subset -- required for every WHOLE_SESSION_QTYPES type. Multi-hop
     builds its own two-part view (current session + retrieved historical) and
     is the one type that does not take it.
     """
+    required_evidence_ids = list(required_evidence_ids or [])
+    available_span_ids = {str(span["span_id"]) for span in spans}
+    if not set(required_evidence_ids) <= available_span_ids:
+        raise ValueError(
+            "required coverage evidence is outside the citable pool: "
+            f"{sorted(set(required_evidence_ids) - available_span_ids)}"
+        )
     if qtype == "multi_hop":
+        if composition_mode not in MULTIHOP_COMPOSITION_REQUIREMENTS:
+            raise ValueError(f"unknown multi-hop composition mode {composition_mode!r}")
         labels = evidence_label_map(spans)
         current = [span for span in spans if span.get("source_kind") == "current"]
         historical = [span for span in spans if span.get("source_kind") != "current"]
         prompt = MULTIHOP_PROMPT.format(
+            composition_requirement=MULTIHOP_COMPOSITION_REQUIREMENTS[composition_mode],
+            coverage_requirement=_coverage_requirement(required_evidence_ids, labels),
             current=render_labeled_spans(current, labels) or "(empty)",
             historical=render_labeled_spans(historical, labels) or "(empty)",
         )
@@ -462,10 +579,9 @@ def build_proposer_row(
         labels = evidence_label_map(spans)
         prompt = SESSION_PROMPT.format(
             instruction=WHOLE_SESSION_INSTRUCTIONS[qtype],
+            coverage_requirement=_coverage_requirement(required_evidence_ids, labels),
             pool=render_evidence_pool(context_spans, labels) or "(empty)",
         )
-    if memory_text is not None:
-        prompt = MEMORY_CONTEXT_TEMPLATE.format(memory=memory_text or "- (empty)") + prompt
     return {
         "data_source": "memsp_proposer",
         "prompt": [
@@ -479,6 +595,8 @@ def build_proposer_row(
             "window_id": window_id,
             "stream_id": stream_id,
             "qtype": qtype,
+            "composition_mode": composition_mode if qtype == "multi_hop" else None,
+            "required_evidence_ids": required_evidence_ids,
             "need_tools_kwargs": False,
         },
     }
@@ -563,7 +681,13 @@ def gate_candidate(
     skip_dedup: bool = False,
     enable_gate_q: bool = False,
     enable_gate_mh: bool = False,
+    gate_a_hard_reject: bool = True,
+    gate_b_hard_reject: bool = True,
+    gate_ab_joint_contradiction_hard_reject: bool = False,
     precomputed_gate_a: Optional[dict] = None,
+    precomputed_gate_b: Optional[dict] = None,
+    precomputed_gate_c: Optional[dict] = None,
+    precomputed_gate_mh: Optional[dict] = None,
 ) -> dict:
     """Run gates A-C on a parsed candidate (gate D separately: shared buffer).
 
@@ -595,6 +719,35 @@ def gate_candidate(
     self-correcting via the downstream difficulty-shaped reward (a trivially
     single-hop question disguised as multi_hop gets solved too easily and
     scores low). Default False as of 2026-08-04; set True to restore it.
+
+    precomputed_gate_b / precomputed_gate_c (2026-08-07, same rationale as
+    precomputed_gate_a below): empirical self-play alternatives to gate_B's
+    and gate_C's LLM-judge calls, computed alongside precomputed_gate_a in
+    one combined batched pass by the caller (memsp_ray_trainer.py's
+    `_solver_verify_gates_abc`). When provided, used INSTEAD of
+    `factory.gate_b_details`/`factory.gate_c`. Gate_B's precomputed dict is
+    treated as pass/reject only (`{"passed": bool, ...}`) -- the live path
+    already discarded the judge version's "relabeled" verdict as a
+    rejection (a judge-authored correction is not proposer output), so
+    gate_B was already effectively binary here; this preserves that exactly
+    while dropping the correction capability that was never actually used.
+
+    ``gate_a_hard_reject=False`` keeps the current-policy direct-evidence
+    attempt as a support audit but does not let one brittle answer-string
+    comparison veto the candidate. The proposer's cited spans remain the
+    provenance carried downstream; functional gates B/C/MH and the actual
+    solver reward still evaluate the question in full self-play.
+
+    ``gate_b_hard_reject=False`` likewise records the current-policy
+    whole-history consistency attempt without letting the same brittle
+    answer-string comparison become a second veto.  This is intentionally
+    independent of gate A so both views remain separately observable.
+
+    When both individual gates are soft, the optional joint-contradiction
+    check retains one narrow hard failure: both evidence views produced
+    contract-valid, mutually matching answers with zero overlap against the
+    proposer's answer.  Empty verifier outputs and merely low-F1 paraphrases
+    are inconclusive, not rejections.
     """
     rec = {
         "valid": False, "q": q, "a": a, "qtype": qtype,
@@ -605,6 +758,16 @@ def gate_candidate(
     if re.search(r"\b(?:first|second|both|provided)\s+(?:excerpt|excerpts)\b", q, re.I):
         rec["gates"]["format"] = {
             "passed": False, "reason": "forbidden_excerpt_reference"
+        }
+        rec["reject_stage"] = "gate_format"
+        return rec
+    # E-labels are prompt-local protocol identifiers, never part of the task.
+    # This is an exact contract check rather than a lexical quality heuristic:
+    # allowing them into either field makes the saved question/answer depend on
+    # labels the downstream solver will never receive.
+    if re.search(r"\bE\d+\b", f"{q}\n{a}", re.I):
+        rec["gates"]["format"] = {
+            "passed": False, "reason": "forbidden_evidence_label_reference"
         }
         rec["reject_stage"] = "gate_format"
         return rec
@@ -647,18 +810,23 @@ def gate_candidate(
     # grounding call, matching Search Self-Play's actual RAG-verification
     # mechanism (arXiv 2510.18821, the paper this repo is built on) -- have the
     # CURRENT SOLVER POLICY actually attempt the question given only the
-    # candidate's own evidence spans plus sampled distractor noise, instead of
+    # candidate's own cited evidence spans, instead of
     # asking a separate frozen judge model for its opinion. Computed in one
     # batched pass by the caller (memsp_ray_trainer.py's
-    # _solver_verify_candidates) since solver generation must be batched, not
-    # threaded per-candidate like the judge calls here. When provided, this
+    # _solver_verify_gates_abc, combined with gates B/C's own episodes into
+    # one Ray/SGLang round trip) since solver generation must be batched,
+    # not threaded per-candidate like the judge calls here. When provided, this
     # branch is used INSTEAD of the judge call; reduces judge dependency, the
     # stated goal, and directly tests "is this solvable" empirically rather
     # than via opinion.
-    gate_a = precomputed_gate_a if precomputed_gate_a is not None else factory.gate_a_details(
-        q, a, list(spans), distractor_spans, rng
+    gate_a = dict(
+        precomputed_gate_a
+        if precomputed_gate_a is not None
+        else factory.gate_a_details(q, a, list(spans), distractor_spans, rng)
     )
     rec["gates"]["A_grounding"] = gate_a
+    rec["gate_a_hard_reject_enabled"] = bool(gate_a_hard_reject)
+    rec["gate_a_shadow_failed"] = bool(not gate_a.get("passed"))
     # Recorded for EVERY candidate that reaches gate A, pass or fail, so
     # `qprop/solver_verified_frac` measures verification coverage. Solver
     # verification degrades to the judge silently and per-candidate (a
@@ -668,21 +836,31 @@ def gate_candidate(
     rec["gate_a_source"] = (
         "solver_verification" if precomputed_gate_a is not None else "gate_A_verifier"
     )
-    if not gate_a["passed"]:
+    if not gate_a["passed"] and gate_a_hard_reject:
         rec["reject_stage"] = "gate_A"
         return rec
     # Verifier-derived support for live questions. This is useful provenance,
     # but unlike benchmark evidence it is not treated as infallible gold.
-    rec["evidence_span_ids"] = gate_a.get("supporting_span_ids", [])
+    proposer_span_ids = [str(span["span_id"]) for span in spans]
+    verified_supporting_ids = list(gate_a.get("supporting_span_ids", []))
+    rec["evidence_span_ids"] = verified_supporting_ids or proposer_span_ids
     rec["evidence_source"] = (
-        "solver_verification" if precomputed_gate_a is not None else "gate_A_verifier"
+        "proposer_citation_gate_a_shadow"
+        if not gate_a.get("passed")
+        else "proposer_citation_gate_a_inconclusive"
+        if gate_a.get("candidate_verdict") == "inconclusive"
+        else "solver_verification"
+        if precomputed_gate_a is not None
+        else "gate_A_verifier"
     )
 
     # Multi-hop / cross-time must genuinely need both spans (leave-one-out).
     # Do not silently turn failed hard-question attempts into easy questions;
     # that lets the proposer satisfy its quota without learning composition.
     if enable_gate_mh and qtype == "multi_hop" and len(spans) >= 2:
-        if type(factory).gate_mh_necessity is not Factory.gate_mh_necessity:
+        if precomputed_gate_mh is not None:
+            gate_mh = precomputed_gate_mh
+        elif type(factory).gate_mh_necessity is not Factory.gate_mh_necessity:
             gate_mh = {
                 "passed": bool(factory.gate_mh_necessity(
                     q, a, list(spans), distractor_spans, rng
@@ -694,6 +872,10 @@ def gate_candidate(
                 q, a, list(spans), distractor_spans, rng
             )
         rec["gates"]["MH_necessity"] = gate_mh
+        rec["gate_mh_source"] = (
+            "solver_verification"
+            if precomputed_gate_mh is not None else "gate_MH_verifier"
+        )
         if not gate_mh["passed"]:
             rec["reject_stage"] = "gate_MH"
             return rec
@@ -706,21 +888,58 @@ def gate_candidate(
             "passed": None, "skipped": True, "reason": "not_multi_hop"
         }
 
-    gate_b = factory.gate_b_details(q, a, spans, sessions, rng)
-    rec["gates"]["B_uniqueness"] = gate_b
-    verdict, q2, a2 = (
-        gate_b["verdict"], gate_b["question"], gate_b["answer"]
+    gate_b = dict(
+        precomputed_gate_b if precomputed_gate_b is not None
+        else factory.gate_b_details(q, a, spans, sessions, rng)
     )
-    if verdict == "reject":
-        rec["reject_stage"] = "gate_B"
-        return rec
-    if verdict == "relabeled":
-        # A correction is evidence that the emitted candidate was wrong.  Do
-        # not train on a judge-authored replacement as if the proposer wrote it.
-        rec["reject_stage"] = "gate_B"
+    rec["gates"]["B_uniqueness"] = gate_b
+    rec["gate_b_hard_reject_enabled"] = bool(gate_b_hard_reject)
+    rec["gate_b_shadow_failed"] = bool(
+        not gate_b.get("passed")
+        if precomputed_gate_b is not None
+        else gate_b.get("verdict") in {"reject", "relabeled"}
+    )
+    rec["gate_ab_joint_contradiction_hard_reject_enabled"] = bool(
+        gate_ab_joint_contradiction_hard_reject
+    )
+    rec["gate_ab_joint_contradiction"] = bool(
+        gate_b.get("gate_ab_joint_contradiction", False)
+    )
+    # Same coverage-tracking convention as evidence_source/gate_a_source
+    # below: lets qprop/gate_b_verified_frac distinguish "self-play ran"
+    # from "fell back to a configured judge" without inferring it from dict
+    # shape.
+    rec["gate_b_source"] = (
+        "solver_verification" if precomputed_gate_b is not None else "gate_B_verifier"
+    )
+    if precomputed_gate_b is not None:
+        # Empirical self-play check is pass/reject only -- see docstring.
+        if not gate_b["passed"] and gate_b_hard_reject:
+            rec["reject_stage"] = "gate_B"
+            return rec
+    else:
+        verdict, q2, a2 = (
+            gate_b["verdict"], gate_b["question"], gate_b["answer"]
+        )
+        if verdict == "reject" and gate_b_hard_reject:
+            rec["reject_stage"] = "gate_B"
+            return rec
+        if verdict == "relabeled" and gate_b_hard_reject:
+            # A correction is evidence that the emitted candidate was wrong.  Do
+            # not train on a judge-authored replacement as if the proposer wrote it.
+            rec["reject_stage"] = "gate_B"
+            return rec
+
+    if (
+        gate_ab_joint_contradiction_hard_reject
+        and rec["gate_ab_joint_contradiction"]
+    ):
+        rec["reject_stage"] = "gate_AB_contradiction"
         return rec
 
-    if type(factory).gate_c is not Factory.gate_c:
+    if precomputed_gate_c is not None:
+        gate_c = precomputed_gate_c
+    elif type(factory).gate_c is not Factory.gate_c:
         gate_c = {
             "passed": bool(factory.gate_c(q, a)),
             "implementation": "boolean_override",
@@ -728,6 +947,9 @@ def gate_candidate(
     else:
         gate_c = factory.gate_c_details(q, a)
     rec["gates"]["C_memory_necessity"] = gate_c
+    rec["gate_c_source"] = (
+        "solver_verification" if precomputed_gate_c is not None else "gate_C_verifier"
+    )
     if not gate_c["passed"]:
         rec["reject_stage"] = "gate_C"
         return rec

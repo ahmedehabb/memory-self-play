@@ -55,15 +55,52 @@ class _MemoryToolBase(BaseTool):
         if instance_id is None:
             instance_id = str(uuid4())
         episode_id = kwargs.get("episode_id")
+        store_id = kwargs.get("store_id")
+        revision = kwargs.get("revision")
+        if (store_id is None) != (revision is None):
+            raise ValueError("memory store_id and revision must be provided together")
+        if store_id is not None and (
+            not isinstance(store_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", store_id) is None
+        ):
+            raise ValueError("memory store_id is not a canonical server identity")
+        if revision is not None and (type(revision) is not int or revision < 0):
+            raise ValueError("memory revision must be a nonnegative integer")
         self._instance_dict[instance_id] = {
             "episode_id": episode_id,
+            "memory_store_id": store_id,
+            "memory_revision": revision,
             "response": "",
             "reward": [],
             # Solver-search state is trajectory-local.  Keeping it here makes
             # duplicate suppression span separate tool turns, rather than only
             # the query_list inside one call.
-            "search_calls": 0,
+            # A seeded verification turn (2026-08-10) claims, in its rendered
+            # result text, that the search budget is already exhausted
+            # (`search_calls_remaining=0`, "do not search again") -- but that
+            # seeded turn never goes through this tool's own execute(), so
+            # this counter previously started at 0 regardless of what the
+            # text told the model, silently granting a full fresh budget. A
+            # policy that searches anyway (ignoring the instruction, which
+            # RL training does not guarantee) was then technically
+            # permitted, and its real search always failed with a 404 (the
+            # seeded episode is never created on the memory server --
+            # confirmed via direct [EPDIAG] server-log tracing on the
+            # overfit-ladder stage0 run: every qpropverify* episode had
+            # `search` calls with no prior reset/write/commit at all).
+            # `seeded_search_exhausted` sets the counter to this tool's own
+            # `max_search_calls` (not a fixed count passed in from outside,
+            # since the caller building `create_kwargs` does not know this
+            # tool instance's own limit) so ANY subsequent real call hits
+            # the existing budget-exhausted branch immediately -- same clean
+            # message an honored instruction would have produced, never an
+            # HTTP request against an episode that was never created.
+            "search_calls": (
+                self.max_search_calls
+                if kwargs.get("seeded_search_exhausted") else 0
+            ),
             "normalized_queries": set(),
+            "query_history": [],
             "returned_entry_ids": set(),
         }
         return instance_id, ToolResponse()
@@ -72,10 +109,48 @@ class _MemoryToolBase(BaseTool):
         url = f"{self.memory_service_url.rstrip('/')}/{endpoint}"
         resp = requests.post(url, json=payload, timeout=self.timeout)
         resp.raise_for_status()
-        return resp.json()
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise MemoryServiceError(
+                f"memory {endpoint} returned a non-object response"
+            )
+        return body
 
     def _episode_id(self, instance_id: str) -> Optional[str]:
         return self._instance_dict.get(instance_id, {}).get("episode_id")
+
+    @staticmethod
+    def _bind_lifecycle(state: dict, result: dict, *, write: bool = False) -> None:
+        """Validate and bind one response to this trajectory's exact store."""
+        store_id = result.get("store_id")
+        revision = result.get("revision")
+        if not isinstance(store_id, str) or re.fullmatch(
+            r"[0-9a-f]{32}", store_id
+        ) is None:
+            raise ValueError("memory response has an invalid store_id")
+        if type(revision) is not int or revision < 0:
+            raise ValueError("memory response has an invalid revision")
+        expected_store_id = state.get("memory_store_id")
+        expected_revision = state.get("memory_revision")
+        if expected_store_id is None:
+            state["memory_store_id"] = store_id
+            state["memory_revision"] = revision
+            return
+        if store_id != expected_store_id:
+            raise ValueError(
+                "memory store changed during one trajectory: "
+                f"expected {expected_store_id}, got {store_id}"
+            )
+        allowed_revisions = (
+            {expected_revision, expected_revision + 1}
+            if write else {expected_revision}
+        )
+        if revision not in allowed_revisions:
+            raise ValueError(
+                "memory revision changed unexpectedly during one trajectory: "
+                f"expected {sorted(allowed_revisions)}, got {revision}"
+            )
+        state["memory_revision"] = revision
 
     async def calc_reward(self, instance_id: str, **kwargs):
         return self._instance_dict[instance_id]["reward"]
@@ -103,18 +178,31 @@ class MemoryWriteTool(_MemoryToolBase):
             raise MemoryServiceError("memory write trajectory has no episode_id")
 
         try:
-            result = await asyncio.to_thread(self._post, "write", {"episode_id": episode_id, "entries": entries})
+            state = self._instance_dict[instance_id]
+            payload = {"episode_id": episode_id, "entries": entries}
+            if state.get("memory_store_id"):
+                payload["store_id"] = state["memory_store_id"]
+            result = await asyncio.to_thread(self._post, "write", payload)
             if result.get("ok"):
+                self._bind_lifecycle(state, result, write=True)
+                skipped = list(result.get("near_duplicates_skipped") or [])
                 text = json.dumps({
-                    "result": "written",
+                    "result": "written" if not skipped else "written with near-duplicate adds skipped",
                     "n_entries": result["n_entries"],
                     "total_tokens": result["total_tokens"],
                     "budget_tokens": result["budget_tokens"],
+                    "operations_applied": len(result.get("results") or []),
+                    "near_duplicates_skipped": skipped,
                 })
             else:
                 text = json.dumps({"result": f"write rejected: {result.get('error')}", **{
                     k: result[k] for k in ("budget_tokens", "would_be_tokens", "current_tokens") if k in result}})
-            metrics = {"ok": bool(result.get("ok")), "total_tokens": result.get("total_tokens", 0)}
+            metrics = {
+                "ok": bool(result.get("ok")),
+                "total_tokens": result.get("total_tokens", 0),
+                "operations_applied": len(result.get("results") or []),
+                "near_duplicates_skipped": len(result.get("near_duplicates_skipped") or []),
+            }
             return ToolResponse(text=text), 0.0, metrics
         except Exception as e:
             logger.exception("[MemoryWriteTool] infrastructure failure")
@@ -129,7 +217,7 @@ class MemorySearchTool(_MemoryToolBase):
         self.topk = int(config.get("topk", 3))
         self.backend = str(config.get("backend", "bm25"))
         self.min_score = float(config.get("min_score", 0.0))
-        self.max_search_calls = int(config.get("max_search_calls", 2))
+        self.max_search_calls = int(config.get("max_search_calls", 3))
         self.near_duplicate_threshold = float(
             config.get("near_duplicate_threshold", 0.6)
         )
@@ -297,6 +385,7 @@ class MemorySearchTool(_MemoryToolBase):
                 continue
             normalized_this_call.add(normalized)
             state["normalized_queries"].add(normalized)
+            state.setdefault("query_history", []).append(query)
             accepted_term_sets.append(terms)
             cleaned.append(query)
         prior_term_sets.extend(accepted_term_sets)
@@ -335,6 +424,10 @@ class MemorySearchTool(_MemoryToolBase):
             text = json.dumps({
                 "result": result,
                 "search_calls_remaining": remaining,
+                "queries_already_searched": list(state.get("query_history", [])),
+                **({
+                    "instruction": "do not repeat those queries; answer now from prior evidence"
+                } if remaining == 0 else {}),
             })
             state["reward"].append(text.strip())
             return ToolResponse(text=text), -0.1, {
@@ -352,11 +445,25 @@ class MemorySearchTool(_MemoryToolBase):
             raise MemoryServiceError("memory search trajectory has no episode_id")
 
         try:
+            search_payload = {
+                "episode_id": episode_id,
+                "queries": cleaned,
+                "topk": self.topk,
+                "backend": self.backend,
+                "min_score": self.min_score,
+            }
+            if state.get("memory_store_id"):
+                search_payload["store_id"] = state["memory_store_id"]
             result = await asyncio.to_thread(
-                self._post, "search", {"episode_id": episode_id, "queries": cleaned,
-                                       "topk": self.topk, "backend": self.backend,
-                                       "min_score": self.min_score}
+                self._post, "search", search_payload
             )
+            if result.get("ok") is not True:
+                raise ValueError(
+                    f"memory search rejected: {result.get('error', 'unknown error')}"
+                )
+            if result.get("committed") is not True:
+                raise ValueError("memory search response is not from a committed store")
+            self._bind_lifecycle(state, result)
             hits = result.get("result", [])
             if not isinstance(hits, list) or len(hits) != len(cleaned) or any(
                 not isinstance(docs, list) for docs in hits
@@ -368,6 +475,12 @@ class MemorySearchTool(_MemoryToolBase):
             for q, docs in zip(cleaned, hits):
                 for d in docs:
                     entry_id = d.get("id")
+                    if not isinstance(entry_id, str) or not re.fullmatch(
+                        r"m[1-9]\d*", entry_id
+                    ):
+                        raise ValueError(
+                            f"memory search returned invalid entry id {entry_id!r}"
+                        )
                     if entry_id in seen_ids:
                         if entry_id not in omitted_seen_ids:
                             omitted_seen_ids.append(entry_id)

@@ -22,7 +22,8 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, parse_ops,
-    charged_text, render_memory, render_sessions, retrieve_entries,
+    charged_text, render_memory, render_sessions, retrieve_entries_multiquery,
+    session_turn_queries,
 )
 
 
@@ -52,7 +53,9 @@ def roll_stream(client, model, stream_id, sessions, budget_cfg, max_tokens, toke
             budget_words, round(intake_tokens * capacity_ratio)
         ) if capacity_ratio > 0 else budget_words
         rendered_session = render_sessions([sess])
-        working = retrieve_entries(entries, rendered_session, writer_topk)
+        working = retrieve_entries_multiquery(
+            entries, session_turn_queries([sess]), writer_topk
+        )
         bank_tokens = sum(
             len(tokenizer.encode(charged_text(e), add_special_tokens=False)) for e in entries
         )

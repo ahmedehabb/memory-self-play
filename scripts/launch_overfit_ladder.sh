@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Overfit ladder: instead of debugging on the full 5-conversation/whole-session
+# setup where problems from simple mechanisms and problems from combined-config
+# complexity are impossible to tell apart, start from the smallest possible
+# unit (one conversation, one session, empty starting memory) and grow one
+# axis at a time, analyzing every role's raw output at each stage. The parquet
+# stream IDs are shared, but from 2026-08-14 validation deliberately rebuilds
+# and scores the complete conversation while training prefixes remain capped
+# to the stage. Consequently full-validation values are not directly comparable
+# with older stage-scoped validation runs.
+#
+# Usage: srun --overlap --jobid=<id> --ntasks=1 --nodes=1 \
+#          bash scripts/launch_overfit_ladder.sh <STAGE_NAME> <RUN_NAME>
+# STAGE_NAME in: stage0_k0 stage1_k0to2 stage2_k0to9 stage3_k0to19 stage4_full_conv41
+set -euo pipefail
+
+if [[ $# -lt 2 ]]; then
+    echo "usage: $0 STAGE_NAME RUN_NAME" >&2
+    exit 2
+fi
+
+WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
+STAGED_REPO=${STAGED_REPO:-$WS/projects/harness/SSP_staging.Nu1yW6}
+CANONICAL_REPO=$WS/projects/harness/SSP
+STAGE_NAME=$1
+RUN_NAME=$2
+ACTOR_PATH=$WS/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+MEMORY_PORT=${MEMORY_PORT:-18104}
+NODE_HOST=$(hostname -s)
+SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_memory_server.log
+
+DATA_FILE="$CANONICAL_REPO/data/streams/overfit_ladder/${STAGE_NAME}.parquet"
+if [[ ! -f "$DATA_FILE" ]]; then
+    echo "FATAL: unknown stage '$STAGE_NAME', no file at $DATA_FILE" >&2
+    exit 2
+fi
+
+# 1-indexed TRAINING cutoff. Validation is intentionally uncapped and therefore
+# rebuilds the complete conversation and asks all official questions. Keeping
+# this separate prevents later sessions from leaking into online training
+# prefixes for a truncated ladder stage. Unset for stage4.
+case "$STAGE_NAME" in
+    stage0_k0)          TRAINING_SESSION_CUTOFF=1 ;;   # k0j1 covers session 1 only
+    stage1_k0to2)       TRAINING_SESSION_CUTOFF=4 ;;   # k0,k1,k2(j2) covers sessions 1-4
+    stage2_k0to9)       TRAINING_SESSION_CUTOFF=10 ;;  # k0..k9 covers sessions 1-10
+    stage3_k0to19)      TRAINING_SESSION_CUTOFF=21 ;;  # k0..k19(j2) covers sessions 1-21
+    stage4_full_conv41) TRAINING_SESSION_CUTOFF= ;;
+    *)
+        echo "FATAL: no session-cutoff mapping for stage '$STAGE_NAME'" >&2
+        exit 2
+        ;;
+esac
+
+# Same allocation-ownership lock discipline as launch_w12_axis.sh.
+ALLOCATION_ID=${SLURM_JOB_ID:-}
+if [[ -z "$ALLOCATION_ID" ]]; then
+    echo "FATAL: SLURM_JOB_ID is required for allocation ownership" >&2
+    exit 73
+fi
+LOCK_DIR=$CANONICAL_REPO/outputs/hourly_monitor/allocation_locks
+mkdir -p "$LOCK_DIR"
+ALLOCATION_LOCK=$LOCK_DIR/${ALLOCATION_ID}.lockdir
+if ! mkdir "$ALLOCATION_LOCK" 2>/dev/null; then
+    echo "FATAL: allocation $ALLOCATION_ID already has a trainer owner" >&2
+    exit 73
+fi
+MEMORY_PID=
+cleanup() {
+    if [[ -n "$MEMORY_PID" ]]; then
+        kill "$MEMORY_PID" 2>/dev/null || true
+        wait "$MEMORY_PID" 2>/dev/null || true
+    fi
+    rmdir "$ALLOCATION_LOCK" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+source "$WS/miniconda3/etc/profile.d/conda.sh"
+conda activate ssp
+export PYTHONPATH="$WS/projects/harness/verl:$STAGED_REPO"
+export HF_HOME=$WS/hf_home
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+
+python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
+    --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
+    --tokenizer "$ACTOR_PATH" --embedding_model BAAI/bge-small-en-v1.5 \
+    --embedding_device cpu --embedding_provider hf \
+    >"$SERVICE_LOG" 2>&1 &
+MEMORY_PID=$!
+
+for _attempt in $(seq 1 120); do
+    if curl -fsS --max-time 2 "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" >/dev/null; then
+        break
+    fi
+    if ! kill -0 "$MEMORY_PID" 2>/dev/null; then
+        echo "FATAL: memory server exited; see $SERVICE_LOG" >&2
+        exit 2
+    fi
+    sleep 1
+done
+curl -fsS --max-time 2 "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" >/dev/null || {
+    echo "FATAL: memory server did not become ready; see $SERVICE_LOG" >&2
+    exit 2
+}
+
+export REPO_OVERRIDE=$STAGED_REPO
+export DATA_REPO_OVERRIDE=$CANONICAL_REPO
+export OUTPUT_ROOT=$CANONICAL_REPO/outputs
+export ACTOR_PATH
+export RUN_NAME
+export EXPERIMENT_NAME=${RUN_NAME#train_}
+export TRAIN_FILE=$DATA_FILE
+export VAL_FILE=$DATA_FILE
+export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
+export SEARCH_IP=$NODE_HOST
+# Many cheap steps: the point is watching reward/F1 saturate under repeated
+# exposure, not covering ground. TEST_FREQ/SAVE_FREQ every 5 steps for
+# intermediate readings to analyze without waiting for the full run.
+export TOTAL_STEPS=${TOTAL_STEPS:-40}
+export TOTAL_EPOCHS=${TOTAL_EPOCHS:-40}
+export SAVE_FREQ=${SAVE_FREQ:-5}
+export TEST_FREQ=${TEST_FREQ:-5}
+export BATCH_SIZE=${BATCH_SIZE:-8}
+export MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
+export WRITER_N=${WRITER_N:-4}
+export ROLLOUT_N=${ROLLOUT_N:-4}
+# Stage 0 has only four global writer branches (one per actor rank), so it can
+# take exactly one optimizer step without replay. The large solver batch was
+# silently taking 4--6 steps under the nominal "equal" setting. One step is the
+# only exact, data-independent balance for the small-data ladder; increase the
+# number of outer exposures instead of giving one shared-policy role more say.
+export ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}
+# Writer transactions have a strict JSON boundary and do not need the question
+# proposer's high sampling temperature. Keep both roles trainable and sampled,
+# but decouple writer syntax stability from proposer diversity.
+export WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.5}
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
+export MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-3}
+export TOOL_BACKEND=${TOOL_BACKEND:-hybrid}
+case "$TOOL_BACKEND" in
+    hybrid|dense) ;;
+    *)
+        echo "FATAL: BM25 training is disabled by standing experiment policy; TOOL_BACKEND must be hybrid or dense, got '$TOOL_BACKEND'" >&2
+        exit 2
+        ;;
+esac
+export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
+export ENABLE_GATE_D=${ENABLE_GATE_D:-false}
+export ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}
+export GATE_A_HARD_REJECT=${GATE_A_HARD_REJECT:-true}
+export GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-true}
+export GATE_AB_JOINT_CONTRADICTION_HARD_REJECT=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT:-false}
+export ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
+case "$ANSWER_REWARD_METRIC" in
+    token_f1|exact_match) ;;
+    *)
+        echo "FATAL: ANSWER_REWARD_METRIC must be token_f1 or exact_match, got '$ANSWER_REWARD_METRIC'" >&2
+        exit 2
+        ;;
+esac
+export LOGGER=${LOGGER:-console,tensorboard,wandb}
+
+# Full-conversation validation is a permanent ladder invariant from generation
+# V9 onward. Pass null explicitly so a staged config or inherited override
+# cannot silently restore the historical stage-scoped validation behavior.
+RUN_SCOPE_ARGS=(
+    "memsp.validation_session_cutoff=null"
+    "memsp.answer_reward_metric=$ANSWER_REWARD_METRIC"
+)
+if [[ -n "$TRAINING_SESSION_CUTOFF" ]]; then
+    RUN_SCOPE_ARGS+=("memsp.training_session_cutoff=$TRAINING_SESSION_CUTOFF")
+fi
+
+cd "$STAGED_REPO"
+set +e
+bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
+    memsp.m7.enable_solver_verification=true \
+    memsp.m7.verification_f1_threshold=0.5 \
+    memsp.m7.gate_a_hard_reject=${GATE_A_HARD_REJECT} \
+    memsp.m7.gate_b_hard_reject=${GATE_B_HARD_REJECT} \
+    memsp.m7.gate_ab_joint_contradiction_hard_reject=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT} \
+    memsp.m7.enable_gate_mh=${ENABLE_GATE_MH} \
+    memsp.gates.enable_gate_d=${ENABLE_GATE_D} \
+    memsp.disable_near_duplicate_gate=true \
+    memsp.require_full_training_windows=false \
+    "${RUN_SCOPE_ARGS[@]}"
+status=$?
+set -e
+exit "$status"

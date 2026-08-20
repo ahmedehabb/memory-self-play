@@ -34,11 +34,11 @@ def role_update_minibatch_size(
 ) -> int:
     """Choose the local actor mini-batch size for one dispatched role batch.
 
-    An equal-role update splits every retained row into ``role_optimizer_steps``
-    equal mini-batches, so each role takes the SAME number of optimizer steps
-    regardless of how many rows it retained.  That is the property worth
-    preserving: roles with more trajectory volume must not implicitly buy more
-    optimizer steps.
+    An equal-role update gives each role a ceiling of
+    ``role_optimizer_steps`` mini-batches regardless of how many rows it
+    retained. That prevents roles with more trajectory volume from implicitly
+    buying more optimizer steps. Very small/indivisible batches may take fewer
+    steps because upstream uses one constant split size; all rows are retained.
 
     ``role_optimizer_steps=1`` (the historical behavior) accumulates the entire
     role batch into a single step.  That made the equal-role guarantee true but
@@ -58,11 +58,12 @@ def role_update_minibatch_size(
         )
     steps = max(1, int(role_optimizer_steps))
     # Each mini-batch must stay a whole number of micro-batches, so the number
-    # of micro-batches -- not rows -- is what gets divided.  A batch too small
-    # to split this many ways degrades to fewer, larger steps rather than
-    # raising: retained row counts vary per step and must never abort a run.
+    # of micro-batches -- not rows -- is what gets divided. Use ceil here:
+    # floor can create MORE optimizer calls than requested for an indivisible
+    # retained batch (e.g. 21 rows, target 4 -> split size 5 -> five calls).
+    # Ceil preserves every row while treating the setting as a hard ceiling.
     n_micro = local_batch_size // micro_batch_size
-    micro_per_step = max(1, n_micro // steps)
+    micro_per_step = max(1, math.ceil(n_micro / steps))
     return micro_per_step * micro_batch_size
 
 
@@ -75,6 +76,13 @@ def count_applied_optimizer_steps(grad_norms, skip_threshold=None) -> int:
         and (skip_threshold is None or float(value) <= float(skip_threshold))
         for value in grad_norms
     )
+
+
+def count_optimizer_step_attempts(grad_norms) -> int:
+    """Count optimizer calls from the per-mini-batch gradient-norm record."""
+    if isinstance(grad_norms, (list, tuple)):
+        return len(grad_norms)
+    return 1 if grad_norms is not None else 0
 
 
 def gradient_fingerprint(parameters, max_samples: int = 8192):
@@ -163,13 +171,13 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             if probe_alignment:
                 self.actor._optimizer_step = original_optimizer_step
             self.actor.config.ppo_mini_batch_size = configured
+        grad_norms = output.meta_info["metrics"].get("actor/grad_norm")
         output.meta_info["metrics"]["actor/optimizer_step_attempts"] = (
-            self.actor.config.ppo_epochs if full_role_batch else
-            self.actor.config.ppo_epochs * max(1, -(-len(data) // configured))
+            count_optimizer_step_attempts(grad_norms)
         )
         output.meta_info["metrics"]["actor/optimizer_steps_applied"] = (
             count_applied_optimizer_steps(
-                output.meta_info["metrics"].get("actor/grad_norm", []),
+                grad_norms if grad_norms is not None else [],
                 getattr(self.actor.config, "grad_norm_skip_threshold", None),
             )
         )
