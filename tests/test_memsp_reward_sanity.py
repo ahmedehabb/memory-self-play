@@ -178,6 +178,8 @@ def _writer_reward(
     baseline_answers=None, baseline_judge_passes=None, baseline_n_tokens=0,
     delta_f1=False, baseline_same_memory=False,
     answer_reward_metric="token_f1",
+    exact_duplicate_penalty=0.0, near_duplicate_attempt_penalty=0.0,
+    semantic_warning_penalty=0.0,
 ):
     """One writer (i=0) with len(solver_answers) questions, each answered by
     exactly one solver rollout. Returns the writer's scalar reward.
@@ -190,6 +192,9 @@ def _writer_reward(
         delta_f1=delta_f1,
         answer_reward_metric=answer_reward_metric,
     )
+    stub.writer_exact_duplicate_penalty = exact_duplicate_penalty
+    stub.writer_near_duplicate_attempt_penalty = near_duplicate_attempt_penalty
+    stub.writer_semantic_warning_penalty = semantic_warning_penalty
     n_q = len(solver_answers)
     solver_batch = _dp(
         (n_q, 4),
@@ -423,6 +428,27 @@ def test_writer_copy_everything_reward_hacking_is_suppressed_by_size_penalty():
     )
     # both get F1=1, but the oversized memory must score meaningfully lower
     assert huge_reward < small_reward - 0.1
+
+
+def test_writer_reward_penalizes_duplicate_growth_and_failed_redundant_updates():
+    reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "Paris"}, {"fact": "Paris"}],
+            "overflow": False,
+            "near_duplicate_skips": [{"id": "m1"}, {"id": "m2"}],
+            "semantic_update_warnings": [{"id": "m3"}],
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        exact_duplicate_penalty=0.1,
+        near_duplicate_attempt_penalty=0.05,
+        semantic_warning_penalty=0.05,
+    )
+    assert reward == pytest.approx(0.75)
+    assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.25)
 
 
 def test_writer_reward_no_longer_weights_retention_over_new():
@@ -705,6 +731,41 @@ def test_qprop_invalid_candidate_gets_flat_penalty_regardless_of_stage():
     assert rewards == [-1.0, -1.0, -1.0]
     assert all(cand["proposer_reward"] == -1.0 for cand in cands)
     assert all(cand["proposer_reward_components"]["trainable"] for cand in cands)
+
+
+def test_qprop_verifier_contract_failure_is_neutral_and_not_trainable():
+    cands = [{
+        "valid": False,
+        "reject_stage": None,
+        "selection_stage": "gate_C_verification_inconclusive",
+        "quality_rejected": False,
+        "verification_inconclusive": True,
+        "verification_inconclusive_stage": "gate_C",
+    }]
+    rewards, metrics = _qprop_reward(cands, {}, slotted_ks=[])
+    assert rewards == [0.0]
+    assert cands[0]["proposer_trainable"] is False
+    assert cands[0]["proposer_reward_reason"] == (
+        "excluded_verification_inconclusive:gate_C"
+    )
+    assert metrics["qprop/verification_inconclusive_count"] == 1
+
+
+def test_qprop_curriculum_miss_is_selection_exclusion_not_quality_rejection():
+    cands = [{
+        "valid": False,
+        "reject_stage": None,
+        "selection_stage": "coverage_target",
+        "quality_rejected": False,
+    }]
+    rewards, metrics = _qprop_reward(cands, {}, slotted_ks=[])
+    assert rewards == [-1.0]
+    assert cands[0]["proposer_reward_reason"] == (
+        "selection_excluded:coverage_target"
+    )
+    assert cands[0]["proposer_reward_components"]["quality_rejected"] is False
+    assert metrics["qprop/selection_excluded_coverage_target"] == 1
+    assert metrics["qprop/reject_parse"] == 0
 
 
 def test_qprop_valid_but_unsupported_gets_literal_zero_not_a_penalty():

@@ -6,6 +6,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRAIN_LAUNCHER = REPO_ROOT / "examples" / "memsp" / "train_s4_scratch.sh"
 OVERFIT_LAUNCHER = REPO_ROOT / "scripts" / "launch_overfit_ladder.sh"
+V34_LAUNCHER = REPO_ROOT / "outputs" / ".launch_v34_gate_reward_novelty_fixes.sh"
 
 
 def test_search_budget_derives_rollout_horizon_with_answer_recovery():
@@ -53,17 +54,22 @@ def test_launcher_uses_standard_sglang_backend():
     assert "ROLLOUT_TP=${ROLLOUT_TP:-2}" in launcher
 
 
-def test_overfit_ladder_disables_only_historical_novelty_gate_by_default():
+def test_overfit_ladder_enables_historical_and_writer_novelty_gates_by_default():
     launcher = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
     config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
         encoding="utf-8"
     )
 
-    assert "ENABLE_GATE_D=${ENABLE_GATE_D:-false}" in launcher
+    assert "ENABLE_GATE_D=${ENABLE_GATE_D:-true}" in launcher
+    assert "DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-false}" in launcher
     assert "memsp.gates.enable_gate_d=${ENABLE_GATE_D}" in launcher
+    assert "memsp.disable_near_duplicate_gate=${DISABLE_NEAR_DUPLICATE_GATE}" in launcher
     assert "memsp.m7.enable_solver_verification=true" in launcher
-    assert "memsp.m7.enable_gate_mh=true" in launcher
-    assert "enable_gate_d: false" in config
+    assert "ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}" in launcher
+    assert "memsp.m7.enable_gate_mh=${ENABLE_GATE_MH}" in launcher
+    assert "enable_gate_d: true" in config
+    assert "disable_near_duplicate_gate: false" in config
+    assert "SSP_staging.v26_gatefix_20260817" in launcher
 
 
 def test_overfit_ladder_uses_exact_small_batch_role_balance():
@@ -87,7 +93,17 @@ def test_writer_temperature_is_independent_from_proposer_temperature():
 
     assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}" in train_launcher
     assert "memsp.writer_temperature=${WRITER_TEMPERATURE}" in train_launcher
-    assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.5}" in ladder
+    assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}" in ladder
+
+
+def test_writer_defaults_to_json_focused_no_think_generation():
+    train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-false}" in train_launcher
+    assert "writer_native_thinking: false" in config
 
 
 def test_actor_lr_warmup_is_launch_controlled():
@@ -99,3 +115,24 @@ def test_actor_lr_warmup_is_launch_controlled():
         in launcher
     )
     assert "actor_rollout_ref.actor.optim.lr_warmup_steps=5" not in launcher
+
+
+def test_v34_fails_fast_if_corrected_staged_runtime_is_missing():
+    launcher = V34_LAUNCHER.read_text(encoding="utf-8")
+
+    for contract in (
+        "post_search_reasoning_bonus_eligible_flags",
+        "qprop_reject_closeness_scale",
+        "_validate_memsp_with_secondary",
+        "memsp_state.json",
+        "verification_inconclusive",
+    ):
+        assert f"require_source_contract {contract}" in launcher
+    for config_contract in (
+        "solver_post_search_reasoning_bonus:",
+        "validation_secondary_fixed_memory_path:",
+        "gate_a_soft_exclude_from_solver:",
+        "reject_closeness_scale:",
+    ):
+        assert f"require_source_contract {config_contract}" in launcher
+    assert 'bash -n "$STAGED_REPO/examples/memsp/train_s4_scratch.sh"' in launcher

@@ -11,7 +11,9 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quarl.memsp.question_factory import Factory, render_search_result_json, render_spans
-from quarl.memsp.live_proposer import gate_candidate, parse_candidate
+from quarl.memsp.live_proposer import (
+    gate_candidate, parse_candidate, temporal_answer_is_bare_relative,
+)
 from quarl.memsp.stage2_prompts import (
     WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE,
     apply_ops_locally,
@@ -710,10 +712,17 @@ def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
         )
         if state["phase"] == "evidence":
             direct_evidence = kwargs["direct_evidence_jsons"]
+            assert kwargs["direct_question_quality_flags"] == [
+                True, False, False, True, False, False,
+            ]
             assert "seed_search_turns" not in kwargs
             assert len(direct_evidence) == len(mem_records)
             for information_json in direct_evidence:
                 json.loads(information_json)
+        else:
+            assert kwargs["direct_verification_predictions"] == [
+                None, None, "Rex", None, None, "Unknown",
+            ]
         state["n"] = len(mem_records)
         return object(), []
 
@@ -936,6 +945,8 @@ def test_candidate_gate_rows_judge_meaning_without_search_or_injected_thinking()
     assert "Question quality is audited separately" in user
     assert "do not demand finer detail than the evidence provides" in user
     assert "meaning rather than token overlap" in user
+    assert "dated timestamp determines its weekday mechanically" in user
+    assert "resolve 'yesterday', 'last Friday', 'last year'" in user
     assert "there is no search tool" in user.lower()
     assert "<think>" not in user
     assert rows[0]["extra_info"]["candidate_verification"] == 1
@@ -989,6 +1000,42 @@ def test_candidate_hidden_quality_and_support_rows_are_toolless():
     assert support_rows[0]["extra_info"]["candidate_verification"] == 1
     assert support_rows[0]["extra_info"]["search_mode"] == 0
     assert support_rows[0]["extra_info"]["tools_kwargs"] == {}
+
+
+def test_gate_c_compares_hidden_no_memory_answer_without_evidence_leakage():
+    trainer = SimpleNamespace(
+        SOLVER_SYSTEM=MemSPRayTrainer.SOLVER_SYSTEM,
+        SOLVER_TEMPLATE=MemSPRayTrainer.SOLVER_TEMPLATE,
+        SOLVER_SEARCH_TEMPLATE=MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE,
+        SOLVER_VERIFICATION_TEMPLATE=MemSPRayTrainer.SOLVER_VERIFICATION_TEMPLATE,
+        SOLVER_CANDIDATE_VERIFICATION_TEMPLATE=(
+            MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
+        ),
+        SOLVER_ANSWER_EQUIVALENCE_TEMPLATE=(
+            MemSPRayTrainer.SOLVER_ANSWER_EQUIVALENCE_TEMPLATE
+        ),
+        solver_search_threshold=0,
+        _last_judge_rationale=None,
+        _judge_rationale_at=lambda _rationales, _writer_idx, _question_idx: "",
+        _prepare_solving_batch_from_data=lambda rows: rows,
+    )
+    trainer._assemble_solver_branches = (
+        MemSPRayTrainer._assemble_solver_branches.__get__(trainer)
+    )
+    _batch, rows = trainer._assemble_solver_branches(
+        [{"episode_id": "gate-c", "memory_text": ""}],
+        [[{"q": "What is the dog's name?", "a": "Rex"}]],
+        [[1]],
+        direct_evidence_jsons=["[]"],
+        direct_verification_candidates=["Rex"],
+        direct_verification_predictions=["Unknown"],
+    )
+    user = rows[0]["prompt"][1]["content"]
+    assert "Reference answer: Rex" in user
+    assert "Observed no-memory answer: Unknown" in user
+    assert "Information:" not in user
+    assert rows[0]["extra_info"]["answer_equivalence_verification"] == 1
+    assert rows[0]["extra_info"]["tools_kwargs"] == {}
 
 
 @pytest.mark.parametrize(
@@ -1256,7 +1303,7 @@ def test_solver_verify_gates_abc_aggregates_candidate_votes_and_keeps_c_best_of_
     assert gate_a[0]["passed"] is True
     assert gate_b[0]["passed"] is True
     assert gate_a[0]["candidate_verdict"] == "correct"
-    assert gate_b[0]["candidate_verdict"] == "inconclusive"
+    assert gate_b[0]["candidate_verdict"] == "correct"
     assert gate_c[0]["passed"] is False
     assert gate_a[0]["empirical_candidate_support_score"] == 1.0
     assert gate_a[0]["empirical_candidate_support_mean"] == 1.0
@@ -1547,7 +1594,7 @@ def test_solver_verify_gates_abc_ignores_external_memory_budget():
     assert 0 in gate_a and 0 in gate_b and 0 in gate_c  # coverage check: nothing left missing
     assert gate_b[0]["passed"] is True
     assert gate_b[0]["verification_mode"] == (
-        "candidate_hidden_quality_plus_direct_support"
+        "candidate_hidden_answer_plus_direct_support"
     )
 
 
@@ -2223,6 +2270,24 @@ def test_provenance_and_relative_date_are_mechanical():
     ]
     assert canonicalize_relative_date("today", "25 May 2022") == "2022-05-25"
     assert canonicalize_relative_date("yesterday", "25 May 2022") == "2022-05-24"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "a few years ago", "two months ago", "last Friday",
+        "growing up", "the other day", "this morning",
+    ],
+)
+def test_temporal_gate_rejects_word_quantity_and_deictic_answers(answer):
+    assert temporal_answer_is_bare_relative(answer) is True
+
+
+@pytest.mark.parametrize(
+    "answer", ["25 May 2022", "Friday, 25 May 2022", "summer 2019"]
+)
+def test_temporal_gate_accepts_anchored_answers(answer):
+    assert temporal_answer_is_bare_relative(answer) is False
 
 
 def test_writer_cannot_copy_or_invent_provenance():

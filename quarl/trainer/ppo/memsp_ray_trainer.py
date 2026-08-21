@@ -198,6 +198,32 @@ def _wasted_search_calls(response: str) -> int:
     )
 
 
+def _hit_length_cap(
+    token_count: int, max_new_tokens: int, margin: int = 2
+) -> bool:
+    """Flag responses that consumed essentially their full generation budget."""
+    return int(token_count) >= max(0, int(max_new_tokens) - int(margin))
+
+
+def _has_repetition_loop(
+    text: str, max_period: int = 12, min_repeats: int = 4
+) -> bool:
+    """Detect an exact word-cycle repeated at the end of a response."""
+    words = str(text).split()
+    for period in range(1, max_period + 1):
+        span = period * min_repeats
+        if len(words) < span:
+            continue
+        tail = words[-span:]
+        window = tail[:period]
+        if all(
+            tail[rep * period : (rep + 1) * period] == window
+            for rep in range(min_repeats)
+        ):
+            return True
+    return False
+
+
 def _has_near_duplicate_query(response: str, threshold: float = 0.6) -> bool:
     """Did the solver spend a follow-up search on a reformulation of an earlier one?
 
@@ -529,6 +555,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_grounded_credit = float(mcfg.get("writer_grounded_credit", 0.3))
         if not 0.0 <= self.writer_grounded_credit <= 1.0:
             raise ValueError("memsp.writer_grounded_credit must be in [0, 1]")
+        self.writer_exact_duplicate_penalty = float(
+            mcfg.get("writer_exact_duplicate_penalty", 0.1)
+        )
+        self.writer_near_duplicate_attempt_penalty = float(
+            mcfg.get("writer_near_duplicate_attempt_penalty", 0.05)
+        )
+        self.writer_semantic_warning_penalty = float(
+            mcfg.get("writer_semantic_warning_penalty", 0.05)
+        )
+        if min(
+            self.writer_exact_duplicate_penalty,
+            self.writer_near_duplicate_attempt_penalty,
+            self.writer_semantic_warning_penalty,
+        ) < 0.0:
+            raise ValueError("memsp writer quality penalties must be non-negative")
         # Experimental, arm-scoped control added 2026-08-04 to disentangle the
         # near-duplicate write gate's own causal contribution from the
         # antipattern-4 fix it was bundled with -- see memory_server.py's
@@ -1163,6 +1204,76 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
             self._factory = Factory(dedup_threshold=self._gate_cfg["dedup_threshold"])
         return self._factory
+
+    def _memsp_checkpoint_state_path(self) -> str:
+        return os.path.join(
+            self.config.trainer.default_local_dir,
+            f"global_step_{self.global_steps}",
+            "memsp_state.json",
+        )
+
+    def _save_checkpoint(self):
+        """Save base PPO state plus the stateful Gate-D novelty window."""
+        result = super()._save_checkpoint()
+        factory = getattr(self, "_factory", None)
+        buffers = factory.dedup_buffers if factory is not None else {}
+        payload = {
+            "version": 1,
+            "gate_d_dedup_buffers": {
+                str(stream_id): [sorted(tokens) for tokens in history]
+                for stream_id, history in buffers.items()
+            },
+        }
+        path = self._memsp_checkpoint_state_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary_path = f"{path}.tmp-{os.getpid()}"
+        with open(temporary_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+        os.replace(temporary_path, path)
+        return result
+
+    def _load_checkpoint(self):
+        """Restore PPO state and the Gate-D novelty window together."""
+        result = super()._load_checkpoint()
+        if self.config.trainer.resume_mode == "disable" or self.global_steps <= 0:
+            return result
+        path = self._memsp_checkpoint_state_path()
+        if not os.path.exists(path):
+            message = (
+                "MemSP checkpoint has no memsp_state.json; Gate-D novelty "
+                f"history cannot be restored from {path}"
+            )
+            if getattr(self, "qprop_enable_gate_d", False):
+                raise RuntimeError(message)
+            logger.warning(message)
+            return result
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if payload.get("version") != 1:
+            raise RuntimeError(
+                "unsupported MemSP checkpoint state version: "
+                f"{payload.get('version')!r}"
+            )
+        serialized = payload.get("gate_d_dedup_buffers")
+        if not isinstance(serialized, dict):
+            raise RuntimeError("invalid Gate-D checkpoint buffer payload")
+        restored = {}
+        limit = int(getattr(self, "qprop_dedup_buffer", 64))
+        for stream_id, history in serialized.items():
+            if not isinstance(stream_id, str) or not isinstance(history, list):
+                raise RuntimeError("invalid Gate-D checkpoint buffer entry")
+            token_sets = []
+            for tokens in history:
+                if not isinstance(tokens, list) or not all(
+                    isinstance(token, str) for token in tokens
+                ):
+                    raise RuntimeError(
+                        "invalid Gate-D checkpoint token-set entry"
+                    )
+                token_sets.append(set(tokens))
+            restored[stream_id] = token_sets[-limit:]
+        self.factory.dedup_buffers = restored
+        return result
 
     # ------------------------------------------------------------- memory ops
 
@@ -2483,7 +2594,31 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "formats remain Correct. Incorrect means a requested answer component is missing, the "
         "candidate changes an entity, time, count, or relation, adds an unsupported claim, or the "
         "evidence does not support the candidate. Examine meaning rather than token overlap. "
+        "For temporal questions, perform the same calendar resolution required of the answerer: "
+        "a dated timestamp determines its weekday mechanically even when the weekday is not "
+        "written, so resolve 'yesterday', 'last Friday', 'last year', and similarly precise "
+        "relations against that timestamp. Accept equivalent written date formats and do not "
+        "reject a correct resolved date merely because the evidence used a relative expression. "
         "End with exactly <answer>Correct</answer> or "
+        "<answer>Incorrect</answer>."
+    )
+    # Gate C asks a different question from evidence support: did the solver
+    # produce the proposed answer when it had NO memory?  Showing the candidate
+    # beside an empty evidence block made the verifier occasionally treat the
+    # candidate itself as evidence, while a compliant evidence-only verifier
+    # would always return Incorrect and make Gate C vacuous.  Compare the
+    # candidate-hidden no-memory prediction with the proposal directly instead.
+    SOLVER_ANSWER_EQUIVALENCE_TEMPLATE = (
+        "Decide whether two answers to the same question are semantically equivalent. "
+        "This is answer comparison, not an evidence task. Do not assume either answer is true, "
+        "and do not use one answer as evidence for the other.\n\n"
+        "Question: {question}\n"
+        "Reference answer: {candidate_answer}\n"
+        "Observed no-memory answer: {observed_answer}\n\n"
+        "Correct means the observed answer conveys the same complete answer, allowing harmless "
+        "paraphrases and equivalent date formats. Incorrect means it is Unknown/insufficient, "
+        "contradicts the reference, changes an entity/time/count/relation, or omits a requested "
+        "component. End with exactly <answer>Correct</answer> or "
         "<answer>Incorrect</answer>."
     )
     # Candidate-hidden Gate A/B audit.  The current shared policy must first
@@ -2669,6 +2804,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         force_in_context: bool = False,
         direct_evidence_jsons: Optional[List[Optional[str]]] = None,
         direct_verification_candidates: Optional[List[Optional[str]]] = None,
+        direct_verification_predictions: Optional[List[Optional[str]]] = None,
         direct_question_quality_flags: Optional[List[bool]] = None,
     ) -> Tuple[Optional[DataProto], List[dict]]:
         if direct_evidence_jsons is not None and len(direct_evidence_jsons) != len(mem_records):
@@ -2685,6 +2821,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if direct_verification_candidates is not None and direct_evidence_jsons is None:
             raise ValueError(
                 "direct_verification_candidates require direct_evidence_jsons"
+            )
+        if (
+            direct_verification_predictions is not None
+            and len(direct_verification_predictions) != len(mem_records)
+        ):
+            raise ValueError(
+                "direct_verification_predictions must align one-to-one with mem_records"
+            )
+        if (
+            direct_verification_predictions is not None
+            and direct_verification_candidates is None
+        ):
+            raise ValueError(
+                "direct_verification_predictions require direct_verification_candidates"
             )
         if (
             direct_question_quality_flags is not None
@@ -2705,6 +2855,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             verification_candidate = (
                 direct_verification_candidates[i]
                 if direct_verification_candidates is not None else None
+            )
+            verification_prediction = (
+                direct_verification_predictions[i]
+                if direct_verification_predictions is not None else None
             )
             question_quality = bool(
                 direct_question_quality_flags[i]
@@ -2736,6 +2890,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     user = self.SOLVER_QUESTION_QUALITY_TEMPLATE.format(
                         information_json=direct_evidence_json,
                         question=q["q"],
+                    )
+                    effective_search_mode = False
+                elif verification_candidate is not None and verification_prediction is not None:
+                    user = self.SOLVER_ANSWER_EQUIVALENCE_TEMPLATE.format(
+                        question=q["q"],
+                        candidate_answer=verification_candidate,
+                        observed_answer=verification_prediction,
                     )
                     effective_search_mode = False
                 elif direct_evidence_json is not None and verification_candidate is not None:
@@ -2789,6 +2950,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "candidate_verification": int(
                             direct_evidence_json is not None
                             and verification_candidate is not None
+                        ),
+                        "answer_equivalence_verification": int(
+                            verification_candidate is not None
+                            and verification_prediction is not None
                         ),
                         "question_quality_verification": int(question_quality),
                         "proposer_candidate_idx": q.get("_prop_k"),
@@ -2999,6 +3164,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         writer_baseline_f1_components = []
         writer_grounded_components = []
         writer_exact_duplicate_changes = []
+        writer_quality_penalties = []
 
         def exact_duplicate_count(record: dict) -> int:
             facts = [
@@ -3024,6 +3190,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 writer_baseline_f1_components.append(0.0)
                 writer_grounded_components.append(0.0)
                 writer_exact_duplicate_changes.append(0)
+                writer_quality_penalties.append(0.0)
                 mem_records[i]["writer_reward_components"] = {
                     "trainable": False,
                     "reason": "no_live_probe_questions",
@@ -3072,6 +3239,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     baseline_records[writer_group_index[i]]
                 )
             duplicate_change = post_duplicate_count - pre_duplicate_count
+            exact_duplicate_penalty = (
+                getattr(self, "writer_exact_duplicate_penalty", 0.0)
+                * max(0, duplicate_change)
+            )
+            near_duplicate_attempt_penalty = (
+                getattr(self, "writer_near_duplicate_attempt_penalty", 0.0)
+                * len(mem_records[i].get("near_duplicate_skips") or [])
+            )
+            semantic_warning_penalty = (
+                getattr(self, "writer_semantic_warning_penalty", 0.0)
+                * len(mem_records[i].get("semantic_update_warnings") or [])
+            )
+            writer_quality_penalty = (
+                exact_duplicate_penalty
+                + near_duplicate_attempt_penalty
+                + semantic_warning_penalty
+            )
             size_pen = self.mu * charged_tokens / max(
                 1, mem_records[i].get("budget", self.memory_budget)
             )
@@ -3088,12 +3272,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 writer_vals[i] = self.writer_transaction_rejected_penalty
                 reward_reason = "transaction_rejected_override"
             else:
-                writer_vals[i] = writer_content_reward - size_pen
+                writer_vals[i] = (
+                    writer_content_reward - size_pen - writer_quality_penalty
+                )
                 reward_reason = "valid_causal_reward"
             writer_f1_components.append(mean_f1)
             writer_baseline_f1_components.append(mean_baseline_f1)
             writer_grounded_components.append(mean_grounded)
             writer_exact_duplicate_changes.append(duplicate_change)
+            writer_quality_penalties.append(writer_quality_penalty)
             mem_records[i]["writer_reward_components"] = {
                 "trainable": True,
                 "reason": reward_reason,
@@ -3116,6 +3303,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "post_memory_exact_duplicate_count": int(post_duplicate_count),
                 "pre_memory_exact_duplicate_count": int(pre_duplicate_count),
                 "exact_duplicate_count_change": int(duplicate_change),
+                "exact_duplicate_penalty": float(exact_duplicate_penalty),
+                "near_duplicate_attempt_penalty": float(
+                    near_duplicate_attempt_penalty
+                ),
+                "semantic_warning_penalty": float(semantic_warning_penalty),
+                "writer_quality_penalty": float(writer_quality_penalty),
                 "invalid_contract_penalty": float(self.writer_invalid_penalty),
                 "transaction_rejected_penalty": float(
                     self.writer_transaction_rejected_penalty
@@ -3255,6 +3448,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ),
             "memsp/writer_exact_duplicate_change_mean": float(
                 np.mean(writer_exact_duplicate_changes)
+            ),
+            "memsp/writer_quality_penalty_mean": float(
+                np.mean(writer_quality_penalties)
             ),
             "memsp/writer_positive_reward_duplicate_increase_rate": _mean_or_zero([
                 float(writer_exact_duplicate_changes[i] > 0)
@@ -3596,6 +3792,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "evidence_source": rec.get("evidence_source"),
                     "valid": bool(rec.get("valid")),
                     "reject_stage": rec.get("reject_stage"),
+                    "selection_stage": rec.get("selection_stage"),
+                    "verification_inconclusive": bool(
+                        rec.get("verification_inconclusive", False)
+                    ),
+                    "verification_inconclusive_stage": rec.get(
+                        "verification_inconclusive_stage"
+                    ),
                     "gates": rec.get("gates", {}),
                     "relabeled": bool(rec.get("relabeled")),
                     "selected_for_solver": bool(branches),
@@ -4962,13 +5165,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
           supported and complete.
         - Gate_B: `retrieve_audit_spans`, plain lexical retrieval over the
           full closed dialog corpus (unchanged from the judge version's own
-          input construction). The same two-pass audit tests whether the
-          answer stays correct against possible supersession.
-        - Gate_C: a genuinely empty bank. The candidate must not be judged
-          supported from that empty evidence,
-          inverted vs A/B -- catches questions answerable from parametric
-          knowledge alone, which gate_A/B don't test (a question can be
-          evidence-grounded AND trivially guessable).
+          input construction). Its hidden answer plus direct support audit
+          tests whether the candidate stays correct against possible
+          supersession. Question quality belongs exclusively to Gate A; asking
+          it again here made B a noisy duplicate quality gate.
+        - Gate_C: the solver answers from a genuinely empty bank without
+          seeing the proposed answer. A second pass compares that hidden
+          no-memory prediction with the proposed answer. Equivalence means the
+          question did not require episodic memory; inequivalence means it did.
         - Gate_MH: for multi-hop only, every leave-one-cited-span-out prompt
           must FAIL. This mechanically verifies that every cited span is
           necessary instead of trusting the proposer instruction alone.
@@ -5028,7 +5232,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             record_meta.append((label, k, removed_span_id))
             record_span_ids.append([sp["span_id"] for sp in spans])
             direct_evidence_jsons.append(render_search_result_json(spans))
-            direct_question_quality_flags.append(label in {"a", "b"})
+            direct_question_quality_flags.append(label == "a")
 
         for k in ks:
             spec = parsed[k]
@@ -5154,7 +5358,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "raw_response": responses[i],
                     "question_quality_verdict": (
                         _parse_question_quality_verdict(responses[i])
-                        if label in {"a", "b"} else None
+                        if label == "a" else None
                     ),
                     "candidate_support_verdict": None,
                     "candidate_support_raw_response": None,
@@ -5172,6 +5376,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         support_questions: List[List[dict]] = []
         support_evidence_jsons: List[str] = []
         support_candidates: List[str] = []
+        support_predictions: List[Optional[str]] = []
         support_meta: List[Tuple[str, int, Optional[str], int]] = []
         for (label, k, removed_span_id), samples in sample_results.items():
             for sample_idx, sample in enumerate(samples):
@@ -5189,6 +5394,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 record_idx = record_index_by_meta[(label, k, removed_span_id)]
                 support_evidence_jsons.append(direct_evidence_jsons[record_idx])
                 support_candidates.append(str(parsed[k]["a"]))
+                support_predictions.append(
+                    sample["prediction"] if label == "c" else None
+                )
                 support_meta.append((label, k, removed_span_id, sample_idx))
 
         for chunk_start in range(0, len(support_records), verification_batch_size):
@@ -5199,6 +5407,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             chunk_questions = support_questions[chunk_start:chunk_end]
             chunk_evidence = support_evidence_jsons[chunk_start:chunk_end]
             chunk_candidates = support_candidates[chunk_start:chunk_end]
+            chunk_predictions = support_predictions[chunk_start:chunk_end]
             dummy_c = [[1] for _ in chunk_records]
             batch, _rows = self._assemble_solver_branches(
                 chunk_records, chunk_questions, dummy_c,
@@ -5209,6 +5418,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ),
                 direct_evidence_jsons=chunk_evidence,
                 direct_verification_candidates=chunk_candidates,
+                direct_verification_predictions=chunk_predictions,
             )
             if batch is None:
                 raise RuntimeError(
@@ -5271,7 +5481,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             best_f1 = float(f1s[best_idx])
             best_support = float(support_scores[best_idx])
             candidate_verdicts: List[Optional[str]] = []
-            if label in {"a", "b"}:
+            if label == "a":
                 for sample in samples:
                     quality = sample["question_quality_verdict"]
                     support = sample["candidate_support_verdict"]
@@ -5281,6 +5491,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         candidate_verdicts.append("correct")
                     else:
                         candidate_verdicts.append("inconclusive")
+            elif label == "b":
+                candidate_verdicts.extend(
+                    verdict if verdict in {"correct", "incorrect"}
+                    else "inconclusive"
+                    for verdict in support_verdicts
+                )
             candidate_verdict: Optional[str] = None
             if label in {"a", "b"}:
                 n_correct = candidate_verdicts.count("correct")
@@ -5328,12 +5544,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ],
                 "verification_mode": (
                     "candidate_hidden_quality_plus_direct_support"
-                    if label in {"a", "b"}
+                    if label == "a"
+                    else "candidate_hidden_answer_plus_direct_support"
+                    if label == "b"
+                    else "candidate_hidden_no_memory_answer_equivalence"
+                    if label == "c"
                     else "direct_information_candidate_support"
                 ),
                 "verification_aggregation": (
                     "majority_quality_and_support_verdicts"
-                    if label in {"a", "b"}
+                    if label == "a"
+                    else "majority_candidate_support_verdicts"
+                    if label == "b"
                     else "best_of_n"
                 ),
                 "verification_rollout_n": int(
@@ -5351,11 +5573,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         verdict in {"correct", "incorrect"}
                         for verdict in candidate_verdicts
                     ])),
-                    "question_quality_verdict_samples": [
-                        sample["question_quality_verdict"] for sample in samples
-                    ],
                     "proposed_answer": parsed[k]["a"],
                 })
+                if label == "a":
+                    common["question_quality_verdict_samples"] = [
+                        sample["question_quality_verdict"] for sample in samples
+                    ]
             if label == "mh":
                 record_idx = record_meta.index((label, k, removed_span_id))
                 mh_ablations.setdefault(k, []).append({
@@ -5364,17 +5587,56 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "remaining_span_ids": record_span_ids[record_idx],
                 })
                 continue
+            inconclusive_reasons: List[str] = []
             if label in {"a", "b"}:
-                # Only an explicit evidence-conditioned Incorrect verdict is
-                # negative evidence. A malformed/tied verdict is observable
-                # but inconclusive, so it cannot silently reject a candidate.
-                passed = candidate_verdict != "incorrect"
+                # A verifier protocol failure is neither evidence for nor
+                # against the proposer.  Historical V26-V33 traces contained
+                # accepted candidates whose every combined verdict was
+                # inconclusive, so keep the third state explicit instead of
+                # converting it into a pass.
+                passed = (
+                    True if candidate_verdict == "correct"
+                    else False if candidate_verdict == "incorrect"
+                    else None
+                )
+                if passed is None:
+                    inconclusive_reasons.append(
+                        "candidate_verdict_inconclusive"
+                    )
+            elif best_support >= self.qprop_verification_f1_threshold:
+                # Gate C/MH are best-of-N capability checks: one explicit
+                # success is enough to establish that the ablated view can
+                # answer, regardless of failures in sibling samples.
+                passed = False
             else:
-                passed = best_support < self.qprop_verification_f1_threshold
+                invalid_answers = sum(
+                    not sample["answer_contract_valid"] for sample in samples
+                )
+                invalid_support = sum(
+                    verdict not in {"correct", "incorrect"}
+                    for verdict in support_verdicts
+                )
+                if invalid_answers or invalid_support:
+                    passed = None
+                    if invalid_answers:
+                        inconclusive_reasons.append(
+                            "solver_answer_contract_invalid"
+                        )
+                    if invalid_support:
+                        inconclusive_reasons.append(
+                            "candidate_support_contract_invalid"
+                        )
+                else:
+                    passed = True
             entry = {
                 "passed": passed,
                 **common,
             }
+            if passed is None:
+                entry["verification_inconclusive"] = True
+                entry["verification_inconclusive_reasons"] = (
+                    inconclusive_reasons
+                )
             if label == "a":
                 # The empirical verifier establishes that the answer is
                 # recoverable from the candidate's cited evidence plus
@@ -5538,20 +5800,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 or not covers_required
                 or (t["qtype"] == "multi_hop" and not selected_current)
             ):
-                reject_stage = "coverage_target" if q and not covers_required else "parse"
+                selection_stage = None
+                if q and not covers_required:
+                    selection_stage = "coverage_target"
+                elif q and t["qtype"] == "multi_hop" and not selected_current:
+                    selection_stage = "coverage_current"
                 return k, None, {
                     # 2026-08-11: was hardcoded None/None regardless of
                     # whether a real question was actually parsed --
-                    # `reject_stage` already correctly distinguishes
-                    # "coverage_target" (a real question exists, it just
-                    # missed its assigned span) from "parse" (nothing
-                    # parsed at all), but the diagnostic record threw that
-                    # information away either way. Report what was actually
-                    # parsed: None for a genuine parse failure (q is falsy
-                    # there by construction), the real text for a
-                    # coverage_target miss.
+                    # Preserve real parsed text for curriculum-selection
+                    # misses. They are not gate-quality rejections, so they
+                    # use selection_stage rather than reject_stage.
                     "valid": False, "q": q, "a": a, "qtype": t["qtype"],
-                    "reject_stage": reject_stage, "relabeled": False, "gates": {}, **base,
+                    "reject_stage": "parse" if selection_stage is None else None,
+                    "selection_stage": selection_stage,
+                    "quality_rejected": selection_stage is None,
+                    "relabeled": False, "gates": {}, **base,
                 }
             rng = random.Random((t["seed"] + k) & 0x7FFFFFFF)
             spec = {
@@ -5665,6 +5929,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "disabled": True,
                         "reason": "disabled_by_config",
                     }
+        for rec in cands:
+            rec.setdefault("selection_stage", None)
+            rec["quality_rejected"] = bool(
+                not rec["valid"] and rec.get("reject_stage") is not None
+            )
         return cands
 
     def _compute_qproposer_rewards(
@@ -5704,15 +5973,33 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         vals = torch.zeros(n, dtype=torch.float32)
         s_used, scored_vals, unused_valid, gap_used = [], [], [], []
+        excluded_unverified = []
         for k, rec in enumerate(cands):
             if not rec["valid"]:
+                if rec.get("verification_inconclusive"):
+                    # The verifier, not the proposer, violated its contract.
+                    # Exclude this row from REINFORCE++; for GRPO it receives
+                    # the scored group mean below so its advantage is neutral.
+                    excluded_unverified.append(k)
+                    rec["proposer_trainable"] = False
+                    rec["proposer_reward_reason"] = (
+                        "excluded_verification_inconclusive:"
+                        f"{rec.get('verification_inconclusive_stage', 'unknown')}"
+                    )
+                    rec["solver_success_rate"] = None
+                    continue
                 # One flat penalty for any invalid reason (parse failure or any
                 # gate) -- no per-gate severity ranking to hand-pick.
                 vals[k] = self.qprop_invalid_penalty
                 rec["proposer_trainable"] = True
-                rec["proposer_reward_reason"] = (
-                    f"invalid_or_rejected:{rec.get('reject_stage') or 'unknown'}"
-                )
+                if rec.get("selection_stage"):
+                    rec["proposer_reward_reason"] = (
+                        f"selection_excluded:{rec['selection_stage']}"
+                    )
+                else:
+                    rec["proposer_reward_reason"] = (
+                        f"invalid_or_rejected:{rec.get('reject_stage') or 'unknown'}"
+                    )
                 rec["solver_success_rate"] = None
                 continue
             scores = per_cand.get(k, [])
@@ -5762,12 +6049,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # the proposer update, avoiding both cross-role blame and reward hacking.
         slotted = {q.get("_prop_k") for qs in questions_per_mem for q in qs}
         fill = float(np.mean(scored_vals)) if scored_vals else 0.0
-        for k in unused_valid:
+        for k in unused_valid + excluded_unverified:
             vals[k] = fill
-            cands[k]["proposer_reward_reason"] = (
-                "excluded_memory_unsupported"
-                if k in slotted else "excluded_no_solver_slot"
-            )
+            if k not in excluded_unverified:
+                cands[k]["proposer_reward_reason"] = (
+                    "excluded_memory_unsupported"
+                    if k in slotted else "excluded_no_solver_slot"
+                )
 
         reward_formula = (
             "1-s" if self.qprop_reward_type == "one_minus_acc" else "4*s*(1-s)"
@@ -5779,6 +6067,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "reason": rec.get("proposer_reward_reason", "unknown"),
                 "valid": bool(rec.get("valid", False)),
                 "reject_stage": rec.get("reject_stage"),
+                "selection_stage": rec.get("selection_stage"),
+                "quality_rejected": bool(rec.get("quality_rejected", False)),
                 "reward_formula": reward_formula,
                 "solver_success_rate": rec.get("solver_success_rate"),
                 "invalid_penalty": float(self.qprop_invalid_penalty),
@@ -5787,10 +6077,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "assigned_reward": float(vals[k]),
             }
 
-        rejects = Counter(rec["reject_stage"] for rec in cands if not rec["valid"])
+        rejects = Counter(
+            rec["reject_stage"] for rec in cands
+            if not rec["valid"] and rec.get("reject_stage") is not None
+        )
+        selections = Counter(
+            rec.get("selection_stage") for rec in cands
+            if rec.get("selection_stage") is not None
+        )
         metrics = {
             "qprop/valid_rate": float(np.mean([rec["valid"] for rec in cands])),
             "qprop/reward_mean": float(vals.mean()),
+            "qprop/selection_excluded_coverage_target": selections.get(
+                "coverage_target", 0
+            ),
+            "qprop/selection_excluded_coverage_current": selections.get(
+                "coverage_current", 0
+            ),
             "qprop/verification_rollout_n": float(
                 getattr(self, "verification_rollout_n", 1)
             ),
@@ -5800,6 +6103,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "qprop/memory_unsupported": sum(k in slotted for k in unused_valid),
             "qprop/valid_unslotted": sum(k not in slotted for k in unused_valid),
             "qprop/coverage_gap_count": len(gap_used),
+            "qprop/verification_inconclusive_count": len(
+                excluded_unverified
+            ),
             "qprop/coverage_gap_frac": len(gap_used) / max(1, n),
             "qprop/coverage_gap_reward_mean": self.qprop_coverage_gap_reward if gap_used else 0.0,
             "qprop/reject_parse": rejects.get("parse", 0),
@@ -5853,10 +6159,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ),
         }
         for stage in (
-            "parse", "coverage_target", "gate_Q", "gate_A", "gate_MH", "gate_B", "gate_T",
+            "parse", "gate_Q", "gate_A", "gate_MH", "gate_B", "gate_T",
             "gate_C", "gate_D", "gate_AB_contradiction", "gate_error", "gate_format",
         ):
             metrics[f"qprop/reject_{stage}_rate"] = rejects.get(stage, 0) / max(1, n)
+        for stage in ("coverage_target", "coverage_current"):
+            metrics[f"qprop/selection_excluded_{stage}_rate"] = (
+                selections.get(stage, 0) / max(1, n)
+            )
         # Verification coverage. gate_A is either the CURRENT solver policy
         # empirically attempting the question or a frozen judge's opinion, and
         # the switch between them happens silently on any infra hiccup. Anything
@@ -5911,6 +6221,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "candidate_correctness_direct_information",
                     "candidate_hidden_quality_plus_semantic_equivalence",
                     "candidate_hidden_quality_plus_direct_support",
+                    "candidate_hidden_answer_plus_direct_support",
                 }
             ]
             for verdict in ("correct", "incorrect", "inconclusive"):

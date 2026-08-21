@@ -20,7 +20,7 @@ if [[ $# -lt 2 ]]; then
 fi
 
 WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
-STAGED_REPO=${STAGED_REPO:-$WS/projects/harness/SSP_staging.Nu1yW6}
+STAGED_REPO=${STAGED_REPO:-$WS/projects/harness/SSP_staging.v26_gatefix_20260817}
 CANONICAL_REPO=$WS/projects/harness/SSP
 STAGE_NAME=$1
 RUN_NAME=$2
@@ -134,7 +134,7 @@ export ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}
 # Writer transactions have a strict JSON boundary and do not need the question
 # proposer's high sampling temperature. Keep both roles trainable and sampled,
 # but decouple writer syntax stability from proposer diversity.
-export WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.5}
+export WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
 export MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-3}
 export TOOL_BACKEND=${TOOL_BACKEND:-hybrid}
@@ -146,7 +146,8 @@ case "$TOOL_BACKEND" in
         ;;
 esac
 export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
-export ENABLE_GATE_D=${ENABLE_GATE_D:-false}
+export ENABLE_GATE_D=${ENABLE_GATE_D:-true}
+export DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-false}
 export ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}
 export GATE_A_HARD_REJECT=${GATE_A_HARD_REJECT:-true}
 export GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-true}
@@ -182,7 +183,7 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_ab_joint_contradiction_hard_reject=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT} \
     memsp.m7.enable_gate_mh=${ENABLE_GATE_MH} \
     memsp.gates.enable_gate_d=${ENABLE_GATE_D} \
-    memsp.disable_near_duplicate_gate=true \
+    memsp.disable_near_duplicate_gate=${DISABLE_NEAR_DUPLICATE_GATE} \
     memsp.require_full_training_windows=false \
     "${RUN_SCOPE_ARGS[@]}"
 status=$?

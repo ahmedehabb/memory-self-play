@@ -157,10 +157,15 @@ memsp:
   # Writer reward = (1-w)*delta solver token-F1 + w*delta grounded-memory
   # sufficiency, averaged uniformly across represented question types.
   writer_grounded_credit: 0.3
-  # Let downstream memory utility minus the general token-budget cost teach
-  # redundancy/compactness. The lexical detector remains available for legacy
-  # matched controls, but live writer commits do not hard-skip ADDs by default.
-  disable_near_duplicate_gate: true
+  # Explicitly charge redundant or semantically unsafe valid transactions.
+  # These terms are small relative to answer quality and never rescue an
+  # invalid transaction; they close the positive-reward duplicate-growth path.
+  writer_exact_duplicate_penalty: 0.1
+  writer_near_duplicate_attempt_penalty: 0.05
+  writer_semantic_warning_penalty: 0.05
+  # Reject near-duplicate ADD attempts at commit time. Set true only for a
+  # matched legacy ablation.
+  disable_near_duplicate_gate: false
   writer_type_balanced_reward: true
   # Every session in a configured training conversation must have a row whose
   # window starts there. Stage-4 creates questions live, so an obsolete offline
@@ -180,6 +185,8 @@ memsp:
   # largest error bucket. Re-enable only as an explicit ablation, never as a
   # default. See ANTIPATTERNS.md #3.
   solver_search_efficiency_penalty: 0.0
+  # Solver-only shaping, awarded only to already-correct post-search answers.
+  solver_post_search_reasoning_bonus: 0.0
   # All three active roles retain their complete post-filter data and target
   # the same number of optimizer steps (role_optimizer_steps below), achieved
   # by splitting each role's batch into equal-sized mini-batches, NOT by
@@ -256,14 +263,16 @@ memsp:
   validation_max_batches: 999     # clamp to len(val_dataloader): evaluate both held-out conversations fully
   # Qwen3-native mode switch for the structured writer only. False appends the
   # model's documented /no_think instruction; it never injects reasoning tags
-  # or changes solver reasoning/search. Keep true as the reference until the
-  # matched transport arm demonstrates lower invalid JSON without semantic loss.
-  writer_native_thinking: true
+  # or changes solver reasoning/search. Native-thinking historical arms must
+  # opt in explicitly for matched reproduction.
+  writer_native_thinking: false
   # Optional saved val/step_NNNN_memory.json. When set, validation skips the
   # current writer and answers from these identical frozen banks, isolating
   # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
   # writer->retriever->solver validation.
   validation_fixed_memory_path: null
+  # Optional second frozen bank; its artifacts are isolated under val_fixedmem.
+  validation_secondary_fixed_memory_path: null
   prefix_refresh:
     enable: true
     # Prefix/validation rebuilds are inference-only and therefore can use the
@@ -336,7 +345,7 @@ memsp:
   gates:
     distractor_spans: 4
     necessity_samples: 4
-    enable_gate_d: false         # lexical novelty is not answer validity; explicit ablation only
+    enable_gate_d: true          # reject repeats against accepted historical questions
     dedup_sim_threshold: 0.7
     supersession: relabel_latest  # or reject
   m7:                             # plan M7: live gated proposer (self-play, mandatory)
@@ -366,6 +375,8 @@ memsp:
                                   # REINFORCE++ baseline without drowning the
                                   # objective. See ANTIPATTERNS.md #4.
     coverage_gap_enable: false    # isolated ablation; the reference proposer remains solver-F1-only
+    gate_a_soft_exclude_from_solver: false
+    reject_closeness_scale: 0.0   # bounded reward for near-miss gate-A/B rejects
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
                                   # memory supports an otherwise valid, slotted question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)

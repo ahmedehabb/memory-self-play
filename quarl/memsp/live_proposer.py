@@ -55,6 +55,33 @@ PROPOSER_SYSTEM = (
 # so widening the VIEW does not widen what counts as valid evidence.
 WHOLE_SESSION_QTYPES = ("single_hop", "temporal", "retention")
 
+# Temporal questions use an absolute/anchored answer contract.  Keep this
+# detector deliberately broader than the old ``\d+ <unit> ago`` expression:
+# real proposer outputs use word quantities ("a few years ago"), life-stage
+# phrases ("growing up"), and other bare deictic forms just as often as digits.
+# These answers may be faithful quotations, but they are not stable standalone
+# memory targets and must be resolved/anchored before entering training.
+_BARE_RELATIVE_TEMPORAL_RE = re.compile(
+    r"\b(?:"
+    r"today|yesterday|tomorrow|tonight|now|recently|lately|earlier|"
+    r"the\s+other\s+day|this\s+(?:morning|afternoon|evening|week|month|year)|"
+    r"last\s+(?:night|weekend|week|month|year|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"next\s+(?:weekend|week|month|year|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"a|an|few|a\s+few|several|some|many|a\s+couple(?:\s+of)?|couple(?:\s+of)?)"
+    r"\s+(?:minutes?|hours?|days?|weeks?|months?|years?)\s+ago|"
+    r"a\s+while\s+ago|growing\s+up|during\s+childhood|as\s+a\s+child"
+    r")\b",
+    re.I,
+)
+
+
+def temporal_answer_is_bare_relative(answer: str) -> bool:
+    """Whether a temporal answer violates the standalone-time contract."""
+    return bool(_BARE_RELATIVE_TEMPORAL_RE.search(str(answer or "")))
+
 # The excerpt-era instructions say "the excerpt"; under a whole-session view
 # that wording would point at nothing. Same task, restated for the new view.
 WHOLE_SESSION_INSTRUCTIONS = {
@@ -796,10 +823,7 @@ def gate_candidate(
 
     evidence_ids = {sp["span_id"] for sp in spans}
     distractor_spans = sample_distractors(sessions, evidence_ids, rng, factory.distractors)
-    if qtype == "temporal" and re.search(
-        r"\b(?:today|yesterday|tomorrow|recently|last\s+\w+|next\s+\w+|\d+\s+\w+\s+ago)\b",
-        a, re.I,
-    ):
+    if qtype == "temporal" and temporal_answer_is_bare_relative(a):
         rec["gates"]["T_absolute_answer"] = {
             "passed": False, "reason": "relative_answer"
         }
@@ -836,7 +860,12 @@ def gate_candidate(
     rec["gate_a_source"] = (
         "solver_verification" if precomputed_gate_a is not None else "gate_A_verifier"
     )
-    if not gate_a["passed"] and gate_a_hard_reject:
+    if gate_a.get("passed") is None and gate_a_hard_reject:
+        rec["selection_stage"] = "gate_A_verification_inconclusive"
+        rec["verification_inconclusive"] = True
+        rec["verification_inconclusive_stage"] = "gate_A"
+        return rec
+    if gate_a.get("passed") is False and gate_a_hard_reject:
         rec["reject_stage"] = "gate_A"
         return rec
     # Verifier-derived support for live questions. This is useful provenance,
@@ -876,7 +905,12 @@ def gate_candidate(
             "solver_verification"
             if precomputed_gate_mh is not None else "gate_MH_verifier"
         )
-        if not gate_mh["passed"]:
+        if gate_mh.get("passed") is None:
+            rec["selection_stage"] = "gate_MH_verification_inconclusive"
+            rec["verification_inconclusive"] = True
+            rec["verification_inconclusive_stage"] = "gate_MH"
+            return rec
+        if gate_mh.get("passed") is False:
             rec["reject_stage"] = "gate_MH"
             return rec
     elif not enable_gate_mh:
@@ -914,7 +948,12 @@ def gate_candidate(
     )
     if precomputed_gate_b is not None:
         # Empirical self-play check is pass/reject only -- see docstring.
-        if not gate_b["passed"] and gate_b_hard_reject:
+        if gate_b.get("passed") is None and gate_b_hard_reject:
+            rec["selection_stage"] = "gate_B_verification_inconclusive"
+            rec["verification_inconclusive"] = True
+            rec["verification_inconclusive_stage"] = "gate_B"
+            return rec
+        if gate_b.get("passed") is False and gate_b_hard_reject:
             rec["reject_stage"] = "gate_B"
             return rec
     else:
@@ -950,7 +989,12 @@ def gate_candidate(
     rec["gate_c_source"] = (
         "solver_verification" if precomputed_gate_c is not None else "gate_C_verifier"
     )
-    if not gate_c["passed"]:
+    if gate_c.get("passed") is None:
+        rec["selection_stage"] = "gate_C_verification_inconclusive"
+        rec["verification_inconclusive"] = True
+        rec["verification_inconclusive_stage"] = "gate_C"
+        return rec
+    if gate_c.get("passed") is False:
         rec["reject_stage"] = "gate_C"
         return rec
 

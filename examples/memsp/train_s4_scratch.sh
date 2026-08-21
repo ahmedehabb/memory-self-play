@@ -345,7 +345,10 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-6144}
 # envelope for the exhaustive writer JSON that was visibly truncating.
 TRAINABLE_MAX_NEW_TOKENS=${TRAINABLE_MAX_NEW_TOKENS:-4096}
 WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
-WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
+# Strict JSON transactions are more reliable without spending the shared
+# response budget on hidden reasoning. Historical arms can explicitly restore
+# native thinking for matched reproduction.
+WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-false}
 PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
