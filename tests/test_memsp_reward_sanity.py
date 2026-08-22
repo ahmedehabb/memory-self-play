@@ -751,6 +751,50 @@ def test_qprop_verifier_contract_failure_is_neutral_and_not_trainable():
     assert metrics["qprop/verification_inconclusive_count"] == 1
 
 
+def test_qprop_gate_metrics_exclude_inconclusive_tristate_verdicts():
+    def candidate(passed, verdict):
+        return {
+            "valid": passed is True,
+            "reject_stage": None,
+            "selection_stage": (
+                None if passed is True else "gate_B_verification_inconclusive"
+            ),
+            "verification_inconclusive": passed is None,
+            "gate_a_source": "solver_verification",
+            "gate_mh_source": "solver_verification",
+            "gate_b_source": "solver_verification",
+            "gate_c_source": "solver_verification",
+            "gates": {
+                "A_grounding": {
+                    "passed": passed,
+                    "candidate_verdict": verdict,
+                    "verification_mode": (
+                        "candidate_hidden_quality_plus_direct_support"
+                    ),
+                },
+                "MH_necessity": {"passed": passed},
+                "B_uniqueness": {
+                    "passed": passed,
+                    "candidate_verdict": verdict,
+                    "verification_mode": (
+                        "candidate_hidden_quality_plus_direct_support"
+                    ),
+                },
+                "C_memory_necessity": {"passed": passed},
+            },
+        }
+
+    _, metrics = _qprop_reward(
+        [candidate(None, "inconclusive"), candidate(True, "correct")],
+        {},
+        slotted_ks=[],
+    )
+    for gate in ("a", "mh", "b", "c"):
+        assert metrics[f"qprop/gate_{gate}_conclusive_frac_at_gate"] == 0.5
+        assert metrics[f"qprop/gate_{gate}_pass_rate_at_gate"] == 1.0
+    assert metrics["qprop/gate_a_shadow_fail_rate_at_gate"] == 0.0
+
+
 def test_qprop_curriculum_miss_is_selection_exclusion_not_quality_rejection():
     cands = [{
         "valid": False,

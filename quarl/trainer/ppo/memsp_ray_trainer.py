@@ -6198,10 +6198,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         metrics["qprop/gate_a_hard_reject_enabled"] = float(
             getattr(self, "qprop_gate_a_hard_reject", False)
         )
-        metrics["qprop/gate_a_shadow_fail_rate_at_gate"] = float(np.mean([
-            not bool(rec["gates"]["A_grounding"].get("passed"))
+        gate_a_passed = [
+            rec["gates"]["A_grounding"].get("passed")
             for rec in reached_gate_a
-        ])) if reached_gate_a else 0.0
+            if rec["gates"]["A_grounding"].get("passed") is not None
+        ]
+        metrics["qprop/gate_a_conclusive_frac_at_gate"] = (
+            float(len(gate_a_passed) / len(reached_gate_a))
+            if reached_gate_a else 0.0
+        )
+        metrics["qprop/gate_a_shadow_fail_rate_at_gate"] = (
+            float(np.mean([not passed for passed in gate_a_passed]))
+            if gate_a_passed else 0.0
+        )
+        metrics["qprop/gate_a_pass_rate_at_gate"] = (
+            float(np.mean(gate_a_passed)) if gate_a_passed else 0.0
+        )
         reached_gate_b = [rec for rec in cands if rec.get("gate_b_source")]
         metrics["qprop/gate_b_hard_reject_enabled"] = float(
             getattr(self, "qprop_gate_b_hard_reject", False)
@@ -6241,10 +6253,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         metrics["qprop/gate_mh_verified_frac"] = float(np.mean([
             rec["gate_mh_source"] == "solver_verification" for rec in reached_mh
         ])) if reached_mh else 0.0
-        metrics["qprop/gate_mh_pass_rate_at_gate"] = float(np.mean([
-            bool(rec.get("gates", {}).get("MH_necessity", {}).get("passed"))
+        gate_mh_passed = [
+            rec.get("gates", {}).get("MH_necessity", {}).get("passed")
             for rec in reached_mh
-        ])) if reached_mh else 0.0
+            if rec.get("gates", {}).get("MH_necessity", {}).get("passed")
+            is not None
+        ]
+        metrics["qprop/gate_mh_conclusive_frac_at_gate"] = (
+            float(len(gate_mh_passed) / len(reached_mh)) if reached_mh else 0.0
+        )
+        metrics["qprop/gate_mh_pass_rate_at_gate"] = (
+            float(np.mean(gate_mh_passed)) if gate_mh_passed else 0.0
+        )
 
         # Same coverage + empirical-behavior visibility for gates B/C
         # (2026-08-07, self-play as of this cycle -- see program.md's
@@ -6273,9 +6293,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics[f"qprop/gate_{label}_empirical_f1_mean"] = (
                 float(np.mean(f1s)) if f1s else 0.0
             )
+            passed = [
+                rec["gates"][gate_key].get("passed") for rec in verified
+                if rec["gates"][gate_key].get("passed") is not None
+            ]
+            metrics[f"qprop/gate_{label}_conclusive_frac_at_gate"] = (
+                float(len(passed) / len(verified)) if verified else 0.0
+            )
             metrics[f"qprop/gate_{label}_pass_rate_at_gate"] = (
-                float(np.mean([rec["gates"][gate_key]["passed"] for rec in verified]))
-                if verified else 0.0
+                float(np.mean(passed)) if passed else 0.0
             )
 
         # Curriculum realization. The qtype draw is renormalized over the types
