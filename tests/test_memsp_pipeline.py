@@ -1301,9 +1301,9 @@ def test_solver_verify_gates_abc_aggregates_candidate_votes_and_keeps_c_best_of_
     gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
 
     assert gate_a[0]["passed"] is True
-    assert gate_b[0]["passed"] is True
+    assert gate_b[0]["passed"] is None
     assert gate_a[0]["candidate_verdict"] == "correct"
-    assert gate_b[0]["candidate_verdict"] == "correct"
+    assert gate_b[0]["candidate_verdict"] == "inconclusive"
     assert gate_c[0]["passed"] is False
     assert gate_a[0]["empirical_candidate_support_score"] == 1.0
     assert gate_a[0]["empirical_candidate_support_mean"] == 1.0
@@ -2276,7 +2276,7 @@ def test_provenance_and_relative_date_are_mechanical():
     "answer",
     [
         "a few years ago", "two months ago", "last Friday",
-        "growing up", "the other day", "this morning",
+        "the other day", "this morning",
     ],
 )
 def test_temporal_gate_rejects_word_quantity_and_deictic_answers(answer):
@@ -2284,7 +2284,11 @@ def test_temporal_gate_rejects_word_quantity_and_deictic_answers(answer):
 
 
 @pytest.mark.parametrize(
-    "answer", ["25 May 2022", "Friday, 25 May 2022", "summer 2019"]
+    "answer",
+    [
+        "25 May 2022", "Friday, 25 May 2022", "summer 2019",
+        "growing up", "during childhood", "last weekend of April 2023",
+    ],
 )
 def test_temporal_gate_accepts_anchored_answers(answer):
     assert temporal_answer_is_bare_relative(answer) is False

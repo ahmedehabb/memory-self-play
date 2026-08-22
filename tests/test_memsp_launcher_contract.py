@@ -54,22 +54,32 @@ def test_launcher_uses_standard_sglang_backend():
     assert "ROLLOUT_TP=${ROLLOUT_TP:-2}" in launcher
 
 
-def test_overfit_ladder_enables_historical_and_writer_novelty_gates_by_default():
+def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
     launcher = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
     config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
         encoding="utf-8"
     )
 
     assert "ENABLE_GATE_D=${ENABLE_GATE_D:-true}" in launcher
-    assert "DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-false}" in launcher
+    assert "DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-true}" in launcher
     assert "memsp.gates.enable_gate_d=${ENABLE_GATE_D}" in launcher
     assert "memsp.disable_near_duplicate_gate=${DISABLE_NEAR_DUPLICATE_GATE}" in launcher
     assert "memsp.m7.enable_solver_verification=true" in launcher
     assert "ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}" in launcher
     assert "memsp.m7.enable_gate_mh=${ENABLE_GATE_MH}" in launcher
     assert "enable_gate_d: true" in config
-    assert "disable_near_duplicate_gate: false" in config
+    assert "disable_near_duplicate_gate: true" in config
     assert "SSP_staging.v26_gatefix_20260817" in launcher
+
+
+def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
+    launcher = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-false}" in launcher
+    assert "gate_b_hard_reject: false" in config
 
 
 def test_overfit_ladder_uses_exact_small_batch_role_balance():

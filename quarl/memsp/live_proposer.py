@@ -57,10 +57,12 @@ WHOLE_SESSION_QTYPES = ("single_hop", "temporal", "retention")
 
 # Temporal questions use an absolute/anchored answer contract.  Keep this
 # detector deliberately broader than the old ``\d+ <unit> ago`` expression:
-# real proposer outputs use word quantities ("a few years ago"), life-stage
-# phrases ("growing up"), and other bare deictic forms just as often as digits.
-# These answers may be faithful quotations, but they are not stable standalone
-# memory targets and must be resolved/anchored before entering training.
+# real proposer outputs use word quantities ("a few years ago") and bare
+# deictic forms just as often as digits. These answers may be faithful
+# quotations, but they are not stable standalone memory targets and must be
+# resolved/anchored before entering training. A named life stage ("growing
+# up", "during childhood") is different: it is a coarse but stable period in
+# the named person's life, and LoCoMo legitimately asks at that granularity.
 _BARE_RELATIVE_TEMPORAL_RE = re.compile(
     r"\b(?:"
     r"today|yesterday|tomorrow|tonight|now|recently|lately|earlier|"
@@ -72,15 +74,24 @@ _BARE_RELATIVE_TEMPORAL_RE = re.compile(
     r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
     r"a|an|few|a\s+few|several|some|many|a\s+couple(?:\s+of)?|couple(?:\s+of)?)"
     r"\s+(?:minutes?|hours?|days?|weeks?|months?|years?)\s+ago|"
-    r"a\s+while\s+ago|growing\s+up|during\s+childhood|as\s+a\s+child"
+    r"a\s+while\s+ago"
     r")\b",
     re.I,
 )
 
+_EXPLICIT_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
 
 def temporal_answer_is_bare_relative(answer: str) -> bool:
     """Whether a temporal answer violates the standalone-time contract."""
-    return bool(_BARE_RELATIVE_TEMPORAL_RE.search(str(answer or "")))
+    text = str(answer or "")
+    # "last weekend of April 2023" and "last Friday (7 April 2023)"
+    # contain relative words but are already standalone answers. The previous
+    # substring-only test rejected both, contradicting the proposer prompt's
+    # explicit anchored-period allowance.
+    if _EXPLICIT_YEAR_RE.search(text):
+        return False
+    return bool(_BARE_RELATIVE_TEMPORAL_RE.search(text))
 
 # The excerpt-era instructions say "the excerpt"; under a whole-session view
 # that wording would point at nothing. Same task, restated for the new view.
@@ -97,6 +108,8 @@ WHOLE_SESSION_INSTRUCTIONS = {
         "about when something was said. Match the answer's precision to the evidence: use an explicit "
         "date or time when given; resolve a relative expression only when the cited timestamp determines "
         "it uniquely; otherwise preserve the shortest anchored period or relation that is supported. "
+        "A coarse life stage such as 'growing up' or 'during childhood' is valid when the question "
+        "names whose life it describes; do not invent a calendar date for it. "
         "The timestamp is context, not automatically the event date. Never invent a day, month, year, "
         "or finer precision that the cited turns do not determine."
     ),

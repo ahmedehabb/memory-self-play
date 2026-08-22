@@ -14,7 +14,6 @@ from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer
         "a few years ago",
         "two months ago",
         "last Friday",
-        "growing up",
         "the other day",
         "this morning",
     ],
@@ -24,7 +23,17 @@ def test_temporal_gate_rejects_unanchored_relative_answers(answer):
 
 
 @pytest.mark.parametrize(
-    "answer", ["25 May 2022", "Friday, 25 May 2022", "summer 2019"]
+    "answer",
+    [
+        "25 May 2022",
+        "Friday, 25 May 2022",
+        "summer 2019",
+        "growing up",
+        "during childhood",
+        "when he was growing up",
+        "last weekend of April 2023",
+        "last Friday (7 April 2023)",
+    ],
 )
 def test_temporal_gate_accepts_anchored_answers(answer):
     assert not temporal_answer_is_bare_relative(answer)
@@ -38,6 +47,22 @@ def test_candidate_support_prompt_resolves_calendar_relations():
     )
     assert "dated timestamp determines its weekday mechanically" in prompt
     assert "resolve 'yesterday', 'last Friday', 'last year'" in prompt
+
+
+def test_temporal_proposer_prompt_allows_supported_life_stage_granularity():
+    from quarl.memsp.live_proposer import WHOLE_SESSION_INSTRUCTIONS
+
+    prompt = WHOLE_SESSION_INSTRUCTIONS["temporal"]
+    assert "coarse life stage" in prompt
+    assert "do not invent a calendar date" in prompt
+
+
+def test_prefix_validation_refuses_near_duplicate_gate_without_parity():
+    trainer = SimpleNamespace(disable_near_duplicate_gate=False)
+    run = MemSPRayTrainer._run_one_prefix_refresh_candidate.__get__(trainer)
+
+    with pytest.raises(RuntimeError, match="Refusing mismatched train/validation"):
+        run(0.0)
 
 
 def test_gate_c_equivalence_row_contains_answers_but_no_evidence():
@@ -249,6 +274,48 @@ def test_gate_a_missing_quality_verdict_is_inconclusive_not_a_pass():
     assert gate_a[0]["passed"] is None
     assert gate_b[0]["passed"] is True
     assert gate_c[0]["passed"] is True
+
+
+def test_gate_a_exact_hidden_answer_rescues_wrong_support_verdict():
+    gate_a, _gate_b, _gate_c, _ = _run_single_candidate_gate_verification(
+        evidence_responses=[
+            "<verdict>Valid</verdict><answer>Rex</answer>",
+            "<answer>wrong</answer>",
+            "<answer>Unknown</answer>",
+        ],
+        support_responses=[
+            # Mirrors the observed temporal failure: independent answer was
+            # exact, but the disclosed-candidate verifier misread a timestamp.
+            "<answer>Incorrect</answer>",
+            "<answer>Incorrect</answer>",
+            "<answer>Incorrect</answer>",
+        ],
+    )
+    assert gate_a[0]["empirical_f1"] == pytest.approx(1.0)
+    assert gate_a[0]["candidate_support_verdict_samples"] == ["incorrect"]
+    assert gate_a[0]["candidate_verdict"] == "correct"
+    assert gate_a[0]["passed"] is True
+
+
+def test_gate_a_partial_hidden_date_overlap_cannot_rescue_rejection():
+    gate_a, _gate_b, _gate_c, _ = _run_single_candidate_gate_verification(
+        evidence_responses=[
+            # Partial overlap with the reference answer "Rex".
+            "<verdict>Valid</verdict><answer>Rex dog</answer>",
+            "<answer>wrong</answer>",
+            "<answer>Unknown</answer>",
+        ],
+        support_responses=[
+            "<answer>Incorrect</answer>",
+            "<answer>Incorrect</answer>",
+            "<answer>Incorrect</answer>",
+        ],
+    )
+    # Different dates likewise share most tokens; only exact hidden agreement
+    # is a rescue signal. Candidate-support Incorrect remains a rejection.
+    assert 0.5 < gate_a[0]["empirical_f1"] < 1.0
+    assert gate_a[0]["candidate_verdict"] == "incorrect"
+    assert gate_a[0]["passed"] is False
 
 
 def test_gate_b_malformed_support_verdict_is_inconclusive_not_a_pass():

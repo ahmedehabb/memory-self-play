@@ -561,22 +561,36 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_near_duplicate_attempt_penalty = float(
             mcfg.get("writer_near_duplicate_attempt_penalty", 0.05)
         )
+        self.writer_near_duplicate_attempt_penalty_cap = float(
+            mcfg.get("writer_near_duplicate_attempt_penalty_cap", 0.1)
+        )
+        # One response can contain many redundant operations.  Bound their
+        # combined exact/near-duplicate and semantic-warning charge once per
+        # response so a mechanical quality signal cannot dominate the
+        # downstream task reward merely because the writer emitted a long
+        # operation list.
+        self.writer_quality_penalty_cap = float(
+            mcfg.get("writer_quality_penalty_cap", 0.1)
+        )
         self.writer_semantic_warning_penalty = float(
             mcfg.get("writer_semantic_warning_penalty", 0.05)
         )
         if min(
             self.writer_exact_duplicate_penalty,
             self.writer_near_duplicate_attempt_penalty,
+            self.writer_near_duplicate_attempt_penalty_cap,
+            self.writer_quality_penalty_cap,
             self.writer_semantic_warning_penalty,
         ) < 0.0:
             raise ValueError("memsp writer quality penalties must be non-negative")
         # Experimental, arm-scoped control added 2026-08-04 to disentangle the
         # near-duplicate write gate's own causal contribution from the
         # antipattern-4 fix it was bundled with -- see memory_server.py's
-        # near_duplicate_gate_disabled field. Defaults to False (gate active,
-        # matching every arm run before this control existed).
+        # near_duplicate_gate_disabled field. Default off: validation/prefix
+        # replay is local and has no dense encoder, so a gate-on run would
+        # otherwise train and validate under different write semantics.
         self.disable_near_duplicate_gate = bool(
-            mcfg.get("disable_near_duplicate_gate", False)
+            mcfg.get("disable_near_duplicate_gate", True)
         )
         self.writer_type_balanced_reward = bool(
             mcfg.get("writer_type_balanced_reward", True)
@@ -1706,6 +1720,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         contract_valid_rate and final token count for that stream, used by the
         caller to select the best candidate per stream.
         """
+        if not self.disable_near_duplicate_gate:
+            raise RuntimeError(
+                "semantic near-duplicate gate is enabled for server-side training "
+                "writes, but prefix refresh/validation replays writes locally "
+                "without the dense encoder. Refusing mismatched train/validation "
+                "semantics; disable the gate or implement local/server parity first."
+            )
+
         from quarl.memsp.stage2_prompts import (
             WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally,
             attach_provenance, parse_ops, render_memory, render_sessions,
@@ -2200,6 +2222,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             dump = self._mem("dump", {"episode_id": eid})
             from quarl.memsp.stage2_prompts import solver_view
             mem_entries = dump.get("entries", [])
+            pre_facts = [
+                " ".join(str(entry.get("fact", entry.get("text", ""))).lower().split())
+                for entry in mk
+                if isinstance(entry, dict)
+                and str(entry.get("fact", entry.get("text", ""))).strip()
+            ]
             records.append({
                 "episode_id": eid,
                 "store_id": dump.get("store_id"),
@@ -2207,6 +2235,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "window_id": ei["window_id"],
                 "entries": mem_entries,
                 "n_tokens": dump.get("total_tokens", 0),
+                # Reward-side resource/duplicate charges are properties of
+                # THIS action even when content reward uses raw post-write F1.
+                # Keep the pre-write state on every record so those charges
+                # never depend on writer_delta_f1 or inherit old memory.
+                "pre_memory_n_tokens": int(seed_out.get("total_tokens", 0)),
+                "pre_memory_exact_duplicate_count": (
+                    len(pre_facts) - len(set(pre_facts))
+                ),
                 "capacity": budget,
                 "budget": target,
                 "overflow": overflow,
@@ -3165,6 +3201,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         writer_grounded_components = []
         writer_exact_duplicate_changes = []
         writer_quality_penalties = []
+        writer_quality_penalties_uncapped = []
 
         def exact_duplicate_count(record: dict) -> int:
             facts = [
@@ -3191,6 +3228,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 writer_grounded_components.append(0.0)
                 writer_exact_duplicate_changes.append(0)
                 writer_quality_penalties.append(0.0)
+                writer_quality_penalties_uncapped.append(0.0)
                 mem_records[i]["writer_reward_components"] = {
                     "trainable": False,
                     "reason": "no_live_probe_questions",
@@ -3226,36 +3264,64 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ]))
             else:
                 writer_content_reward = float(np.mean(per_question_reward))
-            charged_tokens = mem_records[i]["n_tokens"]
-            post_duplicate_count = exact_duplicate_count(mem_records[i])
-            pre_duplicate_count = 0
-            if (
-                self.writer_delta_f1
-                and baseline_records is not None
-                and writer_group_index is not None
-            ):
-                charged_tokens -= baseline_records[writer_group_index[i]]["n_tokens"]
-                pre_duplicate_count = exact_duplicate_count(
-                    baseline_records[writer_group_index[i]]
+            charged_tokens = mem_records[i]["n_tokens"] - int(
+                mem_records[i].get(
+                    "pre_memory_n_tokens",
+                    baseline_records[writer_group_index[i]]["n_tokens"]
+                    if baseline_records is not None and writer_group_index is not None
+                    else 0,
                 )
+            )
+            post_duplicate_count = exact_duplicate_count(mem_records[i])
+            pre_duplicate_count = int(mem_records[i].get(
+                "pre_memory_exact_duplicate_count",
+                exact_duplicate_count(baseline_records[writer_group_index[i]])
+                if baseline_records is not None and writer_group_index is not None
+                else 0,
+            ))
             duplicate_change = post_duplicate_count - pre_duplicate_count
-            exact_duplicate_penalty = (
+            exact_duplicate_penalty_uncapped = (
                 getattr(self, "writer_exact_duplicate_penalty", 0.0)
                 * max(0, duplicate_change)
             )
-            near_duplicate_attempt_penalty = (
+            near_duplicate_attempt_penalty_uncapped = (
                 getattr(self, "writer_near_duplicate_attempt_penalty", 0.0)
                 * len(mem_records[i].get("near_duplicate_skips") or [])
             )
-            semantic_warning_penalty = (
+            near_duplicate_attempt_penalty_pre_response_cap = min(
+                getattr(
+                    self,
+                    "writer_near_duplicate_attempt_penalty_cap",
+                    near_duplicate_attempt_penalty_uncapped,
+                ),
+                near_duplicate_attempt_penalty_uncapped,
+            )
+            semantic_warning_penalty_uncapped = (
                 getattr(self, "writer_semantic_warning_penalty", 0.0)
                 * len(mem_records[i].get("semantic_update_warnings") or [])
             )
-            writer_quality_penalty = (
-                exact_duplicate_penalty
-                + near_duplicate_attempt_penalty
-                + semantic_warning_penalty
+            quality_penalty_uncapped = (
+                exact_duplicate_penalty_uncapped
+                + near_duplicate_attempt_penalty_pre_response_cap
+                + semantic_warning_penalty_uncapped
             )
+            writer_quality_penalty = min(
+                getattr(
+                    self,
+                    "writer_quality_penalty_cap",
+                    quality_penalty_uncapped,
+                ),
+                quality_penalty_uncapped,
+            )
+            quality_scale = (
+                writer_quality_penalty / quality_penalty_uncapped
+                if quality_penalty_uncapped > 0.0 else 0.0
+            )
+            exact_duplicate_penalty = exact_duplicate_penalty_uncapped * quality_scale
+            near_duplicate_attempt_penalty = (
+                near_duplicate_attempt_penalty_pre_response_cap * quality_scale
+            )
+            semantic_warning_penalty = semantic_warning_penalty_uncapped * quality_scale
             size_pen = self.mu * charged_tokens / max(
                 1, mem_records[i].get("budget", self.memory_budget)
             )
@@ -3281,6 +3347,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             writer_grounded_components.append(mean_grounded)
             writer_exact_duplicate_changes.append(duplicate_change)
             writer_quality_penalties.append(writer_quality_penalty)
+            writer_quality_penalties_uncapped.append(quality_penalty_uncapped)
             mem_records[i]["writer_reward_components"] = {
                 "trainable": True,
                 "reason": reward_reason,
@@ -3304,10 +3371,32 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "pre_memory_exact_duplicate_count": int(pre_duplicate_count),
                 "exact_duplicate_count_change": int(duplicate_change),
                 "exact_duplicate_penalty": float(exact_duplicate_penalty),
+                "exact_duplicate_penalty_uncapped": float(
+                    exact_duplicate_penalty_uncapped
+                ),
                 "near_duplicate_attempt_penalty": float(
                     near_duplicate_attempt_penalty
                 ),
+                "near_duplicate_attempt_penalty_uncapped": float(
+                    near_duplicate_attempt_penalty_uncapped
+                ),
+                "near_duplicate_attempt_penalty_cap": float(
+                    getattr(
+                        self,
+                        "writer_near_duplicate_attempt_penalty_cap",
+                        near_duplicate_attempt_penalty_uncapped,
+                    )
+                ),
                 "semantic_warning_penalty": float(semantic_warning_penalty),
+                "semantic_warning_penalty_uncapped": float(
+                    semantic_warning_penalty_uncapped
+                ),
+                "writer_quality_penalty_uncapped": float(
+                    quality_penalty_uncapped
+                ),
+                "writer_quality_penalty_cap": float(getattr(
+                    self, "writer_quality_penalty_cap", quality_penalty_uncapped
+                )),
                 "writer_quality_penalty": float(writer_quality_penalty),
                 "invalid_contract_penalty": float(self.writer_invalid_penalty),
                 "transaction_rejected_penalty": float(
@@ -3452,6 +3541,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "memsp/writer_quality_penalty_mean": float(
                 np.mean(writer_quality_penalties)
             ),
+            "memsp/writer_quality_penalty_uncapped_mean": float(
+                np.mean(writer_quality_penalties_uncapped)
+            ),
+            "memsp/writer_quality_penalty_cap_hit_rate": _mean_or_zero([
+                float(uncapped > applied + 1e-12)
+                for uncapped, applied in zip(
+                    writer_quality_penalties_uncapped, writer_quality_penalties
+                )
+            ]),
             "memsp/writer_positive_reward_duplicate_increase_rate": _mean_or_zero([
                 float(writer_exact_duplicate_changes[i] > 0)
                 for i in range(n_writers) if float(writer_vals[i]) > 0
@@ -5485,10 +5583,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for sample in samples:
                     quality = sample["question_quality_verdict"]
                     support = sample["candidate_support_verdict"]
-                    if quality == "invalid" or support == "incorrect":
+                    # The first pass answered without seeing the proposer
+                    # answer. An exact normalized-token match is therefore
+                    # independent positive support and may rescue a mistaken
+                    # second-pass verdict (observed on correctly resolved
+                    # relative dates). Partial F1 is never used: two different
+                    # dates often share month/year tokens and must not pass.
+                    hidden_exact = float(sample["lexical_f1"]) >= 1.0 - 1e-12
+                    if quality == "invalid":
                         candidate_verdicts.append("incorrect")
-                    elif quality == "valid" and support == "correct":
+                    elif quality == "valid" and (
+                        support == "correct" or hidden_exact
+                    ):
                         candidate_verdicts.append("correct")
+                    elif quality == "valid" and support == "incorrect":
+                        candidate_verdicts.append("incorrect")
                     else:
                         candidate_verdicts.append("inconclusive")
             elif label == "b":
@@ -5692,10 +5801,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "ablations": ablations,
                     "verification_mode": "direct_information_context_leave_one_out",
                 }
-        # A/B now audit the question and answer it before the candidate is
-        # disclosed. The older answer-token contradiction heuristic remains
-        # deliberately inert; direct evidence-conditioned support handles
-        # paraphrases and date formats without a qtype-specific comparator.
+        # A/B audit the question and answer it before the candidate is
+        # disclosed. Partial answer-token similarity remains deliberately
+        # inert. Gate A alone may use an exact hidden-answer match as positive
+        # rescue evidence; Gate B is a shadow capability diagnostic and keeps
+        # malformed support verdicts inconclusive. Direct support handles
+        # paraphrases without turning shared date tokens into a pass.
         for k in ks:
             gate_a = results["a"][k]
             gate_b = results["b"][k]

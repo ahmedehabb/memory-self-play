@@ -179,6 +179,8 @@ def _writer_reward(
     delta_f1=False, baseline_same_memory=False,
     answer_reward_metric="token_f1",
     exact_duplicate_penalty=0.0, near_duplicate_attempt_penalty=0.0,
+    near_duplicate_attempt_penalty_cap=0.1,
+    quality_penalty_cap=0.1,
     semantic_warning_penalty=0.0,
 ):
     """One writer (i=0) with len(solver_answers) questions, each answered by
@@ -194,6 +196,8 @@ def _writer_reward(
     )
     stub.writer_exact_duplicate_penalty = exact_duplicate_penalty
     stub.writer_near_duplicate_attempt_penalty = near_duplicate_attempt_penalty
+    stub.writer_near_duplicate_attempt_penalty_cap = near_duplicate_attempt_penalty_cap
+    stub.writer_quality_penalty_cap = quality_penalty_cap
     stub.writer_semantic_warning_penalty = semantic_warning_penalty
     n_q = len(solver_answers)
     solver_batch = _dp(
@@ -447,8 +451,73 @@ def test_writer_reward_penalizes_duplicate_growth_and_failed_redundant_updates()
         near_duplicate_attempt_penalty=0.05,
         semantic_warning_penalty=0.05,
     )
-    assert reward == pytest.approx(0.75)
-    assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.25)
+    # The three handcrafted terms total 0.25 before capping, but one response
+    # can never lose more than 0.1 to these mechanical quality heuristics.
+    assert reward == pytest.approx(0.9)
+    assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.1)
+    assert metrics["memsp/writer_quality_penalty_uncapped_mean"] == pytest.approx(0.25)
+    assert metrics["memsp/writer_quality_penalty_cap_hit_rate"] == pytest.approx(1.0)
+
+
+def test_writer_near_duplicate_attempt_penalty_is_response_capped():
+    reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "Paris"}],
+            "overflow": False,
+            "near_duplicate_skips": [{"id": f"m{i}"} for i in range(90)],
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        near_duplicate_attempt_penalty=0.05,
+        near_duplicate_attempt_penalty_cap=0.1,
+    )
+    assert reward == pytest.approx(0.9)
+
+
+def test_writer_exact_duplicate_penalty_is_response_capped():
+    reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "Paris"}] * 15,
+            "overflow": False,
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        exact_duplicate_penalty=0.1,
+        quality_penalty_cap=0.1,
+    )
+    assert reward == pytest.approx(0.9)
+
+
+def test_writer_resource_charges_are_action_relative_even_without_delta_f1():
+    reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 450,
+            "pre_memory_n_tokens": 400,
+            "pre_memory_exact_duplicate_count": 2,
+            "budget": 500,
+            "entries": [
+                {"fact": "Paris"}, {"fact": "Paris"},
+                {"fact": "Rome"}, {"fact": "Rome"},
+                {"fact": "Berlin"}, {"fact": "Berlin"},
+            ],
+            "overflow": False,
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        delta_f1=False,
+        exact_duplicate_penalty=0.1,
+        quality_penalty_cap=0.1,
+    )
+    # Content stays raw post-write F1 (=1), while the independent resource
+    # terms charge only +50/500 tokens and +1 duplicate caused by this action.
+    assert reward == pytest.approx(1.0 - 0.05 * (50 / 500) - 0.1)
 
 
 def test_writer_reward_no_longer_weights_retention_over_new():

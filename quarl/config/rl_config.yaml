@@ -162,10 +162,22 @@ memsp:
   # invalid transaction; they close the positive-reward duplicate-growth path.
   writer_exact_duplicate_penalty: 0.1
   writer_near_duplicate_attempt_penalty: 0.05
+  # Bound the entire response-level near-duplicate charge. Without this cap a
+  # repetitive transaction produced a -4.5 term (90 * 0.05), dwarfing the
+  # downstream task reward. Set to 0 to disable this charge entirely.
+  writer_near_duplicate_attempt_penalty_cap: 0.1
+  # Hard upper bound on ALL handcrafted writer-quality charges in one
+  # response (exact duplicates + capped near-duplicate attempts + semantic
+  # update warnings). The budget itself remains a hard total-state constraint;
+  # this only prevents a long operation list from producing a multi-point
+  # reward penalty.
+  writer_quality_penalty_cap: 0.1
   writer_semantic_warning_penalty: 0.05
-  # Reject near-duplicate ADD attempts at commit time. Set true only for a
-  # matched legacy ablation.
-  disable_near_duplicate_gate: false
+  # Disable the server's semantic near-duplicate ADD rejection. Validation
+  # replays locally without the dense encoder, so true is the parity-safe
+  # default. A future gate-on ablation must first implement identical local
+  # replay semantics; the trainer currently fails fast otherwise.
+  disable_near_duplicate_gate: true
   writer_type_balanced_reward: true
   # Every session in a configured training conversation must have a row whose
   # window starts there. Stage-4 creates questions live, so an obsolete offline
@@ -422,9 +434,10 @@ memsp:
     gate_a_hard_reject: true   # current shared solver judges the proposed
                                # answer against cited evidence directly;
                                # malformed verdicts are inconclusive, not rejects
-    gate_b_hard_reject: true   # same candidate-aware check over the closed-
-                               # dialog audit corpus catches contradictions
-                               # without lexical answer matching
+    gate_b_hard_reject: false  # current-solver closed-dialog answerability is
+                               # a capability diagnostic, not question
+                               # validity: a solver temporal/reasoning miss
+                               # must not veto a supported frontier question
     gate_ab_joint_contradiction_hard_reject: false
                                # diagnostic only: even two mutually agreeing
                                # answers can be a date-format false negative
