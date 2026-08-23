@@ -8,13 +8,13 @@
 set -euxo pipefail
 ulimit -n 65535
 
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
+WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
 REPO=$WS/projects/harness/SSP
 VERL=$WS/projects/harness/verl
 source $WS/miniconda3/etc/profile.d/conda.sh
-conda activate ssp
+conda activate "$WS/miniconda3/envs/ssp_ms3"
 
-HF_HOME_ROOT=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_home
+HF_HOME_ROOT=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_home
 HF_HUB_ROOT=$HF_HOME_ROOT/hub
 # Never choose an arbitrary cached revision. An explicit ACTOR_PATH is
 # preferred; auto-resolution is allowed only when exactly one snapshot exists.
@@ -156,7 +156,7 @@ export HF_HUB_OFFLINE=1
 # The datasets-cache growth itself is still unbounded at the source -- this is
 # a location change, not a fix for the leak. Model resolution is separately
 # pinned below to the populated workspace hub.
-export HF_DATASETS_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/datasets
+export HF_DATASETS_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/datasets
 # All Hugging Face model resolution is pinned to the shared workspace hub.
 # Set both current and compatibility names so child processes cannot silently
 # fall back to the user-home cache.
@@ -176,9 +176,9 @@ mkdir -p "$XDG_CACHE_HOME"
 # directly: it reads TRITON_HOME (falling back to Path.home()), NOT
 # TRITON_CACHE_DIR -- an initial edit set the wrong variable and would have
 # silently done nothing; caught by checking the real source before trusting it.
-export TRITON_HOME=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/triton
-export TORCH_EXTENSIONS_DIR=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/torch_extensions
-export HF_XET_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/hf_cache/xet
+export TRITON_HOME=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/triton
+export TORCH_EXTENSIONS_DIR=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/torch_extensions
+export HF_XET_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/xet
 # TMPDIR and Ray's own temp dir are already correctly set by Slurm to a
 # per-job local NVMe scratch disk (/scratch/slurm_tmpdir/job_<id>, 14TB,
 # ~1% used at last check) -- verified, not a risk, no override needed.
@@ -186,8 +186,8 @@ unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES
 # module CUDA 12.4 libs shadow the cu126 pip wheels (nvJitLink symbol mismatch).
 # Rebuild LD_LIBRARY_PATH from the pip nvidia wheel libs so subprocesses
 # (torch_memory_saver LD_PRELOAD, sglang engine) resolve consistent cu126 libs.
-NVLIBS=$(ls -d $WS/miniconda3/envs/ssp/lib/python3.10/site-packages/nvidia/*/lib 2>/dev/null | tr '\n' ':')
-export LD_LIBRARY_PATH="${NVLIBS}$WS/miniconda3/envs/ssp/lib"
+NVLIBS=$(ls -d $WS/miniconda3/envs/ssp_ms3/lib/python3.10/site-packages/nvidia/*/lib 2>/dev/null | tr '\n' ':')
+export LD_LIBRARY_PATH="${NVLIBS}$WS/miniconda3/envs/ssp_ms3/lib"
 # triton JIT must not use the Intel compiler (links libsvml, gone without module paths)
 export CC=gcc CXX=g++
 export TRITON_CACHE_DIR=$OUTPUT_DIR/triton_cache
@@ -459,10 +459,11 @@ FREE_CACHE_ENGINE=${FREE_CACHE_ENGINE:-False}
 unset PYTORCH_CUDA_ALLOC_CONF
 FSDP_TYPE=fsdp
 
-# quarl.main_rl initializes a local Ray runtime with the four Slurm-visible GPUs.
-# Starting it through `python -m ray.scripts.scripts` is fragile with newer Click
-# versions (Sentinel deepcopy failure) and is unnecessary for a single-node run.
-ray stop --force >/dev/null 2>&1 || true
+# quarl.main_rl initializes a fresh local Ray runtime with the four
+# Slurm-visible GPUs. Do not invoke the Ray CLI first: Ray 2.49.2 plus the
+# installed Click version crashes while constructing that CLI (Sentinel
+# deepcopy failure), and cleanup is unnecessary after the prior Slurm step and
+# its process cgroup have exited.
 
 # Standard SGLang SPMD rollout below. The old `sglang_async` name is only a
 # deprecated alias for this same QuarkSGLangRollout implementation.

@@ -17,7 +17,7 @@ if [[ $# -lt 1 ]]; then
     exit 2
 fi
 
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
+WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
 CANONICAL_REPO=$WS/projects/harness/SSP
 STAGED_REPO=${2:-$WS/projects/harness/SSP_staging.Nu1yW6}
 RUN_NAME=$1
@@ -27,7 +27,7 @@ NODE_HOST=$(hostname -s)
 SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_smoke_memory_server.log
 
 source "$WS/miniconda3/etc/profile.d/conda.sh"
-conda activate ssp
+conda activate "$WS/miniconda3/envs/ssp_ms3"
 export PYTHONPATH="$WS/projects/harness/verl:$STAGED_REPO"
 export HF_HOME=$WS/hf_home
 export HF_HUB_OFFLINE=1

@@ -6,9 +6,9 @@
 set -euo pipefail
 
 STEP=${1:?usage: val_stage4.sh <global_step|init>}
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
+WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
 REPO=$WS/projects/harness/SSP
-PY=$WS/miniconda3/envs/ssp/bin/python
+PY=$WS/miniconda3/envs/ssp_ms3/bin/python
 # Slurm allocations are ephemeral -- these must be set per allocation
 # (e.g. SERVE_JOB=4837443 SERVICE_HOST=hkn1959), not left pointed at a dead job.
 SERVE_JOB="${SERVE_JOB:?set SERVE_JOB to the current jobid hosting the eval GPU}"

@@ -1,3 +1,4 @@
+import json
 import random
 from types import SimpleNamespace
 
@@ -59,10 +60,141 @@ def test_temporal_proposer_prompt_allows_supported_life_stage_granularity():
 
 def test_prefix_validation_refuses_near_duplicate_gate_without_parity():
     trainer = SimpleNamespace(disable_near_duplicate_gate=False)
+    trainer._run_prefix_refresh_candidates = (
+        MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
+    )
     run = MemSPRayTrainer._run_one_prefix_refresh_candidate.__get__(trainer)
 
     with pytest.raises(RuntimeError, match="Refusing mismatched train/validation"):
         run(0.0)
+
+
+def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
+    dispatches = []
+
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    def prepare(rows):
+        dispatches.append(rows)
+        return rows
+
+    def generate(rows, _timing, **kwargs):
+        assert kwargs == {
+            "phase": "prefix_refresh", "n": 1, "temperature": 0.7,
+        }
+        session_index = len(dispatches)
+        responses = []
+        for row_index, _row in enumerate(rows):
+            candidate_index = min(row_index, 2)
+            responses.append(json.dumps({
+                "add": [{
+                    "text": f"Alice candidate {candidate_index} session {session_index}",
+                    "source_span_ids": [f"s{session_index}:1"],
+                }],
+                "update": [],
+                "delete": [],
+            }))
+        return SimpleNamespace(batch={"responses": responses})
+
+    trainer = SimpleNamespace(
+        disable_near_duplicate_gate=True,
+        stream_sessions={"stream": [
+            {"session_id": "s1", "turns": [{"speaker": "A", "text": "Alice one"}]},
+            {"session_id": "s2", "turns": [{"speaker": "A", "text": "Alice two"}]},
+        ]},
+        actor_rollout_wg=SimpleNamespace(world_size=4),
+        tokenizer=FakeTokenizer(),
+        writer_retrieval_topk=10,
+        writer_native_thinking=False,
+        dense_entry_max_tokens=1000,
+        global_steps=0,
+        _prefix_budget=lambda _session, _stream: 1000,
+        _writer_reward_contract=lambda: "",
+        _dense_entry_token_count=lambda text: len(text.split()),
+        _prepare_solving_batch_from_data=prepare,
+        _generate_role_trajectories=generate,
+    )
+    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
+
+    candidates = run(0.7, 3)
+
+    # One 3-real + 1-padding dispatch per session.  The previous sequential
+    # implementation made three 1-real + 3-padding dispatches per session.
+    assert len(dispatches) == 2
+    assert [len(rows) for rows in dispatches] == [4, 4]
+    assert [row["extra_info"]["index"] for row in dispatches[0][:3]] == [0, 1, 2]
+    assert dispatches[0][3]["extra_info"]["refresh_stream_id"] == "__padding__"
+
+    assert len(candidates) == 3
+    for candidate_index, (snapshots, _totals, records, stats) in enumerate(candidates):
+        final_facts = [entry["fact"] for entry in snapshots["stream"][1]]
+        assert final_facts == [
+            f"Alice candidate {candidate_index} session 1",
+            f"Alice candidate {candidate_index} session 2",
+        ]
+        assert len(records) == 2
+        assert stats["stream"]["contract_valid_rate"] == 1.0
+
+
+def test_trajectory_dump_preserves_per_row_reward_values(tmp_path):
+    import torch
+
+    class FakeTokenizer:
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        config=SimpleNamespace(
+            trainer=SimpleNamespace(default_local_dir=str(tmp_path / "checkpoints"))
+        ),
+        tokenizer=FakeTokenizer(),
+        global_steps=3,
+        run_namespace="dump-test",
+        memory_budget=100,
+        answer_reward_metric="token_f1",
+    )
+    writer_batch = SimpleNamespace(batch={
+        "responses": ["writer zero", "writer one"],
+        "token_level_scores": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+    })
+    solver_batch = SimpleNamespace(
+        batch={
+            "responses": ["<answer>zero</answer>", "<answer>one</answer>"],
+            "token_level_scores": torch.tensor([[5.0, 6.0], [7.0, 8.0]]),
+        },
+        non_tensor_batch={"extra_info": [
+            {"writer_idx": 0, "q_idx": 0, "question": "q0", "answer": "zero"},
+            {"writer_idx": 1, "q_idx": 0, "question": "q1", "answer": "one"},
+        ]},
+    )
+    mem_records = [
+        {"episode_id": "e0", "memory_text": "m0", "n_tokens": 1},
+        {"episode_id": "e1", "memory_text": "m1", "n_tokens": 2},
+    ]
+    dump = MemSPRayTrainer._dump_memsp_step.__get__(trainer)
+
+    dump(
+        writer_batch, solver_batch, mem_records,
+        [[{"kind": "single_hop"}], [{"kind": "temporal"}]],
+        [[1], [0]],
+    )
+
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "trajectories" / "step_0003.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [record["writer_reward"] for record in records] == [3.0, 7.0]
+    assert [record["solver_reward"] for record in records] == [11.0, 15.0]
 
 
 def test_gate_c_equivalence_row_contains_answers_but_no_evidence():

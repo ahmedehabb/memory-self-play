@@ -1,6 +1,6 @@
 hydra:
   searchpath:
-    - file:///hkfs/work/workspace/scratch/tum_eyi5958-myspace2/projects/harness/verl/verl/trainer/config
+    - file:///hkfs/work/workspace/scratch/tum_eyi5958-myspace3/projects/harness/verl/verl/trainer/config
 
 defaults:
   - ppo_trainer

@@ -1525,10 +1525,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for sid, sessions in self.stream_sessions.items()
             }
         try:
-            candidates = [
-                self._run_one_prefix_refresh_candidate(temperature)
-                for _ in range(n_candidates)
-            ]
+            candidates = self._run_prefix_refresh_candidates(
+                temperature, n_candidates
+            )
         finally:
             self.stream_sessions = original_stream_sessions
 
@@ -1720,6 +1719,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         contract_valid_rate and final token count for that stream, used by the
         caller to select the best candidate per stream.
         """
+        return self._run_prefix_refresh_candidates(temperature, 1)[0]
+
+    def _run_prefix_refresh_candidates(
+        self, temperature: float, n_candidates: int
+    ) -> List[
+        Tuple[Dict[str, dict], Dict[str, float], List[dict], Dict[str, dict]]
+    ]:
+        """Rebuild independent prefix candidates in shared generation batches.
+
+        Every candidate retains its own chronological memory state.  At each
+        session, their independent prompts are co-batched before the existing
+        world-size padding is applied.  This keeps the number of real samples,
+        candidate scoring, and selection semantics unchanged while avoiding a
+        mostly-padding dispatch for every candidate.
+        """
+        if n_candidates < 1:
+            raise ValueError("prefix refresh requires at least one candidate")
         if not self.disable_near_duplicate_gate:
             raise RuntimeError(
                 "semantic near-duplicate gate is enabled for server-side training "
@@ -1735,12 +1751,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             validate_operation_targets, writer_ops_messages,
         )
 
-        states = {sid: [] for sid in self.stream_sessions}
-        next_ids = {sid: 0 for sid in self.stream_sessions}
-        snapshots = {sid: {} for sid in self.stream_sessions}
-        totals = Counter()
-        stream_contract_counts = {sid: [0, 0] for sid in self.stream_sessions}  # [valid, total]
-        refresh_records = []
+        states = [
+            {sid: [] for sid in self.stream_sessions}
+            for _ in range(n_candidates)
+        ]
+        next_ids = [
+            {sid: 0 for sid in self.stream_sessions}
+            for _ in range(n_candidates)
+        ]
+        snapshots = [
+            {sid: {} for sid in self.stream_sessions}
+            for _ in range(n_candidates)
+        ]
+        totals = [Counter() for _ in range(n_candidates)]
+        stream_contract_counts = [
+            {sid: [0, 0] for sid in self.stream_sessions}
+            for _ in range(n_candidates)
+        ]
+        refresh_records = [[] for _ in range(n_candidates)]
         world_size = self.actor_rollout_wg.world_size
         max_sessions = max(len(v) for v in self.stream_sessions.values())
         timing: Dict[str, float] = {}
@@ -1750,47 +1778,54 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if not active:
                 break
             rows = []
-            for slot, sid in enumerate(active):
-                session = self.stream_sessions[sid][t]
-                budget = self._prefix_budget(t + 1, sid)
-                # The writer only ever sees a retrieval-relevant SLICE of the
-                # bank (`working`, below) -- without an explicit bank-wide
-                # token count it has no way to tell "plenty of room" from
-                # "already near budget" and can only guess blindly at whether
-                # to add freely or consolidate first.
-                bank_tokens = sum(
-                    len(self.tokenizer.encode(charged_text(e), add_special_tokens=False))
-                    for e in states[sid]
-                )
-                working = retrieve_entries_multiquery(
-                    states[sid], session_turn_queries([session]),
-                    self.writer_retrieval_topk,
-                )
-                session_text = render_sessions([session])
-                prompt = WRITER_OPS_TEMPLATE.format(
-                    budget=budget,
-                    bank_tokens=bank_tokens,
-                    bank_entries=len(states[sid]),
-                    shown_entries=len(working),
-                    memory=render_memory(working),
-                    sessions=session_text,
-                ) + self._writer_reward_contract()
-                messages = writer_ops_messages(
-                    prompt, native_thinking=self.writer_native_thinking
-                )
-                rows.append({
-                    "data_source": "memsp_prefix_refresh",
-                    "prompt": messages,
-                    "ability": "memory-maintenance",
-                    "reward_model": {"style": "rule", "ground_truth": {"target": ["<refresh>"]}},
-                    "extra_info": {
-                        "index": slot, "refresh_stream_id": sid,
-                        "need_tools_kwargs": False,
-                    },
-                })
+            row_owners = []
+            for candidate_idx in range(n_candidates):
+                for sid in active:
+                    session = self.stream_sessions[sid][t]
+                    budget = self._prefix_budget(t + 1, sid)
+                    # The writer only ever sees a retrieval-relevant SLICE of
+                    # the bank (`working`, below) -- without an explicit
+                    # bank-wide token count it has no way to tell "plenty of
+                    # room" from "already near budget" and can only guess
+                    # blindly at whether to add freely or consolidate first.
+                    bank_tokens = sum(
+                        len(self.tokenizer.encode(charged_text(e), add_special_tokens=False))
+                        for e in states[candidate_idx][sid]
+                    )
+                    working = retrieve_entries_multiquery(
+                        states[candidate_idx][sid], session_turn_queries([session]),
+                        self.writer_retrieval_topk,
+                    )
+                    session_text = render_sessions([session])
+                    prompt = WRITER_OPS_TEMPLATE.format(
+                        budget=budget,
+                        bank_tokens=bank_tokens,
+                        bank_entries=len(states[candidate_idx][sid]),
+                        shown_entries=len(working),
+                        memory=render_memory(working),
+                        sessions=session_text,
+                    ) + self._writer_reward_contract()
+                    messages = writer_ops_messages(
+                        prompt, native_thinking=self.writer_native_thinking
+                    )
+                    row_index = len(rows)
+                    rows.append({
+                        "data_source": "memsp_prefix_refresh",
+                        "prompt": messages,
+                        "ability": "memory-maintenance",
+                        "reward_model": {
+                            "style": "rule",
+                            "ground_truth": {"target": ["<refresh>"]},
+                        },
+                        "extra_info": {
+                            "index": row_index,
+                            "refresh_stream_id": sid,
+                            "need_tools_kwargs": False,
+                        },
+                    })
+                    row_owners.append((candidate_idx, sid))
             # Worker dispatch requires a world-size multiple. Padding duplicates
             # generation only; padded responses are ignored below.
-            real_count = len(rows)
             while len(rows) % world_size:
                 padded = dict(rows[-1])
                 padded["extra_info"] = dict(rows[-1]["extra_info"])
@@ -1805,7 +1840,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 generated.batch["responses"], skip_special_tokens=True
             )
             responses = [strip_leading_think(r) for r in raw_responses]
-            for idx, sid in enumerate(active[:real_count]):
+            for idx, (candidate_idx, sid) in enumerate(row_owners):
                 session = self.stream_sessions[sid][t]
                 parsed_ops, diagnostics = parse_ops(
                     responses[idx], return_diagnostics=True
@@ -1820,7 +1855,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "error": f"invalid_provenance:{exc}",
                     })
                 target_error = validate_operation_targets(
-                    ops, (entry.get("id") for entry in states[sid])
+                    ops,
+                    (entry.get("id") for entry in states[candidate_idx][sid]),
                 )
                 if target_error:
                     ops = []
@@ -1841,26 +1877,41 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     for span_id in (op.get("source_span_ids") or [])
                     if str(span_id) in session_span_id_set
                 })
-                totals[f"{sid}::emitted"] += len(ops)
-                totals[f"{sid}::source_spans"] += len(session_span_ids)
-                totals[f"{sid}::source_spans_emitted"] += len(emitted_source_span_ids)
-                totals[f"{sid}::invalid"] += int(diagnostics.get("invalid_operations", 0))
-                totals[f"{sid}::partial"] += int(bool(diagnostics.get("partial", False)))
-                totals[f"{sid}::zero_op_responses"] += int(not ops)
-                stream_contract_counts[sid][0] += int(bool(diagnostics.get("contract_valid", False)))
-                stream_contract_counts[sid][1] += 1
-                states[sid], next_ids[sid], stats = apply_ops_locally(
-                    states[sid], ops, self._prefix_budget(t + 1, sid), next_ids[sid],
+                candidate_totals = totals[candidate_idx]
+                candidate_totals[f"{sid}::emitted"] += len(ops)
+                candidate_totals[f"{sid}::source_spans"] += len(session_span_ids)
+                candidate_totals[f"{sid}::source_spans_emitted"] += len(
+                    emitted_source_span_ids
+                )
+                candidate_totals[f"{sid}::invalid"] += int(
+                    diagnostics.get("invalid_operations", 0)
+                )
+                candidate_totals[f"{sid}::partial"] += int(
+                    bool(diagnostics.get("partial", False))
+                )
+                candidate_totals[f"{sid}::zero_op_responses"] += int(not ops)
+                candidate_counts = stream_contract_counts[candidate_idx][sid]
+                candidate_counts[0] += int(
+                    bool(diagnostics.get("contract_valid", False))
+                )
+                candidate_counts[1] += 1
+                candidate_state = states[candidate_idx]
+                candidate_next_ids = next_ids[candidate_idx]
+                candidate_state[sid], candidate_next_ids[sid], stats = apply_ops_locally(
+                    candidate_state[sid], ops, self._prefix_budget(t + 1, sid),
+                    candidate_next_ids[sid],
                     count_tokens=lambda text: len(
                         self.tokenizer.encode(text, add_special_tokens=False)
                     ),
                     entry_token_limit=self.dense_entry_max_tokens,
                     count_entry_tokens=self._dense_entry_token_count,
                 )
-                snapshots[sid][t] = [dict(entry) for entry in states[sid]]
+                snapshots[candidate_idx][sid][t] = [
+                    dict(entry) for entry in candidate_state[sid]
+                ]
                 for k, v in stats.items():
-                    totals[f"{sid}::{k}"] += v
-                refresh_records.append({
+                    candidate_totals[f"{sid}::{k}"] += v
+                refresh_records[candidate_idx].append({
                     "step": self.global_steps,
                     "stream_id": sid,
                     "session_index": t,
@@ -1880,33 +1931,39 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     ),
                     "parse_diagnostics": diagnostics,
                     "apply_stats": stats,
-                    "memory_entries": len(states[sid]),
+                    "memory_entries": len(candidate_state[sid]),
                     "memory_tokens": sum(
                         len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
-                        for entry in states[sid]
+                        for entry in candidate_state[sid]
                     ),
                 })
 
-        per_stream_stats = {}
-        for sid in self.stream_sessions:
-            valid, total = stream_contract_counts[sid]
-            final_tokens = 0
-            if snapshots[sid]:
-                last_t = max(snapshots[sid])
-                final_tokens = sum(
-                    len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
-                    for entry in snapshots[sid][last_t]
-                )
-            per_stream_stats[sid] = {
-                "contract_valid_rate": valid / max(1, total),
-                "transaction_rejections": sum(
-                    int(record.get("apply_stats", {}).get("transaction_rejected", 0))
-                    for record in refresh_records
-                    if record.get("stream_id") == sid
-                ),
-                "final_tokens": final_tokens,
-            }
-        return snapshots, totals, refresh_records, per_stream_stats
+        candidates = []
+        for candidate_idx in range(n_candidates):
+            per_stream_stats = {}
+            for sid in self.stream_sessions:
+                valid, total = stream_contract_counts[candidate_idx][sid]
+                final_tokens = 0
+                if snapshots[candidate_idx][sid]:
+                    last_t = max(snapshots[candidate_idx][sid])
+                    final_tokens = sum(
+                        len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
+                        for entry in snapshots[candidate_idx][sid][last_t]
+                    )
+                per_stream_stats[sid] = {
+                    "contract_valid_rate": valid / max(1, total),
+                    "transaction_rejections": sum(
+                        int(record.get("apply_stats", {}).get("transaction_rejected", 0))
+                        for record in refresh_records[candidate_idx]
+                        if record.get("stream_id") == sid
+                    ),
+                    "final_tokens": final_tokens,
+                }
+            candidates.append((
+                snapshots[candidate_idx], totals[candidate_idx],
+                refresh_records[candidate_idx], per_stream_stats,
+            ))
+        return candidates
 
     def _replace_with_online_prefixes(self, batch: DataProto) -> DataProto:
         """Retokenize episode prompts using the latest refreshed prefix states."""
@@ -3718,6 +3775,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         solver_text = self.tokenizer.batch_decode(
             solver_batch.batch["responses"], skip_special_tokens=True
         )
+        # Reduce each row once.  Calling ``sum().item()`` inside the solver-row
+        # loop repeated the same writer reduction for every question branch
+        # and forced hundreds of tiny device/host synchronizations while
+        # writing a typical full-self-play artifact.
+        writer_rewards = (
+            writer_batch.batch["token_level_scores"]
+            .sum(dim=-1)
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        solver_rewards = (
+            solver_batch.batch["token_level_scores"]
+            .sum(dim=-1)
+            .detach()
+            .cpu()
+            .tolist()
+        )
         solver_extra = solver_batch.non_tensor_batch["extra_info"]
         suffix = "" if batch_idx is None else f"_batch_{batch_idx:02d}"
         path = os.path.join(out_dir, f"step_{self.global_steps:04d}{suffix}.jsonl")
@@ -3726,9 +3801,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ex = solver_extra[k]
                 i, j = int(ex["writer_idx"]), int(ex["q_idx"])
                 prediction = extract_answer(response)
-                writer_reward = float(
-                    writer_batch.batch["token_level_scores"][i].sum().item()
-                )
+                writer_reward = float(writer_rewards[i])
                 record = {
                     "step": self.global_steps,
                     "run": self.run_namespace,
@@ -3788,9 +3861,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "solver_search_efficiency_penalty": ex.get(
                         "solver_search_efficiency_penalty", 0.0
                     ),
-                    "solver_reward": float(
-                        solver_batch.batch["token_level_scores"][k].sum().item()
-                    ),
+                    "solver_reward": float(solver_rewards[k]),
                 }
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -4259,16 +4330,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     solver_gen.batch["token_level_scores"] = solver_rewards
                     metrics.update(memsp_metrics)
 
-                    self._dump_memsp_step(
-                        writer_batch, solver_gen, mem_records, questions_per_mem, c
-                    )
-                    if (
-                        self.live_proposer_enabled
-                        and prop_gen is not None
-                    ):
-                        self._dump_proposer_step(
-                            prop_gen, prop_cands, prop_tasks, solver_gen
+                    with marked_timer("artifact_dump", timing_raw):
+                        self._dump_memsp_step(
+                            writer_batch, solver_gen, mem_records, questions_per_mem, c
                         )
+                        if (
+                            self.live_proposer_enabled
+                            and prop_gen is not None
+                        ):
+                            self._dump_proposer_step(
+                                prop_gen, prop_cands, prop_tasks, solver_gen
+                            )
 
                     # ---- updates: solver branch selection ----
                     # The judge filter's stated job is to keep unanswerable

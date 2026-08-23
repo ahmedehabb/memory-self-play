@@ -3,9 +3,9 @@
 # the service node; it does not allocate or release Slurm resources.
 set -euo pipefail
 
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2
+WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
 REPO=$WS/projects/harness/SSP
-PY=$WS/miniconda3/envs/ssp/bin/python
+PY=$WS/miniconda3/envs/ssp_ms3/bin/python
 if [[ -z "${MODEL_PATH:-}" ]]; then
     echo "FATAL: MODEL_PATH must be the exact actor tokenizer snapshot" >&2
     exit 2
