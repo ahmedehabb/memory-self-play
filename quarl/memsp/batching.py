@@ -251,3 +251,19 @@ def resolve_role_optimizer_steps(
     if role_optimizer_steps_by_role and role in role_optimizer_steps_by_role:
         return int(role_optimizer_steps_by_role[role])
     return int(role_optimizer_steps)
+
+
+def last_active_role(
+    update_order: Sequence[str], role_batches: Dict[str, object | None]
+) -> str | None:
+    """Return the final role that will actually update in one outer iteration.
+
+    The shared actor's learning-rate scheduler must advance once per complete
+    self-play iteration, after every non-empty role batch has trained.  Advancing
+    inside every role-level ``update_actor`` call gives roles in the same
+    iteration different learning rates and turns a five-step warmup into fewer
+    than two three-role iterations.
+    """
+
+    active = [role for role in update_order if role_batches.get(role) is not None]
+    return active[-1] if active else None

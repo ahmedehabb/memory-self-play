@@ -2,6 +2,7 @@ import logging
 import math
 import os
 import warnings
+from contextlib import contextmanager
 from functools import partial
 
 import torch
@@ -22,6 +23,32 @@ from quarl.utils.patch.chat_template import switch_apply_chat_template
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@contextmanager
+def maybe_pause_scheduler_step(scheduler, *, advance: bool):
+    """Suppress one upstream scheduler ``step`` call when ``advance`` is false.
+
+    VERL advances the actor scheduler at the end of every ``update_actor``.
+    MemSP calls that method once per active role even though all roles share one
+    policy and belong to one outer iteration.  Temporarily shadowing only the
+    ``step`` method preserves the upstream update implementation and LR logging
+    while letting the trainer select the one role that closes the iteration.
+    """
+
+    if advance or scheduler is None:
+        yield
+        return
+    had_instance_step = "step" in getattr(scheduler, "__dict__", {})
+    previous_instance_step = getattr(scheduler, "__dict__", {}).get("step")
+    scheduler.step = lambda *args, **kwargs: None
+    try:
+        yield
+    finally:
+        if had_instance_step:
+            scheduler.step = previous_instance_step
+        else:
+            del scheduler.step
 
 
 def role_update_minibatch_size(
@@ -148,6 +175,9 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             role_optimizer_steps=int(data.meta_info.get("role_optimizer_steps", 1)),
         )
         self.actor.config.ppo_mini_batch_size = selected
+        advance_lr_scheduler = bool(
+            data.meta_info.get("advance_lr_scheduler", True)
+        )
         probe_alignment = bool(data.meta_info.get("gradient_alignment_probe", False))
         role = str(data.meta_info.get("memsp_role", "unknown"))
         outer_step = int(data.meta_info.get("global_steps", -1))
@@ -166,7 +196,11 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
 
             self.actor._optimizer_step = _optimizer_step_with_fingerprint
         try:
-            output = super().update_actor(data)
+            with maybe_pause_scheduler_step(
+                getattr(self, "actor_lr_scheduler", None),
+                advance=advance_lr_scheduler,
+            ):
+                output = super().update_actor(data)
         finally:
             if probe_alignment:
                 self.actor._optimizer_step = original_optimizer_step
@@ -184,6 +218,9 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         output.meta_info["metrics"]["actor/update_rows_local"] = len(data)
         output.meta_info["metrics"]["actor/full_role_batch_update"] = float(
             full_role_batch
+        )
+        output.meta_info["metrics"]["actor/lr_scheduler_advanced"] = float(
+            advance_lr_scheduler
         )
         if probe_alignment and captured_fingerprints:
             fingerprint = torch.stack(captured_fingerprints).mean(0)

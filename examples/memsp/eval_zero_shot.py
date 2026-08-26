@@ -33,6 +33,7 @@ from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally, charged_text, parse_ops,
     render_memory, render_sessions,
 )
+from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
 
 SOLVER_SYSTEM = "You are a helpful assistant answering questions from your long-term memory."
 SOLVER_SEARCH_TEMPLATE = (
@@ -103,7 +104,8 @@ def load_longmemeval(path, limit):
 
 def load_locomo(path, limit):
     convs = []
-    for sample in json.load(open(path))[: limit or None]:
+    samples = apply_locomo_qa_repairs(json.load(open(path)))
+    for sample in samples[: limit or None]:
         conv = sample["conversation"]
         sessions, k = [], 1
         while f"session_{k}" in conv:

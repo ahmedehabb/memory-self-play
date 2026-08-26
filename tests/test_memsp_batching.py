@@ -7,6 +7,7 @@ import pytest
 
 from quarl.memsp.batching import (
     align_question_groups,
+    last_active_role,
     select_diverse_questions,
     select_unique_questions,
     shuffle_solver_prompt_rows,
@@ -32,6 +33,19 @@ def test_post_gate_selection_balances_qtypes_and_evidence_before_refill():
     # the dominant single-hop bucket receive another slot.
     assert [question["_prop_k"] for question in selected] == [0, 3, 4, 2]
     assert len({tuple(question["evidence_ids"]) for question in selected}) == 4
+
+
+def test_lr_scheduler_advances_after_last_nonempty_role_only():
+    order = ["writer", "solver", "qproposer"]
+    assert last_active_role(order, {
+        "writer": object(), "solver": object(), "qproposer": object(),
+    }) == "qproposer"
+    assert last_active_role(order, {
+        "writer": object(), "solver": object(), "qproposer": None,
+    }) == "solver"
+    assert last_active_role(order, {
+        "writer": None, "solver": None, "qproposer": None,
+    }) is None
 
 
 def test_writer_working_set_rank_interleaves_turn_queries():

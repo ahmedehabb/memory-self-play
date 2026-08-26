@@ -20,6 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from quarl.memsp.stage2_prompts import normalize_entry, retrieve_entries, solver_view  # noqa: E402
+from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
 
 
 def render_solver_memory(entries):
@@ -106,7 +107,8 @@ def main():
     args = p.parse_args()
 
     wanted = {s.strip().removeprefix("locomo_") for s in args.streams.split(",") if s.strip()}
-    samples = [s for s in json.load(open(args.raw)) if not wanted or s["sample_id"] in wanted]
+    repaired = apply_locomo_qa_repairs(json.load(open(args.raw)))
+    samples = [s for s in repaired if not wanted or s["sample_id"] in wanted]
     tasks = []
     for sample in samples:
         sid = f"locomo_{sample['sample_id']}"

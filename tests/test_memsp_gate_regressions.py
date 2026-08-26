@@ -4,9 +4,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarl.memsp.live_proposer import gate_candidate, temporal_answer_is_bare_relative
+from quarl.memsp.live_proposer import (
+    build_proposer_row,
+    gate_candidate,
+    proposer_format_contract_violation,
+    question_requests_time,
+    temporal_answer_contract_violation,
+    temporal_answer_is_bare_relative,
+)
 from quarl.memsp.question_factory import Factory
-from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer
+from quarl.trainer.ppo.memsp_ray_trainer import (
+    MemSPRayTrainer,
+    _combine_gate_a_verdict,
+)
 
 
 @pytest.mark.parametrize(
@@ -40,6 +50,170 @@ def test_temporal_gate_accepts_anchored_answers(answer):
     assert not temporal_answer_is_bare_relative(answer)
 
 
+def test_temporal_gate_rejects_invented_day_for_bare_week_evidence():
+    spans = [{
+        "text": "John: Last week I visited the veterans' hospital.",
+        "timestamp": "3:34 pm on 17 July, 2023",
+    }]
+    assert temporal_answer_contract_violation("10 July 2023", spans) == (
+        "unsupported_day_precision_from_week_period"
+    )
+    assert temporal_answer_contract_violation(
+        "the week before 17 July 2023", spans
+    ) is None
+
+
+def test_temporal_gate_preserves_mechanical_and_coarse_granularity():
+    assert temporal_answer_contract_violation(
+        "28 July 2023",
+        [{"text": "Maria: I got a puppy two weeks ago."}],
+    ) is None
+    assert temporal_answer_contract_violation(
+        "March 2023",
+        [{"text": "John: I attended the convention last month."}],
+    ) is None
+    assert temporal_answer_contract_violation(
+        "the weekend of 15 July 2023",
+        [{"text": "Maria: I went hiking last weekend."}],
+    ) is None
+
+
+def test_temporal_gate_checks_exact_relative_date_arithmetic():
+    spans = [{
+        "text": "Maria: I got a puppy two weeks ago.",
+        "timestamp": "12:10 am on 11 August, 2023",
+    }]
+    assert temporal_answer_contract_violation("28 July 2023", spans) is None
+    assert temporal_answer_contract_violation("29 July 2023", spans) == (
+        "incorrect_mechanical_relative_date"
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "When did Maria start aerial yoga?",
+        "What activity does Maria use for peace, and when did she start it?",
+        "What year did John graduate?",
+        "How long ago did Maria move?",
+    ],
+)
+def test_temporal_clause_detection_is_independent_of_qtype(question):
+    assert question_requests_time(question)
+
+
+def test_multihop_temporal_clause_cannot_bypass_gate_t():
+    spans = [
+        {
+            "span_id": "s2:1", "session_id": "s2", "source_kind": "current",
+            "timestamp": "12 June 2023", "text": "Maria: Aerial yoga helps me switch off.",
+        },
+        {
+            "span_id": "s1:1", "session_id": "s1", "source_kind": "historical",
+            "timestamp": "17 December 2022", "text": "Maria: I just started aerial yoga.",
+        },
+    ]
+    rec = gate_candidate(
+        Factory(), sessions=[], stream_id="stream",
+        q="What activity helps Maria relax, and when did she start it?",
+        a="aerial yoga, recently", spans=spans, qtype="multi_hop",
+        rng=random.Random(0), skip_dedup=True,
+        gate_t_hard_reject=False,
+        precomputed_gate_a={"passed": True},
+        precomputed_gate_b={"passed": True},
+        precomputed_gate_c={"passed": True},
+    )
+    assert rec["gates"]["T_absolute_answer"]["reason"] == "relative_answer"
+    assert rec["gate_t_shadow_failed"] is True
+    assert rec["eligible_for_role_training"] is False
+
+
+def test_temporal_proposer_receives_objective_granularity_hints():
+    spans = [{
+        "span_id": "s30:1",
+        "session_id": "s30",
+        "source_kind": "current",
+        "timestamp": "12:10 am on 11 August, 2023",
+        "text": "Maria: I got a puppy two weeks ago.",
+    }]
+    prompt = build_proposer_row(
+        "w", "stream", "temporal", spans, 0, context_spans=spans
+    )["prompt"][1]["content"]
+    assert "'two weeks ago' = 28 July 2023" in prompt
+
+    week_span = [{
+        **spans[0],
+        "span_id": "s24:1",
+        "timestamp": "3:34 pm on 17 July, 2023",
+        "text": "John: Last week I visited the veterans' hospital.",
+    }]
+    prompt = build_proposer_row(
+        "w", "stream", "temporal", week_span, 0, context_spans=week_span
+    )["prompt"][1]["content"]
+    assert "the week before 17 July 2023" in prompt
+    assert "no invented event day" in prompt
+
+
+def test_format_gate_rejects_unresolved_template_placeholder():
+    assert proposer_format_contract_violation(
+        "What did [Name] do earlier and later?", "aerial yoga; volunteering"
+    ) == "unresolved_template_placeholder"
+
+
+def test_multihop_prompt_does_not_teach_generic_change_wrappers():
+    spans = [
+        {
+            "span_id": "s2:1", "session_id": "s2", "source_kind": "current",
+            "timestamp": "2 February 2023", "text": "Jo: I now visit the yoga studio often.",
+        },
+        {
+            "span_id": "s1:1", "session_id": "s1", "source_kind": "historical",
+            "timestamp": "1 January 2023", "text": "Jo: A colleague invited me to beginner yoga.",
+        },
+    ]
+    prompt = build_proposer_row(
+        "w", "stream", "multi_hop", spans, 0, context_spans=[spans[0]],
+        composition_mode="evidence_driven",
+    )["prompt"][1]["content"]
+
+    assert 'wording such as "earlier ... and later ..."' not in prompt
+    assert 'Do NOT use "changed", "shifted", "transitioned"' in prompt
+    assert "Two different projects, trips, events, activities, or people" in prompt
+    assert "Shared vocabulary alone is not coreference" in prompt
+
+
+def test_gate_a_calibrates_event_identity_and_unresolved_coreference():
+    template = MemSPRayTrainer.SOLVER_QUESTION_QUALITY_TEMPLATE
+    assert "two projects, not one project whose focus changed" in template
+    assert "same person and concrete activity" in template
+    assert "cannot be resolved to the earlier project" in template
+    assert "Repeated generic words such as project, event, support, care" in template
+
+
+def test_gate_a_rescues_only_temporal_protocol_inconclusive_with_support():
+    assert _combine_gate_a_verdict(
+        quality_verdict=None,
+        support_verdict="correct",
+        hidden_exact=False,
+        qtype="temporal",
+        temporal_contract_ok=True,
+    ) == "correct"
+    assert _combine_gate_a_verdict(
+        quality_verdict=None,
+        support_verdict="correct",
+        hidden_exact=False,
+        qtype="multi_hop",
+        temporal_contract_ok=True,
+    ) == "inconclusive"
+    assert _combine_gate_a_verdict(
+        quality_verdict="invalid",
+        support_verdict="correct",
+        hidden_exact=True,
+        qtype="temporal",
+        temporal_contract_ok=True,
+    ) == "incorrect"
+
+
 def test_candidate_support_prompt_resolves_calendar_relations():
     prompt = MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE.format(
         information_json="[]",
@@ -56,6 +230,30 @@ def test_temporal_proposer_prompt_allows_supported_life_stage_granularity():
     prompt = WHOLE_SESSION_INSTRUCTIONS["temporal"]
     assert "coarse life stage" in prompt
     assert "do not invent a calendar date" in prompt
+
+
+def test_relative_temporal_gate_can_be_preserved_as_shadow_review():
+    span = {
+        "span_id": "s1:1",
+        "session_id": "s1",
+        "timestamp": "2023-01-01",
+        "text": "Alice: I went there last year.",
+    }
+    rec = gate_candidate(
+        Factory(), sessions=[], stream_id="stream",
+        q="When did Alice go there?", a="last year", spans=[span],
+        qtype="temporal", rng=random.Random(0), skip_dedup=True,
+        gate_t_hard_reject=False,
+        precomputed_gate_a={"passed": True},
+        precomputed_gate_b={"passed": True},
+        precomputed_gate_c={"passed": True},
+    )
+    assert rec["valid"] is True
+    assert rec["gate_t_shadow_failed"] is True
+    assert rec["gate_t_hard_reject_enabled"] is False
+    assert rec["gates"]["T_absolute_answer"]["reason"] == "relative_answer"
+    assert rec["review_required"] is True
+    assert rec["eligible_for_role_training"] is False
 
 
 def test_prefix_validation_refuses_near_duplicate_gate_without_parity():
@@ -321,7 +519,7 @@ def test_gate_b_does_not_repeat_quality_vote_and_gate_c_compares_hidden_answer()
     )
     assert "question_quality_verdict_samples" not in gate_b[0]
     assert gate_c[0]["verification_mode"] == (
-        "candidate_hidden_no_memory_answer_equivalence"
+        "candidate_hidden_public_prior_answer_equivalence"
     )
     assert gate_a[0]["passed"] is True
     assert gate_b[0]["passed"] is True
@@ -448,6 +646,25 @@ def test_gate_a_partial_hidden_date_overlap_cannot_rescue_rejection():
     assert 0.5 < gate_a[0]["empirical_f1"] < 1.0
     assert gate_a[0]["candidate_verdict"] == "incorrect"
     assert gate_a[0]["passed"] is False
+
+
+def test_gate_b_exact_hidden_answer_rescues_wrong_support_verdict():
+    _gate_a, gate_b, _gate_c, _ = _run_single_candidate_gate_verification(
+        evidence_responses=[
+            "<verdict>Valid</verdict><answer>Rex</answer>",
+            "<answer>Rex</answer>",
+            "<answer>Unknown</answer>",
+        ],
+        support_responses=[
+            "<answer>Correct</answer>",
+            "<answer>Incorrect</answer>",
+            "<answer>Incorrect</answer>",
+        ],
+    )
+    assert gate_b[0]["empirical_f1"] == pytest.approx(1.0)
+    assert gate_b[0]["candidate_support_verdict_samples"] == ["incorrect"]
+    assert gate_b[0]["candidate_verdict"] == "correct"
+    assert gate_b[0]["passed"] is True
 
 
 def test_gate_b_malformed_support_verdict_is_inconclusive_not_a_pass():

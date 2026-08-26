@@ -13,6 +13,16 @@ tools:
       # be eligible. 0.0 is a no-op (matches pre-threshold behavior); bm25
       # ignores this and keeps its own lexical-overlap eligibility gate.
       min_score: 0.0
+      # Optional model-specific instruction applied only inside the dense
+      # encoder. Empty preserves historical behavior.
+      dense_query_prefix: ""
+      # Hybrid only: 0.5 is the historical equal lexical/semantic blend.
+      dense_weight: 0.5
+      # On the first call, rank the environment-bound original question beside
+      # the model's focused query and deduplicate their result union. Existing
+      # Stage-4 failures almost always stopped after one focused query even
+      # when the gold-backed entry ranked outside its top-k.
+      include_bound_question_query: true
       type: native
     tool_schema:
       type: function

@@ -12,6 +12,8 @@
 # Usage: srun --overlap --jobid=<id> --ntasks=1 --nodes=1 \
 #          bash scripts/launch_overfit_ladder.sh <STAGE_NAME> <RUN_NAME>
 # STAGE_NAME in: stage0_k0 stage1_k0to2 stage2_k0to9 stage3_k0to19 stage4_full_conv41
+# A promotion/scaling scout may keep the stage-4 mechanism while supplying
+# explicit train/validation files through LADDER_{TRAIN,VAL}_FILE_OVERRIDE.
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
@@ -29,9 +31,20 @@ MEMORY_PORT=${MEMORY_PORT:-18104}
 NODE_HOST=$(hostname -s)
 SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_memory_server.log
 
-DATA_FILE="$CANONICAL_REPO/data/streams/overfit_ladder/${STAGE_NAME}.parquet"
-if [[ ! -f "$DATA_FILE" ]]; then
-    echo "FATAL: unknown stage '$STAGE_NAME', no file at $DATA_FILE" >&2
+DEFAULT_DATA_FILE="$CANONICAL_REPO/data/streams/overfit_ladder/${STAGE_NAME}.parquet"
+TRAIN_DATA_FILE=${LADDER_TRAIN_FILE_OVERRIDE:-$DEFAULT_DATA_FILE}
+# Even a one-conversation capacity ladder needs a disjoint validation signal.
+# Reusing the training conversation made the old Stage-4 number an in-domain
+# pipeline probe, not validation.  An explicit override may choose another
+# held-out file, but the overlap check below always rejects shared stream_ids.
+DEFAULT_VAL_DATA_FILE="$CANONICAL_REPO/data/streams/locomo_2val_conv26_49_full.parquet"
+VAL_DATA_FILE=${LADDER_VAL_FILE_OVERRIDE:-$DEFAULT_VAL_DATA_FILE}
+if [[ ! -f "$TRAIN_DATA_FILE" ]]; then
+    echo "FATAL: no training data for '$STAGE_NAME' at $TRAIN_DATA_FILE" >&2
+    exit 2
+fi
+if [[ ! -f "$VAL_DATA_FILE" ]]; then
+    echo "FATAL: no validation data for '$STAGE_NAME' at $VAL_DATA_FILE" >&2
     exit 2
 fi
 
@@ -82,6 +95,9 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 
+python3 "$CANONICAL_REPO/examples/memsp/check_train_val_stream_overlap.py" \
+    --train "$TRAIN_DATA_FILE" --val "$VAL_DATA_FILE"
+
 python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
     --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
     --tokenizer "$ACTOR_PATH" --embedding_model BAAI/bge-small-en-v1.5 \
@@ -110,8 +126,8 @@ export OUTPUT_ROOT=$CANONICAL_REPO/outputs
 export ACTOR_PATH
 export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
-export TRAIN_FILE=$DATA_FILE
-export VAL_FILE=$DATA_FILE
+export TRAIN_FILE=$TRAIN_DATA_FILE
+export VAL_FILE=$VAL_DATA_FILE
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST
 # Many cheap steps: the point is watching reward/F1 saturate under repeated
@@ -146,11 +162,13 @@ case "$TOOL_BACKEND" in
         ;;
 esac
 export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
-export ENABLE_GATE_D=${ENABLE_GATE_D:-true}
+export ENABLE_GATE_D=${ENABLE_GATE_D:-false}
 export DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-true}
 export ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}
-export GATE_A_HARD_REJECT=${GATE_A_HARD_REJECT:-true}
+export GATE_A_HARD_REJECT=${GATE_A_HARD_REJECT:-false}
 export GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-false}
+export GATE_T_HARD_REJECT=${GATE_T_HARD_REJECT:-false}
+export GATE_C_HARD_REJECT=${GATE_C_HARD_REJECT:-false}
 export GATE_AB_JOINT_CONTRADICTION_HARD_REJECT=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT:-false}
 export ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
 case "$ANSWER_REWARD_METRIC" in
@@ -180,6 +198,8 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.verification_f1_threshold=0.5 \
     memsp.m7.gate_a_hard_reject=${GATE_A_HARD_REJECT} \
     memsp.m7.gate_b_hard_reject=${GATE_B_HARD_REJECT} \
+    memsp.m7.gate_t_hard_reject=${GATE_T_HARD_REJECT} \
+    memsp.m7.gate_c_hard_reject=${GATE_C_HARD_REJECT} \
     memsp.m7.gate_ab_joint_contradiction_hard_reject=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT} \
     memsp.m7.enable_gate_mh=${ENABLE_GATE_MH} \
     memsp.gates.enable_gate_d=${ENABLE_GATE_D} \

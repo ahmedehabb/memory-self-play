@@ -816,6 +816,8 @@ def test_conflicting_fields_and_repeated_targets_reject_atomically(client):
     ("backend", "typo"),
     ("topk", 0),
     ("min_score", -0.01),
+    ("dense_weight", 1.01),
+    ("dense_query_prefix", "x" * 257),
 ])
 def test_search_rejects_invalid_configuration(client, field, value):
     payload = {
@@ -835,6 +837,7 @@ class _FakeDenseEncoder:
         "CURRENT: Alice works at Acme Corp as a software engineer": [1.0, 0.0],
         "CURRENT: Bob enjoys eating pizza on weekends": [0.0, 1.0],
         "Alice's job": [1.0, 0.0],
+        "retrieve: Alice's job": [1.0, 0.0],
     }
 
     def encode(self, texts):
@@ -855,6 +858,65 @@ def test_dense_search_min_score_zero_is_a_no_op_matching_prior_behavior(client, 
     # Default min_score=0.0: the unrelated entry (cosine 0.0) is still
     # eligible and returned, exactly matching pre-threshold behavior.
     assert len(hits) == 2
+
+
+def test_dense_query_prefix_is_applied_only_to_encoder_query(client, monkeypatch):
+    encoder = _FakeDenseEncoder()
+    encoded = []
+    original_encode = encoder.encode
+
+    def capture(texts):
+        encoded.extend(texts)
+        return original_encode(texts)
+
+    encoder.encode = capture
+    monkeypatch.setattr(memory_server, "_dense_encoder", encoder)
+    client.post("/write", json={
+        "episode_id": "dense-prefix",
+        "entries": ["Alice works at Acme Corp as a software engineer"],
+    })
+    client.post("/commit", json={"episode_id": "dense-prefix"})
+
+    hits = client.post("/search", json={
+        "episode_id": "dense-prefix",
+        "queries": ["Alice's job"],
+        "backend": "dense",
+        "dense_query_prefix": "retrieve: ",
+    }).json()["result"][0]
+
+    assert len(hits) == 1
+    assert "retrieve: Alice's job" in encoded
+
+
+def test_hybrid_dense_weight_changes_ranking_and_half_preserves_old_scale(client, monkeypatch):
+    monkeypatch.setattr(memory_server, "_dense_encoder", _FakeDenseEncoder())
+    client.post("/write", json={
+        "episode_id": "hybrid-weight",
+        "entries": [
+            "Alice works at Acme Corp as a software engineer",
+            "Bob enjoys eating pizza on weekends",
+        ],
+    })
+    client.post("/commit", json={"episode_id": "hybrid-weight"})
+
+    dense_only = client.post("/search", json={
+        "episode_id": "hybrid-weight",
+        "queries": ["Alice's job"],
+        "backend": "hybrid",
+        "dense_weight": 1.0,
+        "return_scores": True,
+    }).json()["result"][0]
+    half = client.post("/search", json={
+        "episode_id": "hybrid-weight",
+        "queries": ["Alice's job"],
+        "backend": "hybrid",
+        "dense_weight": 0.5,
+        "return_scores": True,
+    }).json()["result"][0]
+
+    assert dense_only[0]["document"]["fact"].startswith("Alice")
+    # Equal weighting retains the historical normalized-sum score range.
+    assert half[0]["score"] == pytest.approx(1.0)
 
 
 class _FixedMaxPositionsDenseEncoder(_FakeDenseEncoder):

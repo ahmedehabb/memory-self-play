@@ -57,6 +57,9 @@ def test_real_init_sets_every_attribute_execute_depends_on(monkeypatch):
     assert tool._stopwords == {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
     assert tool.max_query_tokens == 512
     assert tool._dense_tokenizer is not None
+    assert tool.dense_query_prefix == ""
+    assert tool.dense_weight == 0.5
+    assert tool.include_bound_question_query is False
 
 
 def _tool(results):
@@ -64,6 +67,8 @@ def _tool(results):
     tool.topk = 16
     tool.backend = "bm25"
     tool.min_score = 0.0
+    tool.dense_query_prefix = ""
+    tool.dense_weight = 0.5
     tool.max_search_calls = 2
     tool._dense_tokenizer = None
     tool.max_query_tokens = None
@@ -95,6 +100,38 @@ def _tool(results):
 
     tool._post = post
     return tool, calls
+
+
+def test_search_passes_dense_retrieval_controls_to_server(monkeypatch):
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice works."}]]])
+    tool.backend = "hybrid"
+    tool.dense_query_prefix = "retrieve: "
+    tool.dense_weight = 0.75
+
+    _execute(tool, ["Alice employment"])
+
+    payload = calls[0][1]
+    assert payload["dense_query_prefix"] == "retrieve: "
+    assert payload["dense_weight"] == pytest.approx(0.75)
+
+
+def test_first_search_fuses_model_query_with_bound_original_question():
+    tool, calls = _tool([[
+        [{"id": "m1", "fact": "Maria has friends from church."}],
+        [{"id": "m2", "fact": "Maria met friends at the gym."}],
+    ]])
+    tool.include_bound_question_query = True
+    tool._instance_dict["request"]["bound_question"] = "Where has Maria made friends?"
+
+    response, metrics = _execute(tool, ["Maria friends location"])
+
+    assert calls[0][1]["queries"] == [
+        "Maria friends location",
+        "Where has Maria made friends?",
+    ]
+    assert [item["id"] for item in response["result"]] == ["m1", "m2"]
+    assert response["bound_question_query_added"] is True
+    assert metrics["bound_question_queries"] == 1
 
 
 def _execute(tool, queries):

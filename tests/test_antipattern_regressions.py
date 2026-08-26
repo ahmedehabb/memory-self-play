@@ -21,7 +21,7 @@ from quarl.memsp.scoring import (
 )
 from quarl.memsp.batching import resolve_role_optimizer_steps
 from quarl.memsp.stage2_prompts import resolve_relative_dates_in_fact
-from quarl.worker.fsdp_worker import role_update_minibatch_size
+from quarl.worker.fsdp_worker import maybe_pause_scheduler_step, role_update_minibatch_size
 
 
 # --------------------------------------------------------------------------
@@ -76,6 +76,26 @@ def test_non_full_role_update_ignores_role_optimizer_steps():
     assert role_update_minibatch_size(
         256, 8, 1, full_role_batch_update=False, role_optimizer_steps=4
     ) == 8
+
+
+def test_role_level_updates_can_share_one_outer_iteration_scheduler_step():
+    class Scheduler:
+        def __init__(self):
+            self.calls = 0
+
+        def step(self):
+            self.calls += 1
+
+    scheduler = Scheduler()
+    with maybe_pause_scheduler_step(scheduler, advance=False):
+        scheduler.step()
+    assert scheduler.calls == 0
+    # The original bound method must be restored after the context exits.
+    scheduler.step()
+    assert scheduler.calls == 1
+    with maybe_pause_scheduler_step(scheduler, advance=True):
+        scheduler.step()
+    assert scheduler.calls == 2
 
 
 # --------------------------------------------------------------------------

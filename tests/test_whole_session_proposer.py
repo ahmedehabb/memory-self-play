@@ -13,6 +13,7 @@ import pytest
 
 from quarl.memsp.live_proposer import (
     WHOLE_SESSION_QTYPES,
+    allocate_stage4_qtypes,
     build_proposer_row,
     choose_coverage_target,
     evidence_label_map,
@@ -20,6 +21,7 @@ from quarl.memsp.live_proposer import (
     min_evidence_ids,
     parse_candidate_details,
     provenance_turn_ids,
+    retention_evidence_bundles,
     sample_stage4_qtype,
     stage4_evidence_pool,
 )
@@ -70,14 +72,23 @@ def test_temporal_shows_the_session_but_only_event_time_turns_are_citable():
     assert [span["span_id"] for span in citable] == ["s2:1"]
 
 
-def test_retention_pool_is_a_whole_prefix_session_citable_only_where_memory_backs_it():
+def test_retention_pool_follows_one_memory_entry_with_only_local_context():
     prefix, new, memory = _window()
     citable, context, distance = stage4_evidence_pool(
         prefix, new, "retention", random.Random(0), memory_entries=memory
     )
-    assert [span["span_id"] for span in context] == [f"s1:{i}" for i in range(1, 5)]
-    assert [span["span_id"] for span in citable] == ["s1:1", "s1:3"]
+    assert [span["span_id"] for span in context] == ["s1:2", "s1:3", "s1:4"]
+    assert [span["span_id"] for span in citable] == ["s1:3"]
     assert distance == 1
+
+    bundles = retention_evidence_bundles(prefix, new, memory)
+    assert [bundle["memory_id"] for bundle in bundles] == ["m7", "m8"]
+    assert [[span["span_id"] for span in bundle["spans"]] for bundle in bundles] == [
+        ["s1:1"], ["s1:3"],
+    ]
+    assert [[span["span_id"] for span in bundle["context_spans"]] for bundle in bundles] == [
+        ["s1:1", "s1:2"], ["s1:2", "s1:3", "s1:4"],
+    ]
 
 
 def test_retention_without_memory_provenance_is_infeasible_not_substituted():
@@ -90,7 +101,7 @@ def test_retention_without_memory_provenance_is_infeasible_not_substituted():
     )
     assert "retention" not in feasible
     assert {"single_hop", "multi_hop"} <= feasible
-    with pytest.raises(ValueError, match="represented in pre-write M_k"):
+    with pytest.raises(ValueError, match="provenance-backed pre-write memory entry"):
         stage4_evidence_pool(prefix, new, "retention", random.Random(0), memory_entries=[])
 
 
@@ -133,6 +144,19 @@ def test_temporal_prompt_demonstrates_shared_natural_date_style():
     assert "shortest COMPLETE evidence-grounded phrase or list" in prompt
     assert "Match the answer's precision to the evidence" in prompt
     assert "Never invent a day, month, year" in prompt
+
+
+def test_session_prompt_forbids_unsupported_premises_and_photo_wrappers():
+    prefix, new, memory = _window()
+    citable, context, _ = stage4_evidence_pool(
+        prefix, new, "single_hop", random.Random(0), memory_entries=memory
+    )
+    prompt = build_proposer_row(
+        "s2::k1j1", "s2", "single_hop", citable, index=0,
+        context_spans=context,
+    )["prompt"][1]["content"]
+    assert "unsupported premise" in prompt
+    assert 'Omit redundant wrappers such as "a photo of"' in prompt
 
 
 def test_coverage_targets_spread_slots_across_span_identity_without_content_rules():
@@ -217,6 +241,34 @@ def test_qtype_is_redrawn_per_candidate_so_one_window_covers_the_quota():
         for slot in range(16)
     }
     assert len(drawn) >= 3
+
+
+def test_qtype_schedule_has_exact_counts_instead_of_random_underfill():
+    quota = {
+        "single_hop": 0.25,
+        "multi_hop": 0.25,
+        "temporal": 0.25,
+        "retention": 0.25,
+    }
+    schedule = allocate_stage4_qtypes(
+        quota, set(quota), 16, random.Random(7)
+    )
+    assert len(schedule) == 16
+    assert {qtype: schedule.count(qtype) for qtype in quota} == {
+        qtype: 4 for qtype in quota
+    }
+
+
+def test_temporal_life_stage_is_eligible_at_the_same_granularity_as_prompt_and_gate():
+    new = [{"session_id": "s2", "timestamp": "1 Feb 2023", "turns": [
+        {"speaker": "Mel", "text": "Growing up, Mel spent summers with her grandmother."},
+    ]}]
+    feasible = feasible_stage4_qtypes([], new, [], multi_hop_available=False)
+    assert feasible == {"single_hop", "temporal"}
+    citable, _, _ = stage4_evidence_pool(
+        [], new, "temporal", random.Random(0)
+    )
+    assert [span["span_id"] for span in citable] == ["s2:1"]
 
 
 def test_retention_is_infeasible_without_a_prefix():

@@ -6,23 +6,22 @@ pool builder; its output is diagnostic/backward-compatible only and is not
 loaded by the current MemSP trainer. The frozen planner/judge is served over an
 OpenAI-compatible endpoint.
 
-Pipeline per window E (plan M3):
-  1. span sampling      stratified over sessions/positions; multi-hop = spans from
-                        two different sessions; temporal-distance & hop count are
-                        the difficulty dials
-  2. generation         span-conditioned prompt; answer must be a span/entity/date
-  3. Gate A             grounded answerability: judge answers q from cited spans
-                        + distractor spans only; majority model-match vs a*
-  4. Gate B             uniqueness/supersession (closed corpus): BM25 over ALL of E
-                        for evidence bearing on q; conflicting/later evidence =>
-                        relabel to latest state w/ temporal qualifier, or reject
-  5. Gate C             memory-necessity: frozen model answers q with NO materials;
-                        if it succeeds, the question never touches memory -> reject
-  6. Gate D             dedup: token-Jaccard vs per-stream accepted-question buffer
+Current live pipeline per candidate:
+  1. evidence view      qtype-native raw evidence; multi-hop preserves each current
+                        query and its historical search results as one bundle
+  2. generation         typed prompt; proposer chooses and cites sufficient evidence
+  3. Gate A             typed question quality plus direct-evidence answer/support
+  4. Gate B             full-corpus consistency/supersession audit over lexically
+                        relevant early and late raw evidence
+  5. Gate C             public-prior/no-memory answerability audit; the no-memory
+                        solver may use ordinary public knowledge, but not private facts
+  6. Gate D             optional historical lexical-novelty selector, not semantic
+                        answer validity
 
 Output rows: {stream_id, window_id, q, a, evidence_span_ids, qtype, gates, meta}
-Per-gate rejection stats are printed and saved (expect 30-50% total rejection
-early; that is the verifier working).
+Per-gate decisions and shadow disagreements are persisted. A high rejection
+rate is not presumed healthy: it must be attributed to generation, schema,
+retrieval, or verifier error from the saved evidence and outputs.
 """
 
 import argparse
@@ -78,6 +77,9 @@ EVENT_TIME_RE = re.compile(
     r"|(19|20)\d\d"
     r"|the\s+other\s+day"
     r"|earlier\s+this\s+(week|month|year)"
+    r"|(?:while\s+)?growing\s+up"
+    r"|during\s+(?:my|his|her|their|[A-Z][A-Za-z'-]+(?:'s)?)?\s*childhood"
+    r"|as\s+(?:a|an)\s+(?:child|teenager|teen|young\s+adult)"
     r")\b",
     re.I,
 )
@@ -265,10 +267,36 @@ def retrieve_audit_spans(question, answer, evidence_spans, sessions, limit=20):
     for pos, span in enumerate(corpus):
         terms = set(re.findall(r"\w+", span["text"].lower()))
         overlap = len(query & terms)
-        # Break equal-overlap ties toward recent evidence, which is important
-        # for mutable states, without allowing recency to beat lexical relevance.
-        scored.append((overlap, pos / max(1, len(corpus)), span))
-    ranked = [x[2] for x in sorted(scored, key=lambda x: (x[0], x[1]), reverse=True)]
+        scored.append((overlap, pos, span))
+
+    # A pure recency tie-break contradicted this gate's supersession purpose:
+    # when many old/new mentions had equal overlap, the bounded top-20 view
+    # retained only the newest ones and could not compare the prior state. For
+    # each relevance level, alternate newest and oldest matches. Relevance
+    # still dominates, while both chronological ends remain observable.
+    ranked = []
+    for overlap in sorted({item[0] for item in scored if item[0] > 0}, reverse=True):
+        group = sorted(
+            (item for item in scored if item[0] == overlap),
+            key=lambda item: item[1],
+        )
+        left, right = 0, len(group) - 1
+        take_newest = True
+        while left <= right:
+            index = right if take_newest else left
+            ranked.append(group[index][2])
+            if take_newest:
+                right -= 1
+            else:
+                left += 1
+            take_newest = not take_newest
+    # Zero-overlap chunks are only bounded fallback context. Keep them in
+    # chronology rather than allowing arbitrary recency to masquerade as
+    # question relevance.
+    ranked.extend(
+        item[2] for item in sorted(scored, key=lambda item: item[1])
+        if item[0] == 0
+    )
     chosen = {}
     for span in evidence_spans:
         chosen[span["span_id"]] = span

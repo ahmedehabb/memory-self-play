@@ -17,6 +17,16 @@ WRITER_OPS_SYSTEM = (
     "across an ongoing conversation while staying within the memory budget."
 )
 
+# These are anti-degeneration ceilings, not content targets. Across 704 saved
+# validation-writer sessions from Stage-4 V68/V93, the largest contract-valid
+# transaction contained 31 ADDs, 11 UPDATEs, and 1 DELETE. The failing sessions
+# instead repeated the same item or target until the generation envelope ended.
+# Keeping a margin above every observed valid response lets the JSON grammar
+# force arrays closed before a repetition loop can consume the whole response.
+WRITER_MAX_ADD_OPS = 40
+WRITER_MAX_UPDATE_OPS = 24
+WRITER_MAX_DELETE_OPS = 8
+
 # One authoritative machine-readable form of the writer contract. The prompt
 # below describes this exact bare JSON object: no XML/Markdown envelope and no
 # second serialization layer. SGLang's native reasoning-parser integration
@@ -28,7 +38,7 @@ WRITER_OPS_JSON_SCHEMA = {
     "required": ["add", "update", "delete"],
     "properties": {
         "add": {
-            "type": "array",
+            "type": "array", "maxItems": WRITER_MAX_ADD_OPS,
             "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["text", "source_span_ids"],
@@ -42,7 +52,7 @@ WRITER_OPS_JSON_SCHEMA = {
             },
         },
         "update": {
-            "type": "array",
+            "type": "array", "maxItems": WRITER_MAX_UPDATE_OPS,
             "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["id", "update_kind", "text", "source_span_ids"],
@@ -61,7 +71,7 @@ WRITER_OPS_JSON_SCHEMA = {
             },
         },
         "delete": {
-            "type": "array",
+            "type": "array", "maxItems": WRITER_MAX_DELETE_OPS,
             "items": {
                 "type": "object", "additionalProperties": False,
                 "required": ["id"],
@@ -111,6 +121,58 @@ def writer_ops_messages(task_prompt: str, *, native_thinking: bool = True) -> Li
         {"role": "user", "content": task_prompt},
     ]
 
+
+WRITER_REVIEW_TEMPLATE = """Review the draft memory transaction against the evidence below and emit one COMPLETE REPLACEMENT transaction. The draft is untrusted: it may be truncated, malformed, omit durable facts, lose exact answer-bearing details, use a wrong operation, or cite a wrong span.
+
+Do a literal span-by-span coverage audit before responding. In particular, recover durable facts hidden in short follow-ups (for example, an answer such as "They were awestruck and humbled" must be resolved against the adjacent question), pronouns and demonstratives, question premises, exact list members, names, relationships, reasons, beliefs, quantities, places, and temporal wording. Preserve distinct facts that could answer different questions as distinct atomic operations. A span may be left uncited only when it contains no new durable fact or when its full fact is already represented by the draft or retrieved bank. Do not invent information merely to cite every span.
+
+Keep any correct draft operation. Fix or remove unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank; UPDATE only a displayed id for the same person and exact same state/event; DELETE only an exact duplicate or explicit retraction. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
+
+Return all three arrays, even when empty. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation.
+
+PARSER DIAGNOSTIC FOR THE DRAFT:
+{diagnostic}
+
+RETRIEVED EXISTING MEMORY WORKING SET:
+{memory}
+
+NEW SESSION(S):
+{sessions}
+
+UNREFERENCED SPANS IN THE DRAFT (audit these; citation is not mandatory when non-durable/already covered):
+{unreferenced_spans}
+
+DRAFT TRANSACTION:
+{draft}
+"""
+
+
+def writer_review_messages(
+    *,
+    memory: str,
+    sessions: str,
+    draft: str,
+    diagnostic: str,
+    unreferenced_spans: List[str],
+    native_thinking: bool = False,
+) -> List[dict]:
+    """Build the compact second-pass writer coverage/contract review chat.
+
+    The reviewer sees literal raw evidence and the bounded edit working set, but
+    not downstream questions or gold answers.  It therefore cannot leak the
+    evaluation target into memory.  Its output is a complete replacement
+    transaction and remains subject to the exact same fail-closed parser and
+    provenance validation as a first-pass writer output.
+    """
+    task = WRITER_REVIEW_TEMPLATE.format(
+        memory=memory,
+        sessions=sessions,
+        draft=str(draft).strip() or "(empty or truncated)",
+        diagnostic=str(diagnostic).strip() or "unknown",
+        unreferenced_spans=(", ".join(map(str, unreferenced_spans)) or "(none)"),
+    )
+    return writer_ops_messages(task, native_thinking=native_thinking)
+
 WRITER_OPS_TEMPLATE = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
 CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total
@@ -126,8 +188,10 @@ Rules:
   Never replace a specific detail with a broader category (for example, do not rewrite
   "psychology and a counseling certificate" as "mental-health studies"). A fact may exceed
   40 words when that is necessary to remain faithful to its cited spans.
-- Do NOT write one summary of the session. Every independent durable fact in the new evidence needs
-  exactly one operation; the typed arrays are intended to hold many items. Choose that operation by
+- Do NOT write one summary of the session. Account for every independent durable fact in the new
+  evidence: emit exactly one ADD/UPDATE when it is not already fully represented, or deliberately
+  emit no operation when a retrieved entry already states the complete unchanged fact. The typed
+  arrays are intended to hold many items. Choose that operation by
   checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
   the fact, UPDATE when one covers the same person and the exact same state/event, and DELETE only
   under the narrow retraction/duplicate rule below. Do not ADD a fact a retrieved entry already states.
@@ -143,6 +207,14 @@ Rules:
   turn disposable: preserve any durable event, relationship, preference, reason, belief, support,
   intention, or state that it introduces, presupposes, confirms, or clarifies. A question may carry
   a durable premise even when its surface form asks rather than states.
+- RESOLVE SHORT FOLLOW-UPS: audit adjacent turns together. Replies such as "They were awestruck and
+  humbled", "last week", "the Pacific Northwest", or "charades and a scavenger hunt" are often the
+  exact answer-bearing detail. Rewrite them as self-contained facts with the speaker/entity/event
+  supplied by the neighboring turn, and cite every span directly needed for that resolution.
+- PRESERVE COMPLETE ENUMERATIONS: when a turn names several answer-bearing items, activities,
+  causes, people, places, or reasons, retain every named member. Do not keep only the first or the
+  broad category. Use separate operations when the members are independent facts; use one coherent
+  atomic list only when they are values of the same exact relation.
 - TIME IS ANSWER-BEARING: when time is needed to interpret a fact, retain the exact time wording
   in that fact (for example, "yesterday", "last Sunday", or "two months ago"). The environment
   mechanically attaches the trusted session timestamp; do not invent or separately list dates.
@@ -175,6 +247,10 @@ Rules:
 - Keep the final memory state under {budget} model tokens. The complete response is one atomic
   transaction: either every operation applies and the final state fits, or none apply. Array
   order does not create temporary capacity. Never target one id more than once in a response.
+- ANTI-REPETITION CEILINGS: `add` may contain at most 40 items, `update` at most 24, and `delete`
+  at most 8. These are safety ceilings, never goals. A repeated ADD or a second UPDATE/DELETE of
+  an id is fatal because the complete transaction is rejected. Once an operation is drafted,
+  do not revisit it later in the array; merge any missing same-fact detail into that one item.
 - Before output, perform a turn-by-turn coverage check over NEW SESSION(S): (1) every durable
   event/state/detail has an operation, (2) its exact names, numbers, relations, reasons, and
   time expressions survive, (3) every entry has an explicit subject, (4) every UPDATE targets the
@@ -199,7 +275,7 @@ Rules:
   marks inside `text`. If a literal quote is answer-bearing, escape it as `\\\"` in the string.
 - The typed arrays may contain as many operations as needed. Do not write ids or source_sessions
   inside `text`; ids for ADD and all provenance metadata are assigned by the environment. The hard
-  memory-token budget, not an arbitrary operation-count cap, determines which growth can apply.
+  memory-token budget determines which valid growth can apply within the anti-repetition ceilings.
 - Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic
   fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.
 - TRAINING-FEEDBACK ALIGNMENT: when this response is used for writer learning, the exact JSON
@@ -245,7 +321,7 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
         clean_text = re.sub(r"^(?:CURRENT|SUPERSEDED|RETRACTED)\s*:\s*", "", clean_text,
                             flags=re.IGNORECASE).strip()
         valid_spans = {
-            f"{session['session_id']}:{turn_idx}": turn
+            f"{session['session_id']}:{turn_idx}": (turn, session)
             for session in sessions
             for turn_idx, turn in enumerate(session.get("turns", []), 1)
         }
@@ -260,7 +336,9 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
             span_id = str(span_id).strip()
             if span_id in valid_spans and span_id not in cited:
                 cited.append(span_id)
-        cited_text = "\n".join(str(valid_spans[span_id].get("text", "")) for span_id in cited)
+        cited_text = "\n".join(
+            str(valid_spans[span_id][0].get("text", "")) for span_id in cited
+        )
         span_prefix = f"[source_spans: {', '.join(cited)}] " if cited else ""
         # Raw turns remain in the audit corpus and are never copied into the
         # deployable memory bank. The validated span ids are sufficient to pair
@@ -269,15 +347,25 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
         # it, before the fact is committed. Doing it here (rather than trusting
         # the solver to subtract) is what makes the attached timestamp actually
         # usable -- see resolve_relative_dates_in_fact.
-        if sessions:
+        cited_session_ids = {span_id.split(":", 1)[0] for span_id in cited}
+        cited_sessions = [
+            session for session in sessions
+            if str(session.get("session_id")) in cited_session_ids
+        ]
+        # A multi-session ingestion window used to resolve every relative date
+        # against sessions[0] and attach every ingested session to every op.
+        # That silently wrote incorrect dates for facts cited from later
+        # sessions and polluted provenance. Resolve only when the operation's
+        # own citations identify one unambiguous source session.
+        if len(cited_sessions) == 1:
             clean_text = resolve_relative_dates_in_fact(
-                clean_text, sessions[0].get("timestamp", "")
+                clean_text, cited_sessions[0].get("timestamp", "")
             )
         op["fact"] = clean_text
         op["text"] = clean_text  # legacy transport compatibility
         op["source_sessions"] = [
             {"session_id": s["session_id"], "timestamp": s.get("timestamp", "unknown")}
-            for s in sessions
+            for s in cited_sessions
         ]
         op["source_span_ids"] = cited
     return op
@@ -499,6 +587,23 @@ def render_memory(entries: List[dict]) -> str:
     if not entries:
         return "(empty)"
     return "\n".join(f"- {writer_view(e)}" for e in entries)
+
+
+def render_writer_review_memory(entries: List[dict]) -> str:
+    """Compact current-state edit view for the writer's second pass.
+
+    The first pass has already inspected full provenance/history. Repeating it
+    beside raw sessions and a draft can exceed the strict 8192-token prompt
+    ceiling, especially after many updates. The reviewer only needs valid ids
+    and current facts to avoid duplicate ADDs and wrong-target UPDATEs; it never
+    performs historical QA from this compact view.
+    """
+    if not entries:
+        return "(empty)"
+    return "\n".join(
+        f"- [{normalize_entry(entry)['id']}] {normalize_entry(entry)['fact']}"
+        for entry in entries
+    )
 
 
 def render_sessions(sessions: List[dict]) -> str:
@@ -766,8 +871,20 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     if len(raw_operations) != raw_count:
         return reject("operation_not_object", raw_count)
     diagnostics["raw_operations"] = len(raw_operations)
-    # Optional caller-owned guard for hostile external inputs. Training passes
-    # max_ops=0: rollout length and the actual memory budget are the constraints.
+    per_kind_limits = {
+        "add": WRITER_MAX_ADD_OPS,
+        "update": WRITER_MAX_UPDATE_OPS,
+        "delete": WRITER_MAX_DELETE_OPS,
+    }
+    for kind, limit in per_kind_limits.items():
+        if len(payload[kind]) > limit:
+            return reject(
+                f"too_many_{kind}_operations",
+                raw_count,
+                len(payload[kind]) - limit,
+            )
+    # Optional caller-owned guard for hostile external inputs in addition to
+    # the authoritative per-kind contract above.
     if max_ops > 0 and len(raw_operations) > max_ops:
         return reject("too_many_operations", len(raw_operations), len(raw_operations) - max_ops)
 

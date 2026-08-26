@@ -20,6 +20,9 @@ from pathlib import Path
 import pandas as pd
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
 
 
 def norm(s: str) -> str:
@@ -73,7 +76,7 @@ def load_eval_questions(locomo_eval_ids=DEFAULT_LOCOMO_EVAL_IDS):
     locomo_eval_ids = set(locomo_eval_ids)
     locomo = REPO / "data/raw/locomo10.json"
     if locomo.exists():
-        for sample in json.load(open(locomo)):
+        for sample in apply_locomo_qa_repairs(json.load(open(locomo))):
             if sample.get("sample_id") not in locomo_eval_ids:
                 continue
             for qa in sample["qa"]:

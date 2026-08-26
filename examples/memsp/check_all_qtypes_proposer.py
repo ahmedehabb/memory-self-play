@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Side-by-side proposer check across ALL self-play qtypes (2026-07-27).
+"""Inference-only generation smoke across all Stage-4 self-play qtypes.
 
-Runs single_hop, temporal, retention, and exact-turn multi_hop
-through the SAME production pipeline (evidence pool -> generation ->
-gate_candidate) on the SAME set of real training windows, so their pass
-rates are directly comparable, not confounded by different data. multi_hop
-uses batched solver-equivalent /search retrieval; the other three use
-stage4_evidence_pool, i.e. the whole session with the proposer citing the
-turns it used (2026-08-05).
+It reconstructs real checkpoint prefix memories, builds production evidence
+views, calls a model endpoint for one candidate per qtype/window, and applies
+the deterministic parse/source contracts plus the Factory verifier smoke. The
+Factory verdict is not the trainer's candidate-hidden typed Gate A; use the
+saved raw rows for review or the full production gate probe before claiming an
+end-to-end acceptance rate.
 """
 import argparse
 import json
@@ -23,11 +22,11 @@ import pandas as pd
 
 from quarl.memsp.question_factory import Factory
 from quarl.memsp.live_proposer import (
-    build_proposer_row, evidence_label_map, parse_candidate_details,
-    stage4_evidence_pool, gate_candidate,
+    build_proposer_row, candidate_is_explicit_abstention, evidence_label_map,
+    parse_candidate_details, stage4_evidence_pool, gate_candidate,
 )
-from quarl.memsp.stage2_prompts import render_memory
-from check_multi_hop_proposer import retrieve_exact_evidence
+from audit_stage4_generation_architecture import reconstruct_prefix_states
+from check_multi_hop_proposer import retrieve_exact_evidence_bundles
 
 QTYPES = ("single_hop", "temporal", "retention", "multi_hop")
 
@@ -50,7 +49,7 @@ def run_one(factory, streams, ei, entries, seed, retrieval_cfg, qtype):
 
     memory_ids = []
     if qtype == "multi_hop":
-        spans, memory_ids = retrieve_exact_evidence(
+        bundles, memory_ids = retrieve_exact_evidence_bundles(
             retrieval_cfg["memory_url"],
             f"all-qtypes-smoke::{ei['window_id']}",
             prefix,
@@ -60,21 +59,26 @@ def run_one(factory, streams, ei, entries, seed, retrieval_cfg, qtype):
             retrieval_cfg["backend"],
             int(ei.get("budget_words", 4096)),
         )
-        if len(spans) < 2:
+        if not bundles:
             rec["stage"] = "insufficient_evidence"
             return rec
+        bundle = r.choice(bundles)
+        spans = bundle["spans"]
+        rec["evidence_bundle_id"] = bundle["bundle_id"]
         context_spans = None
     else:
-        _qt, spans, context_spans, _dist = stage4_evidence_pool(
-            prefix, new, qtype, r, memory_entries=entries
-        )
-        if _qt != qtype:
-            rec["stage"] = f"qtype_downgraded_to_{_qt}"
+        try:
+            spans, context_spans, _dist = stage4_evidence_pool(
+                prefix, new, qtype, r, memory_entries=entries
+            )
+        except ValueError as exc:
+            rec["stage"] = "infeasible_evidence"
+            rec["error"] = str(exc)
             return rec
 
-    memory_text = None if qtype == "multi_hop" else render_memory(entries[:12])
     row = build_proposer_row(ei["window_id"], sid, qtype, spans, 0,
-                             memory_text=memory_text, context_spans=context_spans)
+                             context_spans=context_spans,
+                             composition_mode="evidence_driven")
     try:
         out = factory.chat(row["prompt"], temperature=0.9, max_tokens=400)
     except Exception as e:
@@ -89,15 +93,19 @@ def run_one(factory, streams, ei, entries, seed, retrieval_cfg, qtype):
     )
     if q:
         spans = [span_by_id[span_id] for span_id in evidence_ids]
-        if qtype == "multi_hop" and not any(
-            span.get("source_kind") == "current" for span in spans
-        ):
+        if qtype == "multi_hop" and not {"current", "historical"} <= {
+            span.get("source_kind") for span in spans
+        }:
             q, a = None, None
     if qtype == "multi_hop":
         rec["retrieved_memory_ids"] = memory_ids
     rec["selected_evidence_ids"] = evidence_ids
     if not q:
-        rec["stage"] = "parse_fail"
+        rec["stage"] = (
+            "explicit_abstention"
+            if candidate_is_explicit_abstention(out)
+            else "parse_or_source_contract_fail"
+        )
         return rec
     rec["question"], rec["answer"] = q, a
     verdict = gate_candidate(factory, prefix + new, sid, q, a, spans, qtype, r, skip_dedup=True)
@@ -108,7 +116,13 @@ def run_one(factory, streams, ei, entries, seed, retrieval_cfg, qtype):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--train", default="data/streams/locomo_5train_conv30_41_43_44_50.parquet")
+    ap.add_argument(
+        "--prefix",
+        default=(
+            "outputs/overfit_stage4_v93_fullconv41_fixed_rawf1_costbatch_"
+            "refresh2_replicate5_r1/prefix_refresh_trajectories/step_0020.jsonl"
+        ),
+    )
     ap.add_argument("--sessions", default="data/streams/locomo_sessions.parquet")
     ap.add_argument("--base-url", default=os.environ.get("JUDGE_BASE_URL", "http://localhost:5000/v1"))
     ap.add_argument("--model", default=os.environ.get("JUDGE_MODEL", "openai/gpt-oss-120b"))
@@ -129,17 +143,22 @@ def main():
     factory = Factory(base_url=args.base_url, model=args.model, n_votes=3, distractors=4)
     streams = load_stream_sessions(args.sessions)
 
-    df = pd.read_parquet(args.train)
-    rows = []
-    for _, r in df.iterrows():
-        ei = r["extra_info"]
-        if isinstance(ei, str):
-            ei = json.loads(ei)
-        mk = ei.get("mk_entries")
-        entries = json.loads(mk) if isinstance(mk, str) else (mk or [])
-        k = int(ei.get("k", 0))
-        if k >= 1 and entries and str(ei["stream_id"]) in streams:
-            rows.append((ei, entries))
+    stream_id, states, _replay = reconstruct_prefix_states(Path(args.prefix))
+    sessions = streams.get(stream_id, [])
+    if len(states) != len(sessions) + 1:
+        raise RuntimeError(
+            f"prefix states ({len(states) - 1}) and sessions ({len(sessions)}) differ"
+        )
+    rows = [
+        ({
+            "stream_id": stream_id,
+            "window_id": f"{stream_id}::k{k}j1",
+            "k": k,
+            "j": 1,
+            "budget_words": 4096,
+        }, states[k])
+        for k in range(1, len(sessions))
+    ]
     rng = random.Random(args.seed)
     rng.shuffle(rows)
     rows = rows[: args.samples]

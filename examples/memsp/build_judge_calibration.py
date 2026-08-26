@@ -17,9 +17,13 @@ import argparse
 import json
 import random
 import re
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
 
 
 def _norm(s: str) -> str:
@@ -62,7 +66,7 @@ def index_conversation(conv: dict):
 
 def build(args):
     rng = random.Random(args.seed)
-    data = json.load(open(args.locomo))
+    data = apply_locomo_qa_repairs(json.load(open(args.locomo)))
 
     pos, neg_ablate, neg_partial = [], [], []
     for sample in data:

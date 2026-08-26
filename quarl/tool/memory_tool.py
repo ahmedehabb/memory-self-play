@@ -102,6 +102,10 @@ class _MemoryToolBase(BaseTool):
             "normalized_queries": set(),
             "query_history": [],
             "returned_entry_ids": set(),
+            # The original solver question is environment-bound, not
+            # model-authored. A configured search tool may rank it alongside
+            # the model's focused first query to reduce one-query recall loss.
+            "bound_question": kwargs.get("bound_question"),
         }
         return instance_id, ToolResponse()
 
@@ -217,6 +221,11 @@ class MemorySearchTool(_MemoryToolBase):
         self.topk = int(config.get("topk", 3))
         self.backend = str(config.get("backend", "bm25"))
         self.min_score = float(config.get("min_score", 0.0))
+        self.dense_query_prefix = str(config.get("dense_query_prefix", ""))
+        self.dense_weight = float(config.get("dense_weight", 0.5))
+        self.include_bound_question_query = bool(
+            config.get("include_bound_question_query", False)
+        )
         self.max_search_calls = int(config.get("max_search_calls", 3))
         self.near_duplicate_threshold = float(
             config.get("near_duplicate_threshold", 0.6)
@@ -227,6 +236,10 @@ class MemorySearchTool(_MemoryToolBase):
             raise ValueError(f"unsupported memory search backend: {self.backend}")
         if self.min_score < 0:
             raise ValueError("min_score must be nonnegative")
+        if len(self.dense_query_prefix) > 256:
+            raise ValueError("dense_query_prefix must be at most 256 characters")
+        if not 0.0 <= self.dense_weight <= 1.0:
+            raise ValueError("dense_weight must be in [0, 1]")
         if self.max_search_calls < 1:
             raise ValueError("max_search_calls must be at least 1")
         if not 0.0 <= self.near_duplicate_threshold <= 1.0:
@@ -365,7 +378,11 @@ class MemorySearchTool(_MemoryToolBase):
             # budget-exhausted queries, rather than the memory server
             # crashing on it. Exact count from the real encoder tokenizer,
             # not a word/character approximation.
-            if self._dense_tokenizer is not None and self._query_token_count(query) > self.max_query_tokens:
+            dense_query = f"{self.dense_query_prefix}{query}"
+            if (
+                self._dense_tokenizer is not None
+                and self._query_token_count(dense_query) > self.max_query_tokens
+            ):
                 too_long += 1
                 continue
             if (
@@ -388,6 +405,36 @@ class MemorySearchTool(_MemoryToolBase):
             state.setdefault("query_history", []).append(query)
             accepted_term_sets.append(terms)
             cleaned.append(query)
+        bound_question_added = False
+        bound_question = str(state.get("bound_question") or "").strip()
+        if (
+            call_number == 1
+            and getattr(self, "include_bound_question_query", False)
+            and bound_question
+        ):
+            normalized = self._normalize_query(bound_question)
+            content = [
+                token.lower() for token in re.findall(r"\w+", bound_question)
+                if token.lower() not in self._stopwords
+            ]
+            dense_query = f"{self.dense_query_prefix}{bound_question}"
+            within_dense_limit = (
+                self._dense_tokenizer is None
+                or self._query_token_count(dense_query) <= self.max_query_tokens
+            )
+            if (
+                content
+                and within_dense_limit
+                and normalized not in normalized_this_call
+                and normalized not in state["normalized_queries"]
+            ):
+                normalized_this_call.add(normalized)
+                state["normalized_queries"].add(normalized)
+                state.setdefault("query_history", []).append(bound_question)
+                terms = self._query_terms(bound_question)
+                prior_term_sets.append(terms)
+                cleaned.append(bound_question)
+                bound_question_added = True
         prior_term_sets.extend(accepted_term_sets)
         if not cleaned:
             remaining = max(0, self.max_search_calls - call_number)
@@ -451,6 +498,8 @@ class MemorySearchTool(_MemoryToolBase):
                 "topk": self.topk,
                 "backend": self.backend,
                 "min_score": self.min_score,
+                "dense_query_prefix": self.dense_query_prefix,
+                "dense_weight": self.dense_weight,
             }
             if state.get("memory_store_id"):
                 search_payload["store_id"] = state["memory_store_id"]
@@ -510,6 +559,8 @@ class MemorySearchTool(_MemoryToolBase):
             text = json.dumps({
                 "result": result_text,
                 "search_calls_remaining": remaining,
+                "queries_executed": cleaned,
+                "bound_question_query_added": bound_question_added,
                 **({
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
@@ -520,6 +571,7 @@ class MemorySearchTool(_MemoryToolBase):
             state["reward"].append(text.strip())
             return ToolResponse(text=text), 0.0, {
                 "query_count": len(query_list), "valid_queries": len(cleaned),
+                "bound_question_queries": int(bound_question_added),
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
                 "near_duplicate_queries": near_duplicates,
                 "total_results": sum(len(d) for d in hits),

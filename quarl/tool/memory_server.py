@@ -201,6 +201,14 @@ class SearchRequest(BaseModel):
     topk: int = Field(default=3, gt=0)
     return_scores: bool = False
     backend: Literal["bm25", "dense", "hybrid"] = "bm25"
+    # Optional encoder-specific instruction applied only to the dense query,
+    # never to BM25 tokens or the model-visible query.  Empty preserves every
+    # historical run exactly.  BGE v1.5, for example, can benefit from
+    # "Represent this sentence for searching relevant passages: ".
+    dense_query_prefix: str = Field(default="", max_length=256)
+    # Weight of dense similarity in hybrid fusion.  0.5 reproduces the old
+    # equal min-max-normalized sum exactly (up to a positive constant factor).
+    dense_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     # dense/hybrid only: minimum similarity score an entry must clear to be
     # eligible for top-k ranking. Unlike bm25 (already gated on lexical
     # token overlap before ranking, see `eligible` below), dense/hybrid had
@@ -709,7 +717,7 @@ def search(req: SearchRequest):
             # query still reaches this point, the client-side guard has a
             # gap, and that should surface loudly, not be quietly patched
             # over a second time here.
-            q_emb = _dense_encoder.encode([q])
+            q_emb = _dense_encoder.encode([f"{req.dense_query_prefix}{q}"])
             q_emb = q_emb.tolist()[0] if hasattr(q_emb, "tolist") else list(q_emb)[0]
             dense_scores = [
                 max((_cosine(q_emb, chunk) for chunk in chunks), default=0.0)
@@ -721,7 +729,17 @@ def search(req: SearchRequest):
                 def norm(values):
                     lo, hi = float(min(values)), float(max(values))
                     return [(float(v) - lo) / (hi - lo) if hi > lo else 0.0 for v in values]
-                scores = [a + b for a, b in zip(norm(bm25_scores), norm(dense_scores))]
+                bm25_norm = norm(bm25_scores)
+                dense_norm = norm(dense_scores)
+                # The factor of two keeps returned scores byte-for-byte equal
+                # to the historical a+b scale when dense_weight == 0.5.
+                scores = [
+                    2.0 * (
+                        (1.0 - req.dense_weight) * lexical
+                        + req.dense_weight * semantic
+                    )
+                    for lexical, semantic in zip(bm25_norm, dense_norm)
+                ]
         # A BM25 score is not a match predicate.  In very small episode stores
         # (especially a single document), rank_bm25 can assign matching terms
         # zero or negative IDF.  Filtering on score > 0 therefore hid exact

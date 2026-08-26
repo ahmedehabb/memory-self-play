@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+from quarl.memsp.locomo import apply_locomo_qa_repairs
+
 
 LOCOMO_PATH = Path(__file__).resolve().parents[1] / "data/raw/locomo10.json"
 EVIDENCE_ID = re.compile(r"D\d+:\d+")
@@ -14,8 +16,17 @@ EVIDENCE_ID = re.compile(r"D\d+:\d+")
 def _samples() -> dict[str, dict]:
     return {
         sample["sample_id"]: sample
-        for sample in json.loads(LOCOMO_PATH.read_text(encoding="utf-8"))
+        for sample in apply_locomo_qa_repairs(
+            json.loads(LOCOMO_PATH.read_text(encoding="utf-8"))
+        )
     }
+
+
+def test_locomo_repair_overlay_is_idempotent():
+    samples = json.loads(LOCOMO_PATH.read_text(encoding="utf-8"))
+    once = apply_locomo_qa_repairs(samples)
+    twice = apply_locomo_qa_repairs(once)
+    assert twice is once
 
 
 def _question(sample: dict, text: str) -> dict:
@@ -88,6 +99,14 @@ def test_repaired_evidence_annotations_point_to_the_unique_supporting_turns():
         ],
         ("conv-50", "When did Dave buy a vintage camera?"): ["D30:5"],
         ("conv-41", "When did John get his degree?"): ["D9:4"],
+        (
+            "conv-41",
+            "What food item did Maria drop off at the homeless shelter?",
+        ): ["D26:1", "D25:20"],
+        (
+            "conv-41",
+            "Why did Maria need to help her cousin find a new place to live?",
+        ): ["D21:7"],
     }
     for (sample_id, question), evidence in expected.items():
         assert _question(samples[sample_id], question)["evidence"] == evidence
@@ -97,6 +116,8 @@ def test_repaired_evidence_annotations_point_to_the_unique_supporting_turns():
     assert "dream job" in _turns(samples["conv-47"])["D13:3"]["text"]
     assert "vintage camera" in _turns(samples["conv-50"])["D30:5"]["text"]
     assert "graduated last week" in _turns(samples["conv-41"])["D9:4"]["text"]
+    assert "bake some cakes" in _turns(samples["conv-41"])["D25:20"]["text"]
+    assert "find a new place in a hurry" in _turns(samples["conv-41"])["D21:7"]["text"]
 
 
 def test_repaired_text_annotations_preserve_words_and_source_years():
@@ -116,3 +137,18 @@ def test_repaired_text_annotations_preserve_words_and_source_years():
     )
     assert temporal["evidence"] == ["D29:8", "D29:10"]
     assert samples["conv-47"]["conversation"]["session_29_date_time"].endswith("2022")
+
+    # The official annotation attributes Maria's statement in D25:14 to John.
+    # Repair the speaker in the question while preserving the original answer.
+    maria_classes = _question(
+        samples["conv-41"],
+        "What does Maria think about trying new classes at the yoga studio?",
+    )
+    assert maria_classes["evidence"] == ["D25:14"]
+    assert maria_classes["answer"] == (
+        "Trying new classes is a fun way to switch up the exercise routine."
+    )
+    assert not any(
+        qa["question"] == "What does John think about trying new classes at the yoga studio?"
+        for qa in samples["conv-41"]["qa"]
+    )

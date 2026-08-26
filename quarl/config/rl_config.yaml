@@ -141,6 +141,15 @@ memsp:
   # launchers can lower only the writer temperature when exact JSON is the
   # bottleneck without collapsing proposer diversity.
   writer_temperature: null
+  # Inference architecture: draft once, then audit the draft against the same
+  # raw session spans and bounded edit working set. The final review is the only
+  # transaction parsed/applied/rewarded. It sees no questions or gold answers,
+  # so it improves literal coverage/contract reliability without leaking the
+  # evaluation target. Zero restores the historical one-shot writer.
+  writer_review_passes: 1
+  # Deterministic review reduces JSON variance while writer_n first-pass drafts
+  # still provide alternative content plans for the same dialog.
+  writer_review_temperature: 0.0
   # parse_ops() is atomic and fail-closed: malformed JSON, obsolete XML
   # wrappers, a wrong top-level schema, or one malformed child operation
   # invalidates the complete response and executes zero operations. No sibling
@@ -357,7 +366,7 @@ memsp:
   gates:
     distractor_spans: 4
     necessity_samples: 4
-    enable_gate_d: true          # reject repeats against accepted historical questions
+    enable_gate_d: false         # lexical novelty is a selector/audit signal, not validity
     dedup_sim_threshold: 0.7
     supersession: relabel_latest  # or reject
   m7:                             # plan M7: live gated proposer (self-play, mandatory)
@@ -369,11 +378,15 @@ memsp:
     sessions_parquet: null        # stage 4: defaults to $REPO_DIR/data/streams/locomo_sessions.parquet
     temperature: 0.9              # proposer sampling temperature
     n_candidates: 16              # independent proposer prompts per dialog per step, one
-                                  # rollout each -- each redraws its own qtype from
-                                  # stage4_quota and sees the whole session, so a window's
-                                  # candidates span the quota instead of being N samples of
-                                  # one narrow task (see _propose_questions). Rejected
-                                  # attempts are not refilled or replaced.
+                                  # rollout each. Largest-remainder allocation realizes
+                                  # the feasible stage4_quota, subject to semantic opportunity
+                                  # capacity (a dialog with one coherent multi-hop plan gets one,
+                                  # not four duplicated/wasted slots), then shuffles slot order. Evidence is
+                                  # qtype-native: current session for atomic/temporal, one
+                                  # provenance-complete memory entry for retention, and one
+                                  # query-linked current/history bundle for multi-hop.
+                                  # Failed raw multi-hop pairs are filtered in a generation-only
+                                  # semantic prepass before final candidate allocation.
     invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
                                   # CHANGED 2026-08-03 from -1.0. Skill-Self-Play
                                   # GATES the difficulty reward on validity
@@ -402,16 +415,16 @@ memsp:
                                   # consistency instead). See gate_candidate's
                                   # docstring (live_proposer.py) for the full
                                   # rationale. True = restore a pre-2026-08-04 recipe.
-    enable_gate_mh: true           # Current-solver leave-one-cited-span-out check.
-                                  # Every ablation sees remaining evidence directly and
-                                  # must fail, otherwise the "multi-hop" label did not
-                                  # actually train composition. No external judge.
+    enable_gate_mh: true           # Enforce current-solver leave-one-out necessity for
+                                  # multi-hop. The literal semantic planner now handles
+                                  # coherence; MH supplies the complementary requirement
+                                  # that every cited side changes answerability.
     enable_solver_verification: true  # Empirical alternative to gates A/B/C's
                                   # LLM-judge calls: have the current solver
                                   # policy actually attempt each candidate
                                   # (own evidence+distractors for gate_A, the
-                                  # lexically-retrieved audit corpus for
-                                  # gate_B, an empty bank for gate_C),
+                                  # lexically-retrieved early+late consistency corpus for
+                                  # gate_B, a no-memory public-prior probe for gate_C),
                                   # matching Search Self-Play's real RAG-
                                   # verification mechanism (arXiv 2510.18821)
                                   # instead of a frozen judge's opinion.
@@ -431,13 +444,17 @@ memsp:
                                   # samples per episode; solver training remains n=4
     verification_temperature: 0.0  # deterministic current-policy verification
     verification_f1_threshold: 0.5  # min mean narrow answer-equivalence score.
-    gate_a_hard_reject: true   # current shared solver judges the proposed
-                               # answer against cited evidence directly;
-                               # malformed verdicts are inconclusive, not rejects
+    gate_a_hard_reject: false  # preserve current-solver grounding/quality disagreement
+                               # for review; one shared-policy sample is not gold
     gate_b_hard_reject: false  # current-solver closed-dialog answerability is
                                # a capability diagnostic, not question
                                # validity: a solver temporal/reasoning miss
                                # must not veto a supported frontier question
+    gate_t_hard_reject: false  # bare-relative time is observable, but resolution
+                               # depends on the cited timestamp and target granularity
+    gate_c_hard_reject: false  # the old empty-evidence verifier always answered Unknown.
+                               # The active public-prior/leakage probe is kept shadow-only
+                               # until its new decisions are calibrated on reviewed examples.
     gate_ab_joint_contradiction_hard_reject: false
                                # diagnostic only: even two mutually agreeing
                                # answers can be a date-format false negative
@@ -462,16 +479,35 @@ memsp:
                                   # can only come from a human-curated anchor pool later). Retune
                                   # freely -- fully config-driven, weights need not sum to 1.
     multi_hop:
-      # Proposer retrieval is explicit and independent of solver-topk
-      # experiments. Each current turn contributes candidates, then the
-      # rank-interleaved deduplicated union is bounded globally.
+      # Generation uses a three-stage raw-session architecture: focused search
+      # plan -> literal semantic plan -> answer-hiding formatter. Exact prefix
+      # turns, not writer-produced summaries, select the question evidence.
+      # The learned memory is consulted only afterward to attribute a missing
+      # answer to writer coverage. Multi-stage proposer trajectories are
+      # generation-only until causal credit across planner+formatter exists.
+      generation_architecture: raw_session_literal_plan_then_format
+      searches_per_window: 2
+      hits_per_search: 3
+      formatter_retries: 2       # Contract-specific wording retries only; immutable
+                                  # evidence, citations, and answer plan cannot change.
+      # Legacy retrieval values remain declared for frozen-run replay and
+      # solver-backend parity; the active question generator does not search
+      # writer memory entries.
       retrieval_topk: 8
-      global_retrieval_topk: 24
+      global_retrieval_topk: 24  # audit/backward-compatible global-id summary only;
+                                 # does not enlarge a generation bundle
       retrieval_backend: bm25
+      # The trainer resolves these from the active solver tool configuration
+      # when one is present, so proposer opportunity retrieval and deployed
+      # solver retrieval cannot silently use different dense semantics.
+      min_score: 0.0
+      dense_query_prefix: ""
+      dense_weight: 0.5
     live_questions_max: 16        # cap on unique accepted live questions per dialog;
                                   # shorter sets remain variable length. The production
-                                  # n_candidates default is also 16: no refill, replacement,
-                                  # or implicit oversampling after gate rejection. Selection
+                                  # n_candidates default is also 16: no post-gate replacement
+                                  # or implicit oversampling. Pre-allocation semantic opportunity
+                                  # discovery is not a gate-rejected candidate. Selection
                                   # still round-robins qtypes and evidence sets. Lower only
                                   # to buy back solver generation time:
                                   # each question costs writer_n*rollout_n post-write

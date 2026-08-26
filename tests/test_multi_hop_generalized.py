@@ -11,12 +11,61 @@ from quarl.memsp.live_proposer import (
     deduplicate_retrieved_memory_ids,
     evidence_label_map,
     exact_turn_spans,
+    filter_multihop_bundles_by_raw_bridge,
+    frontier_multihop_bundles,
     historical_spans_from_retrieved_ids,
+    multihop_evidence_bundles,
+    filter_multihop_search_results,
+    multihop_search_queries,
     parse_candidate,
     parse_candidate_details,
     sample_stage4_qtype,
 )
 from quarl.memsp.question_factory import Factory, QTYPES, generation_schema
+
+
+def test_multi_hop_queries_require_distinctive_content_beyond_speaker_and_filler():
+    turns = [
+        {"text": "Maria: Thanks John, that is really great!"},
+        {"text": "John: The community meeting focused on education infrastructure."},
+    ]
+    queries = multihop_search_queries(turns)
+    assert queries[0] == ""
+    assert queries[1].startswith("john ")
+    assert {"meeting", "education", "infrastructure"} <= set(
+        queries[1].split()
+    )
+    assert "community" not in queries[1].split()
+
+
+def test_multihop_queries_ignore_photo_captions_and_generic_social_themes():
+    turns = [{
+        "text": (
+            "John: Your support made a positive impact in our community. "
+            "[shared photo: people working on a brick wall]"
+        )
+    }]
+    assert multihop_search_queries(turns) == [""]
+
+
+def test_multi_hop_retrieval_drops_name_only_matches_before_bundling():
+    turns = [{"text": "John: The community meeting focused on education."}]
+    results = [[
+        {"document": {"id": "m1", "fact": "John enjoys family pizza nights."}},
+        {"document": {"id": "m2", "fact": "John advocated for education funding."}},
+    ]]
+    filtered = filter_multihop_search_results(turns, results)
+    assert [hit["document"]["id"] for hit in filtered[0]] == ["m2"]
+
+
+def test_dense_multi_hop_retrieval_is_not_forced_through_lexical_overlap():
+    turns = [{"text": "John: The community meeting focused on schools."}]
+    semantic_hit = {
+        "document": {"id": "m1", "fact": "John advocated for education funding."}
+    }
+    assert filter_multihop_search_results(
+        turns, [[semantic_hit]], backend="dense"
+    ) == [[semantic_hit]]
 
 
 def _window():
@@ -114,7 +163,7 @@ def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
     spans += historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
     row = build_proposer_row("w", "stream", "multi_hop", spans, 0)
     prompt = row["prompt"][1]["content"]
-    assert "CURRENT SESSION:" in prompt
+    assert "CURRENT EVIDENCE BUNDLE:" in prompt
     assert "RETRIEVED HISTORICAL EVIDENCE:" in prompt
     assert "relation label" in prompt
     assert '"evidence_ids"' in prompt
@@ -128,6 +177,92 @@ def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
         assert f"[{label} | timestamp=" in prompt
     for span_id in labels.values():
         assert span_id not in prompt
+
+
+def test_multihop_keeps_each_current_query_with_only_its_retrieved_history():
+    prefix, new, memory = _window()
+    current = exact_turn_spans(new, "current")
+    results = [
+        [{"id": "m7"}],
+        [{"id": "m8"}],
+        [],
+    ]
+    bundles = multihop_evidence_bundles(
+        prefix, memory, current, results, current_context_radius=0
+    )
+    assert [bundle["anchor_span_id"] for bundle in bundles] == ["s2:1", "s2:2"]
+    assert [bundle["retrieved_memory_ids"] for bundle in bundles] == [["m7"], ["m8"]]
+    assert [[span["span_id"] for span in bundle["spans"]] for bundle in bundles] == [
+        ["s2:1", "s1:1"],
+        ["s2:2", "s1:3"],
+    ]
+    assert all(
+        {span["source_kind"] for span in bundle["spans"]}
+        == {"current", "historical"}
+        for bundle in bundles
+    )
+
+    with_context = multihop_evidence_bundles(
+        prefix, memory, current, results, current_context_radius=1
+    )[1]
+    assert [
+        span["span_id"] for span in with_context["current_context_spans"]
+    ] == ["s2:1", "s2:2", "s2:3"]
+    # Local neighbors resolve references but cannot contribute answer evidence
+    # to a historical pair they were not used to retrieve.
+    assert [span["span_id"] for span in with_context["spans"]] == [
+        "s2:2", "s1:3",
+    ]
+
+
+def test_multihop_emits_one_memory_hit_per_bundle_in_rank_interleaved_order():
+    prefix, new, memory = _window()
+    current = exact_turn_spans(new, "current")
+    results = [
+        [{"id": "m7"}, {"id": "m8"}],
+        [{"id": "m8"}, {"id": "m7"}],
+        [],
+    ]
+
+    bundles = multihop_evidence_bundles(
+        prefix, memory, current, results, current_context_radius=0
+    )
+
+    assert [bundle["retrieved_memory_ids"] for bundle in bundles] == [
+        ["m7"], ["m8"], ["m8"], ["m7"],
+    ]
+    assert [bundle["search_rank"] for bundle in bundles] == [1, 1, 2, 2]
+    assert all(len(bundle["retrieved_memory_ids"]) == 1 for bundle in bundles)
+    assert [
+        bundle["retrieved_memory_ids"]
+        for bundle in frontier_multihop_bundles(bundles)
+    ] == [["m7"], ["m8"]]
+
+
+def test_bm25_bundle_filter_requires_summary_link_to_survive_in_raw_provenance():
+    bundles = [
+        {
+            "bundle_id": "unsupported-summary-link",
+            "spans": [
+                {"source_kind": "current", "text": "John: John joined aerial yoga."},
+                {"source_kind": "historical", "text": "Maria: Maria donated a bicycle."},
+            ],
+        },
+        {
+            "bundle_id": "raw-link",
+            "spans": [
+                {"source_kind": "current", "text": "John: John returned to aerial yoga."},
+                {"source_kind": "historical", "text": "John: John started aerial yoga."},
+            ],
+        },
+    ]
+    kept = filter_multihop_bundles_by_raw_bridge(bundles, backend="bm25")
+    assert [bundle["bundle_id"] for bundle in kept] == ["raw-link"]
+    assert kept[0]["raw_bridge_terms"] == ["aerial", "yoga"]
+    # Semantic retrieval must not be silently converted into a lexical gate.
+    assert len(filter_multihop_bundles_by_raw_bridge(
+        bundles, backend="dense"
+    )) == 2
 
 
 def test_multihop_labels_follow_prompt_reading_order():
@@ -149,6 +284,10 @@ def test_multihop_answer_length_limit_is_stated_not_just_enforced():
     """442 of 1,133 real parse rejections were over-long verbatim turn copies."""
     prefix, new, memory = _window()
     spans = exact_turn_spans(new, "current")
+    # Production multi-hop views always contain both temporal sides. This test
+    # only inspects prompt wording, so mark one fixture turn historical rather
+    # than constructing an impossible current-only multi-hop prompt.
+    spans[-1] = {**spans[-1], "source_kind": "historical"}
     prompt = build_proposer_row("w", "stream", "multi_hop", spans, 0)["prompt"][1]["content"]
     assert "120 characters" in prompt
     assert "Speaker:" in prompt

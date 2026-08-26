@@ -19,7 +19,7 @@ from quarl.memsp.stage2_prompts import (
     apply_ops_locally,
     attach_provenance, canonicalize_relative_date, parse_ops, retrieve_entries,
     update_retention_score, validate_operation_targets, validate_update,
-    writer_ops_messages,
+    writer_ops_messages, writer_review_messages,
 )
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
@@ -65,6 +65,7 @@ from quarl.worker.fsdp_worker import (
     role_update_minibatch_size,
 )
 from quarl.memsp.plot_curves import plot_curves
+from quarl.memsp.locomo import apply_locomo_qa_repairs
 
 
 class _CharacterTokenizer:
@@ -75,7 +76,9 @@ class _CharacterTokenizer:
 
 def test_locomo_conv41_maria_beach_provenance_points_to_her_statement():
     locomo_path = Path(__file__).resolve().parents[1] / "data/raw/locomo10.json"
-    samples = json.loads(locomo_path.read_text(encoding="utf-8"))
+    samples = apply_locomo_qa_repairs(
+        json.loads(locomo_path.read_text(encoding="utf-8"))
+    )
     sample = next(item for item in samples if item["sample_id"] == "conv-41")
     qa = next(
         item for item in sample["qa"]
@@ -92,7 +95,9 @@ def test_locomo_conv41_maria_beach_provenance_points_to_her_statement():
 
 def test_locomo_conv41_early_questions_use_the_cited_sessions_year():
     locomo_path = Path(__file__).resolve().parents[1] / "data/raw/locomo10.json"
-    samples = json.loads(locomo_path.read_text(encoding="utf-8"))
+    samples = apply_locomo_qa_repairs(
+        json.loads(locomo_path.read_text(encoding="utf-8"))
+    )
     sample = next(item for item in samples if item["sample_id"] == "conv-41")
     questions = {item["question"]: item for item in sample["qa"]}
     expected = {
@@ -1063,6 +1068,19 @@ def test_candidate_hidden_question_quality_contract():
     assert _parse_question_quality_verdict("<answer>Rex</answer>") is None
 
 
+def test_question_quality_verdict_ignores_reasoning_and_fails_closed():
+    assert _parse_question_quality_verdict(
+        "<think>The requested suffix is <verdict>Invalid</verdict>.</think>"
+        "<verdict>Valid</verdict><answer>Rex</answer>"
+    ) == "valid"
+    assert _parse_question_quality_verdict(
+        "<think>I may end with <verdict>Invalid</verdict>"
+    ) is None
+    assert _parse_question_quality_verdict(
+        "<verdict>Valid</verdict><verdict>Invalid</verdict>"
+    ) is None
+
+
 def test_candidate_hidden_gate_prompt_never_exposes_proposer_answer():
     user = MemSPRayTrainer.SOLVER_QUESTION_QUALITY_TEMPLATE.format(
         information_json='[{"fact":"Rex is the dog"}]',
@@ -1078,8 +1096,12 @@ def test_candidate_hidden_gate_prompt_never_exposes_proposer_answer():
 def test_search_solver_uses_prompted_post_evidence_reasoning_not_token_injection():
     prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(question="Where did Mira go?")
     assert "fresh native assistant turn" in prompt
-    assert "reason about how the returned facts answer" in prompt
-    assert "runtime does not supply reasoning text or reasoning tags" in prompt
+    assert "reason only about which evidence must be retrieved" in prompt
+    assert "Do not predict hypothetical results" in prompt
+    assert "assess only the actual returned entries" in prompt
+    assert "synthesize all accumulated search results" in prompt
+    assert "not a required reasoning tag" in prompt
+    assert "runtime does not supply or enforce reasoning text" in prompt
     assert "generate a new, concise <think>...</think> block" not in prompt
     assert "<think>The retrieved fact directly states Mira's choice.</think>" not in prompt
     assert "newly reopened <think>" not in prompt
@@ -2055,9 +2077,44 @@ def test_writer_can_use_native_nothink_mode_without_injected_reasoning_tags():
 def test_solver_prompts_request_reasoning_without_forcing_think_tags():
     assert "inside <think>" not in MemSPRayTrainer.SOLVER_TEMPLATE
     assert "does not require or insert reasoning tags" in MemSPRayTrainer.SOLVER_TEMPLATE
-    assert "runtime does not supply reasoning text or reasoning tags" in (
+    assert "runtime does not supply or enforce reasoning text" in (
         MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE
     )
+
+
+def test_solver_answer_rule_requires_the_minimal_requested_span():
+    rule = MemSPRayTrainer.ANSWER_SPAN_RULE
+    assert "shortest answer span" in rule
+    assert "Do not restate the question" in rule
+    assert "true-but-unasked details" in rule
+    assert "include the requested unit" in rule
+    assert "two weeks" in rule
+    assert "answer 'camping'" in rule
+
+
+def test_solver_temporal_rule_rejects_impossible_dates():
+    assert "30 February" in MemSPRayTrainer.TIME_ANSWER_RULE
+    assert "validate calendar arithmetic" in (
+        MemSPRayTrainer.SOLVER_QTYPE_RULES["temporal"]
+    )
+
+
+def test_solver_question_type_adds_solve_plan_without_answer_evidence():
+    typed = MemSPRayTrainer._solver_typed_question({
+        "q": "What events did Dana attend?", "qtype": "multi_hop"
+    })
+
+    assert "<question_type>multi_hop</question_type>" in typed
+    assert "facet ledger" in typed
+    assert "What events did Dana attend?" in typed
+    assert "gold" not in typed.lower()
+
+
+def test_solver_aggregation_does_not_union_incidental_topical_events():
+    rule = MemSPRayTrainer.AGGREGATION_RULE
+    assert "exact relation" in rule
+    assert "incidental topical examples" in rule
+    assert "same relation" in rule.lower()
 
 
 def test_prefix_candidate_floor_is_enforced_not_observational():
@@ -2341,6 +2398,46 @@ def test_writer_keeps_temporal_wording_in_fact_text():
     # it, so both "when did Gina adopt Max" phrasings remain answerable.
     assert "yesterday" in op["fact"]
     assert op["fact"] == "Gina adopted Max yesterday (25 May 2022)."
+
+
+def test_writer_provenance_uses_cited_session_not_first_window_session():
+    sessions = [
+        {
+            "session_id": "s1", "timestamp": "1 May 2023",
+            "turns": [{"speaker": "Gina", "text": "Nothing new."}],
+        },
+        {
+            "session_id": "s2", "timestamp": "10 May 2023",
+            "turns": [{"speaker": "Gina", "text": "I adopted Max yesterday."}],
+        },
+    ]
+    op = attach_provenance({
+        "op": "add", "text": "Gina adopted Max yesterday.",
+        "source_span_ids": ["s2:1"],
+    }, sessions)
+
+    assert op["fact"] == "Gina adopted Max yesterday (9 May 2023)."
+    assert op["source_sessions"] == [
+        {"session_id": "s2", "timestamp": "10 May 2023"}
+    ]
+
+
+def test_writer_review_is_full_replacement_without_gold_answer_leakage():
+    messages = writer_review_messages(
+        memory="- [m1] Gina adopted Max.",
+        sessions="[Session s2 — 10 May 2023]\n[span_id=s2:1] Gina: They were thrilled.",
+        draft='{"add":[],"update":[],"delete":[]}',
+        diagnostic="contract_valid=true",
+        unreferenced_spans=["s2:1"],
+        native_thinking=False,
+    )
+
+    prompt = messages[-1]["content"]
+    assert "COMPLETE REPLACEMENT" in prompt
+    assert "full replacement, not a patch" in prompt
+    assert "s2:1" in prompt
+    assert "gold answer" not in prompt.lower()
+    assert prompt.endswith("/no_think")
 
 
 def test_rendered_spans_expose_citable_ids():

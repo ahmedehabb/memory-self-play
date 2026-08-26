@@ -18,10 +18,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from quarl.memsp.live_proposer import (
     build_proposer_row,
+    candidate_is_explicit_abstention,
     deduplicate_retrieved_memory_ids,
+    evidence_label_map,
     exact_turn_spans,
+    filter_multihop_bundles_by_raw_bridge,
     gate_candidate,
     historical_spans_from_retrieved_ids,
+    filter_multihop_search_results,
+    multihop_evidence_bundles,
+    multihop_search_queries,
     parse_candidate_details,
 )
 from quarl.memsp.question_factory import Factory
@@ -58,6 +64,41 @@ def retrieve_exact_evidence(
             "episode_id": episode_id,
             "entries": seeded,
             "budget_tokens": budget,
+            "skip_near_duplicate_check": True,
+        })
+        if not written.get("ok"):
+            raise RuntimeError(written.get("error", "memory seed failed"))
+        memory_call(base_url, "commit", {"episode_id": episode_id})
+        searched = memory_call(base_url, "search", {
+            "episode_id": episode_id,
+            "queries": multihop_search_queries(current),
+            "topk": topk,
+            "backend": backend,
+        })
+        memory_ids = deduplicate_retrieved_memory_ids(searched.get("result", []))
+        historical = historical_spans_from_retrieved_ids(prefix, entries, memory_ids)
+        return current + historical, memory_ids
+    finally:
+        memory_call(base_url, "reset", {"episode_id": episode_id})
+
+
+def retrieve_exact_evidence_bundles(
+    base_url, episode_id, prefix, new, entries, topk, backend, budget
+):
+    """Run production retrieval and preserve one result list per current turn."""
+    current = exact_turn_spans(new, "current")
+    memory_call(base_url, "reset", {"episode_id": episode_id})
+    try:
+        seeded = []
+        for entry in entries:
+            item = {"op": "add", **entry}
+            item["text"] = str(entry.get("fact", entry.get("text", "")))
+            seeded.append(item)
+        written = memory_call(base_url, "write", {
+            "episode_id": episode_id,
+            "entries": seeded,
+            "budget_tokens": budget,
+            "skip_near_duplicate_check": True,
         })
         if not written.get("ok"):
             raise RuntimeError(written.get("error", "memory seed failed"))
@@ -68,9 +109,20 @@ def retrieve_exact_evidence(
             "topk": topk,
             "backend": backend,
         })
-        memory_ids = deduplicate_retrieved_memory_ids(searched.get("result", []))
-        historical = historical_spans_from_retrieved_ids(prefix, entries, memory_ids)
-        return current + historical, memory_ids
+        search_results = filter_multihop_search_results(
+            current, searched.get("result", []), backend=backend
+        )
+        bundles = multihop_evidence_bundles(
+            prefix,
+            entries,
+            current,
+            search_results,
+            per_query_memory_limit=topk,
+        )
+        bundles = filter_multihop_bundles_by_raw_bridge(
+            bundles, backend=backend
+        )
+        return bundles, deduplicate_retrieved_memory_ids(search_results)
     finally:
         memory_call(base_url, "reset", {"episode_id": episode_id})
 
@@ -146,7 +198,7 @@ def main():
             "j": j,
         }
         try:
-            evidence_pool, memory_ids = retrieve_exact_evidence(
+            bundles, memory_ids = retrieve_exact_evidence_bundles(
                 args.memory_url,
                 episode_id,
                 prefix,
@@ -157,26 +209,47 @@ def main():
                 int(extra.get("budget_words", 4096)),
             )
             record["retrieved_memory_ids"] = memory_ids
-            record["candidate_evidence_pool"] = evidence_pool
-            if len(evidence_pool) < 2:
+            record["available_query_linked_bundles"] = len(bundles)
+            if not bundles:
                 record["stage"] = "insufficient_evidence"
                 return record
+            bundle = stable_rng(window_id, args.seed).choice(bundles)
+            evidence_pool = bundle["spans"]
+            record["evidence_bundle_id"] = bundle["bundle_id"]
+            record["candidate_evidence_pool"] = evidence_pool
             prompt_row = build_proposer_row(
-                window_id, stream_id, "multi_hop", evidence_pool, 0
+                window_id,
+                stream_id,
+                "multi_hop",
+                evidence_pool,
+                0,
+                composition_mode="evidence_driven",
+                context_spans=bundle["current_context_spans"],
             )
             raw = factory.chat(prompt_row["prompt"], temperature=0.9, max_tokens=400)
             record["raw_response"] = raw
             span_by_id = {span["span_id"]: span for span in evidence_pool}
+            labels = evidence_label_map(evidence_pool)
             question, answer, evidence_ids = parse_candidate_details(
-                raw, "multi_hop", set(span_by_id)
+                raw,
+                "multi_hop",
+                set(span_by_id),
+                labels,
+                require_evidence=True,
             )
             record["selected_evidence_ids"] = evidence_ids
             if not question:
-                record["stage"] = "parse_fail"
+                record["stage"] = (
+                    "explicit_abstention"
+                    if candidate_is_explicit_abstention(raw)
+                    else "parse_fail"
+                )
                 return record
             selected = [span_by_id[span_id] for span_id in evidence_ids]
-            if not any(span["source_kind"] == "current" for span in selected):
-                record["stage"] = "no_current_evidence"
+            if not {"current", "historical"} <= {
+                span.get("source_kind") for span in selected
+            }:
+                record["stage"] = "cross_time_source_contract"
                 return record
             record.update(
                 question=question,

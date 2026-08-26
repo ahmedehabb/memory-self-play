@@ -872,9 +872,9 @@ def test_qprop_curriculum_miss_is_selection_exclusion_not_quality_rejection():
         "quality_rejected": False,
     }]
     rewards, metrics = _qprop_reward(cands, {}, slotted_ks=[])
-    assert rewards == [-1.0]
+    assert rewards == [0.0]
     assert cands[0]["proposer_reward_reason"] == (
-        "selection_excluded:coverage_target"
+        "excluded_curriculum_allocation_miss:coverage_target"
     )
     assert cands[0]["proposer_reward_components"]["quality_rejected"] is False
     assert metrics["qprop/selection_excluded_coverage_target"] == 1

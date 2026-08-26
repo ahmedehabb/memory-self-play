@@ -86,7 +86,10 @@ def test_precomputed_gate_a_bypasses_the_judge_call():
         rng=random.Random(1), skip_dedup=True, precomputed_gate_a=precomputed,
     )
     assert rec["valid"] is True
-    assert rec["gates"]["A_grounding"] == precomputed
+    assert rec["gates"]["A_grounding"] == {
+        **precomputed,
+        "semantic_role": "typed_quality_and_direct_evidence_support",
+    }
     assert rec["evidence_source"] == "solver_verification"
 
     rejecting = {"passed": False, "supporting_span_ids": [], "empirical_f1": 0.0}
@@ -143,8 +146,16 @@ def test_precomputed_gate_b_and_gate_c_bypass_the_judge_call():
         precomputed_gate_c={"passed": True, "empirical_f1": 0.0},
     )
     assert passing_rec["valid"] is True
-    assert passing_rec["gates"]["B_uniqueness"] == {"passed": True, "empirical_f1": 0.8}
-    assert passing_rec["gates"]["C_memory_necessity"] == {"passed": True, "empirical_f1": 0.0}
+    assert passing_rec["gates"]["B_uniqueness"] == {
+        "passed": True,
+        "empirical_f1": 0.8,
+        "semantic_role": "full_corpus_consistency",
+    }
+    assert passing_rec["gates"]["C_memory_necessity"] == {
+        "passed": True,
+        "empirical_f1": 0.0,
+        "semantic_role": "no_memory_public_prior_answerability",
+    }
 
     rejected_by_b = gate_candidate(
         _WouldAlwaysRejectIfCalledFactory(), sessions=[], stream_id="stream",

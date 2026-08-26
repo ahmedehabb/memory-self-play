@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from quarl.memsp.question_factory import Factory, sample_distractors, sample_spans
 from quarl.memsp.live_proposer import provenance_turn_ids
+from quarl.memsp.locomo import apply_locomo_qa_repairs
 
 
 def _stage4_excerpt(prefix, new, qtype, rng, memory_entries):
@@ -199,7 +200,7 @@ def main():
     parser.add_argument("--output", default="outputs/proposer_diagnostic.jsonl")
     args = parser.parse_args()
 
-    rows = json.load(open(args.data))
+    rows = apply_locomo_qa_repairs(json.load(open(args.data)))
     if args.mode == "stage4":
         items = []
         type_rng = random.Random(args.seed)

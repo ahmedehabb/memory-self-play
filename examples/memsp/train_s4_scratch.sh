@@ -31,8 +31,27 @@ fi
 ACTOR_PATH=${ACTOR_PATH%/}
 case "$ACTOR_PATH" in
     "$HF_HUB_ROOT"/*) ;;
+    "$REPO"/outputs/analysis/*)
+        # Inference-only audits may load a fully exported Hugging Face
+        # checkpoint directly.  FSDP checkpoints are world-size dependent
+        # (for example V93 step 20 has four rank shards), whereas the exported
+        # model is the exact same policy in a portable one-GPU layout.  Keep
+        # this narrowly scoped to repository-owned analysis exports and
+        # require the files that distinguish a complete HF model from a
+        # partial/accidental directory.
+        if [[ "${VAL_ONLY:-False}" != True && "${VAL_ONLY:-False}" != true ]]; then
+            echo "FATAL: repository analysis ACTOR_PATH is allowed only with VAL_ONLY=True" >&2
+            exit 2
+        fi
+        if [[ ! -f "$ACTOR_PATH/config.json" || \
+              ( ! -f "$ACTOR_PATH/model.safetensors" && \
+                ! -f "$ACTOR_PATH/model.safetensors.index.json" ) ]]; then
+            echo "FATAL: ACTOR_PATH is not a complete exported Hugging Face checkpoint: $ACTOR_PATH" >&2
+            exit 2
+        fi
+        ;;
     *)
-        echo "FATAL: ACTOR_PATH must resolve under $HF_HUB_ROOT, got: $ACTOR_PATH" >&2
+        echo "FATAL: ACTOR_PATH must resolve under $HF_HUB_ROOT (or a VAL_ONLY repository analysis export), got: $ACTOR_PATH" >&2
         exit 2
         ;;
 esac
@@ -43,6 +62,12 @@ TRAIN_FILE=${TRAIN_FILE:-$REPO/data/streams/stage4_simple_writer_train.parquet}
 VAL_FILE=${VAL_FILE:-$REPO/data/streams/stage4_simple_writer_val.parquet}
 TRAIN_FILES_STR="[$TRAIN_FILE]"
 TEST_FILES_STR="[$VAL_FILE]" # stream-disjoint: conv-26/49
+
+# File names are not a split guarantee: the conversation id lives inside each
+# parquet row. Refuse overlap even when this launcher is invoked directly
+# instead of through scripts/launch_overfit_ladder.sh.
+python3 "$REPO/examples/memsp/check_train_val_stream_overlap.py" \
+    --train "$TRAIN_FILE" --val "$VAL_FILE"
 
 RUN_NAME=${RUN_NAME:-train_s4_scratch_control}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-${RUN_NAME#train_}}
@@ -224,6 +249,11 @@ TOOL_TOPK=${TOOL_TOPK:-8}
 # eligible for top-k ranking (bm25 keeps its own lexical-overlap gate and
 # ignores this). 0.0 is a no-op, matching every prior run's behavior exactly.
 TOOL_MIN_SCORE=${TOOL_MIN_SCORE:-0.0}
+# Optional dense-retrieval controls. Defaults reproduce all historical runs.
+# The BGE v1.5 instruction shown here is an experimental arm, not the default:
+#   TOOL_DENSE_QUERY_PREFIX='Represent this sentence for searching relevant passages: '
+TOOL_DENSE_QUERY_PREFIX=${TOOL_DENSE_QUERY_PREFIX:-}
+TOOL_DENSE_WEIGHT=${TOOL_DENSE_WEIGHT:-0.5}
 MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-3}
 if ! [[ "$MAX_SEARCH_CALLS" =~ ^[0-9]+$ ]]; then
     echo "FATAL: MAX_SEARCH_CALLS must be a non-negative integer, got: $MAX_SEARCH_CALLS" >&2
@@ -263,13 +293,36 @@ sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
 sed -i "s|min_score:.*|min_score: ${TOOL_MIN_SCORE}|" "$TOOL_CONFIG"
 sed -i "s|max_search_calls:.*|max_search_calls: ${MAX_SEARCH_CALLS}|" "$TOOL_CONFIG"
 sed -i "s|timeout:.*|timeout: ${TOOL_TIMEOUT}|" "$TOOL_CONFIG"
+# Use YAML rather than sed for the free-form prefix so punctuation in a model
+# instruction cannot corrupt the generated config.
+python3 - "$TOOL_CONFIG" "$TOOL_DENSE_QUERY_PREFIX" "$TOOL_DENSE_WEIGHT" <<'PY'
+import sys
+import yaml
+
+path, prefix, weight = sys.argv[1:]
+with open(path, encoding="utf-8") as fh:
+    payload = yaml.safe_load(fh)
+config = payload["tools"][0]["config"]
+config["dense_query_prefix"] = prefix
+config["dense_weight"] = float(weight)
+if len(prefix) > 256:
+    raise SystemExit("FATAL: TOOL_DENSE_QUERY_PREFIX exceeds 256 characters")
+if not 0.0 <= config["dense_weight"] <= 1.0:
+    raise SystemExit("FATAL: TOOL_DENSE_WEIGHT must be in [0, 1]")
+with open(path, "w", encoding="utf-8") as fh:
+    yaml.safe_dump(payload, fh, sort_keys=False)
+PY
 python3 - "$TOOL_CONFIG" "$MEMORY_SERVER_URL" "$TOOL_BACKEND" "$TOOL_TOPK" \
-    "$TOOL_MIN_SCORE" "$MAX_SEARCH_CALLS" "$TOOL_TIMEOUT" <<'PY'
+    "$TOOL_MIN_SCORE" "$MAX_SEARCH_CALLS" "$TOOL_TIMEOUT" \
+    "$TOOL_DENSE_QUERY_PREFIX" "$TOOL_DENSE_WEIGHT" <<'PY'
 import math
 import sys
 import yaml
 
-path, expected_url, expected_backend, expected_topk, expected_score, expected_calls, expected_timeout = sys.argv[1:]
+(
+    path, expected_url, expected_backend, expected_topk, expected_score,
+    expected_calls, expected_timeout, expected_prefix, expected_weight,
+) = sys.argv[1:]
 with open(path, encoding="utf-8") as fh:
     config = yaml.safe_load(fh)
 actual = config["tools"][0]["config"]
@@ -280,10 +333,16 @@ expected = {
     "min_score": float(expected_score),
     "max_search_calls": int(expected_calls),
     "timeout": float(expected_timeout),
+    "dense_query_prefix": expected_prefix,
+    "dense_weight": float(expected_weight),
 }
 for key, value in expected.items():
     got = actual.get(key)
-    equal = math.isclose(float(got), value) if key == "min_score" else got == value
+    equal = (
+        math.isclose(float(got), value)
+        if key in {"min_score", "dense_weight"}
+        else got == value
+    )
     if not equal:
         raise SystemExit(f"FATAL: resolved tool config {key}={got!r}, expected {value!r}")
 print("[MemSP] verified resolved tool config:", expected)
@@ -387,6 +446,9 @@ GRAD_CLIP=${GRAD_CLIP:-1.0}
 GRAD_NORM_SKIP_THRESHOLD=${GRAD_NORM_SKIP_THRESHOLD:-}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
 LEARNING_RATE=${LEARNING_RATE:-1e-6}
+# MemSP advances the shared scheduler once after all non-empty role updates in
+# one outer self-play iteration, so 5 means five complete iterations (not five
+# writer/solver/proposer calls). All roles in an iteration see the same LR.
 LR_WARMUP_STEPS=${LR_WARMUP_STEPS:-5}
 KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # GRPO is the reference writer recipe.  REINFORCE++ must be an explicit
@@ -405,6 +467,8 @@ WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
 WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--1.0}
 WRITER_QUALITY_PENALTY_CAP=${WRITER_QUALITY_PENALTY_CAP:-0.1}
 WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
+WRITER_REVIEW_PASSES=${WRITER_REVIEW_PASSES:-1}
+WRITER_REVIEW_TEMPERATURE=${WRITER_REVIEW_TEMPERATURE:-0.0}
 WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
 SOLVER_SEARCH_EFFICIENCY_PENALTY=${SOLVER_SEARCH_EFFICIENCY_PENALTY:-0.0}   # ANTIPATTERNS.md #3
@@ -609,6 +673,8 @@ python3 -m quarl.main_rl \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
     memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
+    memsp.writer_review_passes=${WRITER_REVIEW_PASSES} \
+    memsp.writer_review_temperature=${WRITER_REVIEW_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
     memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
     memsp.solver_search_efficiency_penalty=${SOLVER_SEARCH_EFFICIENCY_PENALTY} \
