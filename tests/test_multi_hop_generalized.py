@@ -280,8 +280,7 @@ def test_multihop_labels_follow_prompt_reading_order():
     assert max(current_labels) == len(current_labels)
 
 
-def test_multihop_answer_length_limit_is_stated_not_just_enforced():
-    """442 of 1,133 real parse rejections were over-long verbatim turn copies."""
+def test_multihop_prompt_requires_minimal_complete_answers_without_length_cap():
     prefix, new, memory = _window()
     spans = exact_turn_spans(new, "current")
     # Production multi-hop views always contain both temporal sides. This test
@@ -289,8 +288,67 @@ def test_multihop_answer_length_limit_is_stated_not_just_enforced():
     # than constructing an impossible current-only multi-hop prompt.
     spans[-1] = {**spans[-1], "source_kind": "historical"}
     prompt = build_proposer_row("w", "stream", "multi_hop", spans, 0)["prompt"][1]["content"]
-    assert "120 characters" in prompt
-    assert "Speaker:" in prompt
+    assert "120 characters" not in prompt
+    normalized_prompt = " ".join(prompt.casefold().split())
+    assert "no fixed character or word cap" in normalized_prompt
+    assert "leading speaker prefix" in prompt
+
+
+def test_candidate_parser_keeps_long_but_complete_answer_values():
+    answer = (
+        "the community gardening club for families displaced by the flood, "
+        "including its weekend food-distribution and school-supply program"
+    )
+    assert len(answer) >= 120
+    raw = json.dumps({
+        "evidence_ids": ["E1"],
+        "question": "Which community program did Alice establish?",
+        "answer": answer,
+    })
+    question, parsed_answer, evidence_ids = parse_candidate_details(
+        raw,
+        qtype="retention",
+        allowed_evidence_ids={"s1:1"},
+        evidence_label_map={"E1": "s1:1"},
+        require_evidence=True,
+    )
+    assert question == "Which community program did Alice establish?"
+    assert parsed_answer == answer
+    assert evidence_ids == ["s1:1"]
+
+
+def test_candidate_answer_leakage_uses_phrase_boundaries_not_stems():
+    safe = json.dumps({
+        "evidence_ids": ["E1"],
+        "question": "Which artistic practice did Alice pursue?",
+        "answer": "art",
+    })
+    assert parse_candidate_details(
+        safe, qtype="single_hop", allowed_evidence_ids={"s1:1"},
+        evidence_label_map={"E1": "s1:1"}, require_evidence=True,
+    )[:2] == ("Which artistic practice did Alice pursue?", "art")
+
+    leaked = json.dumps({
+        "evidence_ids": ["E1"],
+        "question": "Was the answer art?",
+        "answer": "art",
+    })
+    assert parse_candidate_details(
+        leaked, qtype="single_hop", allowed_evidence_ids={"s1:1"},
+        evidence_label_map={"E1": "s1:1"}, require_evidence=True,
+    ) == (None, None, [])
+
+
+def test_candidate_parser_preserves_answer_articles_verbatim():
+    raw = json.dumps({
+        "evidence_ids": ["E1"],
+        "question": "Which novel did Alice finish?",
+        "answer": "A Little Life",
+    })
+    assert parse_candidate_details(
+        raw, qtype="single_hop", allowed_evidence_ids={"s1:1"},
+        evidence_label_map={"E1": "s1:1"}, require_evidence=True,
+    ) == ("Which novel did Alice finish?", "A Little Life", ["s1:1"])
 
 
 def test_multihop_labels_resolve_to_span_ids_and_reject_unknown_labels():

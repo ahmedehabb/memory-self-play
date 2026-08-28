@@ -21,6 +21,7 @@ from quarl.memsp.live_proposer import (
     min_evidence_ids,
     parse_candidate_details,
     provenance_turn_ids,
+    raw_retention_evidence_bundles,
     retention_evidence_bundles,
     sample_stage4_qtype,
     stage4_evidence_pool,
@@ -59,28 +60,35 @@ def test_single_hop_pool_is_every_turn_of_the_new_sessions():
     assert citable == context
 
 
-def test_temporal_shows_the_session_but_only_event_time_turns_are_citable():
-    """Widening the VIEW must not widen what counts as evidence: without an
-    event-time turn the only answerable "when" is the session timestamp already
-    stapled to every memory entry, which was 73.8% of accepted temporal
-    questions before the old sampler started filtering for event times."""
+def test_temporal_shows_the_session_and_keeps_all_raw_turns_citable():
+    """A finite time-expression regex cannot define semantic temporal evidence."""
     prefix, new, memory = _window()
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "temporal", random.Random(0), memory_entries=memory
     )
     assert len(context) == 5
-    assert [span["span_id"] for span in citable] == ["s2:1"]
+    assert citable == context
+    assert [span["span_id"] for span in citable] == [f"s2:{i}" for i in range(1, 6)]
 
 
-def test_retention_pool_follows_one_memory_entry_with_only_local_context():
+def test_retention_generation_uses_complete_raw_session_not_writer_memory():
     prefix, new, memory = _window()
     citable, context, distance = stage4_evidence_pool(
         prefix, new, "retention", random.Random(0), memory_entries=memory
     )
-    assert [span["span_id"] for span in context] == ["s1:2", "s1:3", "s1:4"]
-    assert [span["span_id"] for span in citable] == ["s1:3"]
+    assert [span["span_id"] for span in context] == [
+        "s1:1", "s1:2", "s1:3", "s1:4",
+    ]
+    assert citable == context
     assert distance == 1
 
+    raw_bundles = raw_retention_evidence_bundles(prefix, new)
+    assert len(raw_bundles) == 1
+    assert raw_bundles[0]["learned_memory_used_for_generation"] is False
+    assert raw_bundles[0]["bundle_id"] == "retention_raw::s1"
+
+    # The legacy provenance helper remains available for auditing old runs,
+    # but it no longer defines production retention question opportunities.
     bundles = retention_evidence_bundles(prefix, new, memory)
     assert [bundle["memory_id"] for bundle in bundles] == ["m7", "m8"]
     assert [[span["span_id"] for span in bundle["spans"]] for bundle in bundles] == [
@@ -91,18 +99,48 @@ def test_retention_pool_follows_one_memory_entry_with_only_local_context():
     ]
 
 
-def test_retention_without_memory_provenance_is_infeasible_not_substituted():
-    """An impossible type is excluded from the DRAW, never swapped afterwards:
-    always substituting single_hop would bias the realized curriculum toward it.
-    The pool builder raises so no caller can reintroduce the substitution."""
+def test_retention_without_memory_provenance_still_exposes_writer_omissions():
     prefix, new, _ = _window()
     feasible = feasible_stage4_qtypes(
         prefix, new, [], multi_hop_available=True
     )
-    assert "retention" not in feasible
-    assert {"single_hop", "multi_hop"} <= feasible
-    with pytest.raises(ValueError, match="provenance-backed pre-write memory entry"):
-        stage4_evidence_pool(prefix, new, "retention", random.Random(0), memory_entries=[])
+    assert {"single_hop", "multi_hop", "retention"} <= feasible
+    citable, context, distance = stage4_evidence_pool(
+        prefix, new, "retention", random.Random(0), memory_entries=[]
+    )
+    assert citable == context
+    assert distance == 1
+    assert retention_evidence_bundles(prefix, new, []) == []
+
+
+def test_literal_multihop_defers_generic_bridge_semantics_to_model_gate():
+    from quarl.memsp.multihop_literal import literal_coherence_contract_violation
+
+    generic_scope = {
+        "historical_subject": "Tim",
+        "current_subject": "John",
+        "relation_kind": "state_progression",
+        "shared_scope": "photo",
+        "historical_support_quote": "I won a basketball tournament in this photo",
+        "current_support_quote": "I opened a bakery in this photo",
+        "historical_answer_component": "won a basketball tournament",
+        "current_answer_component": "opened a bakery",
+        "information_need": "what the photos report",
+    }
+    assert literal_coherence_contract_violation(generic_scope) is None
+
+    vacuous_value = {
+        "historical_subject": "John",
+        "current_subject": "Tim",
+        "relation_kind": "state_progression",
+        "shared_scope": "joining a club",
+        "historical_support_quote": "I just joined a club",
+        "current_support_quote": "I joined a travel club",
+        "historical_answer_component": "just joined",
+        "current_answer_component": "joined a travel club",
+        "information_need": "which clubs they joined",
+    }
+    assert literal_coherence_contract_violation(vacuous_value) is None
 
 
 def test_provenance_turn_ids_ignores_malformed_sources():
@@ -113,7 +151,7 @@ def test_provenance_turn_ids_ignores_malformed_sources():
     ]) == {"s1:1", "s2:4"}
 
 
-def test_prompt_prints_the_whole_session_with_context_turns_unlabelled():
+def test_temporal_prompt_prints_the_whole_session_as_semantically_citable():
     prefix, new, memory = _window()
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "temporal", random.Random(0), memory_entries=memory
@@ -124,8 +162,9 @@ def test_prompt_prints_the_whole_session_with_context_turns_unlabelled():
     prompt = row["prompt"][1]["content"]
     for turn in new[0]["turns"]:
         assert turn["text"] in prompt
-    assert "[E1 |" in prompt
-    assert prompt.count("[-- |") == 4
+    for label in range(1, 6):
+        assert f"[E{label} |" in prompt
+    assert "[-- |" not in prompt
     assert '"evidence_ids"' in prompt
 
 
@@ -277,18 +316,34 @@ def test_retention_is_infeasible_without_a_prefix():
     assert "retention" not in feasible
 
 
-def test_temporal_without_an_event_time_turn_is_infeasible_not_substituted():
-    """The old sampler fell back to "any excerpt" and trusted the instruction to
-    make the proposer decline -- knowingly spending a rollout on a question whose
-    only answerable form is the degenerate session-timestamp one."""
+def test_temporal_without_an_obvious_time_phrase_remains_semantically_audited():
+    """Structural scheduling must not mistake a finite regex for semantics.
+
+    This view may yield a model abstention, but it may not be rewritten into a
+    different qtype or reduced to a regex-selected citation subset.
+    """
     new = [{"session_id": "s2", "timestamp": "1 Feb 2023", "turns": [
         {"speaker": "Mel", "text": "Mel likes the park."},
         {"speaker": "Jon", "text": "Jon agrees."},
     ]}]
     feasible = feasible_stage4_qtypes([], new, [], multi_hop_available=False)
-    assert feasible == {"single_hop"}
-    with pytest.raises(ValueError, match="turn stating an event time"):
-        stage4_evidence_pool([], new, "temporal", random.Random(0))
+    assert feasible == {"single_hop", "temporal"}
+    citable, context, _ = stage4_evidence_pool(
+        [], new, "temporal", random.Random(0)
+    )
+    assert citable == context
+    assert [span["span_id"] for span in citable] == ["s2:1", "s2:2"]
+
+
+def test_temporal_relations_do_not_need_a_lexical_time_regex_match():
+    new = [{"session_id": "s2", "timestamp": "1 Feb 2023", "turns": [
+        {"speaker": "Mel", "text": "Before I moved to Germany, I played football."},
+        {"speaker": "Mel", "text": "After graduation, I started coaching basketball."},
+    ]}]
+    citable, _, _ = stage4_evidence_pool(
+        [], new, "temporal", random.Random(0)
+    )
+    assert [span["span_id"] for span in citable] == ["s2:1", "s2:2"]
 
 
 def test_infeasible_weight_is_redistributed_over_the_quota_not_dumped_on_one_type():

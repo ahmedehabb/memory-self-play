@@ -161,7 +161,9 @@ def main() -> None:
             remaining = [x for x in case["selected_spans"] if x["span_id"] != removed["span_id"]]
             ablation = {"removed_span_id": removed["span_id"]}
             case["gate_mh_ablations"].append(ablation)
-            mh_requests.append((case, ablation, support_prompt(case, remaining)))
+            mh_requests.append((
+                case, ablation, support_prompt(case, remaining, ablation=True)
+            ))
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         results = list(executor.map(invoke, [
             (case, f"mh_{ablation['removed_span_id']}", messages)

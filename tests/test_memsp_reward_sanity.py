@@ -992,6 +992,8 @@ def test_solver_prompt_exposes_only_interface_not_reward_formula():
     assert "0.7 * (post-write minus pre-write solver token-F1)" in writer
     assert "0.01 * (post-write minus pre-write memory tokens)" in writer
     assert "retrieval encoder's hard limit of 512 tokens" in writer
+    assert "every raw evidence span selected for the question" in writer
+    assert "Merely attaching source IDs to a vague fact does not pass" in writer
     assert "Interface contract" in solver
     assert "one non-empty final answer inside <answer>" in solver
     assert "EXACT TRAINING REWARD" not in solver

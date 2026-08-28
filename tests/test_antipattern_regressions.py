@@ -18,6 +18,7 @@ from quarl.memsp.scoring import (
     token_bleu,
     token_f1,
     token_f1_lenient,
+    strict_text_equal,
 )
 from quarl.memsp.batching import resolve_role_optimizer_steps
 from quarl.memsp.stage2_prompts import resolve_relative_dates_in_fact
@@ -200,6 +201,14 @@ def test_canonical_token_f1_uses_set_not_multiset_intersection():
     assert token_f1("cat cat", "cat cat") == 0.5
 
 
+def test_gate_rescue_exactness_does_not_strip_articles_or_punctuation():
+    assert token_f1("The Who", "Who") == 1.0
+    assert not strict_text_equal("The Who", "Who")
+    assert not strict_text_equal("A Little Life", "Little Life")
+    assert not strict_text_equal("Unknown", "Unknown.")
+    assert strict_text_equal("an  MRI", "an MRI")
+
+
 def test_lenient_f1_recovers_number_words_and_morphology():
     assert token_f1_lenient("three", "3") == 1.0
     assert token_f1_lenient("3", "three") == 1.0
@@ -271,15 +280,32 @@ def test_last_weekday_on_the_same_weekday_goes_back_a_full_week():
 
 
 @pytest.mark.parametrize(
-    "fact",
+    ("fact", "expected"),
     [
-        "Melanie shared a painting she painted last year",
-        "Sam went hiking recently",
-        "Evan started lifting weights last month",
+        (
+            "Melanie shared a painting she painted last year",
+            "Melanie shared a painting she painted last year (in 2022)",
+        ),
+        (
+            "Evan started lifting weights last month",
+            "Evan started lifting weights last month (in April 2023)",
+        ),
+        (
+            "Deborah took her last photo with Karlie last summer",
+            "Deborah took her last photo with Karlie last summer (in summer 2022)",
+        ),
+        (
+            "Deborah's mother passed away a few years ago",
+            "Deborah's mother passed away a few years ago (a few years before 2023)",
+        ),
     ],
 )
-def test_non_day_precise_expressions_are_left_alone(fact):
-    """Inventing a specific day for 'last month' would be worse than doing nothing."""
+def test_coarse_relative_periods_are_anchored_without_inventing_a_day(fact, expected):
+    assert resolve_relative_dates_in_fact(fact, "8 May, 2023") == expected
+
+
+def test_unresolvable_recently_is_left_alone():
+    fact = "Sam went hiking recently"
     assert resolve_relative_dates_in_fact(fact, "8 May, 2023") == fact
 
 

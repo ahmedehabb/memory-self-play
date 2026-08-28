@@ -420,12 +420,13 @@ def invoke_many(
     timeout: float,
     seed: int,
     enable_thinking: bool | None = None,
+    temperature: float = 0.0,
 ) -> list[tuple[int, str, dict]]:
     def invoke(item: tuple[int, str, list[dict]]):
         index, label, messages = item
         result = call_chat(
             base_url, model, messages,
-            temperature=0.0,
+            temperature=temperature,
             max_tokens=max_tokens,
             seed=stable_seed("raw_session_probe", index, label, base=seed),
             timeout=timeout,
@@ -649,7 +650,7 @@ def main() -> None:
             mh_requests.append((
                 index,
                 f"gate_mh::{removed['span_id']}",
-                support_prompt(task, remaining),
+                support_prompt(task, remaining, ablation=True),
             ))
 
     for index, label, result in invoke_many(

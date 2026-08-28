@@ -40,24 +40,6 @@ REPO = Path(__file__).resolve().parents[2]
 
 QTYPES = ("single_hop", "multi_hop", "temporal", "retention")
 
-_PAIR_STOP = {
-    "about", "after", "again", "also", "been", "could", "from", "have", "just",
-    "like", "really", "that", "their", "there", "they", "this", "very", "what",
-    "when", "where", "which", "with", "would", "yeah", "your",
-}
-
-
-def _span_content_terms(span):
-    speaker_terms = {
-        token.lower()
-        for label in re.findall(r"(?:^|\|)\s*([^:|]+):", span["text"])
-        for token in re.findall(r"[A-Za-z][A-Za-z'-]+", label)
-    }
-    return {
-        token for token in re.findall(r"[A-Za-z][A-Za-z'-]+", span["text"].lower())
-        if len(token) >= 4 and token not in _PAIR_STOP and token not in speaker_terms
-    }
-
 
 # An event-time expression a speaker states about something that happened, as
 # opposed to the session's own recording timestamp. These are exactly the spans
@@ -106,33 +88,11 @@ def sample_spans(sessions, qtype, rng, span_turns=3):
         }
 
     n_sess = len(sessions)
-    if qtype == "multi_hop" and n_sess >= 2:
-        # Two uniformly random excerpts are usually unrelated, so the generator
-        # cannot form a genuinely compositional question and Gate MH correctly
-        # rejects it. Draw a bounded candidate set across sessions and choose a
-        # pair sharing the most distinctive topic terms. The semantic gates
-        # remain authoritative; this is eligibility sampling, not acceptance.
-        candidates = []
-        per_session = max(2, min(5, 32 // n_sess + 1))
-        for si, session in enumerate(sessions):
-            n_starts = max(1, len(session["turns"]) - span_turns + 1)
-            starts = list(range(n_starts))
-            if len(starts) > per_session:
-                starts = rng.sample(starts, per_session)
-            candidates.extend((si, make_span(si, start)) for start in starts)
-        scored = []
-        for left, (si1, span1) in enumerate(candidates):
-            terms1 = _span_content_terms(span1)
-            for si2, span2 in candidates[left + 1:]:
-                if si1 == si2:
-                    continue
-                terms2 = _span_content_terms(span2)
-                overlap = len(terms1 & terms2)
-                jaccard = overlap / max(1, len(terms1 | terms2))
-                scored.append((overlap, jaccard, rng.random(), span1, span2))
-        if scored:
-            *_, span1, span2 = max(scored, key=lambda value: value[:3])
-            return [span1, span2]
+    if qtype == "multi_hop":
+        raise RuntimeError(
+            "legacy lexical multi-hop pair sampling is retired; use dense raw-session "
+            "retrieval plus the 2-N evidence-graph proposer"
+        )
     if qtype == "temporal":
         # A uniformly random window usually states no event time at all, and the
         # generator then has nothing to ask "when" about. Its old instruction let
@@ -249,11 +209,12 @@ def support_ids_are_covered(support_ids, spans, span_turns=3):
 
 
 def retrieve_audit_spans(question, answer, evidence_spans, sessions, limit=20):
-    """Retrieve a bounded chronological closed-corpus audit context.
+    """Legacy lexical diagnostic; never use this to produce Gate-B results.
 
-    Full LoCoMo conversations exceed the judge's context window.  Always retain
-    proposer-cited evidence, then add the most lexically relevant corpus chunks,
-    including both old and recent matches so superseded states remain visible.
+    Kept only to read historical artifacts and explicit offline probes. Live and
+    admissible replay paths must construct Gate B with dense raw-session retrieval
+    and pass that corpus explicitly; silently falling back here invalidates
+    retrieval provenance.
     """
     corpus = chronological_spans(sessions)
     # Match the solver's information boundary: retrieval may use the question,
@@ -349,20 +310,29 @@ def render_spans(spans):
     )
 
 
-def render_search_result_json(spans, search_calls_remaining=0):
+def render_search_result_json(
+    spans, search_calls_remaining=0, *, include_provenance=False,
+):
     """Render direct gate evidence in the real search-tool response shape."""
     if not spans:
         result = "no results"
     else:
-        result = [
-            {
+        result = []
+        for i, sp in enumerate(spans):
+            item = {
                 "id": f"m{i + 1}",
                 "fact": sp["text"],
                 "timestamps": [sp.get("timestamp", "unknown")],
                 "history": [],
             }
-            for i, sp in enumerate(spans)
-        ]
+            if include_provenance:
+                # The composition verifier receives no proposer question,
+                # answer, scope, or relation. Raw source chronology is safe
+                # provenance and prevents it from having to guess which
+                # endpoint is historical when timestamps are coarse/equal.
+                item["source_kind"] = sp.get("source_kind", "unknown")
+                item["source_span_id"] = sp.get("span_id", "unknown")
+            result.append(item)
     payload = {
         "result": result,
         "search_calls_remaining": int(search_calls_remaining),
@@ -514,7 +484,15 @@ class Factory:
                     attempts.append(attempt)
                     continue
                 q, a = obj["question"].strip(), obj["answer"].strip()
-                if q and a and len(a) < 120 and a.lower() not in q.lower():
+                normalized_q = " ".join(q.casefold().split())
+                normalized_a = " ".join(a.casefold().split())
+                leaked = bool(
+                    normalized_a
+                    and re.search(
+                        rf"(?<!\w){re.escape(normalized_a)}(?!\w)", normalized_q
+                    )
+                )
+                if q and a and not leaked:
                     attempts.append(attempt)
                     return q, a, attempts
                 attempt["error"] = "invalid_content"
@@ -753,12 +731,18 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
             q, a, spans, distractor_spans, rng
         )["passed"]
 
-    def gate_b_details(self, q, a, spans, sessions, rng):
+    def gate_b_details(self, q, a, spans, sessions, rng, audit_spans=None):
         """Natural closed-corpus QA audit over the full chronological dialog.
 
         Returns (verdict, new_q, new_a): verdict in {"unique", "relabeled", "reject"}.
         """
-        corpus = retrieve_audit_spans(q, a, spans, sessions)
+        if audit_spans is None:
+            return {
+                "verdict": "reject", "question": q, "answer": a,
+                "reason": "dense_audit_spans_required", "raw": "",
+                "n_audit_spans": 0, "retrieval_backend": None,
+            }
+        corpus = list(audit_spans)
         prompt = (
             "Audit this proposed question and answer using ONLY the retrieved dialog excerpts below, which "
             "are in chronological order and include the cited evidence plus the most relevant earlier and "

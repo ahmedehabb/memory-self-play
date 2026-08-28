@@ -293,8 +293,8 @@ class _PassingAuditFactory(Factory):
 @pytest.mark.parametrize(
     ("question", "answer"),
     [
-        ("What caused John's focus, as Maria asked in E7?", "childhood experience"),
-        ("What caused John's focus?", "childhood experience, as described in E10"),
+        ("What caused John's focus, according to evidence E7?", "childhood experience"),
+        ("What caused John's focus?", "childhood experience, as described in excerpt E10"),
     ],
 )
 def test_gate_format_rejects_prompt_local_evidence_labels(question, answer):
@@ -440,7 +440,18 @@ def test_gate_mh_necessity_details_survives_malformed_judge_json():
 def test_gate_b_details_survives_malformed_judge_json():
     spans = [{"span_id": "s1:1", "text": "Alice adopted a cat.", "timestamp": "2023-01-01"}]
     result = _MalformedChatFactory("unexpected Gate B JSON fields").gate_b_details(
-        "q?", "a", spans, sessions=[], rng=random.Random(1)
+        "q?", "a", spans, sessions=[], rng=random.Random(1), audit_spans=spans
     )
     assert result["verdict"] == "reject"
     assert result["reason"] == "invalid_judge_json"
+
+
+def test_gate_b_never_silently_falls_back_to_lexical_corpus_retrieval():
+    spans = [{"span_id": "s1:1", "text": "Alice adopted a cat.", "timestamp": "2023-01-01"}]
+    result = _MalformedChatFactory("would otherwise be called").gate_b_details(
+        "Which pet did Alice adopt?", "a cat", spans,
+        sessions=[], rng=random.Random(1),
+    )
+    assert result["verdict"] == "reject"
+    assert result["reason"] == "dense_audit_spans_required"
+    assert result["retrieval_backend"] is None

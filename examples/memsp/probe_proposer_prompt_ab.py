@@ -54,12 +54,17 @@ from examples.memsp.audit_stage4_generation_architecture import (  # noqa: E402
     reconstruct_prefix_states,
 )
 from quarl.memsp.question_factory import render_search_result_json  # noqa: E402
-from quarl.memsp.scoring import extract_answer  # noqa: E402
+from quarl.memsp.multihop_literal import (  # noqa: E402
+    composition_endpoint_spans,
+    relation_kinds_compatible,
+)
+from quarl.memsp.scoring import extract_answer, strict_text_equal  # noqa: E402
 from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
     MemSPRayTrainer,
     _combine_gate_a_verdict,
     _gate_answer_scores,
     _parse_candidate_verdict,
+    _parse_composition_verdict,
     _parse_question_quality_verdict,
     strip_leading_think,
 )
@@ -358,8 +363,6 @@ def parse_failure_reason(text: str, qtype: str, labels: dict[str, str]) -> str:
         return "question_answer_type"
     if not q.strip() or not a.strip():
         return "partial_empty_content"
-    if len(a.strip()) >= 120:
-        return "answer_too_long_chars"
     if a.strip().lower() in q.strip().lower():
         return "answer_leaked_in_question"
     return "other_contract_failure"
@@ -496,16 +499,41 @@ def quality_prompt(task: dict) -> list[dict]:
     ]
 
 
-def support_prompt(task: dict, spans: list[dict]) -> list[dict]:
+def support_prompt(
+    task: dict, spans: list[dict], *, ablation: bool = False,
+) -> list[dict]:
     information = render_search_result_json(spans)
+    template = (
+        MemSPRayTrainer.SOLVER_ABLATION_VERIFICATION_TEMPLATE
+        if ablation
+        else MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
+    )
     return [
         {"role": "system", "content": MemSPRayTrainer.SOLVER_SYSTEM},
         {
             "role": "user",
-            "content": MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE.format(
+            "content": template.format(
                 information_json=information,
                 question=task["question"],
                 candidate_answer=task["answer"],
+            ),
+        },
+    ]
+
+
+def composition_prompt(task: dict) -> list[dict]:
+    """Audit the exact selected endpoints without exposing the relation."""
+    plan = task.get("plan") or task.get("literal_plan") or {}
+    source_spans = task.get("selected_spans") or task.get("spans") or []
+    endpoints = composition_endpoint_spans(plan, source_spans)
+    return [
+        {"role": "system", "content": MemSPRayTrainer.SOLVER_SYSTEM},
+        {
+            "role": "user",
+            "content": MemSPRayTrainer.SOLVER_COMPOSITION_VERIFICATION_TEMPLATE.format(
+                information_json=render_search_result_json(
+                    endpoints, include_provenance=True,
+                ),
             ),
         },
     ]
@@ -523,8 +551,11 @@ def apply_gate_a(task: dict) -> None:
     lexical_f1, _, _ = _gate_answer_scores(
         hidden_prediction, task["answer"], task.get("qtype", "multi_hop")
     )
-    hidden_exact = lexical_f1 >= 1.0 - 1e-12
-    from quarl.memsp.live_proposer import temporal_answer_contract_violation
+    hidden_exact = strict_text_equal(hidden_prediction, task["answer"])
+    from quarl.memsp.live_proposer import (
+        temporal_answer_contract_violation,
+        temporal_answer_mechanically_supported,
+    )
     temporal_contract_ok = (
         task.get("qtype") == "temporal"
         and temporal_answer_contract_violation(
@@ -537,6 +568,12 @@ def apply_gate_a(task: dict) -> None:
         hidden_exact=hidden_exact,
         qtype=str(task.get("qtype", "")),
         temporal_contract_ok=temporal_contract_ok,
+        temporal_mechanically_supported=(
+            task.get("qtype") == "temporal"
+            and temporal_answer_mechanically_supported(
+                task["answer"], task.get("selected_spans", [])
+            )
+        ),
     )
     combined = (
         "pass" if verdict == "correct"
@@ -558,10 +595,37 @@ def apply_gate_a(task: dict) -> None:
         "gate_a_support_verdict": support_verdict,
         "gate_a_hidden_prediction": hidden_prediction,
         "gate_a_hidden_f1": lexical_f1,
+        "gate_a_hidden_strict_exact": hidden_exact,
     })
 
 
 def apply_gate_mh(task: dict) -> None:
+    composition_result = task.get("gate_mh_composition", {})
+    composition_verdict = (
+        _parse_composition_verdict(composition_result.get("raw", ""))
+        if composition_result.get("ok") else None
+    )
+    plan = task.get("plan") or task.get("literal_plan") or {}
+    proposed_relation = str(plan.get("relation_kind", ""))
+    composition_required = proposed_relation in {
+        "plan_to_outcome",
+        "state_progression",
+        "explicit_same_event_update",
+        "explicit_causal_chain",
+        "semantic_category_aggregation",
+        "explicit_entity_refinement",
+        "semantic_relation",
+    }
+    composition_pass = bool(
+        not composition_required
+        or (
+            composition_verdict
+            and composition_verdict["scope_link"] == "linked"
+            and relation_kinds_compatible(
+                composition_verdict["relation"], proposed_relation
+            )
+        )
+    )
     verdicts = []
     for ablation in task.get("gate_mh_ablations", []):
         result = ablation["result"]
@@ -575,10 +639,19 @@ def apply_gate_mh(task: dict) -> None:
         verdict in {"correct", "incorrect"} for verdict in verdicts
     )
     any_answerable = any(verdict == "correct" for verdict in verdicts)
-    task["gate_mh"] = "pass" if all_contract_valid and not any_answerable else "fail"
+    task["gate_mh_composition_verdict"] = composition_verdict
+    task["gate_mh_proposed_relation"] = proposed_relation
+    task["gate_mh_composition_required"] = composition_required
+    task["gate_mh"] = (
+        "pass"
+        if all_contract_valid and not any_answerable and composition_pass
+        else "fail"
+    )
     task["gate_mh_reason"] = (
-        "every_citation_necessary"
+        "composition_and_every_citation_necessary"
         if task["gate_mh"] == "pass"
+        else "composition_relation_not_independently_recovered"
+        if not composition_pass
         else "ablation_still_answerable"
         if any_answerable
         else "verifier_contract_invalid"
@@ -911,7 +984,9 @@ def main() -> None:
             ]
             ablation = {"removed_span_id": removed["span_id"]}
             task["gate_mh_ablations"].append(ablation)
-            mh_requests.append((task, ablation, support_prompt(task, remaining)))
+            mh_requests.append((
+                task, ablation, support_prompt(task, remaining, ablation=True)
+            ))
 
     def mh_call(item: tuple[dict, dict, list[dict]]) -> dict:
         task, ablation, messages = item

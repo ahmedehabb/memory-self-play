@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Raw-artifact smoke test for the active exact-turn multi-hop proposer."""
+"""Legacy writer-memory pair-path smoke; not the raw-session graph benchmark."""
 
 import argparse
 import hashlib
@@ -142,21 +142,23 @@ def main():
     )
     parser.add_argument("--sessions", default="data/streams/locomo_sessions.parquet")
     parser.add_argument(
-        "--judge-url",
-        default=os.environ.get("JUDGE_BASE_URL", "http://localhost:5000/v1"),
+        "--base-url", "--judge-url", dest="base_url",
+        default=os.environ.get("SELF_PLAY_BASE_URL", "http://localhost:5000/v1"),
     )
     parser.add_argument(
-        "--judge-model",
-        default=os.environ.get("JUDGE_MODEL", "openai/gpt-oss-120b"),
+        "--model", "--judge-model", dest="model",
+        default=os.environ.get("SELF_PLAY_MODEL", "trained"),
+        help="Frozen self-play checkpoint served name; external judges are out of scope.",
     )
     parser.add_argument(
         "--memory-url",
         default=os.environ.get("MEMORY_SERVER_URL", "http://localhost:8100"),
     )
     parser.add_argument("--topk", type=int, default=8)
-    parser.add_argument("--backend", choices=("bm25", "dense", "hybrid"), default="bm25")
+    parser.add_argument("--backend", choices=("dense",), default="dense")
     parser.add_argument("--samples", type=int, default=40)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--generation-max-tokens", type=int, default=6144)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
         "--output", default="outputs/multi_hop_proposer_check.jsonl"
@@ -164,8 +166,8 @@ def main():
     args = parser.parse_args()
 
     factory = Factory(
-        base_url=args.judge_url,
-        model=args.judge_model,
+        base_url=args.base_url,
+        model=args.model,
         n_votes=3,
         distractors=4,
     )
@@ -226,7 +228,10 @@ def main():
                 composition_mode="evidence_driven",
                 context_spans=bundle["current_context_spans"],
             )
-            raw = factory.chat(prompt_row["prompt"], temperature=0.9, max_tokens=400)
+            raw = factory.chat(
+                prompt_row["prompt"], temperature=0.9,
+                max_tokens=args.generation_max_tokens,
+            )
             record["raw_response"] = raw
             span_by_id = {span["span_id"]: span for span in evidence_pool}
             labels = evidence_label_map(evidence_pool)

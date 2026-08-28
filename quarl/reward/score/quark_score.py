@@ -1,28 +1,11 @@
 import os
 import random
 import re
-import string
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from quarl.memsp.scoring import normalize_text as normalize_answer
 from quarl.utils.llm_as_a_judge import get_global_judge
-
-
-def normalize_answer(s):
-    def remove_articles(text):
-        return re.sub(r"\b(a|an|the)\b", " ", text)
-
-    def white_space_fix(text):
-        return " ".join(text.split())
-
-    def remove_punc(text):
-        exclude = set(string.punctuation)
-        return "".join(ch for ch in text if ch not in exclude)
-
-    def lower(text):
-        return text.lower()
-
-    return white_space_fix(remove_articles(remove_punc(lower(s))))
 
 
 def em_check(prediction, golden_answers):

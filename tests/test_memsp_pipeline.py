@@ -48,6 +48,7 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     solver_search_messages,
     stable_int_seed,
     strip_leading_think,
+    writer_grounding_hint,
     writer_update_indices,
 )
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
@@ -647,10 +648,16 @@ def test_solver_sufficiency_check_deduplicates_cycle_padding_and_can_preserve_ra
     trainer._solver_sufficiency_check = (
         MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
     )
-    records = [{"memory_text": "Rex is her dog."}]
+    records = [{
+        "memory_text": "Rex is her dog.",
+        "entries": [{
+            "id": "m1", "fact": "Rex is her dog.",
+            "source_span_ids": ["s1:1"], "history": [],
+        }],
+    }]
     repeated = [[
-        {"q": "What is her dog's name?", "a": "Rex"},
-        {"q": "What is her dog's name?", "a": "Rex"},
+        {"q": "What is her dog's name?", "a": "Rex", "evidence_ids": ["s1:1"]},
+        {"q": "What is her dog's name?", "a": "Rex", "evidence_ids": ["s1:1"]},
     ]]
 
     verdicts = trainer._solver_sufficiency_check(
@@ -694,7 +701,9 @@ def test_solver_sufficiency_check_treats_empty_memory_as_insufficient_without_ge
         MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
     )
     verdicts = trainer._solver_sufficiency_check(
-        [{"memory_text": ""}], [[{"q": "q?", "a": "a"}]], {}, store_rationale=False
+        [{"memory_text": "", "entries": []}],
+        [[{"q": "q?", "a": "a", "evidence_ids": ["s1:1"]}]],
+        {}, store_rationale=False,
     )
     assert verdicts == [[0]]
     assert generate_calls == []
@@ -874,7 +883,10 @@ def test_solver_search_demo_is_chat_history_not_injected_generation():
         "system", "user", "assistant", "tool", "assistant", "tool",
         "assistant", "user",
     ]
-    assert messages[-1] == {"role": "user", "content": "ACTUAL SEARCH TASK"}
+    assert messages[-1]["role"] == "user"
+    assert messages[-1]["content"].endswith("ACTUAL SEARCH TASK")
+    assert "preceding demonstration is unrelated" in messages[-1]["content"]
+    assert "Never reuse its person names" in messages[-1]["content"]
     assert json.loads(SOLVER_SEARCH_DEMO_TOOL)["result"][0]["id"] == "demo-m1"
     assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["id"] == "demo-m2"
     assert "<search>Nia instruments learned</search>" in (
@@ -883,7 +895,10 @@ def test_solver_search_demo_is_chat_history_not_injected_generation():
     synthesis = SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER
     assert synthesis.split("<answer>", 1)[0].strip().startswith("Evidence synthesis:")
     assert "<think>" not in synthesis
-    assert "<answer>16 December 2022; piano and violin</answer>" in synthesis
+    assert (
+        "<answer>the Friday before 17 December 2022; piano and violin</answer>"
+        in synthesis
+    )
     assert "ACTUAL SEARCH TASK" not in " ".join(
         message["content"] for message in messages[:-1]
     )
@@ -1371,7 +1386,10 @@ def test_solver_verify_multihop_requires_every_cited_span():
             [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>wrong</answer>", "<answer>wrong</answer>",
+                "<answer>wrong</answer>",
+                "<scope_link>linked</scope_link>"
+                "<relation>state_progression</relation>",
+                "<answer>wrong</answer>",
                 "<answer>wrong</answer>",
             ]
             if state["phase"] == "evidence" else
@@ -1411,14 +1429,16 @@ def test_solver_verify_multihop_requires_every_cited_span():
     ]
     parsed = {0: {
         "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "relation_kind": "state_progression",
         "spans": spans, "sessions": [], "stream_id": "stream",
         "rng": random.Random(0),
     }}
 
     _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    assert len(state["records"]) == 5
+    assert len(state["records"]) == 6
     assert mh[0]["passed"] is True
+    assert mh[0]["composition"]["passed"] is True
     assert mh[0]["all_ablation_answer_contracts_valid"] is True
     assert len(mh[0]["ablations"]) == 2
 
@@ -1437,7 +1457,10 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
             responses = [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>wrong</answer>", "<think>never finished",
+                "<answer>wrong</answer>",
+                "<scope_link>linked</scope_link>"
+                "<relation>state_progression</relation>",
+                "<think>never finished",
                 "<answer>wrong</answer>",
             ]
         else:
@@ -1476,6 +1499,7 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
     ]
     parsed = {0: {
         "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "relation_kind": "state_progression",
         "spans": spans, "sessions": [], "stream_id": "stream",
         "rng": random.Random(0),
     }}
@@ -1716,7 +1740,7 @@ def test_writer_update_indices_rejects_partial_grpo_group():
         writer_update_indices([[], [{"q": "probe"}]], writer_n=2, world_size=2)
 
 
-def test_multihop_sampling_prefers_related_cross_session_excerpts():
+def test_legacy_lexical_multihop_pair_sampling_is_retired():
     sessions = [
         {"session_id": "s1", "turns": [
             {"speaker": "A", "text": "The telescope needs a silver tripod."},
@@ -1728,8 +1752,8 @@ def test_multihop_sampling_prefers_related_cross_session_excerpts():
             {"speaker": "C", "text": "My pottery class starts tomorrow."},
         ]},
     ]
-    spans = sample_spans(sessions, "multi_hop", __import__("random").Random(4))
-    assert {span["session_id"] for span in spans} == {"s1", "s2"}
+    with pytest.raises(RuntimeError, match="lexical multi-hop pair sampling is retired"):
+        sample_spans(sessions, "multi_hop", __import__("random").Random(4))
 
 
 def test_solver_assembly_accepts_validation_questions_without_judge_rationales():
@@ -1935,31 +1959,76 @@ def test_writer_target_validation_rejects_unknown_and_conflicting_edits():
     ) is None
 
 
-def test_semantically_bad_but_valid_update_executes_for_downstream_reward():
+def test_unrelated_update_kind_cannot_bypass_non_destructive_preservation():
     old = [{
         "id": "m1", "fact": "Caroline visited an LGBTQ support group.",
         "source_sessions": [], "source_span_ids": [], "history": [],
     }]
+    proposed_fact = (
+        "Caroline visited an LGBTQ support group. Caroline is researching adoption "
+        "agencies and plans to create a home for children."
+    )
     new, _, stats = apply_ops_locally(old, [{
         "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": (
-            "Caroline visited an LGBTQ support group. Caroline is researching adoption "
-            "agencies and plans to create a home for children."
-        ),
+        "fact": proposed_fact,
     }], budget_tokens=200, next_id_start=1)
     assert stats["applied"] == 1
-    assert new[0]["fact"] != old[0]["fact"]
-    assert "adoption agencies" in new[0]["fact"]
+    assert stats["updates_preserved_as_adds"] == 1
+    assert stats[
+        "preserved_update::m1->m2::append_consolidation"
+    ] == 1
+    assert len(new) == 2
+    assert new[0]["fact"] == old[0]["fact"]
+    assert "adoption agencies" in new[1]["fact"]
 
-    # The semantic heuristic is deliberately shadow-only: it flags the risky
-    # append/consolidation, but the environment still executes it so real
-    # delta-F1 and retention probes—not a lexical veto—decide its reward.
+    # The update_kind label is writer-controlled; relabeling the same operation
+    # must not alter whether an unrelated target is destructively replaced.
     valid, reason = validate_update(old[0], {
         "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": new[0]["fact"],
+        "fact": proposed_fact,
     })
     assert valid is False
     assert reason == "append_consolidation"
+
+
+def test_numeric_slot_correction_is_not_lost_to_short_token_filtering():
+    old = {"id": "m1", "fact": "Alice is 34"}
+    new = {
+        "op": "update", "id": "m1", "update_kind": "correction",
+        "fact": "Alice is 35",
+    }
+    assert validate_update(old, new) == (True, "exact_numeric_slot_update")
+    applied, _, stats = apply_ops_locally(
+        [old], [new], budget_tokens=100, next_id_start=1
+    )
+    assert stats["updates_preserved_as_adds"] == 0
+    assert [entry["fact"] for entry in applied] == ["Alice is 35"]
+
+
+def test_correction_update_requires_same_relation_not_same_person_or_photo():
+    old = {
+        "id": "m57",
+        "fact": (
+            "Jolene had a great night out with friends, including dinner and drinks, "
+            "and shared a photo of a plate of food and a glass of wine"
+        ),
+    }
+    unrelated = {
+        "op": "update", "id": "m57", "update_kind": "correction",
+        "fact": "Jolene shared a photo of a notepad with notes on a counter",
+    }
+    assert validate_update(old, unrelated) == (
+        False, "semantic_update_requires_audit"
+    )
+
+    same_event = {
+        "op": "update", "id": "m27", "update_kind": "correction",
+        "fact": "Dave opened his own car maintenance shop last week",
+    }
+    assert validate_update(
+        {"id": "m27", "fact": "Dave opened his own car maintenance shop"},
+        same_event,
+    ) == (False, "semantic_update_requires_audit")
 
 
 def test_update_retention_score_full_retention_scores_one():
@@ -1969,12 +2038,9 @@ def test_update_retention_score_full_retention_scores_one():
     assert update_retention_score(old, new) == 1.0
 
 
-def test_update_retention_score_catches_detail_stripping_validate_update_misses():
-    # Real case traced from w3_nogrounded's step30->step50 crash (2026-08-04):
-    # a detailed fact compressed down to a bare event mention. validate_update's
-    # min(old,new)-normalized overlap scores this near-perfectly (the surviving
-    # words are all shared), which is exactly the blind spot this function
-    # exists to close.
+def test_semantic_update_is_preserved_until_relation_hidden_audit_exists():
+    # Real case traced from w3_nogrounded's step30->step50 crash (2026-08-04).
+    # Lexical overlap used to approve this unrelated destructive replacement.
     old = {
         "id": "m16",
         "fact": (
@@ -1987,7 +2053,8 @@ def test_update_retention_score_catches_detail_stripping_validate_update_misses(
            "fact": "Evan took his family on a road trip to Jasper last weekend."}
 
     valid, reason = validate_update(old, new)
-    assert valid is True  # confirms the blind spot: the existing gate sees nothing wrong
+    assert valid is False
+    assert reason == "semantic_update_requires_audit"
 
     retention = update_retention_score(old, new)
     assert retention < 0.3  # the new function does catch it

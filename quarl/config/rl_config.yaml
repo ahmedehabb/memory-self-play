@@ -281,7 +281,7 @@ memsp:
   # interference arm is launched.
   gradient_alignment_probe: false
   gradient_alignment_samples: 8192
-  validation_max_batches: 999     # clamp to len(val_dataloader): evaluate both held-out conversations fully
+  validation_max_batches: 999     # max merged 32-question solver rounds; 999 evaluates every validation conversation fully
   # Qwen3-native mode switch for the structured writer only. False appends the
   # model's documented /no_think instruction; it never injects reasoning tags
   # or changes solver reasoning/search. Native-thinking historical arms must
@@ -292,6 +292,7 @@ memsp:
   # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
   # writer->retriever->solver validation.
   validation_fixed_memory_path: null
+  validation_post_retrieval_synthesis: false  # optional deterministic tool-less answer pass over evidence already retrieved
   # Optional second frozen bank; its artifacts are isolated under val_fixedmem.
   validation_secondary_fixed_memory_path: null
   prefix_refresh:
@@ -334,7 +335,7 @@ memsp:
     # memory -> better outcomes), so raising this is a real fix, not a stopgap.
     budget_base: 2500              # minimum storage target; not an agent prompt limit
     budget_per_session: 0          # fallback only when budget_ratio is zero
-    budget_ratio: 0.45             # exact policy-tokenizer intake seen so far
+    budget_ratio: 0.60             # held-out floor avoiding valid whole-session rejection
     budget_cap: 0                  # no absolute conversation-independent cap
     # This is the ONLY size number: shown to the writer in-prompt, mechanically
     # enforced by the memory server (ops that would exceed it are rejected),
@@ -486,8 +487,18 @@ memsp:
       # answer to writer coverage. Multi-stage proposer trajectories are
       # generation-only until causal credit across planner+formatter exists.
       generation_architecture: raw_session_literal_plan_then_format
-      searches_per_window: 2
+      raw_session_embedding_model: BAAI/bge-small-en-v1.5
+      raw_session_embedding_device: cpu
+      searches_per_window: 3
       hits_per_search: 3
+      search_serialization_retries: 1 # One same-session contract recovery for
+                                      # malformed JSON, inexact anchors, or a
+                                      # query that drifted to another clause.
+      refinements_per_window: 1 # One adaptive raw-session re-search after a
+                                # concrete semantic-plan failure; same anchor,
+                                # specific missing operator endpoint only.
+      plan_retries: 2           # One validator error can mask another; repair
+                                # both against the same immutable evidence.
       formatter_retries: 2       # Contract-specific wording retries only; immutable
                                   # evidence, citations, and answer plan cannot change.
       # Legacy retrieval values remain declared for frozen-run replay and
@@ -496,7 +507,7 @@ memsp:
       retrieval_topk: 8
       global_retrieval_topk: 24  # audit/backward-compatible global-id summary only;
                                  # does not enlarge a generation bundle
-      retrieval_backend: bm25
+      retrieval_backend: dense
       # The trainer resolves these from the active solver tool configuration
       # when one is present, so proposer opportunity retrieval and deployed
       # solver retrieval cannot silently use different dense semantics.

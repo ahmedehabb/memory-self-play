@@ -33,6 +33,15 @@ from quarl.memsp.live_proposer import proposer_format_contract_violation  # noqa
 INFORMATION_RE = re.compile(r"<information>\s*(.*?)\s*</information>", re.S)
 EVIDENCE_RE = re.compile(r"^[DS](\d+):(\d+)$", re.I)
 TOKEN_RE = re.compile(r"[a-z0-9]+")
+ANSWER_PROXY_STOPWORDS = {
+    "a", "an", "and", "as", "at", "by", "for", "from", "her", "his",
+    "in", "is", "it", "no", "of", "on", "or", "the", "their", "to",
+    "was", "were", "with", "yes",
+}
+ANSWER_PROXY_ALIASES = {
+    "made": "make", "making": "make", "movies": "movie",
+    "screenplays": "screenplay", "writings": "writing",
+}
 ABSTENTION_RE = re.compile(
     r"\b(?:unknown|not (?:enough|found|provided|available)|no (?:evidence|information)|"
     r"cannot (?:answer|determine)|insufficient)\b",
@@ -315,6 +324,124 @@ def normalized_tokens(value: object) -> list[str]:
     return TOKEN_RE.findall(str(value or "").lower())
 
 
+def answer_proxy_tokens(value: object) -> set[str]:
+    """Conservative lexical roots for alternate-provenance coverage audits.
+
+    Official LoCoMo evidence annotations often include acknowledgements or
+    coreference turns that a correct writer need not copy. Conversely, the
+    same answer fact may be stored from a later, clearer turn. Exact source-ID
+    overlap therefore cannot by itself assign a failure to the writer. This
+    proxy never claims synonym-level semantic equivalence; it only recognizes
+    answer words (plus a few mechanical inflections) that are visibly present
+    somewhere in the memory facts.
+    """
+    result = set()
+    for raw in normalized_tokens(value):
+        token = ANSWER_PROXY_ALIASES.get(raw, raw)
+        if token.endswith("ing") and len(token) > 6:
+            token = token[:-3]
+        elif token.endswith("ed") and len(token) > 5:
+            token = token[:-2]
+        elif token.endswith("s") and len(token) > 4:
+            token = token[:-1]
+        if len(token) >= 2 and token not in ANSWER_PROXY_STOPWORDS:
+            result.add(token)
+    return result
+
+
+def _answer_proxy_clauses(value: object) -> list[set[str]]:
+    """Keep comma/semicolon answer items separate for evidence matching."""
+    if isinstance(value, (list, tuple, set)):
+        raw_clauses = [str(item) for item in value]
+    else:
+        raw_clauses = re.split(r"[,;\n]+", str(value or ""))
+    return [tokens for raw in raw_clauses if (tokens := answer_proxy_tokens(raw))]
+
+
+def _entry_fact_units(entry: dict) -> list[tuple[str, str]]:
+    """Return facts separately; never build support by pooling unrelated facts."""
+    identifier = str(entry.get("id") or "")
+    units = []
+    if entry.get("fact"):
+        units.append((identifier, str(entry["fact"])))
+    for index, historical in enumerate(entry.get("history") or []):
+        if historical.get("fact"):
+            units.append((f"{identifier}:history:{index}", str(historical["fact"])))
+    return units
+
+
+def answer_coverage_proxy(value: object, entries: Iterable[dict]) -> dict:
+    """Return an optimistic, clause-local alternate-provenance diagnostic.
+
+    Each comma/semicolon-delimited answer item must be found inside one memory
+    fact.  We deliberately do not union the full bank first: doing that can
+    fabricate coverage from unrelated facts (for example, finding ``most`` in
+    one entry and ``reptiles`` in another).  Even a full lexical match remains
+    a review candidate rather than semantic proof, so the exact-provenance
+    first-failure metric remains authoritative in the report.
+    """
+    clauses = _answer_proxy_clauses(value)
+    units = []
+    for entry in entries:
+        for identifier, fact in _entry_fact_units(entry):
+            units.append((identifier, fact, answer_proxy_tokens(fact)))
+
+    clause_results = []
+    found = set()
+    expected = set().union(*clauses) if clauses else set()
+    for clause in clauses:
+        identifier, fact, fact_tokens = max(
+            units,
+            key=lambda item: (
+                len(clause & item[2]) / len(clause),
+                len(clause & item[2]),
+                -len(item[2]),
+            ),
+            default=("", "", set()),
+        )
+        clause_found = clause & fact_tokens
+        found |= clause_found
+        clause_results.append({
+            "expected_tokens": sorted(clause),
+            "found_tokens": sorted(clause_found),
+            "missing_tokens": sorted(clause - fact_tokens),
+            "coverage": len(clause_found) / len(clause),
+            "matching_memory_id": identifier or None,
+            "matching_fact": fact or None,
+        })
+
+    if clauses and all(row["coverage"] == 1.0 for row in clause_results):
+        state = "all"
+    elif any(row["coverage"] > 0.0 for row in clause_results):
+        state = "partial"
+    else:
+        state = "none"
+    return {
+        "state": state,
+        "coverage": (
+            sum(row["coverage"] for row in clause_results) / len(clause_results)
+            if clause_results else 0.0
+        ),
+        "expected_tokens": sorted(expected),
+        "found_tokens": sorted(found),
+        "missing_tokens": sorted(set().union(*(
+            set(row["missing_tokens"]) for row in clause_results
+        ))) if clause_results else [],
+        "clause_matches": clause_results,
+    }
+
+
+def _coverage_state_with_alternate_provenance(
+    exact_state: str, answer_proxy: dict,
+) -> str:
+    """Compute an explicitly optimistic upper bound for manual review."""
+    if exact_state == "all" or answer_proxy.get("state") == "all":
+        return "all"
+    if exact_state == "partial" or answer_proxy.get("state") == "partial":
+        return "partial"
+    return "none"
+
+
 def solver_subfailure(gold: object, prediction: object) -> str | None:
     """Conservatively triage evidence-complete failures for manual review.
 
@@ -381,6 +508,8 @@ def validation_audit(
     details: list[dict] = []
     stages: Counter = Counter()
     stages_by_qtype: dict[str, Counter] = defaultdict(Counter)
+    proxy_stages: Counter = Counter()
+    proxy_stages_by_qtype: dict[str, Counter] = defaultdict(Counter)
     solver_subfailures: Counter = Counter()
     for record in validations:
         stream_id = str(record.get("conversation"))
@@ -406,8 +535,29 @@ def validation_audit(
         retrieved_gold = gold_spans & retrieved_spans
         write_state = _coverage_state(written, gold_spans)
         retrieval_state = _coverage_state(retrieved_gold, gold_spans)
+        all_bank_entries = list(bank_by_stream[stream_id].values())
+        retrieved_full_entries = [
+            bank_by_stream[stream_id][identifier]
+            for identifier in retrieved_ids
+            if identifier in bank_by_stream[stream_id]
+        ]
+        writer_answer_proxy = answer_coverage_proxy(
+            record.get("gold"), all_bank_entries
+        )
+        retrieval_answer_proxy = answer_coverage_proxy(
+            record.get("gold"), retrieved_full_entries
+        )
+        proxy_write_state = _coverage_state_with_alternate_provenance(
+            write_state, writer_answer_proxy
+        )
+        proxy_retrieval_state = _coverage_state_with_alternate_provenance(
+            retrieval_state, retrieval_answer_proxy
+        )
         score = float(record.get("score_canonical", record.get("score", 0.0)) or 0.0)
         stage = _first_failure(write_state, retrieval_state, score)
+        proxy_stage = _first_failure(
+            proxy_write_state, proxy_retrieval_state, score
+        )
         subfailure = (
             solver_subfailure(record.get("gold"), record.get("prediction"))
             if stage == "solver_or_scoring"
@@ -416,6 +566,8 @@ def validation_audit(
         qtype = str(record.get("qtype") or "unknown")
         stages[stage] += 1
         stages_by_qtype[qtype][stage] += 1
+        proxy_stages[proxy_stage] += 1
+        proxy_stages_by_qtype[qtype][proxy_stage] += 1
         if subfailure is not None:
             solver_subfailures[subfailure] += 1
         gold_backed_entries = [
@@ -445,6 +597,7 @@ def validation_audit(
             "prediction": record.get("prediction"),
             "score": score,
             "first_failure": stage,
+            "first_failure_optimistic_answer_proxy": proxy_stage,
             "solver_subfailure": subfailure,
             "gold_token_count": gold_token_count,
             "prediction_token_count": prediction_token_count,
@@ -454,8 +607,10 @@ def validation_audit(
             "gold_evidence_ids": sorted(gold_spans),
             "gold_evidence_turns": gold_turns,
             "written_gold_evidence_ids": sorted(written),
+            "writer_answer_coverage_proxy": writer_answer_proxy,
             "gold_backed_memory_entries": gold_backed_entries,
             "retrieved_gold_evidence_ids": sorted(retrieved_gold),
+            "retrieval_answer_coverage_proxy": retrieval_answer_proxy,
             "retrieved_memory_ids": sorted(retrieved_ids),
             "retrieved_memory_entries": retrieved_entries,
             "search_queries": record.get("search_queries") or [],
@@ -490,6 +645,11 @@ def validation_audit(
         "first_failure_by_qtype": {
             key: dict(value.most_common())
             for key, value in sorted(stages_by_qtype.items())
+        },
+        "first_failure_optimistic_answer_proxy": dict(proxy_stages.most_common()),
+        "first_failure_optimistic_answer_proxy_by_qtype": {
+            key: dict(value.most_common())
+            for key, value in sorted(proxy_stages_by_qtype.items())
         },
         "solver_subfailure": dict(solver_subfailures.most_common()),
         "zero_operation_writer_sessions": writer_failures_summary,

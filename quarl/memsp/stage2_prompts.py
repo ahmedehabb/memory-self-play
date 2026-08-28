@@ -124,7 +124,7 @@ def writer_ops_messages(task_prompt: str, *, native_thinking: bool = True) -> Li
 
 WRITER_REVIEW_TEMPLATE = """Review the draft memory transaction against the evidence below and emit one COMPLETE REPLACEMENT transaction. The draft is untrusted: it may be truncated, malformed, omit durable facts, lose exact answer-bearing details, use a wrong operation, or cite a wrong span.
 
-Do a literal span-by-span coverage audit before responding. In particular, recover durable facts hidden in short follow-ups (for example, an answer such as "They were awestruck and humbled" must be resolved against the adjacent question), pronouns and demonstratives, question premises, exact list members, names, relationships, reasons, beliefs, quantities, places, and temporal wording. Preserve distinct facts that could answer different questions as distinct atomic operations. A span may be left uncited only when it contains no new durable fact or when its full fact is already represented by the draft or retrieved bank. Do not invent information merely to cite every span.
+Do a literal span-by-span coverage audit before responding. In particular, recover durable facts hidden in short follow-ups (for example, an answer such as "They were awestruck and humbled" must be resolved against the adjacent question), pronouns and demonstratives, question premises, exact list members, names, relationships, reasons, beliefs, quantities, places, and temporal wording. Preserve every truth-conditional qualifier and modality: `most reptiles` must not become `reptiles`; `might`, `considering`, `plans to`, `used to`, and `cannot` must not become completed or unconditional facts. Preserve distinct facts that could answer different questions as distinct atomic operations. A span may be left uncited only when it contains no new durable fact or when its full fact is already represented by the draft or retrieved bank. Do not invent information merely to cite every span.
 
 Keep any correct draft operation. Fix or remove unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank; UPDATE only a displayed id for the same person and exact same state/event; DELETE only an exact duplicate or explicit retraction. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
 
@@ -211,10 +211,21 @@ Rules:
   humbled", "last week", "the Pacific Northwest", or "charades and a scavenger hunt" are often the
   exact answer-bearing detail. Rewrite them as self-contained facts with the speaker/entity/event
   supplied by the neighboring turn, and cite every span directly needed for that resolution.
+- CONFIRMED QUESTION PREMISES: a direct "yes", "yeah", "yep", "exactly", or equivalent answer
+  confirms the concrete premise of the immediately preceding question. Preserve that premise as a
+  self-contained fact and cite the question AND confirmation, plus the preceding assertion when the
+  question refers to it. Example pattern: "another rejection" -> "Was it the screenplay sent to a
+  film contest?" -> "Yeah" becomes one rejection fact citing all three spans. Never treat an
+  unanswered question, speculation, or advice as confirmed.
 - PRESERVE COMPLETE ENUMERATIONS: when a turn names several answer-bearing items, activities,
   causes, people, places, or reasons, retain every named member. Do not keep only the first or the
   broad category. Use separate operations when the members are independent facts; use one coherent
   atomic list only when they are values of the same exact relation.
+- PRESERVE QUALIFIERS AND MODALITY: retain truth-conditional words such as `most`, `some`, `only`,
+  `at least`, `about`, `maybe`, `might`, `considering`, `plans to`, `used to`, `cannot`, and explicit
+  negation. For example, "allergic to most reptiles" must not become "allergic to reptiles", and a
+  contemplated or scheduled event must not become a completed event. Concision never licenses a
+  stronger claim than the cited span.
 - TIME IS ANSWER-BEARING: when time is needed to interpret a fact, retain the exact time wording
   in that fact (for example, "yesterday", "last Sunday", or "two months ago"). The environment
   mechanically attaches the trusted session timestamp; do not invent or separately list dates.
@@ -403,7 +414,13 @@ _RELATIVE_DAY_RE = re.compile(
     r"\b(?:(yesterday|today|tomorrow)"
     r"|(?:the\s+day\s+before\s+yesterday)"
     r"|(?:(\d+)\s+days?\s+ago)"
-    r"|(?:last\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)))\b",
+    r"|(?:last\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)))\b(?!\s*\()",
+    re.IGNORECASE,
+)
+
+_RELATIVE_PERIOD_RE = re.compile(
+    r"\b(?:(last\s+(?:month|year|spring|summer|autumn|fall))"
+    r"|(a\s+few\s+years\s+ago))\b(?!\s*\()",
     re.IGNORECASE,
 )
 
@@ -423,8 +440,9 @@ def resolve_relative_dates_in_fact(fact: str, session_timestamp: str) -> str:
     bank).
 
     This keeps the original wording -- which is genuinely answer-bearing -- and
-    adds the resolved date next to it, so no arithmetic is required downstream.
-    Unresolvable or non-day-precise phrases are left exactly as written.
+    adds the resolved time next to it, so no arithmetic is required downstream.
+    Coarse periods remain coarse: ``last month`` receives a month/year and
+    ``last summer`` a season/year, never an invented day.
 
     See ANTIPATTERNS.md #7.
     """
@@ -453,7 +471,26 @@ def resolve_relative_dates_in_fact(fact: str, session_timestamp: str) -> str:
         resolved = (base + timedelta(days=days)).date()
         return f"{whole} ({resolved.strftime('%-d %B %Y')})"
 
-    return _RELATIVE_DAY_RE.sub(_replace, fact)
+    resolved_fact = _RELATIVE_DAY_RE.sub(_replace, fact)
+
+    def _replace_period(match: "re.Match") -> str:
+        period, few_years = match.group(1), match.group(2)
+        if few_years:
+            return f"{few_years} (a few years before {base.year})"
+        label = str(period).lower().removeprefix("last ")
+        if label == "year":
+            anchor = f"in {base.year - 1}"
+        elif label == "month":
+            prior = base.replace(day=1) - timedelta(days=1)
+            anchor = f"in {prior.strftime('%B %Y')}"
+        else:
+            end_month = {"spring": 5, "summer": 8, "autumn": 11, "fall": 11}[label]
+            period_year = base.year if base.month > end_month else base.year - 1
+            canonical_label = "autumn" if label == "fall" else label
+            anchor = f"in {canonical_label} {period_year}"
+        return f"{period} ({anchor})"
+
+    return _RELATIVE_PERIOD_RE.sub(_replace_period, resolved_fact)
 
 OP_RE = re.compile(
     r"^\s*(?:(ADD)\s*:?\s+(.+)|(UPDATE)\s+(\S+)\s*:\s*(.+)|(DELETE)\s+(\S+)\s*)$",
@@ -462,19 +499,31 @@ OP_RE = re.compile(
 def normalize_entry(entry: dict) -> dict:
     """Normalize legacy serialized entries into the leak-safe structured schema."""
     entry = dict(entry)
+    storage_kind = entry.get("storage_kind")
+    if storage_kind not in (None, "semantic", "lossless_source_ledger"):
+        raise ValueError(f"unsupported memory storage_kind: {storage_kind!r}")
+
+    def with_storage_kind(normalized: dict) -> dict:
+        # Ordinary learned writer entries keep the historical schema exactly.
+        # Only the deterministic omission ledger carries this routing marker;
+        # it is never rendered to the writer or solver and consumes no tokens.
+        if storage_kind is not None:
+            normalized["storage_kind"] = storage_kind
+        return normalized
+
     if (
         entry.get("fact") is not None
         or entry.get("source_sessions")
         or entry.get("source_span_ids")
         or entry.get("history")
     ):
-        return {
+        return with_storage_kind({
             "id": entry.get("id"),
             "fact": str(entry.get("fact") or entry.get("text") or "").strip(),
             "source_sessions": list(entry.get("source_sessions") or []),
             "source_span_ids": list(entry.get("source_span_ids") or []),
             "history": list(entry.get("history") or []),
-        }
+        })
     text = str(entry.get("text", ""))
     sessions = []
     for block in re.findall(r"\[source_sessions\s*:\s*([^\]]*)\]", text, re.I):
@@ -490,8 +539,10 @@ def normalize_entry(entry: dict) -> dict:
                   flags=re.I)
     fact = re.sub(r"<source_evidence\b[^>]*>.*?</source_evidence>\s*", "", fact,
                   flags=re.I | re.S).strip()
-    return {"id": entry.get("id"), "fact": fact, "source_sessions": sessions,
-            "source_span_ids": list(dict.fromkeys(spans)), "history": []}
+    return with_storage_kind({
+        "id": entry.get("id"), "fact": fact, "source_sessions": sessions,
+        "source_span_ids": list(dict.fromkeys(spans)), "history": [],
+    })
 
 
 def validate_memory_state(entries: List[dict]) -> Tuple[Dict[str, dict], int]:
@@ -562,14 +613,20 @@ def solver_view(entry: dict) -> str:
     e = normalize_entry(entry)
     times = [str(s.get("timestamp", "unknown")) for s in e["source_sessions"]]
     suffix = f" [recorded: {'; '.join(dict.fromkeys(times))}]" if times else ""
-    current = f"CURRENT: {e['fact']}{suffix}".strip()
+    current_fact = e["fact"]
+    if len(times) == 1:
+        current_fact = resolve_relative_dates_in_fact(current_fact, times[0])
+    current = f"CURRENT: {current_fact}{suffix}".strip()
     history = []
     for version in e.get("history", []):
         status = str(version.get("status", "superseded")).upper()
         times = [str(s.get("timestamp", "unknown"))
                  for s in version.get("source_sessions", [])]
         time_text = f" [recorded: {'; '.join(dict.fromkeys(times))}]" if times else ""
-        history.append(f"{status}: {version.get('fact', '')}{time_text}")
+        history_fact = str(version.get("fact", ""))
+        if len(times) == 1:
+            history_fact = resolve_relative_dates_in_fact(history_fact, times[0])
+        history.append(f"{status}: {history_fact}{time_text}")
     return " | ".join(history + [current])
 
 
@@ -679,39 +736,48 @@ _UPDATE_STOP = {
     "with", "now", "new",
 }
 
-
 def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
-    """Conservative structural gate against UPDATE-as-consolidation hacking."""
+    """Allow only mechanically provable updates before semantic verification.
+
+    Token overlap, stopword tables, and hand-written relation aliases cannot
+    prove that two facts describe the same state/event. A rejected UPDATE is
+    not lost: every caller preserves the proposed fact as a fresh ADD while
+    retaining the old entry. Until a frozen relation-hidden writer audit is
+    wired in, only an exact no-op or a number replacement in an otherwise
+    identical syntactic frame is safe to merge automatically.
+    """
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     old_fact, new_fact = old["fact"].strip(), new["fact"].strip()
     old_norm = re.sub(r"\W+", " ", old_fact.lower()).strip()
     new_norm = re.sub(r"\W+", " ", new_fact.lower()).strip()
     old_words, new_words = old_norm.split(), new_norm.split()
+    if old_norm == new_norm:
+        return True, "exact_noop"
     if old_norm and old_norm in new_norm and len(new_words) > len(old_words) + 5:
         return False, "append_consolidation"
-    content = lambda words: {w for w in words if len(w) > 2 and w not in _UPDATE_STOP}
-    old_content, new_content = content(old_words), content(new_words)
-    shared = old_content.intersection(new_content)
-    overlap = len(shared) / max(1, min(len(old_content), len(new_content)))
-    if str(new_op.get("update_kind", "")).lower() == "correction" and shared:
-        return True, "ok"
-    if len(shared) < 2 or overlap < 0.2:
-        return False, "different_state_or_event"
-    return True, "ok"
+    old_frame = ["<NUM>" if word.isdigit() else word for word in old_words]
+    new_frame = ["<NUM>" if word.isdigit() else word for word in new_words]
+    old_numbers = [word for word in old_words if word.isdigit()]
+    new_numbers = [word for word in new_words if word.isdigit()]
+    if (
+        old_frame == new_frame
+        and old_numbers
+        and new_numbers
+        and old_numbers != new_numbers
+    ):
+        return True, "exact_numeric_slot_update"
+    return False, "semantic_update_requires_audit"
 
 
 def update_retention_score(old_entry: dict, new_op: dict) -> float:
     """Fraction of the OLD entry's content words that survive into the new text.
 
-    ``validate_update``'s overlap check divides by ``min(old, new)``: if the new
-    text is a strict subset of the old text's words, that ratio hits 1.0 no
-    matter how much detail was dropped -- it can only catch an update that
-    introduces unrelated content, never one that quietly compresses away
-    detail. This is the complementary, recall-oriented measure: it divides by
-    the OLD content-word count instead, so a short new fact that keeps only a
-    fraction of the old fact's specifics scores low regardless of what those
-    surviving words are. 1.0 means every old content word is still present
-    somewhere in the new text; 0.0 means none of it survived.
+    ``validate_update`` no longer uses lexical overlap to approve semantic
+    replacement. This remains a recall-oriented diagnostic for the future
+    frozen semantic audit: it divides shared content by the OLD content-word
+    count, so a short new fact that keeps only a fraction of the old fact's
+    specifics scores low. 1.0 means every old content word remains somewhere in
+    the new text; 0.0 means none survived.
 
     Diagnostic only -- correction-kind updates legitimately replace wrong
     information and are expected to score low; this function does not know
@@ -721,7 +787,9 @@ def update_retention_score(old_entry: dict, new_op: dict) -> float:
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     old_norm = re.sub(r"\W+", " ", old["fact"].strip().lower()).strip()
     new_norm = re.sub(r"\W+", " ", new["fact"].strip().lower()).strip()
-    content = lambda words: {w for w in words if len(w) > 2 and w not in _UPDATE_STOP}
+    content = lambda words: {
+        w for w in words if (w.isdigit() or len(w) > 2) and w not in _UPDATE_STOP
+    }
     old_content = content(old_norm.split())
     if not old_content:
         return 1.0
@@ -989,6 +1057,7 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     stats = {
         "applied": 0, "skipped_unknown_id": 0, "skipped_conflicting_id": 0,
         "skipped_budget": 0, "skipped_entry_limit": 0, "transaction_rejected": 0,
+        "updates_preserved_as_adds": 0,
     }
 
     if count_tokens is None:
@@ -1018,8 +1087,34 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
             touched_ids.add(new_id)
         elif op["op"] in ("update", "delete"):
             if op["op"] == "update":
-                staged[op["id"]] = merge_structured_entry(staged[op["id"]], op)
-                touched_ids.add(op["id"])
+                valid_update, update_reason = validate_update(staged[op["id"]], op)
+                # update_kind is proposer-controlled metadata, not proof that
+                # two facts describe the same state/event.  Applying this only
+                # to "correction" let an identical destructive write bypass the
+                # safeguard by relabeling itself "progression" or "refinement".
+                preserve_as_add = not valid_update
+                if not preserve_as_add:
+                    staged[op["id"]] = merge_structured_entry(staged[op["id"]], op)
+                    touched_ids.add(op["id"])
+                else:
+                    # Preserve both claims instead of destructively replacing
+                    # an unrelated event. This is not an information veto: the
+                    # proposed new fact is stored under a fresh id and the old
+                    # answer-bearing fact remains independently retrievable.
+                    while True:
+                        staged_next_id += 1
+                        new_id = f"m{staged_next_id}"
+                        if new_id not in staged:
+                            break
+                    staged[new_id] = normalize_entry({**op, "id": new_id})
+                    touched_ids.add(new_id)
+                    stats["updates_preserved_as_adds"] += 1
+                    # Keep values numeric so trainer aggregation remains valid,
+                    # while making the local replay as attributable as the
+                    # server response's preserved_from_update_id record.
+                    stats[
+                        f"preserved_update::{op['id']}->{new_id}::{update_reason}"
+                    ] = 1
             else:
                 del staged[op["id"]]
 

@@ -8,9 +8,11 @@ minimax surrogate r = 4*s*(1-s), zero at s=0 and s=1, maximal at s=0.5.
 
 Gates come from question_factory, so the live proposer and the offline factory
 apply the same verification. Prompts no longer do: atomic/temporal questions see
-the current session, retention follows one memory entry's exact raw provenance,
-and cross-time multi-hop sees a small query-linked current/history bundle. Every
-live prompt has the proposer cite the turns it used.
+the current session, retention sees an earlier raw session without consulting
+writer output, and cross-time multi-hop sees a small query-linked current/history
+bundle. Every live prompt has the proposer cite the turns it used. Memory
+solvability is measured only after generation, so a writer omission remains
+visible instead of deleting its own test question.
 There is no offline pool anymore (removed 2026-07-27, user directive): a dialog
 with zero valid candidates contributes no questions at all -- see
 grouped_stage4_question_sources in memsp_ray_trainer.py.
@@ -27,7 +29,6 @@ from dateutil import parser as date_parser
 from quarl.memsp.question_factory import (
     Factory,
     sample_distractors,
-    span_has_event_time,
 )
 from quarl.memsp.stage2_prompts import validate_memory_state
 
@@ -55,8 +56,9 @@ PROPOSER_SYSTEM = (
 # ``citable`` is the subset a candidate may cite, which is what every gate then
 # treats as its evidence; the remaining turns are shown as context only. The
 # eligibility filters the old span sampling enforced implicitly (temporal needs
-# an event-time turn, retention needs M_k provenance) survive as that subset,
-# so widening the VIEW does not widen what counts as valid evidence.
+# an event-time turn) survive as that subset, so widening the VIEW does not
+# widen what counts as valid evidence. Retention deliberately does not require
+# M_k provenance: requiring it let the writer define and shrink its own exam.
 WHOLE_SESSION_QTYPES = ("single_hop", "temporal", "retention")
 
 # Temporal questions use an absolute/anchored answer contract.  Keep this
@@ -118,9 +120,19 @@ _EXACT_DAY_RE = re.compile(
     re.I,
 )
 
+_EXACT_DATE_RANGE_RE = re.compile(
+    r"\b(?:"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r"\s+(?:0?[1-9]|[12]\d|3[01])\s*[-–]\s*(?:0?[1-9]|[12]\d|3[01])(?:,)?\s+(?:19|20)\d{2}"
+    r"|(?:0?[1-9]|[12]\d|3[01])\s*[-–]\s*(?:0?[1-9]|[12]\d|3[01])\s+"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r"\s+(?:19|20)\d{2})\b",
+    re.I,
+)
+
 _PRECISE_RELATIVE_DAY_RE = re.compile(
     r"\b(?:"
-    r"(?P<simple>yesterday|today|tomorrow)"
+    r"(?P<simple>yesterday|today|tomorrow|last\s+night)"
     r"|(?P<number>\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
     r"(?P<unit>days?|weeks?)\s+ago"
     r"|last\s+(?P<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
@@ -137,6 +149,59 @@ _WEEKDAY_INDEX = {
 }
 
 
+def _last_weekend_base_dates(spans: list) -> set:
+    """Return usable recording dates for cited ``last weekend`` expressions."""
+    candidates = set()
+    for span in spans:
+        if not re.search(r"\blast\s+weekend\b", str(span.get("text", "")), re.I):
+            continue
+        try:
+            candidates.add(
+                date_parser.parse(str(span.get("timestamp", "")), fuzzy=True).date()
+            )
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return candidates
+
+
+def _last_weekend_answer_supported(answer: str, spans: list) -> bool:
+    """Validate an anchored rendering of one unambiguous ``last weekend``."""
+    candidates = _last_weekend_base_dates(spans)
+    if len(candidates) != 1:
+        return False
+    base = next(iter(candidates))
+    text = str(answer or "")
+    before = re.search(r"\bweekend\s+before\s+(.+)$", text, re.I)
+    if before:
+        try:
+            return date_parser.parse(before.group(1), fuzzy=True).date() == base
+        except (ValueError, TypeError, OverflowError):
+            return False
+    weekend_of = re.search(r"\bweekend\s+of\s+(.+)$", text, re.I)
+    if weekend_of:
+        try:
+            anchor = date_parser.parse(weekend_of.group(1), fuzzy=True).date()
+        except (ValueError, TypeError, OverflowError):
+            return False
+        delta = (base - anchor).days
+        return anchor.weekday() in {5, 6} and 1 <= delta <= 7
+    return False
+
+
+def _expected_last_years(spans: list) -> set[int]:
+    """Resolve every cited ``last year`` expression with usable provenance."""
+    expected = set()
+    for span in spans:
+        if not re.search(r"\blast\s+year\b", str(span.get("text", "")), re.I):
+            continue
+        try:
+            base = date_parser.parse(str(span.get("timestamp", "")), fuzzy=True)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        expected.add(base.year - 1)
+    return expected
+
+
 def temporal_answer_contract_violation(answer: str, spans: list) -> Optional[str]:
     """Return an objective answer-form/granularity defect, if one exists.
 
@@ -150,21 +215,63 @@ def temporal_answer_contract_violation(answer: str, spans: list) -> Optional[str
     if temporal_answer_is_bare_relative(answer):
         return "relative_answer"
     evidence = "\n".join(str(span.get("text", "")) for span in spans)
-    if not _EXACT_DAY_RE.search(str(answer or "")):
+    answer_text = str(answer or "")
+    # With several citations this form-only gate cannot know which temporal
+    # phrase supports which answer slot. A coarse phrase in an unrelated node
+    # must not veto an exact date grounded by another node; those cases remain
+    # for the semantic support/quality gates.
+    single_evidence_span = len(spans) == 1
+
+    # A weekend is a coarse period.  Month-day ranges such as "July 15-16,
+    # 2023" previously bypassed `_EXACT_DAY_RE` and silently invented boundary
+    # dates.  Require the answer to remain explicitly weekend-anchored; that
+    # form is then checked by `_last_weekend_answer_supported` below.
+    if (
+        single_evidence_span
+        and re.search(r"\blast\s+weekend\b", evidence, re.I)
+        and not re.search(r"\bweekend\b", answer_text, re.I)
+        and (_EXACT_DAY_RE.search(answer_text) or _EXACT_DATE_RANGE_RE.search(answer_text))
+    ):
+        return "unsupported_boundary_dates_from_weekend_period"
+
+    # A year-only answer intentionally has no exact day, so validate this
+    # mechanically resolvable coarse phrase before the day-precision branch
+    # below returns early.  Keeping the check after `_EXACT_DAY_RE` made every
+    # explicit year (including a provably wrong one) bypass Gate T.
+    if single_evidence_span and re.search(r"\blast\s+year\b", evidence, re.I):
+        expected_years = _expected_last_years(spans)
+        observed_years = {
+            int(value) for value in _EXPLICIT_YEAR_RE.findall(str(answer))
+        }
+        if len(expected_years) == 1 and observed_years != expected_years:
+            return "incorrect_mechanical_relative_year"
+
+    if not _EXACT_DAY_RE.search(answer_text):
         return None
     # A named weekday ("last Friday") selects one day.  Bare last week does
     # not.  "weekend of 15 July" is an anchored period, not a claimed single
     # event day, and is therefore allowed at the original granularity.
-    if re.search(r"\b(?:the\s+)?week(?:end)?\b", str(answer), re.I):
+    if re.search(r"\bweekend\b", answer_text, re.I):
+        weekend_bases = _last_weekend_base_dates(spans)
+        if len(weekend_bases) == 1:
+            return (
+                None if _last_weekend_answer_supported(answer, spans)
+                else "incorrect_anchored_weekend"
+            )
+        # With zero or several usable anchors this form-only check cannot map
+        # the answer to one cited event. Do not manufacture a rejection from an
+        # unrelated timestamp; the semantic support gates retain jurisdiction.
         return None
-    if re.search(
+    if re.search(r"\b(?:the\s+)?week\b", str(answer), re.I):
+        return None
+    if single_evidence_span and re.search(
         r"\blast\s+week\b(?!end)|\b(?:a|an|few|a\s+few|several|some|many|"
         r"a\s+couple(?:\s+of)?|couple(?:\s+of)?)\s+weeks?\s+ago\b",
         evidence,
         re.I,
     ):
         return "unsupported_day_precision_from_week_period"
-    if re.search(
+    if single_evidence_span and re.search(
         r"\blast\s+(?:month|year)\b|\b(?:a|an|few|a\s+few|several|some|many|"
         r"a\s+couple(?:\s+of)?|couple(?:\s+of)?)\s+(?:days?|months?|years?)\s+ago\b",
         evidence,
@@ -186,7 +293,10 @@ def temporal_answer_contract_violation(answer: str, spans: list) -> Optional[str
         for match in _PRECISE_RELATIVE_DAY_RE.finditer(str(span.get("text", ""))):
             simple = (match.group("simple") or "").lower()
             if simple:
-                offset = {"yesterday": -1, "today": 0, "tomorrow": 1}[simple]
+                offset = {
+                    "yesterday": -1, "today": 0, "tomorrow": 1,
+                    "last night": -1,
+                }[simple]
             elif match.group("number"):
                 raw_number = match.group("number").lower()
                 number = int(raw_number) if raw_number.isdigit() else _NUMBER_WORDS[raw_number]
@@ -197,14 +307,73 @@ def temporal_answer_contract_violation(answer: str, spans: list) -> Optional[str
                 delta = (base.weekday() - weekday) % 7
                 offset = -(delta or 7)
             expected_dates.add((base + timedelta(days=offset)).date())
-    if len(expected_dates) == 1:
+    if single_evidence_span and len(expected_dates) == 1:
         try:
             observed = date_parser.parse(str(answer), fuzzy=True).date()
         except (ValueError, TypeError, OverflowError):
             return "unparseable_absolute_day_answer"
         if observed != next(iter(expected_dates)):
             return "incorrect_mechanical_relative_date"
+
     return None
+
+
+def temporal_answer_mechanically_supported(answer: str, spans: list) -> bool:
+    """Whether cited relative time objectively determines this answer.
+
+    This is intentionally narrower than ``contract_violation(...) is None``:
+    it returns true only when calendar arithmetic independently proves the
+    emitted day/year/anchored-weekend. It therefore can rescue an unreliable
+    language-model support verdict without rescuing a merely plausible date.
+    """
+    if temporal_answer_contract_violation(answer, spans) is not None:
+        return False
+    text = str(answer or "")
+    evidence = "\n".join(str(span.get("text", "")) for span in spans)
+    if re.search(r"\blast\s+weekend\b", evidence, re.I):
+        return _last_weekend_answer_supported(text, spans)
+    if re.search(r"\blast\s+year\b", evidence, re.I):
+        expected_years = _expected_last_years(spans)
+        observed_years = {
+            int(value) for value in _EXPLICIT_YEAR_RE.findall(text)
+        }
+        # Mechanical support is a positive override of a model verdict, so it
+        # must prove the emitted value.  Merely containing some year is not
+        # evidence; that allowed an irrelevant second citation to make a wrong
+        # year pass.  Ambiguous/missing provenance receives no override.
+        return len(expected_years) == 1 and observed_years == expected_years
+    if not _EXACT_DAY_RE.search(text):
+        return False
+    expected_dates = set()
+    for span in spans:
+        try:
+            base = date_parser.parse(str(span.get("timestamp", "")), fuzzy=True)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        for match in _PRECISE_RELATIVE_DAY_RE.finditer(str(span.get("text", ""))):
+            simple = (match.group("simple") or "").lower()
+            if simple:
+                offset = {
+                    "yesterday": -1, "today": 0, "tomorrow": 1,
+                    "last night": -1,
+                }[simple]
+            elif match.group("number"):
+                raw_number = match.group("number").lower()
+                number = int(raw_number) if raw_number.isdigit() else _NUMBER_WORDS[raw_number]
+                multiplier = 7 if match.group("unit").lower().startswith("week") else 1
+                offset = -(number * multiplier)
+            else:
+                weekday = _WEEKDAY_INDEX[match.group("weekday").lower()]
+                delta = (base.weekday() - weekday) % 7
+                offset = -(delta or 7)
+            expected_dates.add((base + timedelta(days=offset)).date())
+    if len(expected_dates) != 1:
+        return False
+    try:
+        observed = date_parser.parse(text, fuzzy=True).date()
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return observed == next(iter(expected_dates))
 
 # The excerpt-era instructions say "the excerpt"; under a whole-session view
 # that wording would point at nothing. Same task, restated for the new view.
@@ -227,9 +396,9 @@ WHOLE_SESSION_INSTRUCTIONS = {
         "or finer precision that the cited turns do not determine."
     ),
     "retention": (
-        "Write ONE factual question about a durable long-term-memory fact in the EARLIER evidence "
-        "bundle below. The bundle contains the raw provenance of one existing memory entry, with "
-        "surrounding turns shown only for reference resolution. Ask about the underlying fact, not "
+        "Write ONE factual question about a durable long-term-memory fact in the EARLIER raw "
+        "session below. Choose the fact directly from the literal session; do not assume it was "
+        "already preserved by a memory writer. Ask about the underlying fact, not "
         "what a speaker said, told, asked, thanked, or promised, and not a greeting, acknowledgement, "
         "generic encouragement, or vague intention to report back. The answer must be a short span: "
         "an entity, name, place, activity, state, or number."
@@ -241,6 +410,11 @@ QTYPE_GENERATION_RULES = {
         "TYPE-SPECIFIC CHECKS:\n"
         "- Use one explicit declarative fact. A question, greeting, acknowledgement, or vague reaction "
         "is context, not an answer-bearing fact.\n"
+        "- Prefer a speaker-specific memory fact over public trivia. For example, ask whom Tim is a "
+        "fan of, not who played a publicly known movie role.\n"
+        "- Preserve status and uncertainty exactly. 'Maybe', 'considering', 'would like', or a future "
+        "plan is not a decision or accomplished event. Ask what the person was considering/planning, "
+        "or choose a completed fact instead.\n"
         "- Ask for exactly one information need. If the wording is singular, return only that value; "
         "do not append other true details from nearby turns.\n"
         "- Multiple citations are allowed only when they jointly resolve the same fact, such as a "
@@ -249,7 +423,14 @@ QTYPE_GENERATION_RULES = {
         "also needs its own cited support; otherwise omit that modifier. "
         "Do not turn 'we' into a named companion unless a cited clause identifies every named "
         "participant. Do not say somebody shared a photo unless the cited clause actually states "
-        "that sharing event; a nearby caption or an answer about the pictured place is insufficient."
+        "that sharing event; a nearby caption or an answer about the pictured place is insufficient. "
+        "Photo-description questions are low priority. Use one only when the citable text supplies "
+        "a unique person/event/object anchor, include that anchor in the question, and ask about the "
+        "pictured content directly. Never emit the context-free template 'What does the shared photo "
+        "depict?' because a long-term bank may contain many shared photos. A caption description is "
+        "not evidence for a pictured person's proper name unless a citable assertion identifies them. "
+        "The quality gate rejects generic caption-description probes; when the session contains a "
+        "speaker-specific textual fact, choose that fact instead."
     ),
     "temporal": (
         "TYPE-SPECIFIC CHECKS:\n"
@@ -269,13 +450,20 @@ QTYPE_GENERATION_RULES = {
         "- Keep the event identity literal. 'Here is a photo from last Friday' dates when the photo "
         "was taken or what it depicts, not when the speaker shared it in the recorded conversation. "
         "Ask when the photographed event happened; never answer a sharing-time question with the "
-        "photo's event date."
+        "photo's event date.\n"
+        "- Preserve event status in the question: 'our opener is next week' supports when it was "
+        "scheduled, not when it happened; a hypothetical or plan must not be rewritten as completed.\n"
+        "- The event name and participant must come from the cited timed clause. 'I adopted another "
+        "dog the other day' does not identify the dog's name, even if another dog is named elsewhere.\n"
+        "- Make repeated events identifiable with a distinctive literal qualifier from the cited turn. "
+        "For example, ask when Dave restored the car he later sold to a collector, not generically "
+        "when Dave restored 'the car'."
     ),
     "retention": (
         "TYPE-SPECIFIC CHECKS:\n"
-        "- Citable turns are exact raw sources of one pre-existing memory entry. Cite every source "
-        "needed for the complete answer; surrounding [--] turns may resolve references but cannot "
-        "supply an uncited answer.\n"
+        "- Citable turns are exact raw turns from one earlier session. Choose a durable declarative "
+        "fact yourself and cite every source needed for its complete answer. Whether a deployed "
+        "memory bank retained that fact is tested only after this grounded question is formed.\n"
         "- Use [--] context only to resolve who/what an E-labelled phrase refers to. Never import a "
         "purpose, cause, category, time, or other question premise solely from [--]. If that premise "
         "is absent from the E-labelled text, ask a narrower question that the E-labelled text states.\n"
@@ -284,12 +472,22 @@ QTYPE_GENERATION_RULES = {
         "the citable evidence establishes.\n"
         "- Prefer durable facts that remain useful later: identity, relationship, possession, "
         "preference, activity, location, achievement, substantive plan, or state.\n"
+        "- Prefer a speaker-specific memory fact over public trivia, and preserve planning, "
+        "hypothetical, approximate, and uncertain wording instead of presenting it as accomplished.\n"
         "- Do not ask for a current/latest state unless the cited evidence itself establishes that "
         "time scope.\n"
         "- A description is not a proper name. If the evidence says only 'a service-focused online "
         "group', ask what kind of group it was, not what its name was. Do not turn conversational "
         "recall ('I remember you mentioning ...') into a durable named-person fact unless the citable "
-        "source locally identifies that person and the underlying fact."
+        "source locally identifies that person and the underlying fact.\n"
+        "- Photo-description questions are low priority. If used, name a unique supported owner, "
+        "event, or object anchor; never ask only what 'the shared photo' depicts, because earlier "
+        "memory can contain several photos and the resulting question is not retrieval-specific. "
+        "Do not infer a title or proper name from a generic image caption. The quality gate rejects "
+        "generic caption-description probes; prefer a speaker-specific textual fact.\n"
+        "- The answer must be a self-contained value. Bare conversational placeholders such as "
+        "'that', 'it', 'this', 'something', or 'my fam' do not identify a durable fact; choose a "
+        "different assertion unless the citable text explicitly resolves the referent."
     ),
 }
 
@@ -319,10 +517,21 @@ Rules:
 - Cite by label, copied exactly as printed, every turn the answer depends on.
 - The question must be self-contained: name the people explicitly (no "he/she/they").
 - The question must have a single, unambiguous answer determined by the turns you cite.
+- Assume the long-term bank contains many photos, trips, pets, cars, events, and projects belonging
+  to the same person. A person's name plus a generic noun (for example, "Jon's photo" or "Dave's
+  car") is not a unique referent. Add a distinctive literal event, state, purpose, location, or
+  outcome from an E-labelled cited turn (for example, "the car he later sold to a collector"). If
+  the citable evidence supplies no retrieval-specific anchor, choose a different fact. Never use the
+  recording timestamp as that anchor unless the raw text states it is the event time.
 - Do NOT include the answer in the question.
 - Answer with the shortest COMPLETE evidence-grounded phrase or list, not a sentence. Preserve every
   item, cause, consequence, and identifying qualifier requested; do not shorten a specific answer
-  such as "community gardening club" to merely "community".
+  such as "community gardening club" to merely "community". "Shortest" never means mechanically
+  deleting a determiner: preserve `a`, `an`, or `the` when it belongs to a proper name or title,
+  expresses quantity/type, or is needed for the answer to remain grammatical and faithful. For
+  example, keep `A Little Life`, `The Who`, and `an MRI` when those are the supported values.
+- The answer must identify its value outside the dialogue. Never return an unresolved demonstrative
+  or placeholder such as "that", "it", "this", "something", or "my fam".
 - Decide the answer shape before writing the question. A singular question gets one value; a plural,
   list, count, "which ... and why", or other multi-part question must include every requested part.
   The complete answer may be distributed across several citable turns; cite all of them when it is.
@@ -351,10 +560,10 @@ actually exist above; replace the question and answer text, and choose only the 
 MULTIHOP_PROMPT = """Construct ONE natural cross-time multi-hop memory question from the evidence bundle below.
 
 CURRENT EVIDENCE BUNDLE contains a small local group of exact current-session turns. RETRIEVED
-HISTORICAL EVIDENCE contains the exact raw provenance of ONE memory entry returned by searching from
-that current group against the pre-write memory bank. Each candidate gets one search hit rather than a
-menu of unrelated hits. Retrieval only selected a potentially related pair; the raw turns below, not a
-memory summary or retrieval score, are the evidence.
+HISTORICAL EVIDENCE contains ONE exact earlier raw turn returned by searching the immutable earlier
+sessions from a current anchor. No writer-produced memory entry or summary participates in question
+formation. Each candidate gets one search hit rather than a menu of unrelated hits. Retrieval only
+selected a potentially related pair; the raw turns below, not a retrieval score, are the evidence.
 
 Every evidence unit carries a short label in square brackets, such as [E7]. Cite evidence only by
 these labels, copied exactly as printed. The ONLY valid citation labels are E-number labels; never
@@ -382,9 +591,10 @@ Requirements:
   describe the same named person/entity AND the same concrete activity, object, event, or attribute
   in distinguishable states. Two different projects, trips, events, activities, or people do not
   become one change merely because they share a broad noun or occur at different dates.
-- Use a shared subject plus a concrete shared event, activity, object, place, role, or explicitly
-  stated category. A broad emotional theme is not a shared category. If the two facts are merely
-  independent, return the empty JSON instead of inventing a bridge.
+- Use a precise shared event, activity, object, place, role, entity relation, or semantic answer
+  category. The category need not repeat the same words: football and basketball can instantiate
+  sports played, and distinct reported feelings can instantiate emotional states. The question must
+  request those bounded values without inventing a shared event, change, or cause.
 - Let the raw facts determine that shared scope; do not emit or predict a relation label.
 - Prefer a literal comparison/change or complete shared-category aggregation. Use a causal or
   relational question only when the cited wording itself explicitly states that relation; never ask
@@ -410,11 +620,14 @@ Requirements:
 - Prefer answer components that are short literal fact values in the cited text. Do not replace them
   with an interpretive summary containing "led to," "reinforced," "highlighted," or "inspired" when
   the evidence does not state that relation.
-- Keep the complete answer concise and under 120 characters. A short list or clause is allowed; do
-  not truncate away a requested component merely to make it a few words. Never copy a whole turn,
-  and never include the bracketed label, the timestamp, or the leading "Speaker:" prefix in the
-  answer. The answer must be a JSON string, never an array, object, number, or null. The answer must
-  not appear in the question.
+- Keep the complete answer to the shortest evidence-grounded value or values requested. There is no
+  fixed character or word cap: do not truncate a necessary modifier, quantity, recipient, purpose,
+  determiner, or answer slot merely to make it shorter. Preserve `a`, `an`, or `the` when it is part
+  of a proper name/title, expresses quantity/type, or is required by the answer's grammar; do not
+  remove articles mechanically. Never copy irrelevant neighboring propositions, and
+  never include a bracketed label, recording timestamp, or leading speaker prefix in the answer.
+  The answer must be a JSON string, never an array, object, number, or null. The answer must not
+  appear in the question.
 - If no genuine composition exists, return empty question and answer strings and an empty
   evidence_ids list.
 
@@ -698,11 +911,9 @@ def feasible_stage4_qtypes(
 ) -> set:
     """Which qtypes this episode can actually support.
 
-    Not every type is answerable in every window: retention needs a prefix turn
-    that pre-write M_k demonstrably represents, temporal needs a turn stating an
-    event time (without one the only answerable "when" is the session timestamp
-    already stapled to every memory entry -- once 73.8% of accepted temporal
-    questions), and multi_hop needs a query-linked cross-time bundle: a
+    Not every type is structurally possible in every window: retention needs at
+    least one earlier raw session, temporal needs current raw dialogue that a
+    semantic proposer can inspect, and multi_hop needs a query-linked cross-time bundle: a
     substantive current turn plus historical raw provenance retrieved through
     shared distinctive content. Mere speaker-name/filler matches do not make
     multi-hop generation feasible.
@@ -717,12 +928,17 @@ def feasible_stage4_qtypes(
     feasible = set()
     if current:
         feasible.add("single_hop")
-        if any(span_has_event_time(span) for span in current):
-            feasible.add("temporal")
-    # Use the same validated, provenance-complete construction as generation.
-    # Merely seeing a source_span_ids-shaped string on a malformed memory entry
-    # must not mark retention feasible and then leave the bundle list empty.
-    if retention_evidence_bundles(prefix_sessions, new_sessions, memory_entries):
+        # Do not make a lexical event-time regex the semantic admission gate.
+        # Valid temporal scopes can be expressed relationally ("before I moved"),
+        # through life stages ("when I was in college"), or by discourse that a
+        # finite phrase list cannot enumerate.  The whole-session proposer may
+        # abstain when no supported temporal fact exists; Gate A/T remain
+        # authoritative over emitted candidates.
+        feasible.add("temporal")
+    # Retention questions are formed from literal history before any memory
+    # sufficiency check. Otherwise a writer omission removes the corresponding
+    # question opportunity and the writer silently defines its own exam.
+    if raw_retention_evidence_bundles(prefix_sessions, new_sessions):
         feasible.add("retention")
     if multi_hop_available:
         feasible.add("multi_hop")
@@ -888,12 +1104,10 @@ def stage4_evidence_pool(
     something other than what the quota selected.
     """
     if qtype == "retention":
-        bundles = retention_evidence_bundles(
-            prefix_sessions, new_sessions, memory_entries
-        )
+        bundles = raw_retention_evidence_bundles(prefix_sessions, new_sessions)
         if not bundles:
             raise ValueError(
-                "retention needs a provenance-backed pre-write memory entry; "
+                "retention needs at least one earlier raw session; "
                 "draw from feasible_stage4_qtypes instead"
             )
         bundle = rng.choice(bundles)
@@ -907,13 +1121,11 @@ def stage4_evidence_pool(
             "sessions; an empty evidence pool cannot support any question"
         )
     if qtype == "temporal":
-        citable = [span for span in context if span_has_event_time(span)]
-        if not citable:
-            raise ValueError(
-                "temporal needs a turn stating an event time; draw from "
-                "feasible_stage4_qtypes instead"
-            )
-        return citable, context, 0
+        # Every exact current turn remains citable.  A regex-filtered subset
+        # silently erased valid semantic temporal evidence such as "before I
+        # moved to Germany".  The model must cite the actual temporal support,
+        # and evidence-aware gates reject an undated/session-timestamp question.
+        return context, context, 0
     if qtype != "single_hop":
         raise ValueError(f"stage4_evidence_pool does not build {qtype!r} pools")
     return context, context, 0
@@ -932,6 +1144,41 @@ def exact_turn_spans(sessions: list, source_kind: str) -> list:
                 "source_kind": source_kind,
             })
     return spans
+
+
+def raw_retention_evidence_bundles(
+    prefix_sessions: list,
+    new_sessions: list,
+) -> list[dict]:
+    """Build writer-independent retention opportunities from literal history.
+
+    One bundle is one complete earlier session. All its turns remain visible
+    and citable, just like the current-session single-hop view; the proposer is
+    responsible for choosing a durable declarative fact and may abstain when a
+    session contains none. No memory entry, retrieval score, or writer-produced
+    summary participates in question formation. Downstream sufficiency and
+    solver evaluation then reveal whether the deployed bank actually retained
+    the selected fact.
+    """
+    newest = len(prefix_sessions) + len(new_sessions) - 1
+    bundles = []
+    for session_index, session in enumerate(prefix_sessions):
+        spans = exact_turn_spans([session], "historical")
+        if not spans:
+            continue
+        distance = newest - session_index
+        bundles.append({
+            "bundle_id": f"retention_raw::{session['session_id']}",
+            "session_id": str(session["session_id"]),
+            "spans": spans,
+            "context_spans": [dict(span) for span in spans],
+            "distance_by_span": {
+                str(span["span_id"]): distance for span in spans
+            },
+            "generation_source": "exact_prefix_sessions_only",
+            "learned_memory_used_for_generation": False,
+        })
+    return bundles
 
 
 def retention_evidence_bundles(
@@ -1561,9 +1808,28 @@ def parse_candidate_details(
     if not isinstance(q, str) or not isinstance(a, str):
         return None, None, []
     q, a = q.strip(), a.strip()
-    if q and a and len(a) < 120 and a.lower() not in q.lower():
+    if q and a and not answer_phrase_occurs_in_question(q, a):
         return q, a, evidence_ids
     return None, None, []
+
+
+def answer_phrase_occurs_in_question(question: str, answer: str) -> bool:
+    """Detect exact answer-phrase leakage without rejecting morphology.
+
+    Raw substring matching treated ``art`` as leaked by ``artistic`` and short
+    entity names as leaked inside unrelated longer tokens. Whitespace-normalized
+    phrase boundaries retain the mechanical no-answer-copy contract without
+    turning shared stems into a lexical semantic rule.
+    """
+    normalized_question = " ".join(str(question or "").casefold().split())
+    normalized_answer = " ".join(str(answer or "").casefold().split())
+    return bool(
+        normalized_answer
+        and re.search(
+            rf"(?<!\w){re.escape(normalized_answer)}(?!\w)",
+            normalized_question,
+        )
+    )
 
 
 def candidate_is_explicit_abstention(text: str) -> bool:
@@ -1595,14 +1861,25 @@ def proposer_format_contract_violation(question: str, answer: str) -> Optional[s
     instances of both, so deciding from a regex would introduce an unaudited
     lexical gate rather than verify the candidate against its evidence.
     """
+    # Reject an actual prompt-local citation reference, not every occurrence
+    # of a token such as E3 (which can be a road, product, or entity name).
     if re.search(
-        r"\b(?:first|second|both|provided)\s+(?:excerpt|excerpts)\b",
-        str(question or ""),
+        r"\[(?:A|C|E|N)\d+\]|"
+        r"\b(?:answer|evidence|excerpt|label|node|turn)\s+(?:A|C|E|N)\d+\b",
+        f"{question}\n{answer}",
+        re.I,
+    ):
+        return "forbidden_evidence_label_reference"
+    # These phrases refer to the temporary numbered evidence view, not to the
+    # underlying conversation.  Keep this narrow so real entities such as the
+    # E3 road remain legal and semantic wording stays with the model gates.
+    if re.search(
+        r"\b(?:first|second|third|last|both|provided|preceding|following)\s+"
+        r"(?:evidence\s+)?(?:excerpt|passage|snippet)s?\b",
+        f"{question}\n{answer}",
         re.I,
     ):
         return "forbidden_excerpt_reference"
-    if re.search(r"\bE\d+\b", f"{question}\n{answer}", re.I):
-        return "forbidden_evidence_label_reference"
     if re.search(
         r"\[(?:name|person|speaker|subject|entity|pronoun)\]|"
         r"\{(?:name|person|speaker|subject|entity|pronoun)\}",
@@ -1610,6 +1887,10 @@ def proposer_format_contract_violation(question: str, answer: str) -> Optional[s
         re.I,
     ):
         return "unresolved_template_placeholder"
+    # Do not blacklist apparent placeholder words by answer string alone.
+    # ``It`` and ``Unknown`` can be real titles or names; whether ``that thing``
+    # is locally resolved requires the cited evidence and question. The prompt
+    # discourages unresolved values and the evidence-aware gates decide them.
     return None
 
 

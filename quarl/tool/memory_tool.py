@@ -106,6 +106,9 @@ class _MemoryToolBase(BaseTool):
             # model-authored. A configured search tool may rank it alongside
             # the model's focused first query to reduce one-query recall loss.
             "bound_question": kwargs.get("bound_question"),
+            # Retrieval budgets can be routed by the environment-known
+            # question type. This value is never model-controlled.
+            "bound_qtype": kwargs.get("bound_qtype"),
         }
         return instance_id, ToolResponse()
 
@@ -214,12 +217,26 @@ class MemoryWriteTool(_MemoryToolBase):
 
 
 class MemorySearchTool(_MemoryToolBase):
-    """Solver-phase tool: BM25 search over the episode's committed memory."""
+    """Solver-phase search over committed memory; dense is the safe default."""
 
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema):
         super().__init__(config, tool_schema)
         self.topk = int(config.get("topk", 3))
-        self.backend = str(config.get("backend", "bm25"))
+        self.source_ledger_topk = int(config.get("source_ledger_topk", 0))
+        self.topk_by_qtype = {
+            str(key): int(value)
+            for key, value in dict(config.get("topk_by_qtype", {}) or {}).items()
+        }
+        self.source_ledger_topk_by_qtype = {
+            str(key): int(value)
+            for key, value in dict(
+                config.get("source_ledger_topk_by_qtype", {}) or {}
+            ).items()
+        }
+        # Stage 4 forbids BM25/hybrid. Keep explicit legacy backends readable
+        # for artifact replay, but a missing config must never silently opt the
+        # live solver into lexical retrieval.
+        self.backend = str(config.get("backend", "dense"))
         self.min_score = float(config.get("min_score", 0.0))
         self.dense_query_prefix = str(config.get("dense_query_prefix", ""))
         self.dense_weight = float(config.get("dense_weight", 0.5))
@@ -232,6 +249,14 @@ class MemorySearchTool(_MemoryToolBase):
         )
         if self.topk < 1:
             raise ValueError("topk must be at least 1")
+        if self.source_ledger_topk < 0:
+            raise ValueError("source_ledger_topk must be nonnegative")
+        if any(value < 1 for value in self.topk_by_qtype.values()):
+            raise ValueError("every qtype-specific topk must be at least 1")
+        if any(value < 0 for value in self.source_ledger_topk_by_qtype.values()):
+            raise ValueError(
+                "every qtype-specific source_ledger_topk must be nonnegative"
+            )
         if self.backend not in {"bm25", "dense", "hybrid"}:
             raise ValueError(f"unsupported memory search backend: {self.backend}")
         if self.min_score < 0:
@@ -431,8 +456,14 @@ class MemorySearchTool(_MemoryToolBase):
                 normalized_this_call.add(normalized)
                 state["normalized_queries"].add(normalized)
                 state.setdefault("query_history", []).append(bound_question)
-                terms = self._query_terms(bound_question)
-                prior_term_sets.append(terms)
+                # The environment-added full question improves first-call
+                # recall, but it must not make a later model-authored facet
+                # query look redundant.  For example, after the environment
+                # adds "What are John and James' favorite games?", focused
+                # follow-ups for John and James independently are necessary,
+                # not wasteful.  Keep exact-string suppression via
+                # normalized_queries, but reserve semantic near-duplicate
+                # suppression for queries the model itself chose.
                 cleaned.append(bound_question)
                 bound_question_added = True
         prior_term_sets.extend(accepted_term_sets)
@@ -492,10 +523,20 @@ class MemorySearchTool(_MemoryToolBase):
             raise MemoryServiceError("memory search trajectory has no episode_id")
 
         try:
+            bound_qtype = str(state.get("bound_qtype") or "")
+            retrieval_topk = getattr(self, "topk_by_qtype", {}).get(
+                bound_qtype, self.topk
+            )
+            source_ledger_topk = getattr(
+                self, "source_ledger_topk_by_qtype", {}
+            ).get(
+                bound_qtype, getattr(self, "source_ledger_topk", 0)
+            )
             search_payload = {
                 "episode_id": episode_id,
                 "queries": cleaned,
-                "topk": self.topk,
+                "topk": retrieval_topk,
+                "source_ledger_topk": source_ledger_topk,
                 "backend": self.backend,
                 "min_score": self.min_score,
                 "dense_query_prefix": self.dense_query_prefix,
@@ -562,6 +603,13 @@ class MemorySearchTool(_MemoryToolBase):
                 "queries_executed": cleaned,
                 "bound_question_query_added": bound_question_added,
                 **({
+                    "required_next_action": (
+                        "multi_hop retrieval is not complete after one search: "
+                        "issue one genuinely distinct search for the missing "
+                        "person, event, time period, or list facet before answering"
+                    )
+                } if bound_qtype == "multi_hop" and call_number == 1 and remaining else {}),
+                **({
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
                 **({
@@ -572,6 +620,8 @@ class MemorySearchTool(_MemoryToolBase):
             return ToolResponse(text=text), 0.0, {
                 "query_count": len(query_list), "valid_queries": len(cleaned),
                 "bound_question_queries": int(bound_question_added),
+                "retrieval_topk": retrieval_topk,
+                "source_ledger_topk": source_ledger_topk,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
                 "near_duplicate_queries": near_duplicates,
                 "total_results": sum(len(d) for d in hits),

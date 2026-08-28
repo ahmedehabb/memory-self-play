@@ -31,7 +31,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from quarl.memsp.stage2_prompts import (
     charged_text, merge_structured_entry, normalize_entry, solver_view,
-    validate_memory_state,
+    validate_memory_state, validate_update,
 )
 
 _WORD_RE = re.compile(r"\S+")
@@ -145,6 +145,7 @@ class WriteEntry(BaseModel):
     source_sessions: List[dict] = Field(default_factory=list)
     source_span_ids: List[str] = Field(default_factory=list)
     history: List[dict] = Field(default_factory=list)
+    storage_kind: Optional[Literal["semantic", "lossless_source_ledger"]] = None
     update_kind: Literal["progression", "correction", "refinement"] = "progression"
 
 
@@ -199,6 +200,10 @@ class SearchRequest(BaseModel):
     store_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     queries: List[str]
     topk: int = Field(default=3, gt=0)
+    # Optional independently ranked quota for deterministic raw-source ledger
+    # entries. Learned semantic entries keep the ordinary top-k, so raw
+    # omission insurance cannot crowd them out of the result set.
+    source_ledger_topk: int = Field(default=0, ge=0)
     return_scores: bool = False
     backend: Literal["bm25", "dense", "hybrid"] = "bm25"
     # Optional encoder-specific instruction applied only to the dense query,
@@ -539,10 +544,37 @@ def write(req: WriteRequest):
                         "ok": False,
                         "error": "update history is server-owned",
                     })
-                staged[e.id] = merge_structured_entry(staged[e.id], e.model_dump())
-                edited_ids.add(e.id)
-                results.append({"op": "update", "id": e.id})
-                touched_ids.append(e.id)
+                operation = e.model_dump()
+                valid_update, update_reason = validate_update(staged[e.id], operation)
+                # The writer chooses update_kind, so it cannot be a security
+                # boundary for destructive replacement.  Preserve every update
+                # that fails the same-event/state structural check, regardless
+                # of whether it was labeled correction, progression, or
+                # refinement.
+                preserve_as_add = not valid_update
+                if not preserve_as_add:
+                    staged[e.id] = merge_structured_entry(staged[e.id], operation)
+                    edited_ids.add(e.id)
+                    results.append({"op": "update", "id": e.id})
+                    touched_ids.append(e.id)
+                else:
+                    # A semantically unrelated UPDATE is almost always a wrong
+                    # target id. Preserve the old fact and store the supported
+                    # new fact separately rather than losing either one.
+                    new_id = store.new_id(staged)
+                    staged[new_id] = normalize_entry({**operation, "id": new_id})
+                    results.append({
+                        "op": "add",
+                        "id": new_id,
+                        "preserved_from_update_id": e.id,
+                        "reason": update_reason,
+                    })
+                    # The target participated in this transaction even though
+                    # its old value was preserved. A sibling UPDATE/DELETE of
+                    # the same id must still reject atomically rather than
+                    # bypassing the repeated-target invariant.
+                    edited_ids.add(e.id)
+                    touched_ids.append(new_id)
             elif op == "delete":
                 if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
                     return reject({"ok": False, "error": f"delete: invalid id {e.id!r}"})
@@ -550,7 +582,10 @@ def write(req: WriteRequest):
                     return reject({"ok": False, "error": f"delete: unknown id {e.id!r}"})
                 if e.id in edited_ids:
                     return reject({"ok": False, "error": f"conflicting target id {e.id!r}"})
-                if e.fact or e.text or e.source_sessions or e.source_span_ids or e.history:
+                if (
+                    e.fact or e.text or e.source_sessions or e.source_span_ids
+                    or e.history or e.storage_kind
+                ):
                     return reject({
                         "ok": False,
                         "error": "delete contains ignored content fields",
@@ -759,7 +794,58 @@ def search(req: SearchRequest):
             eligible = [i for i, s in enumerate(dense_scores) if s >= req.min_score]
         else:
             eligible = list(range(len(ids)))
-        ranked = sorted(eligible, key=lambda i: float(scores[i]), reverse=True)[: req.topk]
+        ledger_all_indices = [
+            i for i in range(len(ids))
+            if entries[ids[i]].get("storage_kind") == "lossless_source_ledger"
+        ]
+        ledger_indices = [
+            i for i in eligible
+            if entries[ids[i]].get("storage_kind") == "lossless_source_ledger"
+        ]
+        ledger_all_set = set(ledger_all_indices)
+        semantic_indices = [i for i in eligible if i not in ledger_all_set]
+        if req.backend == "hybrid" and ledger_all_indices:
+            # Normalize the two independently ranked storage tiers within
+            # their own pools. Otherwise merely adding lossless ledger rows
+            # changes the min/max normalization, and therefore the ordering,
+            # of learned semantic entries even when their quota is zero.
+            isolated_scores = list(scores)
+            semantic_all = [
+                i for i in range(len(ids)) if i not in ledger_all_set
+            ]
+            for pool in (semantic_all, ledger_all_indices):
+                if not pool:
+                    continue
+                bm25_pool = [float(bm25_scores[i]) for i in pool]
+                dense_pool = [float(dense_scores[i]) for i in pool]
+
+                def pool_norm(values):
+                    lo, hi = min(values), max(values)
+                    return [
+                        (value - lo) / (hi - lo) if hi > lo else 0.0
+                        for value in values
+                    ]
+
+                for i, lexical, semantic in zip(
+                    pool, pool_norm(bm25_pool), pool_norm(dense_pool)
+                ):
+                    isolated_scores[i] = 2.0 * (
+                        (1.0 - req.dense_weight) * lexical
+                        + req.dense_weight * semantic
+                    )
+            scores = isolated_scores
+        if ledger_all_indices:
+            ranked = sorted(
+                semantic_indices, key=lambda i: float(scores[i]), reverse=True
+            )[: req.topk]
+            if req.source_ledger_topk and ledger_indices:
+                ranked += sorted(
+                    ledger_indices, key=lambda i: float(scores[i]), reverse=True
+                )[: req.source_ledger_topk]
+        else:
+            ranked = sorted(
+                eligible, key=lambda i: float(scores[i]), reverse=True
+            )[: req.topk]
         hits = []
         for i in ranked:
             entry = entries[ids[i]]

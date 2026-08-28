@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -36,6 +35,7 @@ from examples.memsp.probe_multihop_raw_session_search import (  # noqa: E402
 from examples.memsp.probe_proposer_prompt_ab import (  # noqa: E402
     apply_gate_a,
     apply_gate_mh,
+    composition_prompt,
     quality_prompt,
     support_prompt,
 )
@@ -48,686 +48,84 @@ from quarl.memsp.live_proposer import (  # noqa: E402
     temporal_answer_contract_violation,
 )
 from quarl.memsp.multihop_literal import (  # noqa: E402
+    configure_raw_session_dense_retriever,
+    contextualized_current_anchors,
+    contextualized_historical_hits,
+    dense_retrieval_queries,
     parse_search_plan,
+    refinement_priority,
+    SEARCH_CONTRACT_FAILURES,
+    search_contract_repair_prompt,
     search_prompt,
+    search_serialization_repair_prompt,
     search_raw_turns,
 )
+from quarl.memsp import multihop_graph as _production_graph  # noqa: E402
 from quarl.memsp.scoring import extract_answer  # noqa: E402
 from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
     _parse_candidate_verdict,
-    strip_leading_think,
+    _parse_composition_verdict,
 )
 
 
-PLAN_SYSTEM = (
-    "You are a conservative evidence analyst. Approve only literal, coherent "
-    "cross-time information needs; never repair an incompatible evidence pair."
-)
-
-PLAN_TEMPLATE = """Judge this ONE query-linked current/historical raw-evidence pair.
-
-COMPOSE only if all are true:
-1. both sides state answer-bearing facts;
-2. the facts concern the same named subject and the same concrete activity, event, object, place,
-   role, project, attribute, or explicitly stated category;
-3. each side supplies one distinct requested answer component;
-4. one natural question can request both components without inventing change, cause, inspiration,
-   influence, motivation, symbolism, or coreference.
-
-Two merely independent facts, broad emotional themes, wordplay, and two unrelated objects do not
-form a multi-hop opportunity. A photo caption states only visible content. Repetition of a complete
-fact is single-hop corroboration. The search hit is only a candidate; retrieval does not prove a
-relationship.
-
-CURRENT ANCHOR:
-{current}
-
-ONE HISTORICAL SEARCH HIT:
-{historical}
-
-Valid labels: {valid_labels}
-
-For rejection return exactly:
-{{"decision":"abstain","reason":"short evidence-specific reason"}}
-
-For approval return exactly:
-{{"decision":"compose","current_evidence_ids":["E..."],
-"historical_evidence_ids":["E..."],"shared_scope":"specific shared scope",
-"historical_answer_component":"short literal value",
-"current_answer_component":"short literal value",
-"information_need":"what one natural question should request"}}
-
-Keep each answer component under 50 characters. Do not write the final question."""
-
-
-LITERAL_PLAN_TEMPLATE = """Extract and judge this ONE query-linked current/historical raw-evidence
-pair. First isolate one directly asserted, answer-bearing claim on each side. Then compose only when
-the two claims form one coherent cross-time information need.
-
-COMPOSE only if all are true:
-1. Each answer component is copied VERBATIM as one contiguous substring of its own raw turn.
-2. Each support quote is a minimal complete clause copied VERBATIM from its own raw turn and
-   contains its answer component. Do not quote a whole turn to hide a bad attachment.
-3. Each support quote directly asserts the submitted component. A greeting, acknowledgement,
-   generic praise, question, unsupported presupposition, intention attributed as completion, or
-   photo similarity is not an asserted fact.
-   The quote must also identify WHO owns the fact locally: use a named person in the quote, or use
-   a first-person claim when that person is the raw turn's speaker. A bare gerund, `you/your`,
-   praise of someone else's plan, or a missing antecedent cannot be assigned to the speaker.
-4. The shared scope is supported inside both quoted clauses. Do not attach one clause's activity to
-   a place, event, group, person, cause, or object mentioned only in another clause. A neighboring
-   conjunct is not an effect, cause, location, or property of the other conjunct.
-5. The pair is either about the same named subject and specific scope, or an explicit comparison of
-   the same specific category across two named subjects. Broad themes such as help, impact,
-   positivity, memories, groups, photos, or activities are not specific scopes.
-6. Each component completely answers its requested slot. For a photo asking who is shown, include
-   every described person; for an activity, copy the action rather than only its place or occasion.
-7. At least one specific non-generic bridge word must occur literally in BOTH support quotes, and
-   the two answer components must supply distinct information. If the information need claims an
-   effect, cause, motivation, participation, change, influence, or result, both quotes must state
-   that same relation rather than merely occurring near it.
-8. Each answer component is a minimal private VALUE, not a restatement of the whole event. Each
-   side must contribute at least one value token that the other side does not already contain.
-
-CURRENT ANCHOR:
-{current}
-
-ONE HISTORICAL SEARCH HIT:
-{historical}
-
-Valid labels: {valid_labels}
-
-Allowed relation kinds:
-- same_subject_same_activity
-- same_subject_same_event
-- same_subject_same_role
-- same_subject_same_object
-- same_subject_same_place
-- same_subject_same_attribute
-- explicit_category_comparison
-
-For rejection return exactly:
-{{"decision":"abstain","reason":"first concrete evidence defect"}}
-
-For approval return exactly:
-{{"decision":"compose","current_evidence_ids":["E..."],
-"historical_evidence_ids":["E..."],"relation_kind":"allowed value",
-"historical_subject":"literal named subject","current_subject":"literal named subject",
-"shared_scope":"specific shared scope",
-"historical_support_quote":"verbatim minimal complete clause",
-"current_support_quote":"verbatim minimal complete clause",
-"historical_answer_component":"verbatim substring of historical quote",
-"current_answer_component":"verbatim substring of current quote",
-"information_need":"one natural request for exactly these two components"}}
-
-Keep each answer component under 60 characters. Do not write the final question."""
-
-
-LITERAL_RELATION_KINDS = {
-    "same_subject_same_activity",
-    "same_subject_same_event",
-    "same_subject_same_role",
-    "same_subject_same_object",
-    "same_subject_same_place",
-    "same_subject_same_attribute",
-    "explicit_category_comparison",
-}
-
-
-FORMAT_SYSTEM = (
-    "You verbalize an approved literal evidence plan. Do not add, infer, "
-    "merge, reinterpret, or correct any fact."
-)
-
-FORMAT_TEMPLATE = """Write one natural cross-time question from the approved plan and exact raw
-evidence below. The question must test recall; it must NOT disclose its answer.
-
-Relation kind: {relation_kind}
-Earlier subject: {historical_subject}
-Later subject: {current_subject}
-Shared scope: {shared_scope}
-
-PRIVATE ANSWER VALUES -- use these only to check that the question requests the right two slots:
-- Earlier value: {historical_component}
-- Later value: {current_component}
-
-EXACT EVIDENCE:
-{evidence}
-
-Ask for BOTH private values through the subject(s), shared scope, and earlier/later distinction.
-NEVER copy, quote, enumerate, paraphrase, hint at, or parenthetically reveal either private value in
-the question. In particular, never write "with the earlier ... and the later ..." followed by the
-values. A reader must need the evidence to know both values.
-
-Do not claim cause, influence, change, symbolism, or coreference unless the approved plan already
-states it. Keep each modifier with its own value: never move a person, recipient, purpose, location,
-or time from the later clause to the earlier clause or vice versa. When the two subjects differ,
-name both subjects explicitly and do not address them jointly as you/your/they. Do not ask when,
-which came first, or any other extra slot unless a private value is itself an explicit time. Do not
-mention evidence, labels, turns, sessions, retrieval, conversations, or the private values.
-
-Return exactly {{"question":"..."}} and no other fields."""
-
-
-def render_pair(spans: list[dict]) -> tuple[str, str, str, dict[str, str]]:
-    labels = evidence_label_map(spans)
-    by_id = {span_id: label for label, span_id in labels.items()}
-
-    def render(source: str) -> str:
-        return "\n".join(
-            f"[{by_id[str(span['span_id'])]} | timestamp={span.get('timestamp', '')}] "
-            f"{span.get('text', '')}"
-            for span in spans if span.get("source_kind") == source
-        )
-
-    current = render("current")
-    historical = render("historical")
-    return current, historical, f"{current}\n{historical}", labels
-
-
-def plan_prompt(spans: list[dict], *, architecture: str = "literal") -> list[dict]:
-    current, historical, _all, labels = render_pair(spans)
-    template = LITERAL_PLAN_TEMPLATE if architecture == "literal" else PLAN_TEMPLATE
-    return [
-        {"role": "system", "content": PLAN_SYSTEM},
-        {"role": "user", "content": template.format(
-            current=current,
-            historical=historical,
-            valid_labels=", ".join(labels),
-        )},
-    ]
-
-
-def _normalized_text(text: str) -> str:
-    return " ".join(str(text).split()).casefold()
-
-
-def _quote_sources(quote: str, spans: list[dict], source_kind: str) -> list[dict]:
-    needle = _normalized_text(quote)
-    if not needle:
-        return []
-    return [
-        span for span in spans
-        if span.get("source_kind") == source_kind
-        and needle in _normalized_text(span.get("text", ""))
-    ]
-
-
-def _quote_occurs_outside_question(text: str, quote: str) -> bool:
-    """Return whether at least one verbatim quote occurrence is not in a question."""
-    normalized_text = _normalized_text(text)
-    normalized_quote = _normalized_text(quote)
-    if normalized_quote.rstrip().endswith("?"):
-        return False
-    start = normalized_text.find(normalized_quote)
-    while start >= 0:
-        end = start + len(normalized_quote)
-        left = max(
-            normalized_text.rfind(".", 0, start),
-            normalized_text.rfind("!", 0, start),
-            normalized_text.rfind("?", 0, start),
-        )
-        terminators = [
-            pos for pos in (
-                normalized_text.find(".", end),
-                normalized_text.find("!", end),
-                normalized_text.find("?", end),
-            ) if pos >= 0
-        ]
-        right = min(terminators) if terminators else len(normalized_text)
-        sentence = normalized_text[left + 1:right + 1].strip()
-        if not sentence.endswith("?"):
-            return True
-        start = normalized_text.find(normalized_quote, start + 1)
-    return False
-
-
-_BRIDGE_STOPWORDS = {
-    "a", "about", "after", "all", "an", "and", "are", "as", "at", "be",
-    "been", "being", "before", "both", "but", "by", "did", "do", "does",
-    "doing", "earlier", "for", "from", "great", "good", "had", "has", "have",
-    "he", "help", "her", "here", "him", "his", "i", "impact", "in", "into",
-    "is", "it", "its", "john", "later", "make", "maria", "me", "more", "my",
-    "of", "on", "one", "our", "people", "person", "photo", "pic", "picture",
-    "really", "same", "she", "some", "support", "than", "that", "the", "their",
-    "them", "there", "these", "they", "this", "to", "two", "up", "was", "we",
-    "were", "what", "when", "which", "who", "with", "work", "you", "your",
-    "activity", "activities", "event", "events", "group", "groups", "remind",
-    "new", "set", "setup", "thing", "things", "stuff", "way",
-}
-
-
-_TOKEN_ALIASES = {
-    "classes": "class", "fam": "family", "families": "family",
-    "joined": "join", "joining": "join", "joins": "join",
-    "photos": "photo", "pics": "photo", "pictures": "photo",
-    "reminded": "remind", "reminders": "remind", "reminds": "remind",
-    "ran": "run", "running": "run", "runs": "run",
-    "served": "serve", "serves": "serve", "serving": "serve",
-    "shelters": "shelter", "tests": "test",
-    "volunteered": "volunteer", "volunteering": "volunteer",
-    "volunteers": "volunteer",
-}
-
-
-_RISKY_RELATION_ROOTS = {
-    "caus", "chang", "effect", "impact", "influenc", "inspir", "motivat",
-    "participat", "reason", "result",
-}
-
-
-def _contract_tokens(text: str, *, keep_generic: bool = False) -> set[str]:
-    tokens = set()
-    for raw in re.findall(r"[a-z0-9]+", _normalized_text(text)):
-        if len(raw) < 2:
-            continue
-        token = _TOKEN_ALIASES.get(raw, raw)
-        if token.endswith("ing") and len(token) > 6:
-            token = token[:-3]
-        elif token.endswith("ed") and len(token) > 5:
-            token = token[:-2]
-        elif token.endswith("s") and len(token) > 4:
-            token = token[:-1]
-        if keep_generic or token not in _BRIDGE_STOPWORDS:
-            tokens.add(token)
-    return tokens
-
-
-def _relation_roots(text: str) -> set[str]:
-    roots = set()
-    for token in _contract_tokens(text, keep_generic=True):
-        for root in _RISKY_RELATION_ROOTS:
-            if token.startswith(root):
-                roots.add(root)
-    return roots
-
-
-def literal_coherence_contract_violation(obj: dict) -> str | None:
-    historical_quote = obj["historical_support_quote"]
-    current_quote = obj["current_support_quote"]
-    historical_bridge = _contract_tokens(historical_quote)
-    current_bridge = _contract_tokens(current_quote)
-    if not historical_bridge.intersection(current_bridge):
-        return "no_specific_cross_source_bridge"
-
-    historical_component = _contract_tokens(obj["historical_answer_component"])
-    current_component = _contract_tokens(obj["current_answer_component"])
-    component_union = historical_component | current_component
-    if component_union:
-        similarity = len(historical_component & current_component) / len(component_union)
-        if similarity >= 0.8:
-            return "answer_components_not_distinct"
-    if not historical_component - current_component:
-        return "historical_component_has_no_unique_information"
-    if not current_component - historical_component:
-        return "current_component_has_no_unique_information"
-
-    risky_need = _relation_roots(obj["information_need"])
-    if risky_need:
-        historical_relations = _relation_roots(historical_quote)
-        current_relations = _relation_roots(current_quote)
-        if not risky_need <= historical_relations.intersection(current_relations):
-            return "unsupported_cross_source_relation"
-    return None
-
-
-def _literal_plan_violation(obj: dict, spans: list[dict], labels: dict[str, str]) -> str | None:
-    for source_kind, prefix in (("historical", "historical"), ("current", "current")):
-        quote = obj[f"{prefix}_support_quote"].strip()
-        component = obj[f"{prefix}_answer_component"].strip()
-        quoted_spans = _quote_sources(quote, spans, source_kind)
-        if not quoted_spans:
-            return f"{prefix}_support_quote_not_verbatim"
-        if _normalized_text(component) not in _normalized_text(quote):
-            return f"{prefix}_component_not_extractive"
-        cited_span_ids = {labels[label] for label in obj[f"{prefix}_evidence_ids"]}
-        quoted_spans = [
-            span for span in quoted_spans if str(span["span_id"]) in cited_span_ids
-        ]
-        if not quoted_spans:
-            return f"{prefix}_quote_not_in_cited_span"
-        if not any(
-            _quote_occurs_outside_question(str(span.get("text", "")), quote)
-            for span in quoted_spans
-        ):
-            return f"{prefix}_support_is_question"
-        subject = _normalized_text(obj[f"{prefix}_subject"])
-        quote_text = _normalized_text(quote)
-        subject_is_explicit = bool(re.search(
-            rf"(?<!\w){re.escape(subject)}(?!\w)", quote_text
-        ))
-        first_person_claim = bool(re.search(
-            r"\b(?:i|me|my|mine|we|our|ours)\b", quote_text
-        ))
-        speakers = {
-            _normalized_text(str(span.get("text", "")).split(":", 1)[0])
-            for span in quoted_spans
-            if ":" in str(span.get("text", ""))
-        }
-        if subject in speakers:
-            if not subject_is_explicit and not first_person_claim:
-                return f"{prefix}_subject_not_locally_grounded"
-        elif not subject_is_explicit:
-            return f"{prefix}_mentioned_subject_not_explicit"
-        if len(component) >= 60:
-            return f"{prefix}_component_too_long"
-        if len(quote.split()) < 3:
-            return f"{prefix}_support_quote_too_short"
-
-    relation_kind = obj["relation_kind"]
-    if relation_kind not in LITERAL_RELATION_KINDS:
-        return "invalid_relation_kind"
-    historical_subject = _normalized_text(obj["historical_subject"])
-    current_subject = _normalized_text(obj["current_subject"])
-    if (
-        relation_kind != "explicit_category_comparison"
-        and historical_subject != current_subject
-    ):
-        return "same_subject_relation_has_different_subjects"
-    for prefix in ("historical", "current"):
-        subject = _normalized_text(obj[f"{prefix}_subject"])
-        cited_span_ids = {labels[label] for label in obj[f"{prefix}_evidence_ids"]}
-        cited_text = " ".join(
-            _normalized_text(span.get("text", "")) for span in spans
-            if str(span["span_id"]) in cited_span_ids
-        )
-        if subject not in cited_text:
-            return f"{prefix}_subject_not_in_cited_span"
-    return None
-
-
-def parse_plan(
-    raw: str, spans: list[dict], *, architecture: str = "literal",
-) -> tuple[str, dict]:
-    try:
-        obj = json.loads(strip_leading_think(str(raw)))
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return "invalid_plan_json", {}
-    if not isinstance(obj, dict):
-        return "invalid_plan_schema", {}
-    if obj.get("decision") == "abstain":
-        if set(obj) == {"decision", "reason"} and isinstance(obj.get("reason"), str):
-            return "abstained", obj
-        return "invalid_abstention_schema", {}
-    required = {
-        "decision", "current_evidence_ids", "historical_evidence_ids",
-        "shared_scope", "historical_answer_component",
-        "current_answer_component", "information_need",
-    }
-    if architecture == "literal":
-        required |= {
-            "relation_kind", "historical_subject", "current_subject",
-            "historical_support_quote", "current_support_quote",
-        }
-    if obj.get("decision") != "compose" or set(obj) != required:
-        return "invalid_plan_schema", {}
-    labels = evidence_label_map(spans)
-    by_id = {str(span["span_id"]): span for span in spans}
-    current_labels = {
-        label for label, span_id in labels.items()
-        if by_id[span_id].get("source_kind") == "current"
-    }
-    historical_labels = set(labels) - current_labels
-    current_ids = obj.get("current_evidence_ids")
-    historical_ids = obj.get("historical_evidence_ids")
-    if (
-        not isinstance(current_ids, list) or not current_ids
-        or not isinstance(historical_ids, list) or not historical_ids
-        or any(not isinstance(value, str) for value in current_ids + historical_ids)
-        or not set(current_ids) <= current_labels
-        or not set(historical_ids) <= historical_labels
-    ):
-        return "invalid_plan_labels", {}
-    text_keys = [
-        "shared_scope", "historical_answer_component",
-        "current_answer_component", "information_need",
-    ]
-    if architecture == "literal":
-        text_keys += [
-            "relation_kind", "historical_subject", "current_subject",
-            "historical_support_quote", "current_support_quote",
-        ]
-    for key in text_keys:
-        if not isinstance(obj.get(key), str) or not obj[key].strip():
-            return "invalid_plan_text", {}
-    historical = obj["historical_answer_component"].strip()
-    current = obj["current_answer_component"].strip()
-    if architecture == "legacy" and (len(historical) >= 50 or len(current) >= 50):
-        return "plan_component_too_long", {}
-    if architecture == "literal":
-        violation = _literal_plan_violation(obj, spans, labels)
-        if violation is not None:
-            return violation, {}
-        violation = literal_coherence_contract_violation(obj)
-        if violation is not None:
-            return violation, {}
-    answer = f"{historical}; {current}"
-    if len(answer) >= 120:
-        return "planned_answer_too_long", {}
-    selected_labels = historical_ids + current_ids
-    selected_ids = [labels[label] for label in selected_labels]
-    return "planned", {
-        **obj,
-        "answer": answer,
-        "selected_evidence_ids": selected_ids,
-        "selected_spans": [by_id[span_id] for span_id in selected_ids],
-    }
-
-
-def format_prompt(plan: dict, spans: list[dict]) -> list[dict]:
-    _current, _historical, evidence, _labels = render_pair(spans)
-    return [
-        {"role": "system", "content": FORMAT_SYSTEM},
-        {"role": "user", "content": FORMAT_TEMPLATE.format(
-            relation_kind=plan["relation_kind"],
-            historical_subject=plan["historical_subject"],
-            current_subject=plan["current_subject"],
-            shared_scope=plan["shared_scope"],
-            historical_component=plan["historical_answer_component"],
-            current_component=plan["current_answer_component"],
-            evidence=evidence,
-        )},
-    ]
-
-
-_FORMAT_REPAIR_GUIDANCE = {
-    "question_copies_answer_component": (
-        "The draft copied a private answer phrase. Ask only through the subject, "
-        "shared scope, and earlier/later slots; disclose none of the values."
-    ),
-    "question_leaks_answer_value": (
-        "The draft leaked one or more words unique to a private answer value. Start "
-        "over and use only the shared category plus the subject and time distinction."
-    ),
-    "cross_subject_pronoun_collapse": (
-        "The draft collapsed two people into a pronoun. Name each subject explicitly."
-    ),
-    "cross_subject_names_missing": (
-        "The draft omitted a subject name. Name both subjects explicitly."
-    ),
-    "question_requests_unanswered_time": (
-        "The draft requested a time value absent from the answer. Ask for the two "
-        "facts, not their dates or ordering."
-    ),
-    "invalid_formatter_json": (
-        "The output was not one parseable JSON object. Return exactly the required "
-        "one-field JSON object."
-    ),
-    "invalid_formatter_schema": (
-        "The output used the wrong JSON schema. Return exactly one question field."
-    ),
-}
-
-
-def format_repair_prompt(
-    plan: dict, spans: list[dict], *, failure: str, attempt: int,
-) -> list[dict]:
-    messages = format_prompt(plan, spans)
-    guidance = _FORMAT_REPAIR_GUIDANCE.get(
-        failure,
-        "The draft violated the question contract. Start over and obey every constraint.",
-    )
-    messages[-1]["content"] += (
-        f"\n\nREPAIR PASS {attempt}: The previous draft was rejected as `{failure}`. "
-        f"{guidance} Do not defend or minimally edit the rejected wording. Return a "
-        "fresh question in exactly the required JSON object."
-    )
-    return messages
-
-
-def deterministic_format_fallback(plan: dict) -> str:
-    """Write a value-hiding question skeleton when the LLM cannot obey format.
-
-    This fallback verbalizes only fields already approved by the semantic plan:
-    fact owners, shared scope, and source order. It never sees or copies either
-    private answer component. The ordinary format, Gate A, Gate MH, and Gate T
-    checks still apply afterward.
-    """
-    historical_subject = plan["historical_subject"].strip()
-    current_subject = plan["current_subject"].strip()
-    shared_scope = plan["shared_scope"].strip()
-    if historical_subject.casefold() != current_subject.casefold():
-        return (
-            f"What did {historical_subject} and {current_subject} respectively "
-            f"report regarding {shared_scope}?"
-        )
-    return (
-        f"What did {historical_subject} report earlier and later regarding "
-        f"{shared_scope}?"
-    )
-
-
-_EXPLICIT_TIME_VALUE = re.compile(
-    r"\b(?:19|20)\d{2}\b|\b\d{1,2}(?::\d{2})?\b|"
-    r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|"
-    r"\b(?:january|february|march|april|may|june|july|august|september|"
-    r"october|november|december)\b|"
-    r"\b(?:yesterday|today|tomorrow|tonight|last|next)\s+"
-    r"(?:day|night|week|weekend|month|year|monday|tuesday|wednesday|"
-    r"thursday|friday|saturday|sunday)\b",
-    re.IGNORECASE,
-)
-
-
-def formatted_question_contract_violation(question: str, plan: dict) -> str | None:
-    historical_subject = plan.get("historical_subject", "").strip()
-    current_subject = plan.get("current_subject", "").strip()
-    lowered = question.casefold()
-    if historical_subject.casefold() != current_subject.casefold():
-        if re.search(r"\b(?:you|your|yours|they|their|theirs)\b", lowered):
-            return "cross_subject_pronoun_collapse"
-        if (
-            historical_subject.casefold() not in lowered
-            or current_subject.casefold() not in lowered
-        ):
-            return "cross_subject_names_missing"
-    asks_explicit_time = bool(re.search(
-        r"\bwhen\b|\bwhat\s+(?:date|day|month|year)\b|"
-        r"\bwhich\b[^?.]{0,40}\b(?:first|earlier|later)\b",
-        lowered,
-    ))
-    if asks_explicit_time and not _EXPLICIT_TIME_VALUE.search(plan["answer"]):
-        return "question_requests_unanswered_time"
-
-    # The component intersection is the permissible category/bridge (for
-    # example, "tournament"). Tokens unique to either component are the
-    # answer values and must remain hidden from the question.
-    historical_component = plan["historical_answer_component"]
-    current_component = plan["current_answer_component"]
-    normalized_question = _normalized_text(question)
-    for component in (historical_component, current_component):
-        normalized_component = _normalized_text(component)
-        if len(normalized_component) >= 3 and normalized_component in normalized_question:
-            return "question_copies_answer_component"
-    historical_tokens = _contract_tokens(historical_component)
-    current_tokens = _contract_tokens(current_component)
-    shared_scope_tokens = _contract_tokens(plan.get("shared_scope", ""))
-    private_tokens = (
-        (historical_tokens - current_tokens) | (current_tokens - historical_tokens)
-    ) - shared_scope_tokens
-    leaked_tokens = private_tokens & _contract_tokens(question)
-    if leaked_tokens:
-        return "question_leaks_answer_value"
-    return None
-
-
-def parse_formatted_question(raw: str, task: dict) -> tuple[str, str | None]:
-    try:
-        obj = json.loads(strip_leading_think(str(raw)))
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return "invalid_formatter_json", None
-    if not isinstance(obj, dict) or set(obj) != {"question"}:
-        return "invalid_formatter_schema", None
-    question = obj.get("question")
-    if not isinstance(question, str) or not question.strip():
-        return "invalid_formatted_question", None
-    question = question.strip()
-    if task.get("plan", {}).get("relation_kind"):
-        violation = formatted_question_contract_violation(question, task["plan"])
-        if violation is not None:
-            return violation, None
-    candidate = json.dumps({
-        "question": question,
-        "answer": task["answer"],
-        "evidence_ids": task["plan"]["historical_evidence_ids"]
-        + task["plan"]["current_evidence_ids"],
-    })
-    labels = evidence_label_map(task["spans"])
-    q, _a, evidence_ids = parse_candidate_details(
-        candidate,
-        qtype="multi_hop",
-        allowed_evidence_ids={str(span["span_id"]) for span in task["spans"]},
-        evidence_label_map=labels,
-        require_evidence=True,
-    )
-    if q is None or evidence_ids != task["selected_evidence_ids"]:
-        return "invalid_candidate_contract", None
-    violation = proposer_format_contract_violation(q, task["answer"])
-    if violation is not None:
-        return violation, None
-    return "parsed", q
-
-
-# The locked audit now exercises the exact production prompt/parser contracts.
-# Keep the older definitions above in this artifact script so historical JSONL
-# files remain interpretable, but do not let them drift from the live trainer.
+# The audit exercises the exact production prompt/parser contracts. Historical
+# artifacts remain data inputs; obsolete parser implementations do not belong
+# in the executable replay path.
 from quarl.memsp import multihop_literal as _production_literal  # noqa: E402
 
 
-def plan_prompt(spans: list[dict], *, architecture: str = "literal") -> list[dict]:
+def plan_prompt(
+    spans: list[dict], *, architecture: str = "literal",
+    search_intent: dict | None = None,
+) -> list[dict]:
+    if architecture == "graph":
+        del search_intent
+        return _production_graph.graph_plan_prompt(spans)
     if architecture != "literal":
-        raise ValueError("the production multi-hop architecture is literal only")
-    return _production_literal.plan_prompt(spans)
+        raise ValueError(f"unsupported multi-hop architecture: {architecture}")
+    return _production_literal.plan_prompt(spans, search_intent=search_intent)
 
 
 def parse_plan(
     raw: str, spans: list[dict], *, architecture: str = "literal",
 ) -> tuple[str, dict]:
+    if architecture == "graph":
+        return _production_graph.parse_graph_plan(raw, spans)
     if architecture != "literal":
-        raise ValueError("the production multi-hop architecture is literal only")
+        raise ValueError(f"unsupported multi-hop architecture: {architecture}")
     return _production_literal.parse_plan(raw, spans)
 
 
 def format_prompt(plan: dict, spans: list[dict]) -> list[dict]:
+    if "nodes" in plan:
+        return _production_graph.graph_format_prompt(plan, spans)
     return _production_literal.format_prompt(plan, spans)
 
 
 def format_repair_prompt(
     plan: dict, spans: list[dict], *, failure: str, attempt: int,
 ) -> list[dict]:
+    if "nodes" in plan:
+        return _production_graph.graph_format_repair_prompt(
+            plan, spans, failure=failure, attempt=attempt
+        )
     return _production_literal.format_repair_prompt(
         plan, spans, failure=failure, attempt=attempt
     )
 
 
 def formatted_question_contract_violation(question: str, plan: dict) -> str | None:
+    if "nodes" in plan:
+        return _production_graph.graph_question_contract_violation(question, plan)
     return _production_literal.formatted_question_contract_violation(question, plan)
 
 
 def parse_formatted_question(raw: str, task: dict) -> tuple[str, str | None]:
-    status, question = _production_literal.parse_formatted_question(
-        raw, task["plan"]
-    )
+    plan = task["plan"]
+    if "nodes" in plan:
+        status, question = _production_graph.parse_graph_formatted_question(raw, plan)
+    else:
+        status, question = _production_literal.parse_formatted_question(raw, plan)
     if status != "parsed":
         return status, question
     # Preserve the audit's final end-to-end schema assertion in addition to
@@ -735,8 +133,11 @@ def parse_formatted_question(raw: str, task: dict) -> tuple[str, str | None]:
     candidate = json.dumps({
         "question": question,
         "answer": task["answer"],
-        "evidence_ids": task["plan"]["historical_evidence_ids"]
-        + task["plan"]["current_evidence_ids"],
+        "evidence_ids": (
+            plan["selected_evidence_labels"]
+            if "nodes" in plan
+            else plan["historical_evidence_ids"] + plan["current_evidence_ids"]
+        ),
     })
     labels = evidence_label_map(task["spans"])
     q, _a, evidence_ids = parse_candidate_details(
@@ -752,6 +153,76 @@ def parse_formatted_question(raw: str, task: dict) -> tuple[str, str | None]:
     if violation is not None:
         return violation, None
     return "parsed", q
+
+
+_PLAN_SERIALIZATION_FAILURES = (
+    _production_literal.PLAN_SERIALIZATION_FAILURES
+    | _production_graph.GRAPH_SERIALIZATION_FAILURES
+)
+
+
+def apply_graph_gate_mh(task: dict) -> None:
+    """Require every hidden edge and every semantic node to be necessary."""
+    edge_checks = task.get("gate_mh_edge_compositions", [])
+    edge_pass = bool(
+        len(edge_checks) == len(task["plan"]["edges"])
+        and all(item.get("passed") for item in edge_checks)
+    )
+    verdicts = []
+    for ablation in task.get("gate_mh_ablations", []):
+        result = ablation.get("result", {})
+        verdict = (
+            _parse_candidate_verdict(extract_answer(result.get("raw", "")))
+            if result.get("ok") else None
+        )
+        ablation["support_verdict"] = verdict
+        verdicts.append(verdict)
+    every_node_checked = len(verdicts) == len(task["plan"]["nodes"])
+    all_contract_valid = every_node_checked and all(
+        verdict in {"correct", "incorrect"} for verdict in verdicts
+    )
+    any_answerable = any(verdict == "correct" for verdict in verdicts)
+    task["gate_mh"] = (
+        "pass" if edge_pass and all_contract_valid and not any_answerable else "fail"
+    )
+    task["gate_mh_reason"] = (
+        "every_graph_edge_supported_and_every_node_necessary"
+        if task["gate_mh"] == "pass"
+        else "one_or_more_graph_edges_not_independently_recovered"
+        if not edge_pass
+        else "graph_remains_answerable_after_node_removal"
+        if any_answerable
+        else "verifier_contract_invalid"
+    )
+
+
+def generation_diagnostics(results: list[dict]) -> dict:
+    """Compact token/termination statistics for one generation stage."""
+    valid = [result for result in results if isinstance(result, dict)]
+
+    def distribution(field: str) -> dict:
+        values = sorted(
+            int(result.get(field, 0) or 0)
+            for result in valid if result.get("ok")
+        )
+        if not values:
+            return {"p50": 0, "p95": 0, "max": 0}
+        return {
+            "p50": values[len(values) // 2],
+            "p95": values[int(0.95 * (len(values) - 1))],
+            "max": values[-1],
+        }
+
+    return {
+        "requests": len(valid),
+        "request_errors": sum(not result.get("ok") for result in valid),
+        "finish_reason": dict(Counter(
+            result.get("finish_reason", "missing")
+            for result in valid if result.get("ok")
+        )),
+        "prompt_tokens": distribution("prompt_tokens"),
+        "completion_tokens": distribution("completion_tokens"),
+    }
 
 
 def main() -> None:
@@ -768,11 +239,62 @@ def main() -> None:
         ),
     )
     parser.add_argument("--samples", type=int, default=16)
-    parser.add_argument("--searches-per-window", type=int, default=2)
+    parser.add_argument("--searches-per-window", type=int, default=3)
+    parser.add_argument(
+        "--search-rollouts", type=int, default=1,
+        help=(
+            "Independent current-anchor/search analyses per raw session. "
+            "Candidate evidence sets are deduplicated before planning."
+        ),
+    )
     parser.add_argument("--hits-per-search", type=int, default=3)
+    parser.add_argument(
+        "--embedding-model", required=True,
+        help="Local HF encoder for dense raw-session retrieval; no BM25 fallback.",
+    )
+    parser.add_argument("--embedding-device", default="cpu")
+    parser.add_argument(
+        "--refinements-per-window", type=int, default=1,
+        help="Maximum failed first-pass anchors that may issue one refined search.",
+    )
+    parser.add_argument(
+        "--graph-expansions-per-window", type=int, default=1,
+        help=(
+            "Maximum approved graphs per session that may request one targeted "
+            "additional historical node; graph architecture only."
+        ),
+    )
     parser.add_argument("--workers", type=int, default=20)
     parser.add_argument("--seed", type=int, default=20260825)
-    parser.add_argument("--architecture", choices=("literal",), default="literal")
+    parser.add_argument(
+        "--proposer-temperature", type=float, default=0.9,
+        help=(
+            "Sampling temperature for final question wording. Production uses "
+            "memsp.m7.temperature=0.9 for that stage."
+        ),
+    )
+    parser.add_argument(
+        "--plan-temperature", type=float, default=0.0,
+        help=(
+            "Temperature for semantic evidence selection. Production keeps this "
+            "at zero because the plan is an untrained factual prepass, not a "
+            "diversity-bearing question trajectory."
+        ),
+    )
+    parser.add_argument(
+        "--architecture", choices=("literal", "graph"), default="literal",
+    )
+    parser.add_argument(
+        "--plan-retries", type=int, default=1,
+        help="Same-evidence semantic-plan repairs after contract errors.",
+    )
+    parser.add_argument(
+        "--search-serialization-retries", type=int, default=1,
+        help=(
+            "Same-session retries for malformed JSON, inexact anchors, or a "
+            "query that drifted away from the selected clause."
+        ),
+    )
     parser.add_argument(
         "--formatter-retries", type=int, default=2,
         help="Contract-guided rewrite passes after a formatter failure.",
@@ -781,10 +303,30 @@ def main() -> None:
         "--window-indices", default="",
         help="Optional comma-separated exact session indices; overrides --samples.",
     )
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--max-tokens", type=int, default=6144)
+    parser.add_argument(
+        "--search-max-tokens", type=int, default=None,
+        help="Optional completion cap for current-anchor search planning.",
+    )
+    parser.add_argument(
+        "--plan-max-tokens", type=int, default=None,
+        help="Optional completion cap for evidence planning and its repairs.",
+    )
+    parser.add_argument(
+        "--refine-max-tokens", type=int, default=None,
+        help="Optional completion cap for the bounded refined-search turn.",
+    )
+    parser.add_argument(
+        "--formatter-max-tokens", type=int, default=None,
+        help="Optional completion cap for question formatting and its repairs.",
+    )
+    parser.add_argument(
+        "--gate-max-tokens", type=int, default=None,
+        help="Optional completion cap for local A/MH support checks.",
+    )
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--minimum-approval-rate", type=float, default=0.5)
-    parser.add_argument("--minimum-formatted-proposals", type=int, default=10)
+    parser.add_argument("--minimum-formatted-proposals", type=int, default=30)
     parser.add_argument(
         "--output-dir", type=Path,
         default=Path("outputs/analysis/proposer_multihop_raw_session_pair_plans"),
@@ -793,10 +335,37 @@ def main() -> None:
 
     if not 0.0 <= args.minimum_approval_rate <= 1.0:
         raise ValueError("--minimum-approval-rate must be between zero and one")
-    if args.minimum_formatted_proposals < 1:
-        raise ValueError("--minimum-formatted-proposals must be positive")
+    if args.minimum_formatted_proposals < 0:
+        raise ValueError("--minimum-formatted-proposals cannot be negative")
     if args.formatter_retries < 0:
         raise ValueError("--formatter-retries cannot be negative")
+    if args.plan_retries < 0:
+        raise ValueError("--plan-retries cannot be negative")
+    if args.search_serialization_retries < 0:
+        raise ValueError("--search-serialization-retries cannot be negative")
+    if args.search_rollouts < 1:
+        raise ValueError("--search-rollouts must be positive")
+    if args.refinements_per_window < 0:
+        raise ValueError("--refinements-per-window cannot be negative")
+    if args.graph_expansions_per_window < 0:
+        raise ValueError("--graph-expansions-per-window cannot be negative")
+    if args.proposer_temperature < 0.0:
+        raise ValueError("--proposer-temperature cannot be negative")
+    if args.plan_temperature < 0.0:
+        raise ValueError("--plan-temperature cannot be negative")
+    stage_token_caps = {
+        "search": args.search_max_tokens or args.max_tokens,
+        "plan": args.plan_max_tokens or args.max_tokens,
+        "refine": args.refine_max_tokens or args.max_tokens,
+        "formatter": args.formatter_max_tokens or args.max_tokens,
+        "gate": args.gate_max_tokens or args.max_tokens,
+    }
+    if any(value <= 0 for value in stage_token_caps.values()):
+        raise ValueError("all generation token caps must be positive")
+
+    configure_raw_session_dense_retriever(
+        args.embedding_model, args.embedding_device
+    )
 
     if args.stream_id.strip():
         stream_id = args.stream_id.strip()
@@ -819,72 +388,118 @@ def main() -> None:
     else:
         windows = choose_windows(len(sessions), args.samples, args.seed)
     window_tasks = []
-    for index, k in enumerate(windows):
+    for k in windows:
         current = exact_turn_spans([sessions[k]], "current")
-        window_tasks.append({
-            "window_index": index,
-            "session_index": k,
-            "current_spans": current,
-            "search_prompt": search_prompt(current),
-        })
+        for rollout in range(args.search_rollouts):
+            window_tasks.append({
+                "window_index": len(window_tasks),
+                "session_index": k,
+                "search_rollout": rollout,
+                "current_spans": current,
+                "search_prompt": search_prompt(current),
+            })
     search_requests = [
         (index, "search_plan", task["search_prompt"])
         for index, task in enumerate(window_tasks)
     ]
     for index, label, result in invoke_many(
         search_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.max_tokens,
-        timeout=args.timeout, seed=args.seed, enable_thinking=False,
+        workers=args.workers, max_tokens=stage_token_caps["search"],
+        timeout=args.timeout, seed=args.seed, enable_thinking=True,
     ):
         window_tasks[index][label] = result
 
-    tasks, seen_pairs = [], set()
     for window in window_tasks:
+        result = window["search_plan"]
         status, searches = parse_search_plan(
-            window["search_plan"].get("raw", ""), window["current_spans"]
-        ) if window["search_plan"].get("ok") else ("search_request_error", [])
+            result.get("raw", ""), window["current_spans"]
+        ) if result.get("ok") else ("search_request_error", [])
         window["search_status"] = status
         window["searches"] = searches
+        window["search_attempts"] = [{
+            "attempt": 0, "search_status": status, "result": result,
+        }]
+
+    for retry in range(1, args.search_serialization_retries + 1):
+        retry_requests = [
+            (
+                index,
+                f"search_serialization_retry_{retry}",
+                (
+                    search_serialization_repair_prompt(window["current_spans"])
+                    if window.get("search_status") == "invalid_search_json"
+                    else search_contract_repair_prompt(
+                        window["current_spans"],
+                        failure=window.get("search_status", "invalid_search"),
+                    )
+                ),
+            )
+            for index, window in enumerate(window_tasks)
+            if window.get("search_status") in SEARCH_CONTRACT_FAILURES
+        ]
+        if not retry_requests:
+            break
+        for index, label, result in invoke_many(
+            retry_requests, base_url=args.base_url, model=args.model,
+            workers=args.workers, max_tokens=stage_token_caps["formatter"],
+            timeout=args.timeout, seed=args.seed + 1000 + retry,
+            enable_thinking=False,
+        ):
+            status, searches = parse_search_plan(
+                result.get("raw", ""), window_tasks[index]["current_spans"]
+            ) if result.get("ok") else ("search_request_error", [])
+            window_tasks[index][label] = result
+            window_tasks[index]["search_status"] = status
+            window_tasks[index]["searches"] = searches
+            window_tasks[index]["search_attempts"].append({
+                "attempt": retry, "search_status": status, "result": result,
+            })
+
+    tasks, seen_pairs = [], set()
+    for window in window_tasks:
+        status, searches = window["search_status"], window["searches"]
         if status != "search_planned":
             continue
         k = window["session_index"]
         historical_all = exact_turn_spans(sessions[:k], "historical")
-        current_by_id = {
-            str(span["span_id"]): span for span in window["current_spans"]
-        }
         for search_index, search in enumerate(searches[: args.searches_per_window]):
+            retrieval_queries = dense_retrieval_queries(search)
             hits, _raw = search_raw_turns(
-                historical_all, [search["query"]],
+                historical_all, retrieval_queries,
                 topk=args.hits_per_search, limit=args.hits_per_search,
             )
-            current = [
-                dict(current_by_id[span_id]) for span_id in search["current_span_ids"]
-            ]
-            for rank, hit in enumerate(hits, 1):
-                key = (
-                    k, tuple(search["current_span_ids"]), str(hit["span_id"])
-                )
-                if key in seen_pairs:
-                    continue
-                seen_pairs.add(key)
-                spans = current + [dict(hit)]
-                tasks.append({
-                    "pair_idx": len(tasks),
-                    "arm": "repaired",
-                    "qtype": "multi_hop",
-                    "step": 20,
-                    "window_id": f"{stream_id}::k{k}j1",
-                    "stream_id": stream_id,
-                    "session_index": k,
-                    "search_index": search_index,
-                    "search_rank": rank,
-                    "search": search,
-                    "spans": spans,
-                    "plan_prompt": plan_prompt(spans, architecture=args.architecture),
-                })
+            current = contextualized_current_anchors(
+                window["current_spans"], search["current_span_ids"],
+                search["current_fact"],
+            )
+            hit_ids = tuple(str(hit["span_id"]) for hit in hits)
+            key = (k, tuple(search["current_span_ids"]), hit_ids)
+            if not hits or key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            spans = current + contextualized_historical_hits(hits)
+            tasks.append({
+                "pair_idx": len(tasks),
+                "arm": "repaired",
+                "qtype": "multi_hop",
+                "step": 20,
+                "window_id": f"{stream_id}::k{k}j1",
+                "stream_id": stream_id,
+                "session_index": k,
+                "search_index": search_index,
+                "search_rank": None,
+                "search_hit_count": len(hits),
+                "search_hit_span_ids": list(hit_ids),
+                "retrieval_queries": retrieval_queries,
+                "search": search,
+                "spans": spans,
+                "plan_prompt": plan_prompt(
+                    spans, architecture=args.architecture, search_intent=search,
+                ),
+            })
     print(
         f"planned {len(window_tasks)} raw-session searches; built {len(tasks)} "
-        "one-anchor/one-hit semantic pairs",
+        "one-anchor/ranked-hit-set semantic candidates",
         flush=True,
     )
 
@@ -894,19 +509,703 @@ def main() -> None:
     ]
     for index, label, result in invoke_many(
         plan_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.max_tokens,
+        workers=args.workers, max_tokens=stage_token_caps["plan"],
         timeout=args.timeout, seed=args.seed, enable_thinking=True,
+        temperature=args.plan_temperature,
     ):
         tasks[index][label] = result
-    formatter_requests = []
-    for index, task in enumerate(tasks):
+    for task in tasks:
         result = task["plan_generation"]
         status, plan = parse_plan(
             result.get("raw", ""), task["spans"], architecture=args.architecture
         ) if result.get("ok") else ("plan_request_error", {})
         task["plan_status"] = status
         task["plan"] = plan
+        task["plan_attempts"] = [{
+            "attempt": 0, "plan_status": status, "result": result,
+        }]
+
+    # A compose attempt can fail because its JSON, quote, scope, component, or
+    # operator is malformed even when the retrieved evidence is useful. Repair
+    # that plan against the SAME evidence before asking retrieval for a
+    # different endpoint. An explicit semantic abstention is not rewritten.
+    for retry in range(1, args.plan_retries + 1):
+        attempted = False
+        for serialization_only in (True, False):
+            repair_requests = [
+                (
+                    index,
+                    f"plan_repair_{retry}",
+                    (
+                        (
+                            _production_graph.graph_plan_serialization_repair_prompt(
+                                task["spans"]
+                            )
+                            if args.architecture == "graph"
+                            else _production_literal.plan_serialization_repair_prompt(
+                                task["spans"]
+                            )
+                        )
+                        if serialization_only
+                        else (
+                            _production_graph.graph_plan_repair_prompt(
+                                task["spans"], failure=task["plan_status"],
+                                previous_raw=task["plan_attempts"][-1]["result"].get(
+                                    "raw", ""
+                                ), attempt=retry,
+                            )
+                            if args.architecture == "graph"
+                            else _production_literal.plan_repair_prompt(
+                                task["spans"], failure=task["plan_status"],
+                                previous_raw=task["plan_attempts"][-1]["result"].get(
+                                    "raw", ""
+                                ), attempt=retry,
+                            )
+                        )
+                    ),
+                )
+                for index, task in enumerate(tasks)
+                if task.get("plan_status") not in {"planned", "abstained"}
+                and (
+                    task.get("plan_status") in _PLAN_SERIALIZATION_FAILURES
+                ) == serialization_only
+            ]
+            if not repair_requests:
+                continue
+            attempted = True
+            for index, label, result in invoke_many(
+                repair_requests, base_url=args.base_url, model=args.model,
+                workers=args.workers,
+                max_tokens=(
+                    stage_token_caps["formatter"]
+                    if serialization_only else stage_token_caps["plan"]
+                ),
+                timeout=args.timeout,
+                seed=args.seed + retry + (10000 if serialization_only else 0),
+                enable_thinking=not serialization_only,
+            ):
+                status, plan = parse_plan(
+                    result.get("raw", ""), tasks[index]["spans"],
+                    architecture=args.architecture,
+                ) if result.get("ok") else ("plan_request_error", {})
+                tasks[index][label] = result
+                tasks[index]["plan_status"] = status
+                tasks[index]["plan"] = plan
+                tasks[index]["plan_attempts"].append({
+                    "attempt": retry, "plan_status": status, "result": result,
+                    "serialization_only": serialization_only,
+                })
+        if not attempted:
+            break
+
+    # One genuinely multi-turn refinement pass.  The proposer has now seen the
+    # first raw hits and the semantic planner's concrete failure; only then may
+    # it name one different query for a specific missing operator endpoint.
+    # Failed first hits are never silently re-paired or forced into a question.
+    refine_requests = []
+    eligible_by_window = {}
+    for index, task in enumerate(tasks):
+        priority = refinement_priority(
+            task.get("plan_status", ""), task.get("plan")
+        )
+        if priority is None:
+            task["refine_status"] = (
+                "not_needed" if task.get("plan_status") == "planned"
+                else "refine_not_evidence_failure"
+            )
+            continue
+        eligible_by_window.setdefault(task["window_id"], []).append(
+            (priority, index)
+        )
+    selected_for_refinement = set()
+    for candidates in eligible_by_window.values():
+        candidates.sort()
+        selected_for_refinement.update(
+            index for _priority, index in candidates[: args.refinements_per_window]
+        )
+    for index, task in enumerate(tasks):
+        if index not in selected_for_refinement:
+            if refinement_priority(
+                task.get("plan_status", ""), task.get("plan")
+            ) is not None:
+                task["refine_status"] = "refine_window_quota_exhausted"
+            continue
+        refine_requests.append((
+            index,
+            "refine_search_generation",
+            _production_literal.refine_search_prompt(
+                task["spans"],
+                previous_query=task["search"]["query"],
+                failure=(task.get("plan", {}).get("reason") or task["plan_status"]),
+            ),
+        ))
+    for index, label, result in invoke_many(
+        refine_requests, base_url=args.base_url, model=args.model,
+        workers=args.workers, max_tokens=stage_token_caps["refine"],
+        timeout=args.timeout, seed=args.seed, enable_thinking=True,
+    ):
+        tasks[index][label] = result
+
+    refined_tasks = []
+    for task in tasks:
+        result = task.get("refine_search_generation")
+        if result is None:
+            task.setdefault("refine_status", "not_needed")
+            continue
+        status, refined = _production_literal.parse_refined_search(
+            result.get("raw", "") if result.get("ok") else "",
+            previous_query=task["search"]["query"],
+        )
+        task["refine_status"] = status
+        task["refined_search"] = refined
+        if status != "refine_search_planned":
+            continue
+        historical_all = exact_turn_spans(
+            sessions[: task["session_index"]], "historical"
+        )
+        refined_retrieval_queries = dense_retrieval_queries({
+            **task["search"],
+            "query": refined["query"],
+            "missing_endpoint": refined["missing_endpoint"],
+        })
+        expanded_hits, _raw = search_raw_turns(
+            historical_all, refined_retrieval_queries,
+            topk=max(args.hits_per_search * 4, 8),
+            limit=max(args.hits_per_search * 4, 8),
+        )
+        old_hit_ids = set(task.get("search_hit_span_ids", []))
+        hits = [
+            hit for hit in expanded_hits
+            if str(hit["span_id"]) not in old_hit_ids
+        ][: args.hits_per_search]
+        if not hits:
+            task["refine_status"] = "refine_no_new_hits"
+            continue
+        current = [
+            dict(span) for span in task["spans"]
+            if span.get("source_kind") == "current"
+        ]
+        hit_ids = [str(hit["span_id"]) for hit in hits]
+        refined_search = {
+            **task["search"],
+            "query": refined["query"],
+            "target_operator": refined["target_operator"],
+            "missing_endpoint": refined["missing_endpoint"],
+        }
+        new_task = {
+            **{
+                key: value for key, value in task.items()
+                if key not in {
+                    "plan_prompt", "plan_generation", "plan_status", "plan",
+                    "refine_search_generation", "refine_status", "refined_search",
+                }
+            },
+            "pair_idx": len(tasks) + len(refined_tasks),
+            "search": refined_search,
+            "search_hit_count": len(hits),
+            "search_hit_span_ids": hit_ids,
+            "retrieval_queries": refined_retrieval_queries,
+            "spans": current + contextualized_historical_hits(hits),
+            "refinement_round": 1,
+            "refinement_of_pair_idx": task["pair_idx"],
+        }
+        new_task["plan_prompt"] = plan_prompt(
+            new_task["spans"], architecture=args.architecture,
+            search_intent=refined_search,
+        )
+        refined_tasks.append(new_task)
+
+    refined_plan_requests = [
+        (index, "plan_generation", task["plan_prompt"])
+        for index, task in enumerate(refined_tasks)
+    ]
+    for index, label, result in invoke_many(
+        refined_plan_requests, base_url=args.base_url, model=args.model,
+        workers=args.workers, max_tokens=stage_token_caps["plan"],
+        timeout=args.timeout, seed=args.seed, enable_thinking=True,
+        temperature=args.plan_temperature,
+    ):
+        refined_tasks[index][label] = result
+    for task in refined_tasks:
+        result = task["plan_generation"]
+        status, plan = parse_plan(
+            result.get("raw", ""), task["spans"], architecture=args.architecture
+        ) if result.get("ok") else ("plan_request_error", {})
+        task["plan_status"] = status
+        task["plan"] = plan
+        task["plan_attempts"] = [{
+            "attempt": 0, "plan_status": status, "result": result,
+        }]
+    for retry in range(1, args.plan_retries + 1):
+        attempted = False
+        for serialization_only in (True, False):
+            refined_repair_requests = [
+                (
+                    index,
+                    f"refined_plan_repair_{retry}",
+                    (
+                        (
+                            _production_graph.graph_plan_serialization_repair_prompt(
+                                task["spans"]
+                            )
+                            if args.architecture == "graph"
+                            else _production_literal.plan_serialization_repair_prompt(
+                                task["spans"]
+                            )
+                        )
+                        if serialization_only
+                        else (
+                            _production_graph.graph_plan_repair_prompt(
+                                task["spans"], failure=task["plan_status"],
+                                previous_raw=task["plan_attempts"][-1]["result"].get(
+                                    "raw", ""
+                                ), attempt=retry,
+                            )
+                            if args.architecture == "graph"
+                            else _production_literal.plan_repair_prompt(
+                                task["spans"], failure=task["plan_status"],
+                                previous_raw=task["plan_attempts"][-1]["result"].get(
+                                    "raw", ""
+                                ), attempt=retry,
+                            )
+                        )
+                    ),
+                )
+                for index, task in enumerate(refined_tasks)
+                if task.get("plan_status") not in {"planned", "abstained"}
+                and (
+                    task.get("plan_status") in _PLAN_SERIALIZATION_FAILURES
+                ) == serialization_only
+            ]
+            if not refined_repair_requests:
+                continue
+            attempted = True
+            for index, label, result in invoke_many(
+                refined_repair_requests, base_url=args.base_url, model=args.model,
+                workers=args.workers,
+                max_tokens=(
+                    stage_token_caps["formatter"]
+                    if serialization_only else stage_token_caps["plan"]
+                ),
+                timeout=args.timeout,
+                seed=(
+                    args.seed + 100 + retry
+                    + (10000 if serialization_only else 0)
+                ),
+                enable_thinking=not serialization_only,
+            ):
+                status, plan = parse_plan(
+                    result.get("raw", ""), refined_tasks[index]["spans"],
+                    architecture=args.architecture,
+                ) if result.get("ok") else ("plan_request_error", {})
+                refined_tasks[index][label] = result
+                refined_tasks[index]["plan_status"] = status
+                refined_tasks[index]["plan"] = plan
+                refined_tasks[index]["plan_attempts"].append({
+                    "attempt": retry, "plan_status": status, "result": result,
+                    "serialization_only": serialization_only,
+                })
+        if not attempted:
+            break
+    tasks.extend(refined_tasks)
+
+    # A valid graph may expose one precise missing historical stage.  This is
+    # the bounded second reasoning/retrieval turn requested by the graph
+    # architecture: inspect the existing graph, optionally issue one targeted
+    # dense raw-session query, then re-plan over the union.  The original graph
+    # is retained, so an unnecessary expansion cannot erase a valid candidate.
+    graph_expansion_results = []
+    if args.architecture == "graph" and args.graph_expansions_per_window:
+        expansion_requests = []
+        by_window = {}
+        for index, task in enumerate(tasks):
+            if task.get("plan_status") == "planned":
+                by_window.setdefault(task["window_id"], []).append(index)
+        for indices in by_window.values():
+            indices.sort(key=lambda value: (
+                tasks[value]["plan"].get("semantic_endpoint_arity", 2), value
+            ))
+            for index in indices[: args.graph_expansions_per_window]:
+                expansion_requests.append((
+                    index, "graph_expansion_search",
+                    _production_graph.graph_expansion_prompt(
+                        tasks[index]["plan"], tasks[index]["spans"]
+                    ),
+                ))
+        for index, label, result in invoke_many(
+            expansion_requests, base_url=args.base_url, model=args.model,
+            workers=args.workers, max_tokens=stage_token_caps["refine"],
+            timeout=args.timeout, seed=args.seed + 20000,
+            enable_thinking=True, temperature=0.0,
+        ):
+            task = tasks[index]
+            status, expansion = _production_graph.parse_graph_expansion(
+                result.get("raw", "") if result.get("ok") else "",
+                task["plan"],
+            )
+            task[label] = result
+            task["graph_expansion_status"] = status
+            task["graph_expansion"] = expansion
+            graph_expansion_results.append(result)
+
+        expanded_tasks = []
+        for task in tasks:
+            if task.get("graph_expansion_status") != "graph_expansion_search_planned":
+                continue
+            expansion = task["graph_expansion"]
+            historical_all = exact_turn_spans(
+                sessions[: task["session_index"]], "historical"
+            )
+            expansion_search = {
+                **task["search"],
+                "query": expansion["query"],
+                "missing_endpoint": expansion["missing_endpoint"],
+                "target_operator": expansion["target_operator"],
+            }
+            retrieval_queries = dense_retrieval_queries(expansion_search)
+            hits, _raw = search_raw_turns(
+                historical_all, retrieval_queries,
+                topk=max(args.hits_per_search * 4, 8),
+                limit=max(args.hits_per_search * 4, 8),
+            )
+            existing_ids = {str(span["span_id"]) for span in task["spans"]}
+            hits = [
+                hit for hit in hits if str(hit["span_id"]) not in existing_ids
+            ][: args.hits_per_search]
+            if not hits:
+                task["graph_expansion_status"] = "graph_expansion_no_new_hits"
+                continue
+            combined = [dict(span) for span in task["spans"]]
+            combined.extend(contextualized_historical_hits(hits))
+            deduplicated, seen_span_ids = [], set()
+            for span in combined:
+                span_id = str(span["span_id"])
+                if span_id in seen_span_ids:
+                    continue
+                seen_span_ids.add(span_id)
+                deduplicated.append(span)
+            new_task = {
+                key: value for key, value in task.items()
+                if key not in {
+                    "answer", "selected_evidence_ids", "selected_spans", "plan",
+                    "plan_generation", "plan_status", "plan_attempts",
+                    "formatter_generation", "formatter_attempts", "parse_status",
+                    "question", "composition_preflight_edges",
+                    "composition_preflight_passed", "composition_preflight_verdict",
+                }
+            }
+            new_task.update({
+                "pair_idx": len(tasks) + len(expanded_tasks),
+                "spans": deduplicated,
+                "search": expansion_search,
+                "retrieval_queries": retrieval_queries,
+                "search_hit_span_ids": [str(hit["span_id"]) for hit in hits],
+                "graph_expansion_round": 1,
+                "graph_expansion_of_pair_idx": task["pair_idx"],
+                "graph_expansion_parent_arity": task["plan"][
+                    "semantic_endpoint_arity"
+                ],
+                "graph_expansion_new_span_ids": [
+                    str(hit["span_id"]) for hit in hits
+                ],
+                "plan_prompt": _production_graph.graph_plan_prompt(deduplicated),
+            })
+            expanded_tasks.append(new_task)
+
+        expanded_plan_requests = [
+            (index, "plan_generation", task["plan_prompt"])
+            for index, task in enumerate(expanded_tasks)
+        ]
+        for index, label, result in invoke_many(
+            expanded_plan_requests, base_url=args.base_url, model=args.model,
+            workers=args.workers, max_tokens=stage_token_caps["plan"],
+            timeout=args.timeout, seed=args.seed + 21000,
+            enable_thinking=True, temperature=args.plan_temperature,
+        ):
+            expanded_tasks[index][label] = result
+        for task in expanded_tasks:
+            result = task.get("plan_generation", {})
+            status, plan = parse_plan(
+                result.get("raw", ""), task["spans"], architecture="graph"
+            ) if result.get("ok") else ("plan_request_error", {})
+            if status == "planned":
+                selected = set(plan["selected_evidence_ids"])
+                added = set(task["graph_expansion_new_span_ids"])
+                if (
+                    not selected.intersection(added)
+                    or plan["semantic_endpoint_arity"]
+                    <= task["graph_expansion_parent_arity"]
+                ):
+                    status, plan = "graph_expansion_added_no_semantic_node", {}
+            task["plan_status"] = status
+            task["plan"] = plan
+            task["plan_attempts"] = [{
+                "attempt": 0, "plan_status": status, "result": result,
+            }]
+        for retry in range(1, args.plan_retries + 1):
+            repair_requests = []
+            for index, task in enumerate(expanded_tasks):
+                if task.get("plan_status") in {"planned", "abstained"}:
+                    continue
+                serialization_only = (
+                    task.get("plan_status") in _PLAN_SERIALIZATION_FAILURES
+                )
+                repair_requests.append((
+                    index, f"expanded_plan_repair_{retry}",
+                    (
+                        _production_graph.graph_plan_serialization_repair_prompt(
+                            task["spans"]
+                        )
+                        if serialization_only
+                        else _production_graph.graph_plan_repair_prompt(
+                            task["spans"], failure=task["plan_status"],
+                            previous_raw=task["plan_attempts"][-1]["result"].get(
+                                "raw", ""
+                            ), attempt=retry,
+                        )
+                    ),
+                ))
+            if not repair_requests:
+                break
+            for index, label, result in invoke_many(
+                repair_requests, base_url=args.base_url, model=args.model,
+                workers=args.workers,
+                max_tokens=stage_token_caps["plan"], timeout=args.timeout,
+                seed=args.seed + 21000 + retry,
+                enable_thinking=True, temperature=0.0,
+            ):
+                task = expanded_tasks[index]
+                status, plan = parse_plan(
+                    result.get("raw", ""), task["spans"], architecture="graph"
+                ) if result.get("ok") else ("plan_request_error", {})
+                if status == "planned":
+                    selected = set(plan["selected_evidence_ids"])
+                    added = set(task["graph_expansion_new_span_ids"])
+                    if (
+                        not selected.intersection(added)
+                        or plan["semantic_endpoint_arity"]
+                        <= task["graph_expansion_parent_arity"]
+                    ):
+                        status, plan = "graph_expansion_added_no_semantic_node", {}
+                task[label] = result
+                task["plan_status"] = status
+                task["plan"] = plan
+                task["plan_attempts"].append({
+                    "attempt": retry, "plan_status": status, "result": result,
+                })
+        tasks.extend(expanded_tasks)
+
+    # Verify every exact graph edge before generating question text.
+    # The verifier sees neither the proposed relation nor the question/final
+    # answer, so a pass must be independently recoverable from the immutable
+    # endpoints.  This also prevents it from cherry-picking another clause in
+    # either conversational turn.
+    preflight_requests = []
+    for index, task in enumerate(tasks):
+        plan = task.get("plan", {})
+        if task.get("plan_status") != "planned":
+            continue
+        task.update({
+            "answer": plan["answer"],
+            "selected_evidence_ids": plan["selected_evidence_ids"],
+            "selected_spans": plan["selected_spans"],
+        })
+        if args.architecture == "graph":
+            task["composition_preflight_edges"] = []
+            task["composition_preflight_edge_history"] = []
+            for edge_index, edge_plan in enumerate(plan["edge_literal_plans"]):
+                preflight_requests.append((
+                    index, f"composition_preflight::edge{edge_index}",
+                    composition_prompt({
+                        "plan": edge_plan,
+                        "selected_spans": edge_plan["selected_spans"],
+                    }),
+                ))
+        else:
+            preflight_requests.append((
+                index, "composition_preflight", composition_prompt(task)
+            ))
+    for index, label, result in invoke_many(
+        preflight_requests, base_url=args.base_url, model=args.model,
+        workers=args.workers, max_tokens=stage_token_caps["gate"],
+        timeout=args.timeout, seed=args.seed + 30000,
+        enable_thinking=True, temperature=0.0,
+    ):
+        task = tasks[index]
+        verdict = (
+            _parse_composition_verdict(result.get("raw", ""))
+            if result.get("ok") else None
+        )
+        if "::edge" in label:
+            edge_index = int(label.rsplit("edge", 1)[1])
+            proposed = str(
+                task["plan"]["edges"][edge_index].get("relation_kind", "")
+            )
+        else:
+            edge_index = None
+            proposed = str(task["plan"].get("relation_kind", ""))
+        passed = bool(
+            verdict
+            and verdict["scope_link"] == "linked"
+            and _production_literal.relation_kinds_compatible(
+                verdict["relation"], proposed
+            )
+        )
+        task[label] = result
+        if edge_index is None:
+            task["composition_preflight_verdict"] = verdict
+            task["composition_preflight_passed"] = passed
+        else:
+            edge_record = {
+                "edge_index": edge_index, "proposed_relation": proposed,
+                "verdict": verdict, "passed": passed, "result": result,
+            }
+            task["composition_preflight_edges"].append(edge_record)
+            task["composition_preflight_edge_history"].append(edge_record)
+        task["composition_preflight_attempt"] = 0
+    if args.architecture == "graph":
+        for task in tasks:
+            if task.get("plan_status") != "planned":
+                continue
+            edge_results = task.get("composition_preflight_edges", [])
+            task["composition_preflight_passed"] = bool(
+                len(edge_results) == len(task["plan"]["edges"])
+                and all(item["passed"] for item in edge_results)
+            )
+            task["composition_preflight_verdict"] = edge_results
+
+    # A single same-evidence re-plan may select a different ranked historical
+    # hit. It cannot change the selected current anchor or retrieve again.
+    composition_repair_requests = [
+        (
+            index,
+            "composition_replan",
+            (
+                _production_graph.graph_plan_repair_prompt(
+                    task["spans"],
+                    failure="one_or_more_graph_edges_not_independently_recovered",
+                    previous_raw=json.dumps(
+                        _production_graph.graph_wire_object(task.get("plan") or {}),
+                        ensure_ascii=False,
+                    ),
+                    attempt=1,
+                )
+                if args.architecture == "graph"
+                else _production_literal.plan_repair_prompt(
+                    task["spans"],
+                    failure="composition_relation_not_independently_recovered",
+                    previous_raw=json.dumps(task.get("plan") or {}, ensure_ascii=False),
+                    attempt=1,
+                )
+            ),
+        )
+        for index, task in enumerate(tasks)
+        if task.get("plan_status") == "planned"
+        and not task.get("composition_preflight_passed", False)
+    ]
+    repaired_indices = []
+    for index, label, result in invoke_many(
+        composition_repair_requests, base_url=args.base_url, model=args.model,
+        workers=args.workers, max_tokens=stage_token_caps["plan"],
+        timeout=args.timeout, seed=args.seed + 31000,
+        enable_thinking=True, temperature=0.0,
+    ):
+        task = tasks[index]
+        status, plan = parse_plan(
+            result.get("raw", ""), task["spans"],
+            architecture=args.architecture,
+        ) if result.get("ok") else ("plan_request_error", {})
+        task[label] = result
+        task["plan_status"] = status
+        task["plan"] = plan
+        task.setdefault("plan_attempts", []).append({
+            "attempt": "composition_replan_1",
+            "plan_status": status,
+            "result": result,
+            "serialization_only": False,
+        })
         if status != "planned":
+            task["composition_preflight_passed"] = False
+            task["composition_preflight_verdict"] = None
+            task["composition_preflight_attempt"] = 1
+            continue
+        task.update({
+            "answer": plan["answer"],
+            "selected_evidence_ids": plan["selected_evidence_ids"],
+            "selected_spans": plan["selected_spans"],
+        })
+        repaired_indices.append(index)
+
+    composition_recheck_requests = []
+    for index in repaired_indices:
+        task = tasks[index]
+        if args.architecture == "graph":
+            task["composition_preflight_edges"] = []
+            for edge_index, edge_plan in enumerate(task["plan"]["edge_literal_plans"]):
+                composition_recheck_requests.append((
+                    index, f"composition_preflight_recheck::edge{edge_index}",
+                    composition_prompt({
+                        "plan": edge_plan,
+                        "selected_spans": edge_plan["selected_spans"],
+                    }),
+                ))
+        else:
+            composition_recheck_requests.append((
+                index, "composition_preflight_recheck", composition_prompt(task)
+            ))
+    for index, label, result in invoke_many(
+        composition_recheck_requests, base_url=args.base_url, model=args.model,
+        workers=args.workers, max_tokens=stage_token_caps["gate"],
+        timeout=args.timeout, seed=args.seed + 32000,
+        enable_thinking=True, temperature=0.0,
+    ):
+        task = tasks[index]
+        verdict = (
+            _parse_composition_verdict(result.get("raw", ""))
+            if result.get("ok") else None
+        )
+        if "::edge" in label:
+            edge_index = int(label.rsplit("edge", 1)[1])
+            proposed = str(task["plan"]["edges"][edge_index]["relation_kind"])
+        else:
+            edge_index = None
+            proposed = str(task["plan"].get("relation_kind", ""))
+        passed = bool(
+            verdict
+            and verdict["scope_link"] == "linked"
+            and _production_literal.relation_kinds_compatible(
+                verdict["relation"], proposed
+            )
+        )
+        task[label] = result
+        if edge_index is None:
+            task["composition_preflight_verdict"] = verdict
+            task["composition_preflight_passed"] = passed
+        else:
+            edge_record = {
+                "edge_index": edge_index, "proposed_relation": proposed,
+                "verdict": verdict, "passed": passed, "result": result,
+            }
+            task["composition_preflight_edges"].append(edge_record)
+            task["composition_preflight_edge_history"].append(edge_record)
+        task["composition_preflight_attempt"] = 1
+    if args.architecture == "graph":
+        for index in repaired_indices:
+            task = tasks[index]
+            edge_results = task.get("composition_preflight_edges", [])
+            task["composition_preflight_passed"] = bool(
+                len(edge_results) == len(task["plan"]["edges"])
+                and all(item["passed"] for item in edge_results)
+            )
+            task["composition_preflight_verdict"] = edge_results
+
+    formatter_requests = []
+    for index, task in enumerate(tasks):
+        plan = task.get("plan", {})
+        if (
+            task.get("plan_status") != "planned"
+            or not task.get("composition_preflight_passed", False)
+        ):
             continue
         task.update({
             "answer": plan["answer"],
@@ -916,8 +1215,9 @@ def main() -> None:
         formatter_requests.append((index, "formatter_generation", format_prompt(plan, task["spans"])))
     for index, label, result in invoke_many(
         formatter_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.max_tokens,
+        workers=args.workers, max_tokens=stage_token_caps["formatter"],
         timeout=args.timeout, seed=args.seed, enable_thinking=True,
+        temperature=args.proposer_temperature,
     ):
         tasks[index][label] = result
     for task in tasks:
@@ -953,8 +1253,9 @@ def main() -> None:
             break
         for index, _label, result in invoke_many(
             retry_requests, base_url=args.base_url, model=args.model,
-            workers=args.workers, max_tokens=args.max_tokens,
+            workers=args.workers, max_tokens=stage_token_caps["formatter"],
             timeout=args.timeout, seed=args.seed, enable_thinking=True,
+            temperature=args.proposer_temperature,
         ):
             task = tasks[index]
             status, question = parse_formatted_question(result.get("raw", ""), task)
@@ -969,34 +1270,22 @@ def main() -> None:
             if question is not None:
                 task["question"] = question
 
-    for task in tasks:
-        if (
-            task.get("formatter_generation") is None
-            or task.get("parse_status") == "parsed"
-        ):
-            continue
-        question = deterministic_format_fallback(task["plan"])
-        result = {
-            "ok": True,
-            "raw": json.dumps({"question": question}),
-            "deterministic_fallback": True,
-        }
-        status, parsed_question = parse_formatted_question(result["raw"], task)
-        task["formatter_generation"] = result
-        task["parse_status"] = status
-        task.setdefault("formatter_attempts", []).append({
-            "attempt": "deterministic_fallback",
-            "parse_status": status,
-            "result": result,
-        })
-        task.pop("question", None)
-        if parsed_question is not None:
-            task["question"] = parsed_question
-
     formatter_attempted = [
         task for task in tasks if task.get("formatter_generation") is not None
     ]
-    parsed = [task for task in tasks if task.get("parse_status") == "parsed"]
+    parsed_all = [task for task in tasks if task.get("parse_status") == "parsed"]
+    parsed, seen_formatted = [], set()
+    for task in parsed_all:
+        key = (
+            " ".join(task["question"].casefold().split()),
+            " ".join(task["answer"].casefold().split()),
+        )
+        task["distinct_formatted_question"] = key not in seen_formatted
+        if key in seen_formatted:
+            task["gate_exclusion_reason"] = "duplicate_question_answer"
+            continue
+        seen_formatted.add(key)
+        parsed.append(task)
     gate_requests = []
     for index, task in enumerate(tasks):
         if task.get("parse_status") != "parsed":
@@ -1016,8 +1305,9 @@ def main() -> None:
             ))
     for index, label, result in invoke_many(
         gate_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.max_tokens,
+        workers=args.workers, max_tokens=stage_token_caps["gate"],
         timeout=args.timeout, seed=args.seed, enable_thinking=True,
+        temperature=0.0,
     ):
         tasks[index][label] = result
     for task in parsed:
@@ -1035,30 +1325,94 @@ def main() -> None:
         if task.get("parse_status") != "parsed" or task.get("gate_a") != "pass":
             continue
         task["gate_mh_ablations"] = []
-        for removed in task["selected_spans"]:
-            remaining = [
-                span for span in task["selected_spans"]
-                if span["span_id"] != removed["span_id"]
-            ]
-            ablation = {"removed_span_id": removed["span_id"]}
-            task["gate_mh_ablations"].append(ablation)
+        if args.architecture == "graph":
+            task["gate_mh_edge_compositions"] = []
+            for edge_index, edge_plan in enumerate(
+                task["plan"]["edge_literal_plans"]
+            ):
+                mh_requests.append((
+                    index, f"gate_mh_composition::edge{edge_index}",
+                    composition_prompt({
+                        "plan": edge_plan,
+                        "selected_spans": edge_plan["selected_spans"],
+                    }),
+                ))
+            for view in _production_graph.semantic_node_ablation_views(
+                task["plan"], task["selected_spans"]
+            ):
+                ablation = {
+                    "removed_node_id": view["removed_node_id"],
+                    "removed_span_ids": view["removed_span_ids"],
+                }
+                task["gate_mh_ablations"].append(ablation)
+                mh_requests.append((
+                    index, f"gate_mh::node{view['removed_node_id']}",
+                    support_prompt(task, view["remaining_spans"], ablation=True),
+                ))
+        else:
             mh_requests.append((
-                index, f"gate_mh::{removed['span_id']}", support_prompt(task, remaining)
+                index, "gate_mh_composition", composition_prompt(task),
             ))
+            for removed in task["selected_spans"]:
+                remaining = [
+                    span for span in task["selected_spans"]
+                    if span["span_id"] != removed["span_id"]
+                ]
+                ablation = {"removed_span_id": removed["span_id"]}
+                task["gate_mh_ablations"].append(ablation)
+                mh_requests.append((
+                    index, f"gate_mh::{removed['span_id']}",
+                    support_prompt(task, remaining, ablation=True),
+                ))
     for index, label, result in invoke_many(
         mh_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.max_tokens,
+        workers=args.workers, max_tokens=stage_token_caps["gate"],
         timeout=args.timeout, seed=args.seed, enable_thinking=True,
+        temperature=0.0,
     ):
+        if label.startswith("gate_mh_composition"):
+            tasks[index][label] = result
+            if "::edge" in label:
+                edge_index = int(label.rsplit("edge", 1)[1])
+                verdict = (
+                    _parse_composition_verdict(result.get("raw", ""))
+                    if result.get("ok") else None
+                )
+                proposed = tasks[index]["plan"]["edges"][edge_index][
+                    "relation_kind"
+                ]
+                tasks[index]["gate_mh_edge_compositions"].append({
+                    "edge_index": edge_index,
+                    "proposed_relation": proposed,
+                    "verdict": verdict,
+                    "passed": bool(
+                        verdict and verdict["scope_link"] == "linked"
+                        and _production_literal.relation_kinds_compatible(
+                            verdict["relation"], proposed
+                        )
+                    ),
+                    "result": result,
+                })
+            continue
         removed_id = label.split("::", 1)[1]
-        ablation = next(
-            item for item in tasks[index]["gate_mh_ablations"]
-            if str(item["removed_span_id"]) == removed_id
-        )
+        if removed_id.startswith("node"):
+            node_id = removed_id[len("node"):]
+            ablation = next(
+                item for item in tasks[index]["gate_mh_ablations"]
+                if str(item["removed_node_id"]) == node_id
+            )
+        else:
+            ablation = next(
+                item for item in tasks[index]["gate_mh_ablations"]
+                if str(item["removed_span_id"]) == removed_id
+            )
         ablation["result"] = result
     for task in parsed:
         if task.get("gate_a") == "pass":
-            apply_gate_mh(task)
+            if args.architecture == "graph":
+                apply_graph_gate_mh(task)
+            else:
+                apply_gate_mh(task)
         temporal_violation = (
             temporal_answer_contract_violation(
                 task["answer"], task["selected_spans"]
@@ -1078,22 +1432,177 @@ def main() -> None:
     approval_rate = (
         len(accepted) / len(formatter_attempted) if formatter_attempted else 0.0
     )
+    search_results = [
+        attempt["result"]
+        for window in window_tasks
+        for attempt in window.get("search_attempts", [])
+    ]
+    plan_results = [
+        attempt["result"]
+        for task in tasks
+        for attempt in task.get("plan_attempts", [])
+    ]
+    refine_results = [
+        task["refine_search_generation"] for task in tasks
+        if isinstance(task.get("refine_search_generation"), dict)
+    ]
+    formatter_results = [
+        attempt["result"]
+        for task in tasks
+        for attempt in task.get("formatter_attempts", [])
+    ]
+    composition_results = [
+        result
+        for task in tasks
+        for key in ("composition_preflight", "composition_preflight_recheck")
+        if isinstance((result := task.get(key)), dict)
+    ] + [
+        edge["result"]
+        for task in tasks
+        for edge in task.get("composition_preflight_edge_history", [])
+        if isinstance(edge.get("result"), dict)
+    ]
+    truncated_search_windows = [
+        window for window in window_tasks
+        if any(
+            attempt.get("result", {}).get("finish_reason") == "length"
+            for attempt in window.get("search_attempts", [])
+        )
+    ]
+    truncated_plan_tasks = [
+        task for task in tasks
+        if any(
+            attempt.get("result", {}).get("finish_reason") == "length"
+            for attempt in task.get("plan_attempts", [])
+        )
+    ]
     summary = {
         "scope": {
             "stream_id": stream_id,
             "windows": windows,
             "window_count": len(window_tasks),
+            "raw_session_window_count": len(windows),
+            "search_rollouts": args.search_rollouts,
             "pair_count": len(tasks),
+            "candidate_unit": "one_anchor_ranked_hit_set",
             "raw_generation_source": "exact_prefix_sessions_only",
             "learned_memory_used_for_generation": False,
             "optimizer_or_training": False,
             "architecture": args.architecture,
+            "semantic_endpoint_arity": (
+                "2-N" if args.architecture == "graph" else 2
+            ),
+            "citation_count_may_exceed_endpoint_arity_for_coreference": True,
+            "retrieval_query_strategy": (
+                "rank_interleaved_dense_generated_query_missing_endpoint_"
+                "and_literal_current_fact"
+            ),
+            "self_contained_historical_window_context_can_be_answer_node": (
+                args.architecture == "graph"
+            ),
+            "unresolved_context_can_replace_retrieval_target": False,
+            "plan_retries": args.plan_retries,
+            "search_serialization_retries": args.search_serialization_retries,
+            "search_contract_retries": args.search_serialization_retries,
             "formatter_retries": args.formatter_retries,
+            "proposer_temperature": args.proposer_temperature,
+            "plan_temperature": args.plan_temperature,
+            "deterministic_format_fallback_allowed": False,
+            "refinements_per_window": args.refinements_per_window,
+            "graph_expansions_per_window": args.graph_expansions_per_window,
+            "stage_token_caps": stage_token_caps,
         },
         "window_search_status": dict(Counter(
             task.get("search_status") for task in window_tasks
         )),
+        "refine_status": dict(Counter(
+            task.get("refine_status") for task in tasks
+            if not task.get("refinement_round")
+        )),
+        "graph_expansion_status": dict(Counter(
+            task.get("graph_expansion_status", "not_selected")
+            for task in tasks if not task.get("graph_expansion_round")
+        )),
+        "expanded_graph_candidates": sum(
+            task.get("graph_expansion_round") == 1 for task in tasks
+        ),
+        "refined_candidate_sets": sum(
+            task.get("refinement_round") == 1 for task in tasks
+        ),
+        "refined_plans": sum(
+            task.get("refinement_round") == 1
+            and task.get("plan_status") == "planned"
+            for task in tasks
+        ),
         "plan_status": dict(Counter(task.get("plan_status") for task in tasks)),
+        "planned_semantic_arity": dict(Counter(
+            str(task.get("plan", {}).get("semantic_endpoint_arity", 2))
+            for task in tasks if task.get("plan_status") == "planned"
+        )),
+        "plan_recovered_by_retry": sum(
+            task.get("plan_status") == "planned"
+            and len(task.get("plan_attempts", [])) > 1
+            for task in tasks
+        ),
+        "composition_preflight": {
+            "attempted": sum(
+                task.get("composition_preflight_attempt") is not None
+                for task in tasks
+            ),
+            "edge_attempted": len(composition_results),
+            "initial_pass": sum(
+                task.get("composition_preflight_attempt") == 0
+                and task.get("composition_preflight_passed") is True
+                for task in tasks
+            ),
+            "replanned": len(composition_repair_requests),
+            "recheck_attempted": len(composition_recheck_requests),
+            "final_pass": sum(
+                task.get("composition_preflight_passed") is True
+                for task in tasks
+            ),
+            "final_fail": sum(
+                task.get("composition_preflight_passed") is False
+                for task in tasks
+            ),
+        },
+        "abstention_reason_grounding_retries": sum(
+            any(
+                attempt.get("plan_status") == "abstention_reason_not_grounded"
+                for attempt in task.get("plan_attempts", [])
+            )
+            for task in tasks
+        ),
+        "generation_diagnostics": {
+            "search": generation_diagnostics(search_results),
+            "plan": generation_diagnostics(plan_results),
+            "refine": generation_diagnostics(refine_results),
+            "graph_expansion": generation_diagnostics(graph_expansion_results),
+            "composition_preflight": generation_diagnostics(
+                composition_results
+            ),
+            "formatter": generation_diagnostics(formatter_results),
+        },
+        "truncation_recovery": {
+            "search_windows_truncated": len(truncated_search_windows),
+            "search_windows_recovered": sum(
+                window.get("search_status") in {"search_planned", "no_searches"}
+                for window in truncated_search_windows
+            ),
+            "search_windows_unrecovered": sum(
+                window.get("search_status") not in {"search_planned", "no_searches"}
+                for window in truncated_search_windows
+            ),
+            "plan_candidates_truncated": len(truncated_plan_tasks),
+            "plan_candidates_recovered": sum(
+                task.get("plan_status") in {"planned", "abstained"}
+                for task in truncated_plan_tasks
+            ),
+            "plan_candidates_unrecovered": sum(
+                task.get("plan_status") not in {"planned", "abstained"}
+                for task in truncated_plan_tasks
+            ),
+        },
         "parse_status": dict(Counter(task.get("parse_status") for task in tasks)),
         "formatter_attempted": len(formatter_attempted),
         "formatter_generation_attempts": sum(
@@ -1110,7 +1619,17 @@ def main() -> None:
             and task.get("formatter_generation", {}).get("deterministic_fallback", False)
             for task in tasks
         ),
-        "parsed": len(parsed),
+        "parsed": len(parsed_all),
+        "distinct_formatted": len(parsed),
+        "duplicate_formatted": len(parsed_all) - len(parsed),
+        "formatted_semantic_arity": dict(Counter(
+            str(task.get("plan", {}).get("semantic_endpoint_arity", 2))
+            for task in parsed
+        )),
+        "accepted_semantic_arity": dict(Counter(
+            str(task.get("plan", {}).get("semantic_endpoint_arity", 2))
+            for task in accepted
+        )),
         "gate_a": dict(Counter(task.get("gate_a") for task in parsed)),
         "gate_mh_after_a": dict(Counter(
             task.get("gate_mh") for task in parsed if task.get("gate_a") == "pass"
@@ -1130,19 +1649,23 @@ def main() -> None:
             "minimum_approval_rate": args.minimum_approval_rate,
             "minimum_formatted_proposals": args.minimum_formatted_proposals,
             "target_met": (
-                len(formatter_attempted) >= args.minimum_formatted_proposals
+                len(parsed) >= args.minimum_formatted_proposals
                 and approval_rate >= args.minimum_approval_rate
             ),
         },
         "approval_floor": {
             "minimum_rate": args.minimum_approval_rate,
             "minimum_formatted_proposals": args.minimum_formatted_proposals,
-            "rate_passed": bool(formatter_attempted) and (
-                len(accepted) / len(formatter_attempted)
+            "rate_passed": (
+                not formatter_attempted
+                and args.minimum_formatted_proposals == 0
+            ) or (
+                bool(formatter_attempted)
+                and len(accepted) / len(formatter_attempted)
                 >= args.minimum_approval_rate
             ),
             "sample_size_passed": (
-                len(formatter_attempted) >= args.minimum_formatted_proposals
+                len(parsed) >= args.minimum_formatted_proposals
             ),
         },
         "postwrite_provenance_complete": (

@@ -14,6 +14,17 @@ def normalize_text(text: str) -> str:
     return " ".join(text.split())
 
 
+def strict_text_equal(prediction: str, truth: str) -> bool:
+    """Exact answer agreement after whitespace cleanup only.
+
+    This is intentionally stricter than the paper-compatible SQuAD metric: it
+    preserves articles, punctuation, case, morphology, and every answer token.
+    Use it only when an *exact-match rescue* can change a gate decision; keep
+    ``token_f1`` unchanged for published LoCoMo comparability.
+    """
+    return " ".join(str(prediction).split()) == " ".join(str(truth).split())
+
+
 # Number words that appear as bare answers to "how many" questions. Kept small
 # and exact on purpose: a wide list invites false matches, and the measured
 # failures were all small counts ("3" vs "three" scored 0.0 despite being right).

@@ -302,9 +302,13 @@ def test_reseeded_add_does_not_redirect_sibling_update(client):
 
     dump = client.post("/dump", json={"episode_id": "restored-add-update"}).json()
     assert {entry["id"]: entry["fact"] for entry in dump["entries"]} == {
-        "m1": "Alice moved to Munich",
+        "m1": "Alice lives in Berlin",
         "m2": "Bob lives in Paris",
         "m3": "Caroline lives in Rome",
+        # The structural validator cannot safely assume that residence and a
+        # move are the same state. Preserve both instead of adding a brittle
+        # lives/moved alias merely to make this allocator test merge.
+        "m4": "Alice moved to Munich",
     }
 
 
@@ -482,6 +486,46 @@ def test_search_is_episode_scoped(client):
     assert not any("Whiskers" in h["text"] for h in hits_b)
 
 
+def test_search_ranks_source_ledger_in_an_independent_quota(client):
+    written = client.post("/write", json={
+        "episode_id": "tiered-ledger",
+        "skip_near_duplicate_check": True,
+        "entries": [
+            {"op": "add", "id": "m1", "text": "Alice adopted a cat"},
+            {"op": "add", "id": "m2", "text": "Alice likes tea"},
+            {
+                "op": "add", "id": "m3",
+                "text": "Alice said she adopted a cat named Whiskers",
+                "storage_kind": "lossless_source_ledger",
+            },
+            {
+                "op": "add", "id": "m4", "text": "Alice greeted Bob",
+                "storage_kind": "lossless_source_ledger",
+            },
+        ],
+    }).json()
+    assert written["ok"] is True
+    assert client.post("/commit", json={"episode_id": "tiered-ledger"}).json()["ok"]
+
+    hits = client.post("/search", json={
+        "episode_id": "tiered-ledger",
+        "queries": ["cat Whiskers"],
+        "topk": 1,
+        "source_ledger_topk": 1,
+    }).json()["result"][0]
+
+    assert [hit["id"] for hit in hits] == ["m1", "m3"]
+    assert all("storage_kind" not in hit["text"] for hit in hits)
+
+    semantic_only = client.post("/search", json={
+        "episode_id": "tiered-ledger",
+        "queries": ["cat Whiskers"],
+        "topk": 4,
+        "source_ledger_topk": 0,
+    }).json()["result"][0]
+    assert [hit["id"] for hit in semantic_only] == ["m1"]
+
+
 def test_store_identity_and_revision_are_visible_and_stable_after_commit(client):
     written = client.post("/write", json={
         "episode_id": "observable-state", "entries": ["Alice moved to Berlin"],
@@ -629,6 +673,35 @@ def test_update_delete_ops(client):
     assert client.post("/dump", json={"episode_id": "e4"}).json()["entries"] == []
     # bad ops
     assert client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": "nope", "text": "x"}]}).json()["ok"] is False
+
+
+def test_update_kind_cannot_bypass_unrelated_update_preservation(client):
+    for update_kind in ("progression", "refinement"):
+        episode = f"update-kind-bypass-{update_kind}"
+        created = client.post("/write", json={
+            "episode_id": episode,
+            "entries": [{
+                "op": "add", "text": "Jolene shared a photo of dinner and drinks"
+            }],
+        }).json()
+        target = created["results"][0]["id"]
+        result = client.post("/write", json={
+            "episode_id": episode,
+            "entries": [{
+                "op": "update", "id": target, "update_kind": update_kind,
+                "text": "Jolene shared a photo of her notepad",
+            }],
+        }).json()
+        assert result["ok"] is True
+        assert result["results"][0]["op"] == "add"
+        assert result["results"][0]["preserved_from_update_id"] == target
+        facts = [entry["fact"] for entry in client.post(
+            "/dump", json={"episode_id": episode}
+        ).json()["entries"]]
+        assert facts == [
+            "Jolene shared a photo of dinner and drinks",
+            "Jolene shared a photo of her notepad",
+        ]
 
 
 def test_server_and_local_replay_keep_identical_ids_and_state(client):

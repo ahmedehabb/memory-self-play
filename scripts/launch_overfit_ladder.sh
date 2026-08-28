@@ -153,11 +153,11 @@ export ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}
 export WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
 export MAX_SEARCH_CALLS=${MAX_SEARCH_CALLS:-3}
-export TOOL_BACKEND=${TOOL_BACKEND:-hybrid}
+export TOOL_BACKEND=${TOOL_BACKEND:-dense}
 case "$TOOL_BACKEND" in
-    hybrid|dense) ;;
+    dense) ;;
     *)
-        echo "FATAL: BM25 training is disabled by standing experiment policy; TOOL_BACKEND must be hybrid or dense, got '$TOOL_BACKEND'" >&2
+        echo "FATAL: BM25 and hybrid retrieval are disabled by standing experiment policy; TOOL_BACKEND must be dense, got '$TOOL_BACKEND'" >&2
         exit 2
         ;;
 esac

@@ -11,6 +11,10 @@ ulimit -n 65535
 WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
 REPO=$WS/projects/harness/SSP
 VERL=$WS/projects/harness/verl
+# Long validation/training processes must import and execute one immutable code
+# revision.  Launchers that create a snapshot set SSP_CODE_ROOT to it; direct
+# interactive runs retain the historical repository-root behavior.
+CODE_ROOT=${SSP_CODE_ROOT:-$REPO}
 source $WS/miniconda3/etc/profile.d/conda.sh
 conda activate "$WS/miniconda3/envs/ssp_ms3"
 
@@ -66,7 +70,7 @@ TEST_FILES_STR="[$VAL_FILE]" # stream-disjoint: conv-26/49
 # File names are not a split guarantee: the conversation id lives inside each
 # parquet row. Refuse overlap even when this launcher is invoked directly
 # instead of through scripts/launch_overfit_ladder.sh.
-python3 "$REPO/examples/memsp/check_train_val_stream_overlap.py" \
+python3 "$CODE_ROOT/examples/memsp/check_train_val_stream_overlap.py" \
     --train "$TRAIN_FILE" --val "$VAL_FILE"
 
 RUN_NAME=${RUN_NAME:-train_s4_scratch_control}
@@ -122,6 +126,11 @@ JUDGE_VOTES=${JUDGE_VOTES:-3}
 # validation.  Eight workers keeps both servers busy without the burst overload.
 JUDGE_WORKERS=${JUDGE_WORKERS:-8}
 VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (both LoCoMo conversations)
+VALIDATION_POST_RETRIEVAL_SYNTHESIS=${VALIDATION_POST_RETRIEVAL_SYNTHESIS:-false}
+# Optionally re-render the complete native chat after each tool result instead
+# of using Quark's incremental token path. Both paths append a verified
+# assistant marker; this switch is an inference-format arm, not a contract fix.
+USE_INFERENCE_CHAT_TEMPLATE=${USE_INFERENCE_CHAT_TEMPLATE:-false}
 export QUARK_BASE_URL=$JUDGE_BASE_URL
 export QUARK_BASE_URLS=$JUDGE_BASE_URLS
 export QUARK_MODEL=$JUDGE_MODEL
@@ -161,7 +170,7 @@ curl -fsS --max-time 10 "${MEMORY_SERVER_URL%/}/openapi.json" >/dev/null || {
     exit 2
 }
 
-export PYTHONPATH=$VERL:$REPO
+export PYTHONPATH=$VERL:$CODE_ROOT
 export REPO_DIR=$REPO
 export LOG_LEVEL=DEBUG
 export SELF_PLAY_DEBUG=True
@@ -218,7 +227,7 @@ export CC=gcc CXX=g++
 export TRITON_CACHE_DIR=$OUTPUT_DIR/triton_cache
 rm -rf "$TRITON_CACHE_DIR"
 
-TOOL_CONFIG_SOURCE=$REPO/examples/sglang_multiturn/config/tool_config/memory_search_tool_config.yaml
+TOOL_CONFIG_SOURCE=$CODE_ROOT/examples/sglang_multiturn/config/tool_config/memory_search_tool_config.yaml
 # Every concurrent run owns its resolved endpoints. Mutating the repository-wide
 # YAML made launches race with one another and made old runs irreproducible.
 TOOL_CONFIG=$OUTPUT_DIR/memory_search_tool_config.yaml
@@ -233,21 +242,39 @@ sed -i "s|http://[0-9a-zA-Z.]*:8000/retrieve|http://${SEARCH_IP}:8000/retrieve|g
 # own memsp.memory_server_url.
 sed -i "s|memory_service_url:.*|memory_service_url: \"${MEMORY_SERVER_URL}\"|" "$TOOL_CONFIG"
 # Overridable retrieval backend/topk. By standing experiment policy, training
-# uses hybrid or dense only; hybrid is the fail-safe default when a launcher
-# omits the setting. Both require the target memory server to have been started
+# uses dense only: hybrid also contains BM25 and is therefore forbidden. Dense
+# requires the target memory server to have been started
 # with --embedding_model, or its /search calls raise (see memory_server.py).
-TOOL_BACKEND=${TOOL_BACKEND:-hybrid}
+TOOL_BACKEND=${TOOL_BACKEND:-dense}
 case "$TOOL_BACKEND" in
-    hybrid|dense) ;;
+    dense) ;;
     *)
-        echo "FATAL: BM25 training is disabled by standing experiment policy; TOOL_BACKEND must be hybrid or dense, got '$TOOL_BACKEND'" >&2
+        echo "FATAL: BM25 and hybrid retrieval are disabled; TOOL_BACKEND must be dense, got '$TOOL_BACKEND'" >&2
         exit 2
         ;;
 esac
 TOOL_TOPK=${TOOL_TOPK:-8}
-# dense/hybrid only: minimum cosine similarity an entry must clear to be
-# eligible for top-k ranking (bm25 keeps its own lexical-overlap gate and
-# ignores this). 0.0 is a no-op, matching every prior run's behavior exactly.
+# Raw turns omitted by the learned writer can be retained in a separately
+# marked lossless ledger. Rank a small quota independently so those entries
+# cannot displace the semantic top-k. Banks without ledger entries are
+# byte-for-byte unaffected.
+TOOL_SOURCE_LEDGER_TOPK=${TOOL_SOURCE_LEDGER_TOPK:-4}
+if ! [[ "$TOOL_SOURCE_LEDGER_TOPK" =~ ^[0-9]+$ ]]; then
+    echo "FATAL: TOOL_SOURCE_LEDGER_TOPK must be a non-negative integer, got: $TOOL_SOURCE_LEDGER_TOPK" >&2
+    exit 2
+fi
+# Optional JSON objects route retrieval budgets by the environment-bound
+# question type. They are empty by default, preserving the global controls.
+TOOL_TOPK_BY_QTYPE_JSON=${TOOL_TOPK_BY_QTYPE_JSON:-}
+TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON=${TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON:-}
+if [[ -z "$TOOL_TOPK_BY_QTYPE_JSON" ]]; then
+    TOOL_TOPK_BY_QTYPE_JSON='{}'
+fi
+if [[ -z "$TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON" ]]; then
+    TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON='{}'
+fi
+# Dense-only minimum cosine similarity an entry must clear to be eligible for
+# top-k ranking. 0.0 keeps every dense result eligible.
 TOOL_MIN_SCORE=${TOOL_MIN_SCORE:-0.0}
 # Optional dense-retrieval controls. Defaults reproduce all historical runs.
 # The BGE v1.5 instruction shown here is an experimental arm, not the default:
@@ -282,37 +309,48 @@ echo "[MemSP] coupled rollout budget: max_search_calls=${MAX_SEARCH_CALLS}, max_
 # Does not paper over a genuinely dead server: a truly down/hung service
 # still times out and raises, just later.
 TOOL_TIMEOUT=${TOOL_TIMEOUT:-90}
-# NOTE: use '@' as the sed delimiter here, not '|' -- the replacement text
-# itself contains literal '|' characters (the "bm25 | dense | hybrid" comment),
-# which previously broke the 's|...|...|' expression ("unknown option to `s'")
-# and silently left backend at its old value with no script-level failure
-# (an older version of this file lacked `set -e`). Confirmed 2026-07-21: every run
-# launched with TOOL_BACKEND=dense/hybrid to date actually trained on bm25.
-sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # bm25 | dense | hybrid@" "$TOOL_CONFIG"
-sed -i "s|topk:.*|topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
+# The only accepted backend is dense; verify the rewritten YAML below.
+sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # dense only@" "$TOOL_CONFIG"
+sed -i "s|^\([[:space:]]*\)topk:.*|\1topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
+sed -i "s|^\([[:space:]]*\)source_ledger_topk:.*|\1source_ledger_topk: ${TOOL_SOURCE_LEDGER_TOPK}|" "$TOOL_CONFIG"
 sed -i "s|min_score:.*|min_score: ${TOOL_MIN_SCORE}|" "$TOOL_CONFIG"
 sed -i "s|max_search_calls:.*|max_search_calls: ${MAX_SEARCH_CALLS}|" "$TOOL_CONFIG"
 sed -i "s|timeout:.*|timeout: ${TOOL_TIMEOUT}|" "$TOOL_CONFIG"
 # Use YAML rather than sed for the free-form prefix so punctuation in a model
 # instruction cannot corrupt the generated config.
-python3 - "$TOOL_CONFIG" "$TOOL_DENSE_QUERY_PREFIX" "$TOOL_DENSE_WEIGHT" <<'PY'
+python3 - "$TOOL_CONFIG" "$TOOL_DENSE_QUERY_PREFIX" "$TOOL_DENSE_WEIGHT" \
+    "$TOOL_TOPK_BY_QTYPE_JSON" "$TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON" <<'PY'
+import json
 import sys
 import yaml
 
-path, prefix, weight = sys.argv[1:]
+path, prefix, weight, topk_by_qtype_json, ledger_by_qtype_json = sys.argv[1:]
 with open(path, encoding="utf-8") as fh:
     payload = yaml.safe_load(fh)
 config = payload["tools"][0]["config"]
 config["dense_query_prefix"] = prefix
 config["dense_weight"] = float(weight)
+config["topk_by_qtype"] = json.loads(topk_by_qtype_json)
+config["source_ledger_topk_by_qtype"] = json.loads(ledger_by_qtype_json)
 if len(prefix) > 256:
     raise SystemExit("FATAL: TOOL_DENSE_QUERY_PREFIX exceeds 256 characters")
 if not 0.0 <= config["dense_weight"] <= 1.0:
     raise SystemExit("FATAL: TOOL_DENSE_WEIGHT must be in [0, 1]")
+if not isinstance(config["topk_by_qtype"], dict) or any(
+    type(value) is not int or value < 1
+    for value in config["topk_by_qtype"].values()
+):
+    raise SystemExit("FATAL: qtype top-k overrides must be integers >= 1")
+if not isinstance(config["source_ledger_topk_by_qtype"], dict) or any(
+    type(value) is not int or value < 0
+    for value in config["source_ledger_topk_by_qtype"].values()
+):
+    raise SystemExit("FATAL: qtype ledger overrides must be integers >= 0")
 with open(path, "w", encoding="utf-8") as fh:
     yaml.safe_dump(payload, fh, sort_keys=False)
 PY
 python3 - "$TOOL_CONFIG" "$MEMORY_SERVER_URL" "$TOOL_BACKEND" "$TOOL_TOPK" \
+    "$TOOL_SOURCE_LEDGER_TOPK" \
     "$TOOL_MIN_SCORE" "$MAX_SEARCH_CALLS" "$TOOL_TIMEOUT" \
     "$TOOL_DENSE_QUERY_PREFIX" "$TOOL_DENSE_WEIGHT" <<'PY'
 import math
@@ -320,7 +358,7 @@ import sys
 import yaml
 
 (
-    path, expected_url, expected_backend, expected_topk, expected_score,
+    path, expected_url, expected_backend, expected_topk, expected_ledger_topk, expected_score,
     expected_calls, expected_timeout, expected_prefix, expected_weight,
 ) = sys.argv[1:]
 with open(path, encoding="utf-8") as fh:
@@ -330,6 +368,7 @@ expected = {
     "memory_service_url": expected_url,
     "backend": expected_backend,
     "topk": int(expected_topk),
+    "source_ledger_topk": int(expected_ledger_topk),
     "min_score": float(expected_score),
     "max_search_calls": int(expected_calls),
     "timeout": float(expected_timeout),
@@ -366,7 +405,11 @@ PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
 PREFIX_REFRESH_JSON_SCHEMA=${PREFIX_REFRESH_JSON_SCHEMA:-true}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
-PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.45}
+# Held-out conv42/47/48 replays showed that 0.45 atomically rejected 1/2/2
+# otherwise-valid session transactions. Exact-op dedup plus 0.60 removed every
+# budget rejection and raised complete official-provenance coverage on all
+# three conversations without exceeding the same dynamically stated budget.
+PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.60}
 QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}  # ANTIPATTERNS.md #4
 # Requested share of each self-play question type. Empty keeps rl_config.yaml's
 # own default; set it to a Hydra dict literal to make the curriculum an explicit
@@ -521,7 +564,12 @@ FREE_CACHE_ENGINE=${FREE_CACHE_ENGINE:-False}
 # expandable-segments allocator at initialization, so it must stay unset for
 # every SGLang rollout configuration.
 unset PYTORCH_CUDA_ALLOC_CONF
-FSDP_TYPE=fsdp
+FSDP_TYPE=${FSDP_TYPE:-fsdp}
+USE_KL_LOSS=${USE_KL_LOSS:-true}
+# Keep the optimizer-safe upstream FP32 actor default for training, but allow
+# validation-only launchers to load checkpoint parameters directly in BF16.
+# This avoids a needless ~2x host-memory copy when no optimizer step will run.
+FSDP_MODEL_DTYPE=${FSDP_MODEL_DTYPE:-null}
 
 # quarl.main_rl initializes a fresh local Ray runtime with the four
 # Slurm-visible GPUs. Do not invoke the Ray CLI first: Ray 2.49.2 plus the
@@ -556,7 +604,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.ppo_epochs=${PPO_EPOCHS} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=False \
-    actor_rollout_ref.actor.use_kl_loss=True \
+    actor_rollout_ref.actor.use_kl_loss=${USE_KL_LOSS} \
     actor_rollout_ref.actor.kl_loss_coef=${KL_LOSS_COEF} \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
@@ -565,6 +613,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.fsdp_config.param_offload=True \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
     actor_rollout_ref.actor.fsdp_config.offload_policy=True \
+    +actor_rollout_ref.actor.fsdp_config.model_dtype=${FSDP_MODEL_DTYPE} \
     actor_rollout_ref.actor.clip_ratio_high=0.285 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
     actor_rollout_ref.rollout.name=sglang \
@@ -573,7 +622,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.multi_turn.format=quark \
     actor_rollout_ref.rollout.multi_turn.enable=True \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=${MAX_TURNS} \
-    actor_rollout_ref.rollout.multi_turn.use_inference_chat_template=False \
+    actor_rollout_ref.rollout.multi_turn.use_inference_chat_template=${USE_INFERENCE_CHAT_TEMPLATE} \
     actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode=disable \
     actor_rollout_ref.hybrid_engine=True \
     actor_rollout_ref.rollout.max_num_batched_tokens=$PPO_MAX_TOKEN_LEN_PER_GPU \
@@ -688,6 +737,7 @@ python3 -m quarl.main_rl \
     memsp.gradient_alignment_probe=${GRADIENT_ALIGNMENT_PROBE} \
     memsp.gradient_alignment_samples=${GRADIENT_ALIGNMENT_SAMPLES} \
     memsp.validation_fixed_memory_path=${VALIDATION_FIXED_MEMORY_PATH} \
+    memsp.validation_post_retrieval_synthesis=${VALIDATION_POST_RETRIEVAL_SYNTHESIS} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.n_candidates=${PREFIX_REFRESH_N_CANDIDATES} \

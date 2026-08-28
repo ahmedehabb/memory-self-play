@@ -60,6 +60,8 @@ def test_real_init_sets_every_attribute_execute_depends_on(monkeypatch):
     assert tool.dense_query_prefix == ""
     assert tool.dense_weight == 0.5
     assert tool.include_bound_question_query is False
+    assert tool.topk_by_qtype == {}
+    assert tool.source_ledger_topk_by_qtype == {}
 
 
 def _tool(results):
@@ -107,12 +109,30 @@ def test_search_passes_dense_retrieval_controls_to_server(monkeypatch):
     tool.backend = "hybrid"
     tool.dense_query_prefix = "retrieve: "
     tool.dense_weight = 0.75
+    tool.source_ledger_topk = 4
 
     _execute(tool, ["Alice employment"])
 
     payload = calls[0][1]
     assert payload["dense_query_prefix"] == "retrieve: "
     assert payload["dense_weight"] == pytest.approx(0.75)
+    assert payload["source_ledger_topk"] == 4
+
+
+def test_search_routes_retrieval_budget_by_bound_qtype():
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice works."}]]])
+    tool.source_ledger_topk = 4
+    tool.topk_by_qtype = {"temporal": 8}
+    tool.source_ledger_topk_by_qtype = {"temporal": 0}
+    tool._instance_dict["request"]["bound_qtype"] = "temporal"
+
+    _response, metrics = _execute(tool, ["Alice employment"])
+
+    payload = calls[0][1]
+    assert payload["topk"] == 8
+    assert payload["source_ledger_topk"] == 0
+    assert metrics["retrieval_topk"] == 8
+    assert metrics["source_ledger_topk"] == 0
 
 
 def test_first_search_fuses_model_query_with_bound_original_question():
@@ -132,6 +152,40 @@ def test_first_search_fuses_model_query_with_bound_original_question():
     assert [item["id"] for item in response["result"]] == ["m1", "m2"]
     assert response["bound_question_query_added"] is True
     assert metrics["bound_question_queries"] == 1
+
+
+def test_bound_question_does_not_block_distinct_model_facet_followup():
+    tool, calls = _tool([
+        [
+            [{"id": "m1", "fact": "John likes strategy games."}],
+            [{"id": "m2", "fact": "James likes role-playing games."}],
+        ],
+        [[{"id": "m3", "fact": "James also likes chess."}]],
+    ])
+    tool.include_bound_question_query = True
+    tool._instance_dict["request"]["bound_question"] = (
+        "What are John and James' favorite games?"
+    )
+
+    _execute(tool, ["John favorite games"])
+    response, metrics = _execute(tool, ["James favorite games"])
+
+    assert calls[1][1]["queries"] == ["James favorite games"]
+    assert [item["id"] for item in response["result"]] == ["m3"]
+    assert metrics["near_duplicate_queries"] == 0
+
+
+def test_first_multihop_observation_requires_a_distinct_followup():
+    tool, _calls = _tool([[
+        [{"id": "m1", "fact": "John likes strategy games."}],
+    ]])
+    tool._instance_dict["request"]["bound_qtype"] = "multi_hop"
+
+    response, metrics = _execute(tool, ["John favorite games"])
+
+    assert "issue one genuinely distinct search" in response["required_next_action"]
+    assert response["search_calls_remaining"] == 1
+    assert metrics["force_answer"] == 0
 
 
 def _execute(tool, queries):

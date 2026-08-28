@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Inference-only generation smoke across all Stage-4 self-play qtypes.
+"""Legacy pair-path inference smoke across Stage-4 question types.
 
 It reconstructs real checkpoint prefix memories, builds production evidence
 views, calls a model endpoint for one candidate per qtype/window, and applies
 the deterministic parse/source contracts plus the Factory verifier smoke. The
 Factory verdict is not the trainer's candidate-hidden typed Gate A; use the
 saved raw rows for review or the full production gate probe before claiming an
-end-to-end acceptance rate.
+end-to-end acceptance rate. In particular, this script's multi-hop branch
+searches writer memory and is not the current raw-session graph architecture;
+do not use it for the >=50% graph claim.
 """
 import argparse
 import json
@@ -80,7 +82,10 @@ def run_one(factory, streams, ei, entries, seed, retrieval_cfg, qtype):
                              context_spans=context_spans,
                              composition_mode="evidence_driven")
     try:
-        out = factory.chat(row["prompt"], temperature=0.9, max_tokens=400)
+        out = factory.chat(
+            row["prompt"], temperature=0.9,
+            max_tokens=retrieval_cfg["generation_max_tokens"],
+        )
     except Exception as e:
         rec["stage"] = f"gen_error:{type(e).__name__}"
         return rec
@@ -124,13 +129,20 @@ def main():
         ),
     )
     ap.add_argument("--sessions", default="data/streams/locomo_sessions.parquet")
-    ap.add_argument("--base-url", default=os.environ.get("JUDGE_BASE_URL", "http://localhost:5000/v1"))
-    ap.add_argument("--model", default=os.environ.get("JUDGE_MODEL", "openai/gpt-oss-120b"))
+    ap.add_argument(
+        "--base-url",
+        default=os.environ.get("SELF_PLAY_BASE_URL", "http://localhost:5000/v1"),
+    )
+    ap.add_argument(
+        "--model", default=os.environ.get("SELF_PLAY_MODEL", "trained"),
+        help="Frozen self-play checkpoint served name; external judges are out of scope.",
+    )
     ap.add_argument("--memory-url", default=os.environ.get("MEMORY_SERVER_URL", "http://localhost:8100"))
     ap.add_argument("--topk", type=int, default=8)
-    ap.add_argument("--backend", choices=("bm25", "dense", "hybrid"), default="bm25")
+    ap.add_argument("--backend", choices=("dense",), default="dense")
     ap.add_argument("--samples", type=int, default=40)
     ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--generation-max-tokens", type=int, default=6144)
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--output", default="outputs/all_qtypes_proposer_check.jsonl")
     args = ap.parse_args()
@@ -139,6 +151,7 @@ def main():
         "memory_url": args.memory_url,
         "topk": args.topk,
         "backend": args.backend,
+        "generation_max_tokens": args.generation_max_tokens,
     }
     factory = Factory(base_url=args.base_url, model=args.model, n_votes=3, distractors=4)
     streams = load_stream_sessions(args.sessions)

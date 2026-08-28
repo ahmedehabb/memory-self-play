@@ -339,7 +339,9 @@ def main() -> None:
             ]
             ablation = {"removed_span_id": removed["span_id"]}
             task["gate_mh_ablations"].append(ablation)
-            mh_requests.append((task, ablation, support_prompt(task, remaining)))
+            mh_requests.append((
+                task, ablation, support_prompt(task, remaining, ablation=True)
+            ))
 
     def mh(item):
         task, ablation, messages = item

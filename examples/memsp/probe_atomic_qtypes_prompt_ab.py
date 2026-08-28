@@ -44,7 +44,7 @@ from quarl.memsp.live_proposer import (  # noqa: E402
     exact_turn_spans,
     parse_candidate_details,
     proposer_format_contract_violation,
-    retention_evidence_bundles,
+    raw_retention_evidence_bundles,
     stage4_evidence_pool,
     temporal_answer_is_bare_relative,
 )
@@ -82,59 +82,78 @@ def artifact_paths(pattern: str) -> list[Path]:
 
 
 def load_specs(
-    prefix_path: Path,
+    stream_ids: list[str],
     streams: dict[str, list[dict]],
     samples_per_type: int,
     seed: int,
     qtypes: tuple[str, ...] = QTYPES,
 ) -> list[dict]:
-    """Build fresh qtype-native evidence views; do not replay old bad pools."""
-    stream_id, states, _replay = reconstruct_prefix_states(prefix_path)
-    sessions = streams[stream_id]
-    if len(states) != len(sessions) + 1:
-        raise RuntimeError("prefix-memory replay does not align with the raw sessions")
-    by_type = {qtype: [] for qtype in QTYPES}
-    for k, session in enumerate(sessions):
-        prefix, new, entries = sessions[:k], [session], states[k]
-        window_id = f"{stream_id}::k{k}j1"
-        for qtype in ("single_hop", "temporal"):
-            try:
-                spans, context, _distance = stage4_evidence_pool(
-                    prefix, new, qtype, random.Random(k), memory_entries=entries
-                )
-            except ValueError:
-                continue
-            by_type[qtype].append({
-                "qtype": qtype,
-                "step": 20,
-                "window_id": window_id,
-                "stream_id": stream_id,
-                "spans": spans,
-                "context_spans": context,
-            })
-        for bundle in retention_evidence_bundles(prefix, new, entries):
-            by_type["retention"].append({
-                "qtype": "retention",
-                "step": 20,
-                "window_id": window_id,
-                "stream_id": stream_id,
-                "spans": bundle["spans"],
-                "context_spans": bundle["context_spans"],
-                "evidence_bundle_id": bundle["bundle_id"],
-            })
-    rng = random.Random(seed)
+    """Build writer-independent qtype-native views, stratified by stream."""
+    if not stream_ids:
+        raise ValueError("at least one raw conversation stream is required")
+    missing = sorted(set(stream_ids) - set(streams))
+    if missing:
+        raise ValueError(f"raw session streams not found: {missing}")
+    by_stream_type = {
+        stream_id: {qtype: [] for qtype in QTYPES}
+        for stream_id in stream_ids
+    }
+    for stream_id in stream_ids:
+        sessions = streams[stream_id]
+        by_type = by_stream_type[stream_id]
+        for k, session in enumerate(sessions):
+            prefix, new = sessions[:k], [session]
+            window_id = f"{stream_id}::k{k}j1"
+            for qtype in ("single_hop", "temporal"):
+                try:
+                    spans, context, _distance = stage4_evidence_pool(
+                        prefix, new, qtype, random.Random(k), memory_entries=None
+                    )
+                except ValueError:
+                    continue
+                by_type[qtype].append({
+                    "qtype": qtype,
+                    "step": 20,
+                    "window_id": window_id,
+                    "stream_id": stream_id,
+                    "spans": spans,
+                    "context_spans": context,
+                    "learned_memory_used_for_generation": False,
+                })
+            for bundle in raw_retention_evidence_bundles(prefix, new):
+                by_type["retention"].append({
+                    "qtype": "retention",
+                    "step": 20,
+                    "window_id": window_id,
+                    "stream_id": stream_id,
+                    "spans": bundle["spans"],
+                    "context_spans": bundle["context_spans"],
+                    "evidence_bundle_id": bundle["bundle_id"],
+                    "learned_memory_used_for_generation": False,
+                })
+
     chosen = []
     for qtype in qtypes:
-        candidates = by_type[qtype]
-        rng.shuffle(candidates)
-        if len(candidates) < samples_per_type:
-            raise RuntimeError(
-                f"only {len(candidates)} unique {qtype} evidence views, need {samples_per_type}"
+        base, remainder = divmod(samples_per_type, len(stream_ids))
+        for stream_index, stream_id in enumerate(stream_ids):
+            target = base + int(stream_index < remainder)
+            candidates = list(by_stream_type[stream_id][qtype])
+            random.Random(stable_seed(
+                "atomic_view_selection", stream_id, qtype, base=seed,
+            )).shuffle(candidates)
+            if len(candidates) < target:
+                raise RuntimeError(
+                    f"only {len(candidates)} unique {qtype} views in "
+                    f"{stream_id}, need {target}"
+                )
+            if not target:
+                continue
+            # Spread over the stream's complete native view set instead of
+            # selecting only historically accepted examples.
+            stride = len(candidates) / target
+            chosen.extend(
+                candidates[int(index * stride)] for index in range(target)
             )
-        # Spread over all qtype-native evidence views rather than selecting
-        # only candidates that happened to pass the historical generator.
-        stride = len(candidates) / samples_per_type
-        chosen.extend(candidates[int(index * stride)] for index in range(samples_per_type))
     return chosen
 
 
@@ -155,7 +174,9 @@ def quality_prompt(task: dict) -> list[dict]:
     ]
 
 
-def build_tasks(specs: list[dict], old_module, seed: int) -> list[dict]:
+def build_tasks(
+    specs: list[dict], old_module, seed: int, arms: tuple[str, ...]
+) -> list[dict]:
     tasks = []
     for pair_idx, spec in enumerate(specs):
         old_target_rng = random.Random(stable_seed(
@@ -167,10 +188,12 @@ def build_tasks(specs: list[dict], old_module, seed: int) -> list[dict]:
             "atomic_generation", spec["qtype"], spec["step"], spec["window_id"],
             pair_idx, base=seed,
         )
-        for arm, module, required in (
-            ("old_v51", old_module, old_required),
-            ("repaired", sys.modules[build_proposer_row.__module__], []),
-        ):
+        arm_inputs = {
+            "old_v51": (old_module, old_required),
+            "repaired": (sys.modules[build_proposer_row.__module__], []),
+        }
+        for arm in arms:
+            module, required = arm_inputs[arm]
             row = module.build_proposer_row(
                 spec["window_id"], spec["stream_id"], spec["qtype"],
                 spec["spans"], index=pair_idx,
@@ -234,7 +257,7 @@ def summarize(tasks: list[dict]) -> dict:
     result = {}
     for qtype in sorted({task["qtype"] for task in tasks}):
         result[qtype] = {}
-        for arm in ("old_v51", "repaired"):
+        for arm in sorted({task["arm"] for task in tasks}):
             rows = [row for row in tasks if row["qtype"] == qtype and row["arm"] == arm]
             parsed = [row for row in rows if row.get("parse_status") == "parsed"]
             coverage = [row for row in parsed if not row.get("old_target_covered", True)]
@@ -263,14 +286,25 @@ def main() -> None:
     parser.add_argument("--model", default="trained")
     parser.add_argument("--artifact-glob", default=DEFAULT_GLOB)
     parser.add_argument("--prefix", type=Path, default=DEFAULT_PREFIX)
+    parser.add_argument(
+        "--streams", default="",
+        help=(
+            "Comma-separated raw stream ids. When omitted, retain the legacy "
+            "single stream identified by --prefix."
+        ),
+    )
     parser.add_argument("--sessions", type=Path, default=Path("data/streams/locomo_sessions.parquet"))
     parser.add_argument("--old-module", type=Path, default=DEFAULT_OLD_MODULE)
+    parser.add_argument(
+        "--arms", nargs="+", choices=("old_v51", "repaired"),
+        default=("old_v51", "repaired"),
+    )
     parser.add_argument("--samples-per-type", type=int, default=16)
     parser.add_argument("--qtypes", nargs="+", choices=QTYPES, default=list(QTYPES))
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--seed", type=int, default=20260825)
     parser.add_argument("--temperature", type=float, default=0.9)
-    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--max-tokens", type=int, default=3072)
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument(
         "--output-dir", type=Path,
@@ -278,12 +312,22 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    old_module = load_module(args.old_module, "ssp_v51_atomic_proposer_probe")
+    old_module = (
+        load_module(args.old_module, "ssp_v51_atomic_proposer_probe")
+        if "old_v51" in args.arms else None
+    )
+    streams = load_sessions(args.sessions)
+    stream_ids = [
+        value.strip() for value in args.streams.split(",") if value.strip()
+    ]
+    if not stream_ids:
+        stream_id, _states, _replay = reconstruct_prefix_states(args.prefix)
+        stream_ids = [stream_id]
     specs = load_specs(
-        args.prefix, load_sessions(args.sessions),
+        stream_ids, streams,
         args.samples_per_type, args.seed, tuple(args.qtypes),
     )
-    tasks = build_tasks(specs, old_module, args.seed)
+    tasks = build_tasks(specs, old_module, args.seed, tuple(args.arms))
 
     def generate(task: dict) -> dict:
         return call_chat(

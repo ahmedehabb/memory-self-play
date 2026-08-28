@@ -10,13 +10,212 @@ from quarl.memsp.live_proposer import (
     proposer_format_contract_violation,
     question_requests_time,
     temporal_answer_contract_violation,
+    temporal_answer_mechanically_supported,
     temporal_answer_is_bare_relative,
 )
 from quarl.memsp.question_factory import Factory
 from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
     _combine_gate_a_verdict,
+    accumulated_information_entries,
+    deduplicate_exact_memory_entries,
+    deduplicate_exact_writer_operations,
+    parse_and_validate_writer_operations,
 )
+from examples.memsp.probe_stage4_gates_bc import (
+    apply_gate_outcomes,
+    build_summary as build_gate_summary,
+    retrieve_dense_audit_spans,
+)
+import examples.memsp.probe_stage4_gates_bc as gate_probe
+
+
+def test_post_retrieval_synthesis_collects_unique_evidence_only():
+    response = (
+        '<information>[{"id":"m1","fact":"Alice moved."}]</information>'
+        '<information>that query is a near-duplicate of one already searched; '
+        'search a different entity/event or answer from existing evidence.</information>'
+        '<information>[{"id":"m1","fact":"Alice moved."},'
+        '{"id":"m2","fact":"Alice works."}]</information>'
+    )
+
+    assert accumulated_information_entries(response) == [
+        {"id": "m1", "fact": "Alice moved."},
+        {"id": "m2", "fact": "Alice works."},
+    ]
+
+
+def test_all_gate_summary_counts_multihop_necessity_as_strict():
+    base = {
+        "qtype": "multi_hop", "question": "q", "gate_a": "pass",
+        "gate_b": "pass", "gate_c": "pass", "gate_t": "pass",
+    }
+    summary = build_gate_summary([
+        {
+            **base, "gate_mh": "pass",
+            "gate_b_dense_full_evidence_recall": True,
+            "gate_b_dense_hidden_exact": True,
+        },
+        {**base, "question": "q2", "gate_mh": "fail"},
+    ], ["records.jsonl"])
+
+    assert summary["multi_hop"]["all_a_b_c_t_pass"] == 2
+    assert summary["multi_hop"]["all_strict_pass"] == 1
+    assert summary["multi_hop"]["all_strict_pass_with_dense_recall"] == 1
+    assert summary["multi_hop"]["gate_mh"] == {"pass": 1, "fail": 1}
+    assert summary["scope"]["gate_mh_hard_reject"] is True
+
+
+def test_dense_recall_is_not_conflated_with_solver_exactness():
+    base = {
+        "qtype": "multi_hop", "question": "q", "gate_a": "pass",
+        "gate_mh": "pass", "gate_b": "pass", "gate_c": "pass",
+        "gate_t": "pass", "gate_b_dense_full_evidence_recall": True,
+        "gate_b_dense_hidden_exact": False, "gate_b_dense_hidden_f1": 0.6,
+    }
+    summary = build_gate_summary([base], ["records.jsonl"])["multi_hop"]
+
+    assert summary["all_strict_pass"] == 1
+    assert summary["all_strict_pass_with_dense_recall"] == 1
+    assert summary["all_strict_pass_with_dense_solver_f1_ge_0_5"] == 1
+    assert summary["all_strict_pass_with_dense_solver_exact"] == 0
+
+
+def test_gate_b_reports_unmodified_dense_recall_separately_from_oracle_view(
+    monkeypatch,
+):
+    context = {"span_id": "s1:1", "text": "Context"}
+    target = {
+        "span_id": "s1:2", "text": "Retrieved target",
+        "retrieval_context_spans": [context],
+    }
+    gold_missed = {"span_id": "s2:1", "text": "Required but not retrieved"}
+    monkeypatch.setattr(
+        gate_probe, "chronological_spans",
+        lambda sessions, *, span_turns: sessions,
+    )
+    monkeypatch.setattr(
+        gate_probe, "search_raw_turns",
+        lambda corpus, queries, *, topk, limit: ([target], [[{"rank": 1}]]),
+    )
+
+    oracle, dense = retrieve_dense_audit_spans(
+        "question", [gold_missed], [context, target, gold_missed], limit=2,
+    )
+
+    assert [span["span_id"] for span in dense] == ["s1:1", "s1:2"]
+    assert [span["span_id"] for span in oracle] == ["s1:1", "s1:2", "s2:1"]
+
+
+def test_gate_b_dense_corpus_uses_exact_raw_turn_ids(monkeypatch):
+    sessions = [{
+        "session_id": "s4",
+        "timestamp": "27 June 2023",
+        "turns": [
+            {"speaker": "A", "text": f"turn {index}"}
+            for index in range(15)
+        ],
+    }]
+    observed = {}
+
+    def fake_search(corpus, queries, *, topk, limit):
+        observed["ids"] = [span["span_id"] for span in corpus]
+        target = next(span for span in corpus if span["span_id"] == "s4:13")
+        return [target], [[{"rank": 1}]]
+
+    monkeypatch.setattr(gate_probe, "search_raw_turns", fake_search)
+    oracle, dense = retrieve_dense_audit_spans(
+        "What happened?",
+        [{"span_id": "s4:13", "text": "A: turn 13"}],
+        sessions,
+        limit=2,
+    )
+
+    assert "s4:13" in observed["ids"]
+    assert [span["span_id"] for span in dense] == ["s4:13"]
+    assert [span["span_id"] for span in oracle] == ["s4:13"]
+
+
+def test_gate_b_rescues_objectively_proven_relative_date():
+    task = {
+        "qtype": "temporal",
+        "question": "When did Audrey buy toys?",
+        "answer": "16 October 2023",
+        "selected_spans": [{
+            "timestamp": "19 October 2023",
+            "text": "Audrey: I bought toys last Monday.",
+        }],
+        "gate_b_support": {"ok": True, "raw": "<answer>Incorrect</answer>"},
+        "gate_b_hidden": {"ok": True, "raw": "<answer>9 October 2023</answer>"},
+        "gate_c_equivalence": {"ok": True, "raw": "<answer>Incorrect</answer>"},
+    }
+    apply_gate_outcomes(task)
+    assert task["gate_b"] == "pass"
+    assert task["gate_b_reason"] == "temporal_mechanical_rescue"
+
+
+def test_gate_b_full_corpus_quality_rejects_ambiguous_aggregation():
+    task = {
+        "qtype": "multi_hop",
+        "question": "What two activities did Maria do at the shelter?",
+        "answer": "donated a car; gave talks",
+        "selected_spans": [],
+        "gate_b_quality": {
+            "ok": True,
+            "raw": "<verdict>Invalid</verdict><answer>Unknown</answer>",
+        },
+        "gate_b_support": {"ok": True, "raw": "<answer>Correct</answer>"},
+        "gate_b_hidden": {"ok": True, "raw": "<answer>donated a car; gave talks</answer>"},
+        "gate_c_equivalence": {"ok": True, "raw": "<answer>Incorrect</answer>"},
+    }
+    apply_gate_outcomes(task)
+    assert task["gate_b"] == "fail"
+    assert task["gate_b_reason"] == "corpus_quality_invalid"
+
+
+def test_post_retrieval_synthesis_prompt_has_no_search_instruction():
+    prompt = MemSPRayTrainer.SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE.format(
+        information_json='[{"id":"m1","fact":"Alice moved."}]',
+        base_answer="Boston",
+        question="Where did Alice move?",
+    )
+
+    assert "retrieval phase is complete" in prompt
+    assert "do not emit <search>" in prompt
+    assert "Where did Alice move?" in prompt
+    assert "BASE ANSWER:\nBoston" in prompt
+    assert "preserve it when it is supported and complete" in prompt
+    assert "<answer>" in prompt
+
+
+def test_solver_does_not_treat_first_multihop_match_as_complete():
+    prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(
+        question=MemSPRayTrainer._solver_typed_question({
+            "q": "Which games did Ana and Bo prefer?",
+            "qtype": "multi_hop",
+        })
+    )
+    assert "For a singular non-multi-hop question, stop and answer" in prompt
+    assert "For every multi_hop question, never" in prompt
+    assert "issue a second distinct facet query" in prompt
+    assert "first result looks sufficient" in prompt
+    assert "One top-ranked result is not evidence" in prompt
+
+
+def test_solver_preserves_temporal_granularity_and_ordinal_event_identity():
+    prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(
+        question=MemSPRayTrainer._solver_typed_question({
+            "q": "When did Nate win his first tournament?",
+            "qtype": "temporal",
+        })
+    )
+    assert "Preserve the ORIGINAL expression's granularity" in prompt
+    assert "for 'last Friday', 'last week', or 'the weekend after'" in prompt
+    assert "An ordinal such as first, second, third, fourth" in prompt
+    assert "later entry that merely mentions the old event does not move" in prompt
+    assert "make an event-time ledger before answering" in prompt
+    assert "not the entry timestamp" in prompt
+    assert "use that parenthetical value" not in prompt
 
 
 @pytest.mark.parametrize(
@@ -77,6 +276,27 @@ def test_temporal_gate_preserves_mechanical_and_coarse_granularity():
         [{"text": "Maria: I went hiking last weekend."}],
     ) is None
 
+    weekend_span = [{
+        "text": "Maria: I went hiking last weekend.",
+        "timestamp": "7 April 2023",
+    }]
+    assert temporal_answer_contract_violation(
+        "the weekend before 7 April 2023", weekend_span
+    ) is None
+    assert temporal_answer_contract_violation(
+        "the weekend of 1 April 2023", weekend_span
+    ) is None
+    assert temporal_answer_contract_violation(
+        "the weekend of 4 April 2023", weekend_span
+    ) == "incorrect_anchored_weekend"
+    assert temporal_answer_contract_violation(
+        "July 15-16, 2023",
+        [{
+            "text": "Maria: I went hiking last weekend.",
+            "timestamp": "22 July 2023",
+        }],
+    ) == "unsupported_boundary_dates_from_weekend_period"
+
 
 def test_temporal_gate_checks_exact_relative_date_arithmetic():
     spans = [{
@@ -87,6 +307,67 @@ def test_temporal_gate_checks_exact_relative_date_arithmetic():
     assert temporal_answer_contract_violation("29 July 2023", spans) == (
         "incorrect_mechanical_relative_date"
     )
+    assert temporal_answer_mechanically_supported("28 July 2023", spans)
+    assert not temporal_answer_mechanically_supported("29 July 2023", spans)
+
+    last_night = [{
+        "text": "Calvin: I took the Tokyo photo last night.",
+        "timestamp": "16 May 2023",
+    }]
+    assert temporal_answer_contract_violation("15 May 2023", last_night) is None
+    assert temporal_answer_mechanically_supported("15 May 2023", last_night)
+    assert temporal_answer_contract_violation(
+        "14 May 2023", last_night
+    ) == "incorrect_mechanical_relative_date"
+
+
+def test_weekend_form_check_does_not_borrow_an_unrelated_citation_timestamp():
+    spans = [
+        {"text": "Maria: I went hiking last weekend.", "timestamp": ""},
+        {"text": "Dave: I prefer football.", "timestamp": "4 May 2023"},
+    ]
+    assert temporal_answer_contract_violation(
+        "the weekend of 29 April 2023", spans
+    ) is None
+    assert not temporal_answer_mechanically_supported(
+        "the weekend of 29 April 2023", spans
+    )
+
+
+def test_temporal_gate_checks_and_proves_last_year_arithmetic():
+    spans = [{
+        "text": "Maria: Last year I took a solo trip.",
+        "timestamp": "4 May 2023",
+    }]
+    assert temporal_answer_contract_violation("2022", spans) is None
+    assert temporal_answer_contract_violation("2021", spans) == (
+        "incorrect_mechanical_relative_year"
+    )
+    assert temporal_answer_mechanically_supported("2022", spans)
+
+
+def test_temporal_mechanical_year_override_cannot_be_opened_by_extra_citation():
+    spans = [
+        {
+            "text": "Maria: Last year I took a solo trip.",
+            "timestamp": "4 May 2023",
+        },
+        {
+            "text": "Dave: I prefer hiking.",
+            "timestamp": "1 June 2023",
+        },
+    ]
+    assert temporal_answer_mechanically_supported("2022", spans)
+    assert not temporal_answer_mechanically_supported("2019", spans)
+
+    # Two incompatible relative-year anchors are ambiguous, so neither value
+    # receives the positive mechanical override.
+    ambiguous = spans + [{
+        "text": "Ana: Last year I started basketball.",
+        "timestamp": "1 June 2024",
+    }]
+    assert not temporal_answer_mechanically_supported("2022", ambiguous)
+    assert not temporal_answer_mechanically_supported("2023", ambiguous)
 
 
 @pytest.mark.parametrize(
@@ -154,10 +435,67 @@ def test_temporal_proposer_receives_objective_granularity_hints():
     assert "no invented event day" in prompt
 
 
+@pytest.mark.parametrize("qtype", ["single_hop", "temporal", "retention"])
+def test_atomic_proposer_requires_full_bank_retrieval_specific_anchor(qtype):
+    spans = [{
+        "span_id": "s30:1",
+        "session_id": "s30",
+        "source_kind": "historical" if qtype == "retention" else "current",
+        "timestamp": "23 October 2023",
+        "text": "Dave: I restored a car last year and sold it to a collector.",
+    }]
+    prompt = build_proposer_row(
+        "w", "stream", qtype, spans, 0, context_spans=spans
+    )["prompt"][1]["content"]
+
+    assert "long-term bank contains many photos, trips, pets, cars" in prompt
+    assert "the car he later sold to a collector" in prompt
+    assert "recording timestamp" in prompt
+
+
+def test_atomic_proposer_preserves_modality_and_personalizes_public_facts():
+    spans = [{
+        "span_id": "s30:1", "session_id": "s30", "source_kind": "current",
+        "timestamp": "23 October 2023",
+        "text": "Tim: I might visit Edinburgh because I am an Emma Watson fan.",
+    }]
+    single = build_proposer_row(
+        "w", "stream", "single_hop", spans, 0, context_spans=spans
+    )["prompt"][1]["content"]
+    temporal = build_proposer_row(
+        "w", "stream", "temporal", spans, 0, context_spans=spans
+    )["prompt"][1]["content"]
+
+    assert "ask whom Tim is a fan of" in single
+    assert "Maybe" in single and "not a decision" in single
+    assert "supports when it was scheduled, not when it happened" in temporal
+
+
 def test_format_gate_rejects_unresolved_template_placeholder():
     assert proposer_format_contract_violation(
         "What did [Name] do earlier and later?", "aerial yoga; volunteering"
     ) == "unresolved_template_placeholder"
+
+
+@pytest.mark.parametrize("answer", ["It", "Unknown", "that thing"])
+def test_format_gate_defers_apparent_placeholder_answers_to_evidence_gate(answer):
+    # ``It``/``Unknown`` can be real titles or names, while the referent of
+    # ``that thing`` depends on cited context. None is a wire-format defect.
+    assert proposer_format_contract_violation(
+        "What title or locally resolved value was stated?", answer
+    ) is None
+
+
+def test_format_gate_rejects_prompt_local_excerpt_but_not_real_e3_entity():
+    assert proposer_format_contract_violation(
+        "What did Dave say in the first excerpt?", "Berlin"
+    ) == "forbidden_excerpt_reference"
+    assert proposer_format_contract_violation(
+        "Which road did Dave take?", "E3"
+    ) is None
+    assert proposer_format_contract_violation(
+        "What did [A1] represent?", "football"
+    ) == "forbidden_evidence_label_reference"
 
 
 def test_multihop_prompt_does_not_teach_generic_change_wrappers():
@@ -182,12 +520,15 @@ def test_multihop_prompt_does_not_teach_generic_change_wrappers():
     assert "Shared vocabulary alone is not coreference" in prompt
 
 
-def test_gate_a_calibrates_event_identity_and_unresolved_coreference():
+def test_gate_a_general_contract_covers_identity_coreference_and_completeness():
     template = MemSPRayTrainer.SOLVER_QUESTION_QUALITY_TEMPLATE
-    assert "two projects, not one project whose focus changed" in template
-    assert "same person and concrete activity" in template
-    assert "cannot be resolved to the earlier project" in template
-    assert "Repeated generic words such as project, event, support, care" in template
+    assert "unresolved references" in template
+    assert "A plan is not an outcome" in template
+    assert "modifiers may apply only to citations that state them" in template
+    assert "does not identify the same event or object" in template
+    assert "Each citation must contribute a necessary nonredundant value" in template
+    assert "Chronology, repetition, parallel instances" in template
+    assert "Sampled examples do not prove completeness" in template
 
 
 def test_gate_a_rescues_only_temporal_protocol_inconclusive_with_support():
@@ -222,6 +563,20 @@ def test_candidate_support_prompt_resolves_calendar_relations():
     )
     assert "dated timestamp determines its weekday mechanically" in prompt
     assert "resolve 'yesterday', 'last Friday', 'last year'" in prompt
+
+
+def test_multihop_ablation_prompt_forbids_weaker_plausible_substitution():
+    prompt = MemSPRayTrainer.SOLVER_ABLATION_VERIFICATION_TEMPLATE.format(
+        information_json="[]",
+        question="What was the earlier state and later update?",
+        candidate_answer="huge part of my life; had to take a break",
+    )
+
+    assert "LEAVE-ONE-SEMANTIC-NODE-OUT necessity audit" in prompt
+    assert "same specificity" in prompt
+    assert "assertion strength" in prompt
+    assert "question and candidate answer are claims to test" in prompt
+    assert "logically entails a removed prerequisite" in prompt
 
 
 def test_temporal_proposer_prompt_allows_supported_life_stage_granularity():
@@ -265,6 +620,301 @@ def test_prefix_validation_refuses_near_duplicate_gate_without_parity():
 
     with pytest.raises(RuntimeError, match="Refusing mismatched train/validation"):
         run(0.0)
+
+
+def test_prefix_exact_operation_dedup_is_structural_and_provenance_safe():
+    repeated = {
+        "op": "add", "text": "Alice visited Rome",
+        "source_span_ids": ["s1:2"],
+    }
+    different_provenance = {
+        **repeated, "source_span_ids": ["s2:3"],
+    }
+    unique, dropped = deduplicate_exact_writer_operations([
+        repeated, dict(repeated), different_provenance,
+    ])
+
+    assert unique == [{
+        **repeated, "source_span_ids": ["s1:2", "s2:3"],
+    }]
+    assert dropped == 2
+
+    update = {
+        "op": "update", "id": "m4", "update_kind": "progression",
+        "text": "Alice visited Rome", "source_span_ids": ["s3:1"],
+    }
+    unique, dropped = deduplicate_exact_writer_operations([
+        update, different_provenance,
+    ])
+    assert unique == [{
+        **update, "source_span_ids": ["s3:1", "s2:3"],
+    }]
+    assert dropped == 1
+
+
+def test_prefix_exact_memory_dedup_keeps_earliest_id_and_all_evidence():
+    entries = [{
+        "id": "m2", "fact": "Alice likes tea",
+        "source_span_ids": ["s1:1"], "source_sessions": [{"session_id": "s1"}],
+        "history": [],
+    }, {
+        "id": "m9", "fact": "Alice likes tea",
+        "source_span_ids": ["s2:3"], "source_sessions": [{"session_id": "s2"}],
+        "history": [{"fact": "Alice was trying tea", "status": "superseded"}],
+    }]
+
+    unique, dropped = deduplicate_exact_memory_entries(entries)
+
+    assert dropped == 1
+    assert len(unique) == 1
+    assert unique[0]["id"] == "m2"
+    assert unique[0]["source_span_ids"] == ["s1:1", "s2:3"]
+    assert unique[0]["source_sessions"] == [
+        {"session_id": "s1"}, {"session_id": "s2"},
+    ]
+    assert unique[0]["history"] == [
+        {"fact": "Alice was trying tea", "status": "superseded"}
+    ]
+
+
+def test_prefix_candidate_contract_includes_provenance_and_edit_targets():
+    unknown_span = json.dumps({
+        "add": [{"text": "Alice likes tea", "source_span_ids": ["s9:9"]}],
+        "update": [], "delete": [],
+    })
+    _ops, diagnostics = parse_and_validate_writer_operations(
+        unknown_span,
+        allowed_source_span_ids=["s1:1"],
+        addressable_memory_ids=["m1"],
+    )
+    assert diagnostics["contract_valid"] is False
+    assert diagnostics["error"] == "unknown_source_span_ids:['s9:9']"
+
+    hidden_target = json.dumps({
+        "add": [],
+        "update": [{
+            "id": "m2", "update_kind": "progression",
+            "text": "Alice now likes coffee", "source_span_ids": ["s1:1"],
+        }],
+        "delete": [],
+    })
+    _ops, diagnostics = parse_and_validate_writer_operations(
+        hidden_target,
+        allowed_source_span_ids=["s1:1"],
+        addressable_memory_ids=["m1"],
+    )
+    assert diagnostics["contract_valid"] is False
+    assert "m2" in diagnostics["error"]
+
+
+def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    draft = json.dumps({
+        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
+        "update": [], "delete": [],
+    })
+    review = json.dumps({
+        "add": [{"text": "Alice likes tea", "source_span_ids": ["s3:3"]}],
+        "update": [], "delete": [],
+    })
+
+    trainer = SimpleNamespace(
+        disable_near_duplicate_gate=True,
+        stream_sessions={"stream": [{
+            "session_id": "s1",
+            "turns": [{"speaker": "Alice", "text": "I like tea"}],
+        }]},
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        tokenizer=FakeTokenizer(),
+        writer_retrieval_topk=10,
+        writer_native_thinking=True,
+        writer_review_passes=1,
+        writer_review_temperature=0.0,
+        dense_entry_max_tokens=1000,
+        global_steps=0,
+        _prefix_budget=lambda _session, _stream: 100,
+        _writer_reward_contract=lambda: "",
+        _dense_entry_token_count=lambda text: len(text.split()),
+        _prepare_solving_batch_from_data=lambda rows: rows,
+        _generate_role_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
+            batch={"responses": [draft]}
+        ),
+        _review_writer_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
+            batch={"responses": [review]},
+            non_tensor_batch={"extra_info": [{
+                "writer_initial_draft_response": draft,
+                "writer_initial_draft_diagnostics": json.dumps({
+                    "contract_valid": True,
+                }),
+                "writer_review_pass": 1,
+            }]},
+        ),
+    )
+    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
+
+    snapshots, _totals, records, _stats = run(0.0, 1)[0]
+
+    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
+        "Alice likes tea"
+    ]
+    assert records[0]["selected_response_source"] == (
+        "first_pass_contract_fallback"
+    )
+    assert records[0]["review_parse_diagnostics"]["contract_valid"] is False
+    assert records[0]["apply_stats"]["transaction_rejected"] == 0
+
+
+def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    invalid_draft = "<think>unfinished"
+    invalid_review = "<think>also unfinished"
+    recovered = json.dumps({
+        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
+        "update": [], "delete": [],
+    })
+    recovery_rows = []
+
+    def generate(rows, _timing, **kwargs):
+        if kwargs["phase"] == "prefix_refresh_contract_recovery":
+            recovery_rows.extend(rows)
+            return SimpleNamespace(batch={"responses": [recovered] * len(rows)})
+        assert kwargs["phase"] == "prefix_refresh"
+        return SimpleNamespace(batch={"responses": [invalid_draft]})
+
+    trainer = SimpleNamespace(
+        disable_near_duplicate_gate=True,
+        stream_sessions={"stream": [{
+            "session_id": "s1",
+            "turns": [{"speaker": "Alice", "text": "I like tea"}],
+        }]},
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        tokenizer=FakeTokenizer(),
+        writer_retrieval_topk=10,
+        writer_native_thinking=True,
+        writer_review_passes=1,
+        writer_review_temperature=0.0,
+        dense_entry_max_tokens=1000,
+        global_steps=0,
+        _prefix_budget=lambda _session, _stream: 100,
+        _writer_reward_contract=lambda: "",
+        _dense_entry_token_count=lambda text: len(text.split()),
+        _prepare_solving_batch_from_data=lambda rows: rows,
+        _generate_role_trajectories=generate,
+        _review_writer_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
+            batch={"responses": [invalid_review]},
+            non_tensor_batch={"extra_info": [{
+                "writer_initial_draft_response": invalid_draft,
+                "writer_initial_draft_diagnostics": json.dumps({
+                    "contract_valid": False,
+                }),
+                "writer_review_pass": 1,
+            }]},
+        ),
+    )
+    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
+
+    snapshots, _totals, records, _stats = run(0.0, 1)[0]
+
+    assert len(recovery_rows) == 1
+    assert recovery_rows[0]["prompt"][-1]["content"].endswith("/no_think")
+    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
+        "Alice likes tea"
+    ]
+    assert records[0]["selected_response_source"] == "contract_recovery"
+    assert records[0]["contract_recovery_parse_diagnostics"][
+        "contract_valid"
+    ] is True
+
+
+def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    draft = json.dumps({
+        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
+        "update": [], "delete": [],
+    })
+    review = json.dumps({
+        "add": [
+            {
+                "text": f"Alice durable but needlessly verbose fact number {index}",
+                "source_span_ids": ["s1:1"],
+            }
+            for index in range(20)
+        ],
+        "update": [], "delete": [],
+    })
+
+    def generate(_rows, _timing, **kwargs):
+        assert kwargs["phase"] == "prefix_refresh"
+        return SimpleNamespace(batch={"responses": [draft]})
+
+    def review_generation(_generated, _contexts, _timing, **_kwargs):
+        return SimpleNamespace(
+            batch={"responses": [review]},
+            non_tensor_batch={"extra_info": [{
+                "writer_initial_draft_response": draft,
+                "writer_initial_draft_diagnostics": json.dumps({
+                    "contract_valid": True,
+                }),
+                "writer_review_pass": 1,
+            }]},
+        )
+
+    trainer = SimpleNamespace(
+        disable_near_duplicate_gate=True,
+        stream_sessions={"stream": [{
+            "session_id": "s1",
+            "turns": [{"speaker": "Alice", "text": "I like tea"}],
+        }]},
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        tokenizer=FakeTokenizer(),
+        writer_retrieval_topk=10,
+        writer_native_thinking=False,
+        writer_review_passes=1,
+        writer_review_temperature=0.0,
+        dense_entry_max_tokens=1000,
+        global_steps=0,
+        _prefix_budget=lambda _session, _stream: 50,
+        _writer_reward_contract=lambda: "",
+        _dense_entry_token_count=lambda text: len(text.split()),
+        _prepare_solving_batch_from_data=lambda rows: rows,
+        _generate_role_trajectories=generate,
+        _review_writer_trajectories=review_generation,
+    )
+    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
+
+    snapshots, totals, records, _stats = run(0.0, 1)[0]
+
+    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
+        "Alice likes tea"
+    ]
+    assert records[0]["selected_response_source"] == "first_pass_budget_fallback"
+    assert records[0]["review_apply_stats"]["transaction_rejected"] == 1
+    assert records[0]["apply_stats"]["transaction_rejected"] == 0
+    assert totals["stream::transaction_rejected"] == 0
 
 
 def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
@@ -431,7 +1081,7 @@ def test_gate_c_equivalence_row_contains_answers_but_no_evidence():
     assert rows[0]["extra_info"]["tools_kwargs"] == {}
 
 
-def test_gate_b_does_not_repeat_quality_vote_and_gate_c_compares_hidden_answer():
+def test_gate_b_audits_full_corpus_quality_and_gate_c_compares_hidden_answer():
     calls = []
     state = {}
 
@@ -450,7 +1100,7 @@ def test_gate_b_does_not_repeat_quality_vote_and_gate_c_compares_hidden_answer()
         responses = (
             [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>Rex</answer>",
+                "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<answer>Unknown</answer>",
             ]
             if state["phase"] == "evidence"
@@ -506,7 +1156,7 @@ def test_gate_b_does_not_repeat_quality_vote_and_gate_c_compares_hidden_answer()
     evidence_kwargs = calls[0][1]
     support_kwargs = calls[1][1]
     assert evidence_kwargs["direct_question_quality_flags"] == [
-        True, False, False,
+        True, True, False,
     ]
     assert support_kwargs["direct_verification_predictions"] == [
         None, None, "Unknown",
@@ -515,9 +1165,9 @@ def test_gate_b_does_not_repeat_quality_vote_and_gate_c_compares_hidden_answer()
         "candidate_hidden_quality_plus_direct_support"
     )
     assert gate_b[0]["verification_mode"] == (
-        "candidate_hidden_answer_plus_direct_support"
+        "full_corpus_quality_and_answer_plus_direct_support"
     )
-    assert "question_quality_verdict_samples" not in gate_b[0]
+    assert gate_b[0]["question_quality_verdict_samples"] == ["valid"]
     assert gate_c[0]["verification_mode"] == (
         "candidate_hidden_public_prior_answer_equivalence"
     )
