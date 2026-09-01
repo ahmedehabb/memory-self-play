@@ -8,17 +8,19 @@
 set -euxo pipefail
 ulimit -n 65535
 
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
-REPO=$WS/projects/harness/SSP
-VERL=$WS/projects/harness/verl
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/../../scripts/ssp_runtime.sh"
+ssp_activate
+WS=$SSP_WORKSPACE_ROOT
+REPO=${DATA_REPO_OVERRIDE:-$SSP_REPO_ROOT}
+VERL=$SSP_VERL_ROOT
 # Long validation/training processes must import and execute one immutable code
 # revision.  Launchers that create a snapshot set SSP_CODE_ROOT to it; direct
 # interactive runs retain the historical repository-root behavior.
-CODE_ROOT=${SSP_CODE_ROOT:-$REPO}
-source $WS/miniconda3/etc/profile.d/conda.sh
-conda activate "$WS/miniconda3/envs/ssp_ms3"
+CODE_ROOT=${SSP_CODE_ROOT:-${REPO_OVERRIDE:-$SSP_REPO_ROOT}}
 
-HF_HOME_ROOT=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_home
+HF_HOME_ROOT=${HF_HOME_ROOT:-$SSP_HF_HOME}
 HF_HUB_ROOT=$HF_HOME_ROOT/hub
 # Never choose an arbitrary cached revision. An explicit ACTOR_PATH is
 # preferred; auto-resolution is allowed only when exactly one snapshot exists.
@@ -148,13 +150,30 @@ SEARCH_IP=${SEARCH_IP:-hkn1956}
 # back to a stale node and was only discovered after model initialization.
 MEMORY_SERVER_URL=${MEMORY_SERVER_URL:-${MEMORY_URL:-http://${SEARCH_IP}:8101}}
 
+# LD_LIBRARY_PATH=$CONDA_PREFIX/lib (exported by the caller for GPU library
+# loading) makes the system curl binary pick up a conda-bundled libssl that
+# conflicts with /lib64/libldap.so.2 ("symbol lookup error: undefined symbol:
+# EVP_md2") on this cluster's system libraries -- curl fails regardless of
+# whether the service is actually up. Use the already-activated Python's own
+# urllib instead.
+http_get() {
+    python3 -c "
+import sys, urllib.request
+try:
+    print(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())
+except Exception as exc:
+    print(f'{type(exc).__name__}: {exc}', file=sys.stderr)
+    sys.exit(1)
+" "$1"
+}
+
 # Fail before allocating Ray/FSDP state when any configured replica is wrong.
 # Skipped entirely when no judge is configured (the default -- see above).
 if [[ -n "$JUDGE_BASE_URLS" ]]; then
     IFS=',' read -ra JUDGE_ENDPOINTS <<<"$JUDGE_BASE_URLS"
     for JUDGE_ENDPOINT in "${JUDGE_ENDPOINTS[@]}"; do
         JUDGE_ENDPOINT=${JUDGE_ENDPOINT//[[:space:]]/}
-        JUDGE_MODELS_JSON=$(curl -fsS --max-time 10 "${JUDGE_ENDPOINT%/}/models") || {
+        JUDGE_MODELS_JSON=$(http_get "${JUDGE_ENDPOINT%/}/models") || {
             echo "Judge service is unreachable: ${JUDGE_ENDPOINT}" >&2
             exit 2
         }
@@ -165,7 +184,7 @@ if [[ -n "$JUDGE_BASE_URLS" ]]; then
         }
     done
 fi
-curl -fsS --max-time 10 "${MEMORY_SERVER_URL%/}/openapi.json" >/dev/null || {
+http_get "${MEMORY_SERVER_URL%/}/openapi.json" >/dev/null || {
     echo "Memory service is unreachable: ${MEMORY_SERVER_URL}" >&2
     exit 2
 }
@@ -190,15 +209,33 @@ export HF_HUB_OFFLINE=1
 # The datasets-cache growth itself is still unbounded at the source -- this is
 # a location change, not a fix for the leak. Model resolution is separately
 # pinned below to the populated workspace hub.
-export HF_DATASETS_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/datasets
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-$SSP_CACHE_ROOT/huggingface/datasets}
 # All Hugging Face model resolution is pinned to the shared workspace hub.
 # Set both current and compatibility names so child processes cannot silently
 # fall back to the user-home cache.
 export HF_HOME=$HF_HOME_ROOT
 export HF_HUB_CACHE=$HF_HUB_ROOT
 export HUGGINGFACE_HUB_CACHE=$HF_HUB_ROOT
-export XDG_CACHE_HOME=$WS/cache/xdg
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SSP_CACHE_ROOT/xdg}
 export VLLM_NO_USAGE_STATS=1
+# Every generation-only sub-stage that conditionally retries a FILTERED
+# subset of a batch (multi-hop search-serialization/plan/formatter repairs,
+# graph node/edge retries, etc. -- quarl/trainer/ppo/memsp_ray_trainer.py's
+# many `retry_batch = self._prepare_solving_batch_from_data(retry_rows)`
+# call sites) can produce a batch whose size isn't a multiple of
+# trainer.n_gpus_per_node: DataProto.chunk() hard-asserts equal division
+# unless padding is enabled, and none of quarl's own DataProto construction
+# opts in per-instance. This is a latent bug in EVERY such retry call site,
+# old literal pipeline included -- it just hadn't been hit before the graph
+# architecture's node-retry path drew a 2-item pending set against 4 GPUs
+# (smoke_gate_20260829_015: "AssertionError: only support equal chunk. Got
+# size of DataProto 2 and chunk 4."). Fixed globally via verl's own
+# supported escape hatch rather than patching each call site individually:
+# this pads to the next multiple of chunks before dispatch and transparently
+# strips the padding back off the collected result (verl/single_controller/
+# ray/base.py's _padding_size_key round-trip), so it's a no-op whenever a
+# batch already happens to divide evenly.
+export VERL_AUTO_PADDING=TRUE
 mkdir -p "$XDG_CACHE_HOME"
 # Triton (PyTorch/vLLM/sglang kernel compiler) defaults its compile cache to
 # $HOME/.triton/cache -- same quota-limited filesystem as the datasets cache
@@ -210,9 +247,9 @@ mkdir -p "$XDG_CACHE_HOME"
 # directly: it reads TRITON_HOME (falling back to Path.home()), NOT
 # TRITON_CACHE_DIR -- an initial edit set the wrong variable and would have
 # silently done nothing; caught by checking the real source before trusting it.
-export TRITON_HOME=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/triton
-export TORCH_EXTENSIONS_DIR=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/torch_extensions
-export HF_XET_CACHE=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3/hf_cache/xet
+export TRITON_HOME=${TRITON_HOME:-$SSP_CACHE_ROOT/triton}
+export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-$SSP_CACHE_ROOT/torch_extensions}
+export HF_XET_CACHE=${HF_XET_CACHE:-$SSP_CACHE_ROOT/huggingface/xet}
 # TMPDIR and Ray's own temp dir are already correctly set by Slurm to a
 # per-job local NVMe scratch disk (/scratch/slurm_tmpdir/job_<id>, 14TB,
 # ~1% used at last check) -- verified, not a risk, no override needed.
@@ -220,12 +257,29 @@ unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES
 # module CUDA 12.4 libs shadow the cu126 pip wheels (nvJitLink symbol mismatch).
 # Rebuild LD_LIBRARY_PATH from the pip nvidia wheel libs so subprocesses
 # (torch_memory_saver LD_PRELOAD, sglang engine) resolve consistent cu126 libs.
-NVLIBS=$(ls -d $WS/miniconda3/envs/ssp_ms3/lib/python3.10/site-packages/nvidia/*/lib 2>/dev/null | tr '\n' ':')
-export LD_LIBRARY_PATH="${NVLIBS}$WS/miniconda3/envs/ssp_ms3/lib"
+NVLIBS=$(find "$CONDA_PREFIX/lib/python3.10/site-packages/nvidia" \
+    -mindepth 2 -maxdepth 2 -type d -name lib -printf '%p:' 2>/dev/null || true)
+export LD_LIBRARY_PATH="${NVLIBS}${CONDA_PREFIX}/lib"
+export VERL_CONFIG_DIR=$VERL/verl/trainer/config
 # triton JIT must not use the Intel compiler (links libsvml, gone without module paths)
 export CC=gcc CXX=g++
 export TRITON_CACHE_DIR=$OUTPUT_DIR/triton_cache
 rm -rf "$TRITON_CACHE_DIR"
+# torch._inductor.triton_bundler.TritonBundler.read_and_emit does
+# os.replace(tmp_dir, directory) to materialize a compiled kernel's cache
+# entry -- os.replace cannot atomically overwrite an existing *non-empty*
+# directory on POSIX, so two concurrent compiles of the identical kernel
+# racing for the same cache key crash the loser with FileExistsError. Seen
+# both across this colocated hybrid engine's per-GPU-rank processes AND,
+# even after giving each rank's PID its own cache subdirectory
+# (quarl/worker/fsdp_worker.py), *within a single process* -- SGLang's
+# TpModelWorkerClient runs its own compile from a background thread that
+# can race the main thread's compile of the same kernel, and both threads
+# share one process's env var / cache directory. Bundling triton binaries
+# into the FX graph cache is the specific feature that does this
+# non-atomic directory replace; disabling just that (not the whole FX
+# graph cache) avoids the crash while keeping graph-level caching.
+export TORCHINDUCTOR_BUNDLE_TRITON_INTO_FX_GRAPH_CACHE=0
 
 TOOL_CONFIG_SOURCE=$CODE_ROOT/examples/sglang_multiturn/config/tool_config/memory_search_tool_config.yaml
 # Every concurrent run owns its resolved endpoints. Mutating the repository-wide
@@ -409,8 +463,59 @@ PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 # otherwise-valid session transactions. Exact-op dedup plus 0.60 removed every
 # budget rejection and raised complete official-provenance coverage on all
 # three conversations without exceeding the same dynamically stated budget.
-PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.60}
+# 2026-08-31/09-01: real 20/20-completion training since then established
+# 0.85 as the actual peak, not 0.60/0.75 -- round 1 (0.60->0.75: F1
+# 0.3671->0.4325) then round 2 pushed further (0.75: 0.4468/0.4439/0.4485
+# across 3 replicates; 0.85 (B2): 0.4551, the best full-completion run to
+# date; 0.90: 0.4361, confirming 0.85 is the peak not a monotonic ramp).
+# Proven by repeated trial, so it's the default now -- a proven value must
+# not depend on every future launcher remembering to override it.
+PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.85}
+# rl_config.yaml's own default is the bare HF repo id "BAAI/bge-small-en-v1.5",
+# which RawSessionDenseRetriever (quarl/memsp/multihop_literal.py) resolves via
+# AutoTokenizer.from_pretrained at the first real training step (not the
+# pre-train validation pass, which never reaches this code path) -- under this
+# launcher's HF_HUB_OFFLINE=1/TRANSFORMERS_OFFLINE=1 that raises
+# LocalEntryNotFoundError, since the flat `hf download --local-dir` layout
+# this project uses is not in HF's resolvable cache. Point it at the same
+# local copy launch_smoke_gate.sh/launch_overfit_ladder.sh already pass to the
+# standalone memory_server.py via --embedding_model (see program.md 2026-08-29
+# "5th launcher bug").
+# Real Hydra path is memsp.m7.multi_hop.raw_session_embedding_model --
+# multi_hop nests under memsp.m7, not directly under memsp (easy to
+# miscount by eye in rl_config.yaml across a 150-line gap; confirmed with
+# `python -m quarl.main_rl --cfg job`). A plain `memsp.multi_hop.foo=` override
+# doesn't error, it silently creates an unused sibling key.
+RAW_SESSION_EMBEDDING_MODEL=${RAW_SESSION_EMBEDDING_MODEL:-$SSP_MODEL_ROOT/bge-small-en-v1.5}
+# 2026-09-01: writer's own memory-retrieval scorer. ON by default -- dense
+# has already proven out best by trial; a proven ingredient must not depend
+# on every future launcher remembering to flip a flag. Set
+# WRITER_RETRIEVAL_DENSE=false explicitly to fall back to BM25. Same local
+# embedding-model path convention as RAW_SESSION_EMBEDDING_MODEL above --
+# avoids a second HF network fetch under HF_HUB_OFFLINE=1.
+WRITER_RETRIEVAL_DENSE=${WRITER_RETRIEVAL_DENSE:-true}
+WRITER_RETRIEVAL_EMBEDDING_MODEL=${WRITER_RETRIEVAL_EMBEDDING_MODEL:-$SSP_MODEL_ROOT/bge-small-en-v1.5}
+WRITER_RETRIEVAL_EMBEDDING_DEVICE=${WRITER_RETRIEVAL_EMBEDDING_DEVICE:-cpu}
+# Expose every inference-time graph opportunity knob to launchers. These do not
+# alter PPO math; they only control how many raw-session search/node/edge
+# attempts precede the trainable answer-hiding formatter. Keeping them as
+# explicit environment axes lets inference audits measure acceptance/cost before
+# committing a future H200 training recipe.
+MULTIHOP_GENERATION_ARCHITECTURE=${MULTIHOP_GENERATION_ARCHITECTURE:-raw_session_graph_discovery}
+MULTIHOP_SEARCHES_PER_WINDOW=${MULTIHOP_SEARCHES_PER_WINDOW:-3}
+MULTIHOP_HITS_PER_SEARCH=${MULTIHOP_HITS_PER_SEARCH:-6}
+MULTIHOP_SEARCH_SERIALIZATION_RETRIES=${MULTIHOP_SEARCH_SERIALIZATION_RETRIES:-1}
+MULTIHOP_REFINEMENTS_PER_WINDOW=${MULTIHOP_REFINEMENTS_PER_WINDOW:-1}
+MULTIHOP_PLAN_RETRIES=${MULTIHOP_PLAN_RETRIES:-2}
+MULTIHOP_FORMATTER_RETRIES=${MULTIHOP_FORMATTER_RETRIES:-2}
+MULTIHOP_GRAPH_NODE_RETRIES=${MULTIHOP_GRAPH_NODE_RETRIES:-1}
+MULTIHOP_GRAPH_EDGE_RETRIES=${MULTIHOP_GRAPH_EDGE_RETRIES:-1}
+MULTIHOP_GRAPH_REQUIRE_RELATION_KIND_COMPATIBILITY=${MULTIHOP_GRAPH_REQUIRE_RELATION_KIND_COMPATIBILITY:-false}
+MULTIHOP_GRAPH_NODE_MAX_TOKENS=${MULTIHOP_GRAPH_NODE_MAX_TOKENS:-8192}
+MULTIHOP_GRAPH_EDGE_MAX_TOKENS=${MULTIHOP_GRAPH_EDGE_MAX_TOKENS:-6144}
 QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}  # ANTIPATTERNS.md #4
+QPROP_TEMPERATURE=${QPROP_TEMPERATURE:-0.8}
+SOLVER_TEMPERATURE=${SOLVER_TEMPERATURE:-1.0}
 # Requested share of each self-play question type. Empty keeps rl_config.yaml's
 # own default; set it to a Hydra dict literal to make the curriculum an explicit
 # per-arm axis, e.g.
@@ -424,6 +529,7 @@ SOLVER_BRANCH_FILTER=${SOLVER_BRANCH_FILTER:-frontier}  # ANTIPATTERNS.md #2
 FRONTIER_LO=${FRONTIER_LO:-0.05}
 FRONTIER_HI=${FRONTIER_HI:-0.95}
 QPROP_ADV_ESTIMATOR=${QPROP_ADV_ESTIMATOR:-reinforce_plus_plus}
+INFERENCE_ONLY=${INFERENCE_ONLY:-false}
 TOTAL_STEPS=${TOTAL_STEPS:-60}
 # Whichever of total_epochs/total_training_steps is hit first stops training.
 # The default of 10 assumes the default (larger) TRAIN_FILE. With the small
@@ -438,7 +544,22 @@ TEST_FREQ=${TEST_FREQ:-10}
 BATCH_SIZE=${BATCH_SIZE:-8}
 MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
 N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-4}
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-8192}
+# veRL's inherited `ray_init.num_cpus: null` means "use every detected CPU"
+# and its own config warns this can hang under Slurm. Real held-allocation
+# attempts on cn08/cn16/cn35 all lost raylet during the first worker
+# registration before model initialization. Launch wrappers therefore set an
+# explicit affinity-derived budget; keep null only for historical/direct runs.
+RAY_NUM_CPUS=${RAY_NUM_CPUS:-null}
+# 2026-09-01: PREFIX_BUDGET_RATIO's default is now 0.85 (see above); a real
+# crash was hit at that ratio -- NotImplementedError: sequence_length=8195
+# is larger than max_length=8192 -- because the online-refreshed memory
+# prefix at 0.85 built a prompt 3 tokens over the old 8192 cap (data.
+# truncation=error is deliberately strict, no silent truncation). The
+# memory bank only grows with more sessions ingested, so this risk gets
+# MORE likely later in training, not less. 9216 gives real headroom;
+# bundled with the budget_ratio default bump since 0.85 without this fix
+# reproduces that exact crash by default.
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-9216}
 # Qwen3 native thinking shares this pooled budget with the final JSON/tool
 # output. Live w8 still truncated most writer JSON at 4096, so the engine
 # reserves 6144 while per-role caps below keep solver/proposer at 4096.
@@ -447,10 +568,11 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-6144}
 # envelope for the exhaustive writer JSON that was visibly truncating.
 TRAINABLE_MAX_NEW_TOKENS=${TRAINABLE_MAX_NEW_TOKENS:-4096}
 WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
-# Strict JSON transactions are more reliable without spending the shared
-# response budget on hidden reasoning. Historical arms can explicitly restore
-# native thinking for matched reproduction.
-WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-false}
+# Standing experiment rule: every fresh Qwen3 run keeps writer thinking on.
+# Historical no-think arms may only be reproduced by an explicit override;
+# they must never be selected by a launcher's default.
+WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
+WRITER_TRUST_UPDATE_CONTENT=${WRITER_TRUST_UPDATE_CONTENT:-false}
 PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
@@ -565,6 +687,15 @@ FREE_CACHE_ENGINE=${FREE_CACHE_ENGINE:-False}
 # every SGLang rollout configuration.
 unset PYTORCH_CUDA_ALLOC_CONF
 FSDP_TYPE=${FSDP_TYPE:-fsdp}
+# CPU offload was originally unconditional. On four H100s, Gate 020/021 were
+# killed by the host-memory cgroup at the first writer optimizer update while
+# each GPU still had 33--37 GiB free. Keep historical defaults reproducible,
+# but expose the three residency choices so a no-offload H100 smoke can move
+# actor parameters/Adam state onto the GPUs instead of repeating that host OOM.
+ACTOR_PARAM_OFFLOAD=${ACTOR_PARAM_OFFLOAD:-true}
+ACTOR_OPTIMIZER_OFFLOAD=${ACTOR_OPTIMIZER_OFFLOAD:-true}
+ACTOR_FSDP_OFFLOAD_POLICY=${ACTOR_FSDP_OFFLOAD_POLICY:-true}
+REF_PARAM_OFFLOAD=${REF_PARAM_OFFLOAD:-true}
 USE_KL_LOSS=${USE_KL_LOSS:-true}
 # Keep the optimizer-safe upstream FP32 actor default for training, but allow
 # validation-only launchers to load checkpoint parameters directly in BF16.
@@ -580,6 +711,7 @@ FSDP_MODEL_DTYPE=${FSDP_MODEL_DTYPE:-null}
 # Standard SGLang SPMD rollout below. The old `sglang_async` name is only a
 # deprecated alias for this same QuarkSGLangRollout implementation.
 python3 -m quarl.main_rl \
+    ray_init.num_cpus=${RAY_NUM_CPUS} \
     quark.task_type=quark_deep_search \
     algorithm.adv_estimator=grpo \
     data.train_files=${TRAIN_FILES_STR} \
@@ -610,9 +742,9 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
-    actor_rollout_ref.actor.fsdp_config.param_offload=True \
-    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
-    actor_rollout_ref.actor.fsdp_config.offload_policy=True \
+    actor_rollout_ref.actor.fsdp_config.param_offload=${ACTOR_PARAM_OFFLOAD} \
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD} \
+    actor_rollout_ref.actor.fsdp_config.offload_policy=${ACTOR_FSDP_OFFLOAD_POLICY} \
     +actor_rollout_ref.actor.fsdp_config.model_dtype=${FSDP_MODEL_DTYPE} \
     actor_rollout_ref.actor.clip_ratio_high=0.285 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
@@ -633,7 +765,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
     actor_rollout_ref.ref.strategy=${FSDP_TYPE} \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.ref.fsdp_config.param_offload=True \
+    actor_rollout_ref.ref.fsdp_config.param_offload=${REF_PARAM_OFFLOAD} \
     algorithm.use_kl_in_reward=False \
     algorithm.kl_ctrl.kl_coef=0.001 \
     algorithm.kl_penalty='low_var_kl' \
@@ -692,10 +824,12 @@ python3 -m quarl.main_rl \
     self_play.proposer.format_penalty=0 \
     self_play.proposer.n=${WRITER_N} \
     self_play.proposer.reward_type=1-acc \
+    self_play.proposer.temperature=${QPROP_TEMPERATURE} \
     self_play.proposer.right=1.0 \
     self_play.proposer.left=0.0 \
     self_play.extraction_failure.strategy=reuse \
     self_play.solver.enable=True \
+    self_play.solver.temperature=${SOLVER_TEMPERATURE} \
     self_play.dynamic_sampling.enable=False \
     self_play.reward_dynamic_sampling.enable=False \
     self_play.use_search_terms_filter=False \
@@ -712,6 +846,7 @@ python3 -m quarl.main_rl \
     memsp.questions_per_dialog=${QUESTIONS_PER_DIALOG} \
     memsp.memory_budget_tokens=1024 \
     memsp.stage=4 \
+    memsp.inference_only=${INFERENCE_ONLY} \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
     memsp.writer_delta_f1=${WRITER_DELTA_F1} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
@@ -721,6 +856,7 @@ python3 -m quarl.main_rl \
     memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
     memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
+    memsp.writer_trust_update_content=${WRITER_TRUST_UPDATE_CONTENT} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.writer_review_passes=${WRITER_REVIEW_PASSES} \
     memsp.writer_review_temperature=${WRITER_REVIEW_TEMPERATURE} \
@@ -747,6 +883,22 @@ python3 -m quarl.main_rl \
     memsp.prefix_refresh.max_new_tokens=${PREFIX_MAX_NEW_TOKENS} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
+    memsp.m7.multi_hop.raw_session_embedding_model=${RAW_SESSION_EMBEDDING_MODEL} \
+    memsp.writer_retrieval_dense=${WRITER_RETRIEVAL_DENSE} \
+    memsp.writer_retrieval_embedding_model=${WRITER_RETRIEVAL_EMBEDDING_MODEL} \
+    memsp.writer_retrieval_embedding_device=${WRITER_RETRIEVAL_EMBEDDING_DEVICE} \
+    memsp.m7.multi_hop.generation_architecture=${MULTIHOP_GENERATION_ARCHITECTURE} \
+    memsp.m7.multi_hop.searches_per_window=${MULTIHOP_SEARCHES_PER_WINDOW} \
+    memsp.m7.multi_hop.hits_per_search=${MULTIHOP_HITS_PER_SEARCH} \
+    memsp.m7.multi_hop.search_serialization_retries=${MULTIHOP_SEARCH_SERIALIZATION_RETRIES} \
+    memsp.m7.multi_hop.refinements_per_window=${MULTIHOP_REFINEMENTS_PER_WINDOW} \
+    memsp.m7.multi_hop.plan_retries=${MULTIHOP_PLAN_RETRIES} \
+    memsp.m7.multi_hop.formatter_retries=${MULTIHOP_FORMATTER_RETRIES} \
+    memsp.m7.multi_hop.graph_node_retries=${MULTIHOP_GRAPH_NODE_RETRIES} \
+    memsp.m7.multi_hop.graph_edge_retries=${MULTIHOP_GRAPH_EDGE_RETRIES} \
+    memsp.m7.multi_hop.graph_require_relation_kind_compatibility=${MULTIHOP_GRAPH_REQUIRE_RELATION_KIND_COMPATIBILITY} \
+    memsp.m7.multi_hop.graph_node_max_tokens=${MULTIHOP_GRAPH_NODE_MAX_TOKENS} \
+    memsp.m7.multi_hop.graph_edge_max_tokens=${MULTIHOP_GRAPH_EDGE_MAX_TOKENS} \
     memsp.m7.enable=${LIVE_PROPOSER} \
     memsp.m7.train_updates=${TRAIN_PROPOSER_UPDATES} \
     memsp.m7.adv_estimator=${QPROP_ADV_ESTIMATOR} \

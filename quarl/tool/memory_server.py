@@ -147,6 +147,14 @@ class WriteEntry(BaseModel):
     history: List[dict] = Field(default_factory=list)
     storage_kind: Optional[Literal["semantic", "lossless_source_ledger"]] = None
     update_kind: Literal["progression", "correction", "refinement"] = "progression"
+    # delete-only, optional: names a surviving id this entry's content is
+    # fully covered by (typically because a sibling UPDATE in the same
+    # transaction just rewrote that entry to include it). Lets the writer
+    # manually consolidate two partial, overlapping entries with only
+    # UPDATE+DELETE -- no dedicated CONSOLIDATE op required. When set, the
+    # deleted entry's content is captured into the survivor's own history
+    # before removal, exactly like CONSOLIDATE does for its combined ids.
+    absorbed_into: Optional[str] = None
 
 
 class WriteRequest(BaseModel):
@@ -174,6 +182,16 @@ class WriteRequest(BaseModel):
     # Defaults to False (gate active) for every arm that doesn't explicitly
     # opt out.
     near_duplicate_gate_disabled: bool = False
+    # Default (False): only an exact no-op or a pure numeric-slot change is
+    # trusted to apply an UPDATE destructively; anything else is preserved as
+    # a disconnected fresh ADD (see validate_update's docstring for the full
+    # history -- an external judge and trusting the writer's own update_kind
+    # label were both explicitly ruled out; this flag was chosen instead).
+    # When True, any UPDATE with a genuinely different, non-empty new fact is
+    # trusted and applied via merge_structured_entry, which always preserves
+    # the OLD fact in the entry's own history (rendered to the solver, never
+    # silently dropped) rather than discarding it.
+    trust_content_update: bool = False
 
 
 class EpisodeRequest(BaseModel):
@@ -461,6 +479,13 @@ def write(req: WriteRequest):
         # one accidental restatement. Every other op in the same transaction
         # still applies normally.
         skipped_near_duplicates = []
+        # absorbed_into must name a survivor, not another id also being
+        # deleted in this same transaction (order-independent: computed once
+        # up front, not as edited_ids accumulates during the loop below).
+        delete_ids_in_transaction = {
+            raw.id for raw in req.entries
+            if not isinstance(raw, str) and raw.op == "delete"
+        }
         for raw in req.entries:
             e = WriteEntry(text=raw) if isinstance(raw, str) else raw
             op = e.op
@@ -545,7 +570,10 @@ def write(req: WriteRequest):
                         "error": "update history is server-owned",
                     })
                 operation = e.model_dump()
-                valid_update, update_reason = validate_update(staged[e.id], operation)
+                valid_update, update_reason = validate_update(
+                    staged[e.id], operation,
+                    trust_content_update=req.trust_content_update,
+                )
                 # The writer chooses update_kind, so it cannot be a security
                 # boundary for destructive replacement.  Preserve every update
                 # that fails the same-event/state structural check, regardless
@@ -590,9 +618,49 @@ def write(req: WriteRequest):
                         "ok": False,
                         "error": "delete contains ignored content fields",
                     })
+                if e.absorbed_into is not None:
+                    if not _CANONICAL_MEMORY_ID_RE.fullmatch(e.absorbed_into):
+                        return reject({
+                            "ok": False,
+                            "error": f"delete: invalid absorbed_into {e.absorbed_into!r}",
+                        })
+                    if e.absorbed_into == e.id:
+                        return reject({
+                            "ok": False,
+                            "error": f"delete: absorbed_into cannot equal id {e.id!r}",
+                        })
+                    if e.absorbed_into not in addressable_ids:
+                        return reject({
+                            "ok": False,
+                            "error": f"delete: unknown absorbed_into id {e.absorbed_into!r}",
+                        })
+                    if e.absorbed_into in delete_ids_in_transaction:
+                        return reject({
+                            "ok": False,
+                            "error": f"delete: absorbed_into {e.absorbed_into!r} is also being deleted",
+                        })
+                    # Manual UPDATE+DELETE consolidation: this entry's content
+                    # is judged fully redundant with (or just folded into, by
+                    # a sibling UPDATE) the survivor. Capture it into the
+                    # survivor's own history before removing the id, exactly
+                    # like CONSOLIDATE does for its combined ids -- never a
+                    # bare, unrecoverable delete.
+                    source = normalize_entry(staged[e.id])
+                    survivor = normalize_entry(staged[e.absorbed_into])
+                    survivor["history"] = survivor["history"] + [{
+                        "fact": source["fact"],
+                        "source_sessions": source["source_sessions"],
+                        "source_span_ids": source["source_span_ids"],
+                        "status": "merged_source",
+                    }]
+                    staged[e.absorbed_into] = survivor
+                    touched_ids.append(e.absorbed_into)
                 del staged[e.id]
                 edited_ids.add(e.id)
-                results.append({"op": "delete", "id": e.id})
+                results.append({
+                    "op": "delete", "id": e.id,
+                    **({"absorbed_into": e.absorbed_into} if e.absorbed_into else {}),
+                })
 
         # Reject (never truncate) an add/update whose rendered document text
         # would exceed the dense encoder's own architectural limit -- the

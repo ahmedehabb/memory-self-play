@@ -1,9 +1,28 @@
+import asyncio
 import logging
 import math
 import os
 import warnings
 from contextlib import contextmanager
 from functools import partial
+
+if os.environ.get("TRITON_CACHE_DIR"):
+    # torch._inductor.triton_bundler.TritonBundler.read_and_emit does a raw
+    # os.replace(tmp_dir, directory) into this path. os.replace cannot
+    # atomically overwrite a non-empty directory, so when this node's
+    # several colocated FSDP+SGLang WorkerDict ranks compile the same
+    # kernel around the same time and race to materialize the same cache
+    # key, the loser gets FileExistsError and the whole step dies (seen on
+    # smoke_gate_20260829_013: identical to the well-known multi-rank
+    # torch.compile-on-shared-cache-dir race). This is a separate cache
+    # from triton's own pluggable CacheManager -- sglang's
+    # maybe_set_triton_cache_manager()/TRITON_CACHE_MANAGER fix (verl's
+    # sglang_rollout.py) does not cover it. Fixed the same way: give every
+    # OS process (one per GPU rank in this colocated hybrid engine) its own
+    # subdirectory, keyed by pid, before anything imports triton/inductor.
+    os.environ["TRITON_CACHE_DIR"] = os.path.join(
+        os.environ["TRITON_CACHE_DIR"], f"pid{os.getpid()}"
+    )
 
 import torch
 import torch.distributed
@@ -15,7 +34,7 @@ from verl.workers.fsdp_workers import (
     ActorRolloutRefWorker,
 )
 from verl.single_controller.base.decorator import (
-    make_nd_compute_dataproto_dispatch_fn,
+    Dispatch,
     register,
 )
 
@@ -23,6 +42,23 @@ from quarl.utils.patch.chat_template import switch_apply_chat_template
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def ensure_current_event_loop():
+    """Return a loop for synchronous veRL sharding-manager entry points.
+
+    Alibaba SSP's pinned veRL revision calls ``asyncio.get_event_loop()``
+    from a synchronous Ray worker thread.  Current uvloop policies no longer
+    create that loop implicitly, so establish it explicitly when absent.
+    """
+    try:
+        return asyncio.get_event_loop()
+    except RuntimeError as error:
+        if "There is no current event loop" not in str(error):
+            raise
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return loop
 
 
 @contextmanager
@@ -155,7 +191,37 @@ def fingerprint_cosine_parts(current: torch.Tensor, previous: torch.Tensor):
 
 
 class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
-    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    # Temporary diagnostic (same investigation as update_actor's memory log
+    # below): traces every SGLang generate_sequences call's device memory
+    # across one full training step, to test whether SGLang's own KV-cache
+    # pool (the ~28GB not tracked by torch.cuda.memory_reserved -- see
+    # program.md 2026-08-29 "smoke gate 020" entry) grows across the many
+    # sequential rollout calls one step makes (node extraction, edge
+    # discovery/challenge/necessity, solver, writer, writer review, ...)
+    # rather than staying flat between calls. `torch.cuda.memory_allocated`
+    # already proved Python/PyTorch tensors are released correctly between
+    # calls (0.03GB right before the writer update) -- this checks the
+    # separate, SGLang-managed footprint the same way `update_actor`'s log
+    # already checks the FSDP/PyTorch side. Remove once root-caused; see
+    # program.md 2026-08-29 entries.
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def generate_sequences(self, prompts):
+        phase = prompts.meta_info.get("phase", "unknown")
+        log_gpu_memory_usage(
+            f"Before generate_sequences (phase={phase}, rows={len(prompts)})",
+            logger=logger, level=logging.INFO, rank=None,
+        )
+        output = super().generate_sequences(prompts)
+        log_gpu_memory_usage(
+            f"After generate_sequences (phase={phase}, rows={len(prompts)})",
+            logger=logger, level=logging.INFO, rank=None,
+        )
+        return output
+
+    # Keep the dispatch contract used by Alibaba-Quark/SSP's verified veRL
+    # revision.  The later named-mesh helper arrived together with a SGLang
+    # weight-sync refactor requiring an incompatible 0.4.9/Torch-2.7 stack.
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def update_actor(self, data):
         """Optionally reduce a complete role batch to one optimizer step.
 
@@ -195,6 +261,18 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
                 return original_optimizer_step()
 
             self.actor._optimizer_step = _optimizer_step_with_fingerprint
+        # Temporary diagnostic for the graph-architecture smoke-gate OOM at
+        # this exact call (smoke_gate_20260829_016/017: writer update dies
+        # with SIGKILL after gpu_memory_utilization=0.25->0.15 made no
+        # difference, ruling out the static SGLang KV-cache reservation as
+        # the cause) -- logs every rank's actual GPU memory immediately
+        # before/after the real forward+backward+optimizer call, to see
+        # where the peak actually is instead of guessing further. Remove
+        # once root-caused; see program.md 2026-08-29 entries.
+        log_gpu_memory_usage(
+            f"Before update_actor (role={role}, rows={len(data)})",
+            logger=logger, level=logging.INFO, rank=None,
+        )
         try:
             with maybe_pause_scheduler_step(
                 getattr(self, "actor_lr_scheduler", None),
@@ -204,6 +282,10 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         finally:
             if probe_alignment:
                 self.actor._optimizer_step = original_optimizer_step
+            log_gpu_memory_usage(
+                f"After update_actor (role={role}, rows={len(data)})",
+                logger=logger, level=logging.INFO, rank=None,
+            )
             self.actor.config.ppo_mini_batch_size = configured
         grad_norms = output.meta_info["metrics"].get("actor/grad_norm")
         output.meta_info["metrics"]["actor/optimizer_step_attempts"] = (
@@ -278,13 +360,6 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
 
         rollout_name = self.config.rollout.name
 
-        # verl >= cb809d6 dispatches generate_sequences via a named "rollout" mesh;
-        # workers that skip this registration fail _query_dispatch_info at first use
-        is_collect = rollout_device_mesh["infer_tp"].get_local_rank() == 0
-        self._register_dispatch_collect_info(
-            "rollout", dp_rank=rollout_device_mesh["dp"].get_local_rank(), is_collect=is_collect
-        )
-
         if rollout_name in ["sglang", "sglang_async"]:
             if rollout_name == "sglang_async":
                 warnings.warn(
@@ -301,7 +376,20 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             # For this reason, sharding_manager.__init__ should not import FSDPSGLangShardingManager and
             # we import it here use the abs path.
             # check: https://github.com/sgl-project/sglang/blob/00f42707eaddfc2c0528e5b1e0094025c640b7a0/python/sglang/srt/layers/quantization/fp8_utils.py#L76
-            from verl.workers.sharding_manager.fsdp_sglang import FSDPSGLangShardingManager
+            from verl.workers.sharding_manager.fsdp_sglang import (
+                FSDPSGLangShardingManager,
+            )
+
+            class QuarkFSDPSGLangShardingManager(FSDPSGLangShardingManager):
+                """Bridge veRL a970718's sync API to current event policies."""
+
+                def __enter__(self):
+                    ensure_current_event_loop()
+                    return super().__enter__()
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    ensure_current_event_loop()
+                    return super().__exit__(exc_type, exc_value, traceback)
 
             from quarl.worker.rollout.sglang_rollout import QuarkSGLangRollout
 
@@ -325,7 +413,7 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             if torch.distributed.get_world_size() == 1:
                 self.config.rollout.load_format = "dummy_hf"
 
-            rollout_sharding_manager = FSDPSGLangShardingManager(
+            rollout_sharding_manager = QuarkFSDPSGLangShardingManager(
                 module=self.actor_module_fsdp,
                 inference_engine=rollout._engine,
                 model_config=self.actor_model_config,

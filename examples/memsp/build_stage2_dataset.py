@@ -32,7 +32,7 @@ sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, canonicalize_relative_date, charged_text,
     render_memory, render_sessions, retrieve_entries_multiquery, session_turn_queries,
-    validate_memory_state,
+    validate_memory_state, writer_output_contract_text, writer_update_guidance_text,
 )
 
 WID_RE = re.compile(r"_w1_(\d+)$")
@@ -151,11 +151,15 @@ def main():
     rows = []
     for sid, grp in df.groupby("stream_id"):
         cache_file = Path(args.prefix_cache) / f"{sid}.json"
-        if not cache_file.exists():
+        if args.require_stored_probes and not cache_file.exists():
             print(f"skip {sid}: no prefix cache")
             continue
-        cache = json.load(open(cache_file))
-        snapshots = {int(k): v for k, v in cache["snapshots"].items()}
+        # Stage 4 replaces every prefix online.  Requiring an obsolete offline
+        # prefix cache here made a clean checkout unable to rebuild its own
+        # training data, even though no cached entry reaches the prompt.  Keep
+        # the cache mandatory only for the legacy stored-probe mode.
+        cache = json.load(open(cache_file)) if cache_file.exists() else {}
+        snapshots = {int(k): v for k, v in cache.get("snapshots", {}).items()}
         cached_stats = {int(k): v for k, v in cache.get("session_stats", {}).items()}
         grp = grp.sort_values("session_idx")
         sessions = {int(r.session_idx): json.loads(r.sessions)[0] for r in grp.itertuples()}
@@ -217,6 +221,8 @@ def main():
                 shown_entries=len(working),
                 memory=render_memory(working),
                 sessions=render_sessions(new_sessions),
+                output_contract=writer_output_contract_text(),
+                update_guidance=writer_update_guidance_text(False),
             )
 
             def pack(q, kind):

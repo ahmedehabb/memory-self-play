@@ -787,7 +787,9 @@ def temporal_generation_hints(spans: list, labels: Dict[str, str]) -> str:
         for match in _PRECISE_RELATIVE_DAY_RE.finditer(text):
             simple = (match.group("simple") or "").lower()
             if simple:
-                offset = {"yesterday": -1, "today": 0, "tomorrow": 1}[simple]
+                offset = {
+                    "yesterday": -1, "today": 0, "tomorrow": 1, "last night": -1,
+                }[simple]
             elif match.group("number"):
                 raw_number = match.group("number").lower()
                 number = int(raw_number) if raw_number.isdigit() else _NUMBER_WORDS[raw_number]

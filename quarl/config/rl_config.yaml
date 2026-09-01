@@ -1,6 +1,6 @@
 hydra:
   searchpath:
-    - file:///hkfs/work/workspace/scratch/tum_eyi5958-myspace3/projects/harness/verl/verl/trainer/config
+    - file://${oc.env:VERL_CONFIG_DIR}
 
 defaults:
   - ppo_trainer
@@ -269,6 +269,15 @@ memsp:
   # only the fully-saturated ends.
   frontier_lo: 0.05
   frontier_hi: 0.95
+  # Run the complete self-play data path without changing model weights. Unlike
+  # trainer.val_only, this continues past official validation through live
+  # proposer generation, graph construction, empirical gates, writer commits,
+  # solver rollouts, rewards, and artifact dumps. It skips policy log-prob/ref
+  # passes and every optimizer update, and reports how many rows *would* have
+  # reached each role update. Intended for exhaustive checkpoint inference
+  # audits and hyperparameter tuning on allocations without enough host RAM for
+  # FP32 Adam state.
+  inference_only: false
   # Roles share one model but remain separate PPO/GRPO objectives. The default
   # preserves historical order. rotate_role_update_order=true cyclically moves
   # the first/last role by outer step, providing a direct last-mover-interference
@@ -287,6 +296,14 @@ memsp:
   # or changes solver reasoning/search. Native-thinking historical arms must
   # opt in explicitly for matched reproduction.
   writer_native_thinking: false
+  # Default false: only an exact no-op or a pure numeric-slot change is
+  # trusted to apply an UPDATE destructively; anything else is preserved as
+  # a disconnected fresh ADD (see validate_update's docstring in
+  # stage2_prompts.py). When true, any UPDATE with a genuinely different,
+  # non-empty new fact is trusted and applied -- the OLD fact is still never
+  # discarded, it moves into the entry's own history, which is rendered to
+  # the solver rather than silently dropped.
+  writer_trust_update_content: false
   # Optional saved val/step_NNNN_memory.json. When set, validation skips the
   # current writer and answers from these identical frozen banks, isolating
   # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
@@ -335,7 +352,13 @@ memsp:
     # memory -> better outcomes), so raising this is a real fix, not a stopgap.
     budget_base: 2500              # minimum storage target; not an agent prompt limit
     budget_per_session: 0          # fallback only when budget_ratio is zero
-    budget_ratio: 0.60             # held-out floor avoiding valid whole-session rejection
+    # 2026-08-31/09-01: real 20/20-completion training established 0.85 as
+    # the actual peak (val F1 0.4551, best full-completion run to date;
+    # 0.90 regresses to 0.4361, confirming 0.85 isn't just monotonic ramp).
+    # Proven by repeated trial -- see train_s4_scratch.sh's PREFIX_BUDGET_RATIO
+    # comment for the full round-1/round-2 numbers. This is the Hydra-level
+    # default for direct invocations that bypass that shell launcher.
+    budget_ratio: 0.85
     budget_cap: 0                  # no absolute conversation-independent cap
     # This is the ONLY size number: shown to the writer in-prompt, mechanically
     # enforced by the memory server (ops that would exceed it are rejected),
@@ -345,6 +368,15 @@ memsp:
   writer_retrieval_topk: 24        # bounded edit working set; full bank stays external
   proposer_retrieval_topk: 24
   judge_retrieval_topk: 32         # high-recall writer oracle; solver search is evaluated separately
+  # 2026-09-01: writer working-set retrieval was BM25 (lexical) only, unlike
+  # the solver's own /search endpoint and the multi-hop raw-session retriever,
+  # which both already use dense embeddings. Direct user feedback: dense has
+  # already proven out best by trial, so it's ON by default here -- a proven
+  # ingredient must not depend on every future launcher remembering to flip a
+  # flag. Set writer_retrieval_dense: false explicitly to fall back to BM25.
+  writer_retrieval_dense: true
+  writer_retrieval_embedding_model: BAAI/bge-small-en-v1.5
+  writer_retrieval_embedding_device: cpu
   memory_server_url: http://localhost:8100
   memory_server_timeout_s: 90.0   # trainer's own direct write/commit/reset/dump/search
                                    # calls to the memory server (_mem in memsp_ray_trainer.py)
@@ -480,17 +512,42 @@ memsp:
                                   # can only come from a human-curated anchor pool later). Retune
                                   # freely -- fully config-driven, weights need not sum to 1.
     multi_hop:
-      # Generation uses a three-stage raw-session architecture: focused search
-      # plan -> literal semantic plan -> answer-hiding formatter. Exact prefix
-      # turns, not writer-produced summaries, select the question evidence.
-      # The learned memory is consulted only afterward to attribute a missing
-      # answer to writer coverage. Multi-stage proposer trajectories are
-      # generation-only until causal credit across planner+formatter exists.
-      generation_architecture: raw_session_literal_plan_then_format
+      # raw_session_graph_discovery (2026-08-29): variable-arity extract-
+      # then-independently-link graph architecture (quarl/memsp/
+      # multihop_graph.py) -- node extraction -> edge discovery/challenge/
+      # necessity -> connected_graph_plans -> answer-hiding formatter.
+      # Reuses this same search stage's raw_session_candidate_sets output as
+      # its candidate input. Offline-probe-measured approval rate on the
+      # base checkpoint: 24.2% baseline -> ~35-39% after two fixes (see
+      # program.md 2026-08-29 entries), vs. the older fixed 2-hop
+      # raw_session_literal_plan_then_format below. Set back to
+      # raw_session_literal_plan_then_format to revert to the old
+      # architecture; both are exercised by tests/test_multihop_graph.py
+      # (graph) and the existing literal-pipeline test coverage.
+      #
+      # Previous doc (literal architecture): three-stage raw-session
+      # architecture: focused search plan -> literal semantic plan ->
+      # answer-hiding formatter. Exact prefix turns, not writer-produced
+      # summaries, select the question evidence. The learned memory is
+      # consulted only afterward to attribute a missing answer to writer
+      # coverage. Multi-stage proposer trajectories are generation-only
+      # until causal credit across planner+formatter exists.
+      generation_architecture: raw_session_graph_discovery
       raw_session_embedding_model: BAAI/bge-small-en-v1.5
       raw_session_embedding_device: cpu
       searches_per_window: 3
-      hits_per_search: 3
+      hits_per_search: 6 # 2026-08-29: raised from 3 (below even the offline
+                         # probe's own default of 4, which measured the
+                         # 24.2%->~37% baseline). Edge discovery no longer
+                         # costs O(n^2) LLM calls per window's node count
+                         # (list-output discovery replaced candidate_edge_
+                         # tasks's pairwise enumeration -- one call per
+                         # window regardless of node count), so the retrieval
+                         # width that was previously bottlenecked by that
+                         # per-pair cost can be widened. 6 is a first,
+                         # moderate step past the probe's own prior default,
+                         # not yet re-measured -- retune once real acceptance-
+                         # rate numbers come back from live training.
       search_serialization_retries: 1 # One same-session contract recovery for
                                       # malformed JSON, inexact anchors, or a
                                       # query that drifted to another clause.
@@ -501,6 +558,18 @@ memsp:
                                 # both against the same immutable evidence.
       formatter_retries: 2       # Contract-specific wording retries only; immutable
                                   # evidence, citations, and answer plan cannot change.
+      graph_node_retries: 1      # raw_session_graph_discovery node-extraction stage
+                                  # contract-recovery retries.
+      graph_edge_retries: 1      # raw_session_graph_discovery edge-discovery/challenge/
+                                  # necessity stage contract-recovery retries.
+      graph_require_relation_kind_compatibility: false
+                                  # Both independent edge audits must still say
+                                  # linked. Their private taxonomy wording is
+                                  # diagnostic only; a separate relation-hidden
+                                  # necessity audit remains the semantic gate.
+      graph_node_max_tokens: 8192 # response cap for the node-extraction phase.
+      graph_edge_max_tokens: 6144 # response cap for the edge-discovery/challenge/
+                                   # necessity phases.
       # Legacy retrieval values remain declared for frozen-run replay and
       # solver-backend parity; the active question generator does not search
       # writer memory entries.

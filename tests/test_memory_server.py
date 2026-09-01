@@ -666,13 +666,131 @@ def test_update_delete_ops(client):
     eid = r["results"][0]["id"]
     r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": eid, "text": "Alice lives in Munich"}]}).json()
     assert r["ok"] is True
+    assert r["results"][0]["op"] == "add"
+    assert r["results"][0]["preserved_from_update_id"] == eid
+    new_eid = r["results"][0]["id"]
     d = client.post("/dump", json={"episode_id": "e4"}).json()
-    assert d["entries"][0]["fact"] == "Alice lives in Munich"
+    assert [entry["fact"] for entry in d["entries"]] == [
+        "Alice lives in Berlin", "Alice lives in Munich"
+    ]
     r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "delete", "id": eid}]}).json()
     assert r["ok"] is True
-    assert client.post("/dump", json={"episode_id": "e4"}).json()["entries"] == []
+    remaining = client.post("/dump", json={"episode_id": "e4"}).json()["entries"]
+    assert [(entry["id"], entry["fact"]) for entry in remaining] == [
+        (new_eid, "Alice lives in Munich")
+    ]
     # bad ops
     assert client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": "nope", "text": "x"}]}).json()["ok"] is False
+
+
+def test_delete_absorbed_into_preserves_content_in_survivor_history(client):
+    seeded = client.post("/write", json={
+        "episode_id": "absorb-e1",
+        "entries": [
+            {"op": "add", "text": "Ravi got a new bike"},
+            {"op": "add", "text": "Ravi has been riding his new mountain bike to work most days"},
+        ],
+    }).json()
+    m9, m40 = (r["id"] for r in seeded["results"])
+    r = client.post("/write", json={
+        "episode_id": "absorb-e1",
+        "trust_content_update": True,
+        "entries": [
+            {
+                "op": "update", "id": m9, "update_kind": "refinement",
+                "text": "Ravi has been riding his new mountain bike to work most days",
+            },
+            {"op": "delete", "id": m40, "absorbed_into": m9},
+        ],
+    }).json()
+    assert r["ok"] is True
+    delete_result = next(x for x in r["results"] if x["op"] == "delete")
+    assert delete_result["absorbed_into"] == m9
+
+    dump = client.post("/dump", json={"episode_id": "absorb-e1"}).json()
+    entries = {entry["id"]: entry for entry in dump["entries"]}
+    # m40 is genuinely retired from the working set...
+    assert m40 not in entries
+    assert set(entries) == {m9}
+    # ...but its content is never silently gone: captured into the
+    # survivor's own history, same guarantee CONSOLIDATE gives.
+    survivor = entries[m9]
+    absorbed = [v for v in survivor["history"] if v["status"] == "merged_source"]
+    assert len(absorbed) == 1
+    assert absorbed[0]["fact"] == "Ravi has been riding his new mountain bike to work most days"
+
+
+def test_delete_absorbed_into_rejects_self_unknown_and_co_deleted_target(client):
+    seeded = client.post("/write", json={
+        "episode_id": "absorb-reject-e1",
+        "entries": [
+            {"op": "add", "text": "Alice lives in Berlin"},
+            {"op": "add", "text": "Alice moved to Berlin last year"},
+        ],
+    }).json()
+    m1, m2 = (r["id"] for r in seeded["results"])
+
+    # absorbed_into targeting itself.
+    r = client.post("/write", json={
+        "episode_id": "absorb-reject-e1",
+        "entries": [{"op": "delete", "id": m1, "absorbed_into": m1}],
+    }).json()
+    assert r["ok"] is False
+
+    # absorbed_into targeting an id not in the bank.
+    r = client.post("/write", json={
+        "episode_id": "absorb-reject-e1",
+        "entries": [{"op": "delete", "id": m1, "absorbed_into": "m999"}],
+    }).json()
+    assert r["ok"] is False
+
+    # absorbed_into targeting an id that is also being deleted in the same
+    # transaction -- nothing would remain to hold the absorbed content.
+    r = client.post("/write", json={
+        "episode_id": "absorb-reject-e1",
+        "entries": [
+            {"op": "delete", "id": m1, "absorbed_into": m2},
+            {"op": "delete", "id": m2},
+        ],
+    }).json()
+    assert r["ok"] is False
+
+    # Neither rejected transaction actually touched the bank.
+    dump = client.post("/dump", json={"episode_id": "absorb-reject-e1"}).json()
+    assert {entry["id"] for entry in dump["entries"]} == {m1, m2}
+
+
+def test_delete_without_absorbed_into_is_unchanged_hard_delete(client):
+    seeded = client.post("/write", json={
+        "episode_id": "plain-delete-e1",
+        "entries": [{"op": "add", "text": "exact duplicate restatement"}],
+    }).json()
+    only_id = seeded["results"][0]["id"]
+    r = client.post("/write", json={
+        "episode_id": "plain-delete-e1",
+        "entries": [{"op": "delete", "id": only_id}],
+    }).json()
+    assert r["ok"] is True
+    assert "absorbed_into" not in r["results"][0]
+    dump = client.post("/dump", json={"episode_id": "plain-delete-e1"}).json()
+    assert dump["entries"] == []
+
+
+def test_write_rejects_derive_consolidate_era_fields_with_clear_error(client):
+    # Regression: a raw WriteEntry payload carrying a field the schema no
+    # longer accepts (derive/consolidate were removed 2026-08-31) must be
+    # rejected, not silently accepted -- catches a schema/prompt drift, the
+    # same class of bug that crashed 3 real inference audits when a
+    # reconstruction boundary spread a stale-field entry into /write
+    # instead of going through `entry_to_add_seed_op`.
+    r = client.post("/write", json={
+        "episode_id": "stale-fields-e1",
+        "entries": [{
+            "op": "add", "text": "Alice moved to Berlin",
+            "derived_from": ["m2", "m3"],
+        }],
+    })
+    assert r.status_code == 422
 
 
 def test_update_kind_cannot_bypass_unrelated_update_preservation(client):
@@ -756,20 +874,19 @@ def test_update_unions_trusted_lineage(client):
         "entries": [{"op": "add", "text": old}],
     }).json()
     eid = result["results"][0]["id"]
-    assert client.post("/write", json={
+    update = client.post("/write", json={
         "episode_id": "lineage-update",
         "entries": [{"op": "update", "id": eid, "text": new}],
-    }).json()["ok"]
-    entry = client.post("/dump", json={"episode_id": "lineage-update"}).json()["entries"][0]
-    assert entry["source_span_ids"] == ["s2:4"]
-    assert entry["fact"] == "Alice moved from Berlin to Munich."
-    assert len(entry["source_sessions"]) == 1
-    assert entry["history"] == [{
-        "fact": "Alice lived in Berlin.",
-        "source_sessions": [{"session_id": "s1", "timestamp": "1 May 2023"}],
-        "source_span_ids": ["s1:3"],
-        "status": "superseded",
-    }]
+    }).json()
+    assert update["ok"]
+    assert update["results"][0]["op"] == "add"
+    assert update["results"][0]["preserved_from_update_id"] == eid
+    entries = client.post("/dump", json={"episode_id": "lineage-update"}).json()["entries"]
+    assert [entry["source_span_ids"] for entry in entries] == [["s1:3"], ["s2:4"]]
+    assert [entry["fact"] for entry in entries] == [
+        "Alice lived in Berlin.", "Alice moved from Berlin to Munich."
+    ]
+    assert all(entry["history"] == [] for entry in entries)
 
 
 def test_structured_provenance_survives_text_transport(client):
@@ -799,14 +916,20 @@ def test_correction_marks_old_claim_retracted(client):
         "entries": [{"op": "add", "fact": "Alice lives in Berlin."}],
     }).json()
     eid = result["results"][0]["id"]
-    assert client.post("/write", json={
+    correction = client.post("/write", json={
         "episode_id": "correction", "entries": [{
             "op": "update", "id": eid, "update_kind": "correction",
             "fact": "Alice has always lived in Munich.",
         }],
-    }).json()["ok"]
-    entry = client.post("/dump", json={"episode_id": "correction"}).json()["entries"][0]
-    assert entry["history"][0]["status"] == "retracted"
+    }).json()
+    assert correction["ok"]
+    assert correction["results"][0]["op"] == "add"
+    assert correction["results"][0]["preserved_from_update_id"] == eid
+    entries = client.post("/dump", json={"episode_id": "correction"}).json()["entries"]
+    assert [entry["fact"] for entry in entries] == [
+        "Alice lives in Berlin.", "Alice has always lived in Munich."
+    ]
+    assert all(entry["history"] == [] for entry in entries)
 
 
 def test_per_episode_budget_override(client):

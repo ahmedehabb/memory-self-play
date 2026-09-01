@@ -6,9 +6,14 @@
 set -euo pipefail
 
 STEP=${1:?usage: val_stage4.sh <global_step|init>}
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
-REPO=$WS/projects/harness/SSP
-PY=$WS/miniconda3/envs/ssp_ms3/bin/python
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/../../scripts/ssp_runtime.sh"
+ssp_activate
+WS=$SSP_WORKSPACE_ROOT
+REPO=$SSP_REPO_ROOT
+PY=$SSP_CONDA_ENV/bin/python
+VLLM_BIN=${VLLM_BIN:-$SSP_CONDA_ENV/bin/vllm}
 # Slurm allocations are ephemeral -- these must be set per allocation
 # (e.g. SERVE_JOB=4837443 SERVICE_HOST=hkn1959), not left pointed at a dead job.
 SERVE_JOB="${SERVE_JOB:?set SERVE_JOB to the current jobid hosting the eval GPU}"
@@ -39,10 +44,10 @@ srun --jobid=$SERVE_JOB --overlap -N1 -n1 bash -c \
 sleep 10
 srun --jobid=$SERVE_JOB --overlap -N1 -n1 bash -c "
   export CUDA_VISIBLE_DEVICES=1 HF_HUB_OFFLINE=1
-  $WS/miniconda3/envs/stealth/bin/vllm serve $HF \
+  $VLLM_BIN serve $HF \
       --host 0.0.0.0 --port $PORT --served-model-name trained \
       --gpu-memory-utilization 0.85 --max-model-len 16384" \
-  > $WS/projects/harness/val_server_${TAG}.log 2>&1 &
+  > $REPO/outputs/val_server_${TAG}.log 2>&1 &
 SERVE_PID=$!
 for i in $(seq 1 60); do
     curl -s --max-time 5 http://${SERVICE_HOST}:$PORT/v1/models >/dev/null 2>&1 && break

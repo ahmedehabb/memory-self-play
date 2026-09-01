@@ -6,6 +6,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRAIN_LAUNCHER = REPO_ROOT / "examples" / "memsp" / "train_s4_scratch.sh"
 OVERFIT_LAUNCHER = REPO_ROOT / "scripts" / "launch_overfit_ladder.sh"
+SMOKE_LAUNCHER = REPO_ROOT / "scripts" / "launch_smoke_gate.sh"
+INFERENCE_LAUNCHER = REPO_ROOT / "scripts" / "launch_inference_audit.sh"
+REAL_TRAINING_LAUNCHER = REPO_ROOT / "scripts" / "launch_real_training.sh"
+ZERO_SHOT_EVAL = REPO_ROOT / "examples" / "memsp" / "eval_zero_shot.py"
 V34_LAUNCHER = REPO_ROOT / "outputs" / ".launch_v34_gate_reward_novelty_fixes.sh"
 
 
@@ -60,16 +64,15 @@ def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
         encoding="utf-8"
     )
 
-    assert "ENABLE_GATE_D=${ENABLE_GATE_D:-true}" in launcher
+    assert "ENABLE_GATE_D=${ENABLE_GATE_D:-false}" in launcher
     assert "DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-true}" in launcher
     assert "memsp.gates.enable_gate_d=${ENABLE_GATE_D}" in launcher
     assert "memsp.disable_near_duplicate_gate=${DISABLE_NEAR_DUPLICATE_GATE}" in launcher
     assert "memsp.m7.enable_solver_verification=true" in launcher
     assert "ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}" in launcher
     assert "memsp.m7.enable_gate_mh=${ENABLE_GATE_MH}" in launcher
-    assert "enable_gate_d: true" in config
+    assert "enable_gate_d: false" in config
     assert "disable_near_duplicate_gate: true" in config
-    assert "SSP_staging.v26_gatefix_20260817" in launcher
 
 
 def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
@@ -106,14 +109,57 @@ def test_writer_temperature_is_independent_from_proposer_temperature():
     assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}" in ladder
 
 
-def test_writer_defaults_to_json_focused_no_think_generation():
+def test_fresh_writer_runs_keep_native_thinking_explicitly_enabled():
     train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
     config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
         encoding="utf-8"
     )
 
-    assert "WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-false}" in train_launcher
+    assert "WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}" in train_launcher
     assert "writer_native_thinking: false" in config
+
+
+def test_inference_audit_restores_writer_length_and_runs_multihop_gate():
+    inference = INFERENCE_LAUNCHER.read_text(encoding="utf-8")
+    smoke = SMOKE_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "export INFERENCE_ONLY=true" in inference
+    assert "export SAVE_FREQ=0" in inference
+    assert "export WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-6144}" in inference
+    assert "export ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}" in inference
+    assert 'memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}"' in smoke
+
+
+def test_real_training_preserves_per_attempt_ray_crash_evidence():
+    train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    launcher = REAL_TRAINING_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "RAY_NUM_CPUS=${RAY_NUM_CPUS:-null}" in train_launcher
+    assert "ray_init.num_cpus=${RAY_NUM_CPUS}" in train_launcher
+    assert "len(os.sched_getaffinity(0))" in launcher
+    assert "export RAY_NUM_CPUS=16" in launcher
+    # Keep the Ray root short enough for its derived plasma-store AF_UNIX
+    # socket path (107-byte limit); the run name is preserved separately in
+    # RAY_DIAGNOSTIC_DIR.
+    assert "RAY_TMPDIR=${TMPDIR:-/tmp}/sr$$" in launcher
+    assert "RAY_DIAGNOSTIC_DIR=$CANONICAL_REPO/outputs/ray_diagnostics/$RUN_NAME" in launcher
+    assert "unset RAY_ADDRESS" in launcher
+    assert 'cp -a "$ray_session/logs" "$ray_target/"' in launcher
+    assert "ALLOCATION_LOCK_ROOT=$CANONICAL_REPO/outputs/hourly_monitor/allocation_locks" in launcher
+    assert 'ALLOCATION_LOCK=$ALLOCATION_LOCK_ROOT/$SLURM_JOB_ID.lockdir' in launcher
+    assert 'if ! mkdir "$ALLOCATION_LOCK"' in launcher
+    assert 'rmdir "$ALLOCATION_LOCK"' in launcher
+
+
+def test_zero_shot_eval_reuses_current_role_protocols():
+    evaluator = ZERO_SHOT_EVAL.read_text(encoding="utf-8")
+
+    assert "SOLVER_SEARCH_TEMPLATE = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE" in evaluator
+    assert "solver_search_messages(" in evaluator
+    assert "parse_and_validate_writer_operations(" in evaluator
+    assert "writer_review_messages(" in evaluator
+    assert 'p.add_argument("--source-ledger-topk", type=int, default=4' in evaluator
+    assert 'include_bound_question_query=True' in evaluator
 
 
 def test_actor_lr_warmup_is_launch_controlled():
@@ -127,7 +173,25 @@ def test_actor_lr_warmup_is_launch_controlled():
     assert "actor_rollout_ref.actor.optim.lr_warmup_steps=5" not in launcher
 
 
+def test_h100_actor_offload_is_launch_controlled():
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "ACTOR_PARAM_OFFLOAD=${ACTOR_PARAM_OFFLOAD:-true}" in launcher
+    assert "ACTOR_OPTIMIZER_OFFLOAD=${ACTOR_OPTIMIZER_OFFLOAD:-true}" in launcher
+    assert "ACTOR_FSDP_OFFLOAD_POLICY=${ACTOR_FSDP_OFFLOAD_POLICY:-true}" in launcher
+    assert (
+        "actor_rollout_ref.actor.fsdp_config.param_offload=${ACTOR_PARAM_OFFLOAD}"
+        in launcher
+    )
+    assert (
+        "actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD}"
+        in launcher
+    )
+
+
 def test_v34_fails_fast_if_corrected_staged_runtime_is_missing():
+    if not V34_LAUNCHER.exists():
+        return  # historical ignored output is not part of a source checkout
     launcher = V34_LAUNCHER.read_text(encoding="utf-8")
 
     for contract in (

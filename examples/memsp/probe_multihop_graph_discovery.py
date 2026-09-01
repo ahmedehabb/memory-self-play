@@ -25,9 +25,15 @@ from examples.memsp.selfplay_gate_utils import (
 )
 from quarl.memsp import multihop_graph as graph
 from quarl.memsp import multihop_literal as literal
+from quarl.memsp.multihop_graph import (
+    edge_retry_prompt as _edge_retry_prompt,
+    node_retry_prompt as _node_retry_prompt,
+    parse_edge_result as _parse_edge_result,
+)
 from quarl.memsp.multihop_graph_discovery import (
     candidate_edge_tasks,
     connected_graph_plans,
+    ordered_window_nodes,
 )
 from quarl.memsp.live_proposer import (
     evidence_label_map,
@@ -349,37 +355,6 @@ def _build_dense_raw_candidate_sets(args: argparse.Namespace) -> tuple[list[dict
     return candidates, search_results
 
 
-def _node_retry_prompt(task: dict, failure: str) -> list[dict]:
-    messages = graph.graph_node_prompt(task["spans"])
-    messages[-1]["content"] += (
-        f"\n\nCONTRACT RECOVERY: The previous extraction failed `{failure}`. "
-        "The semantic analysis was already attempted. Do not produce another extended analysis. "
-        "Serialize the unchanged records compactly: keep valid atomic facts, remove malformed "
-        "candidates, and return only the required JSON object."
-    )
-    return messages
-
-
-def _edge_retry_prompt(task: dict, failure: str, *, challenge: bool) -> list[dict]:
-    messages = graph.graph_edge_prompt(
-        task["earlier_node"], task["later_node"], task["spans"],
-        challenge=challenge,
-    )
-    messages[-1]["content"] += (
-        f"\n\nSERIALIZATION RECOVERY: The previous output failed `{failure}`. "
-        "Judge the same two immutable records once and return only one of the exact JSON "
-        "objects. Do not assume that the earlier verdict was linked."
-    )
-    return messages
-
-
-def _parse_edge_result(task: dict, result: dict) -> tuple[str, dict]:
-    if not result.get("ok"):
-        return "edge_request_error", {}
-    return graph.parse_graph_edge_verdict(
-        result.get("raw", ""), task["earlier_node"], task["later_node"],
-    )
-
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -421,6 +396,39 @@ def main() -> None:
     parser.add_argument(
         "--max-candidate-sets", type=int, default=0,
         help="Optional deterministic prefix for a scheduler backfill pilot; zero uses all.",
+    )
+    parser.add_argument(
+        "--max-arity", type=int, default=0,
+        help=(
+            "Drop plans above this many semantic nodes before formatting; "
+            "zero keeps every arity. Arity 4-5 graphs showed 0-25%% approval "
+            "vs ~42%% for arity 2-3 in the 2026-08-29 baseline (bundling "
+            "several loosely-related facts makes each one individually "
+            "removable, failing the node-necessity ablation gate)."
+        ),
+    )
+    parser.add_argument(
+        "--edge-discovery-mode", choices=("pairwise", "list"), default="pairwise",
+        help=(
+            "pairwise (default): candidate_edge_tasks's C(n,2) enumeration, "
+            "one edge-discovery call per pair -- the mechanism that measured "
+            "the 2026-08-29 24.2%%->~37%% baseline, kept as the default so "
+            "this probe stays comparable to that history. list: one call per "
+            "window listing every node at once, asking for every linked pair "
+            "in one JSON list (2026-08-29 trainer port -- see "
+            "quarl.memsp.multihop_graph.graph_edge_list_prompt / "
+            "parse_graph_edge_list_verdict). Challenge and necessity are "
+            "identical either way; only discovery's call volume differs."
+        ),
+    )
+    parser.add_argument(
+        "--require-relation-kind-compatibility", action="store_true",
+        help=(
+            "Reproduce the historical over-strict edge gate: after discovery "
+            "and challenge both say linked, also require compatible internal "
+            "taxonomy labels. The production default uses link agreement and "
+            "leaves compositional validity to the relation-hidden necessity audit."
+        ),
     )
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -525,48 +533,163 @@ def main() -> None:
         node_results.append(result)
     _write_records(args.output_dir / "candidate_sets_partial.jsonl", candidate_sets)
 
-    edge_tasks = candidate_edge_tasks(candidate_sets)
-    print(
-        f"enumerated {len(edge_tasks)} chronological atomic-node pairs",
-        flush=True,
-    )
-
-    discover_requests = [
-        (index, "edge_discovery", graph.graph_edge_prompt(
-            task["earlier_node"], task["later_node"], task["spans"]
-        )) for index, task in enumerate(edge_tasks)
-    ]
     edge_results = []
-    for index, label, result in invoke_many(
-        discover_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.edge_max_tokens,
-        timeout=args.timeout, seed=args.seed + 2000,
-        enable_thinking=True, temperature=0.0,
-    ):
-        edge_tasks[index][label] = result
-        status, verdict = _parse_edge_result(edge_tasks[index], result)
-        edge_tasks[index]["edge_discovery_status"] = status
-        edge_tasks[index]["edge_discovery_verdict"] = verdict
-        edge_results.append(result)
+    if args.edge_discovery_mode == "pairwise":
+        edge_tasks = candidate_edge_tasks(candidate_sets)
+        print(
+            f"enumerated {len(edge_tasks)} chronological atomic-node pairs",
+            flush=True,
+        )
 
-    discovery_retry_requests = [
-        (index, "edge_discovery_retry", _edge_retry_prompt(
-            task, task.get("edge_discovery_status", "missing"), challenge=False,
-        )) for index, task in enumerate(edge_tasks)
-        if task.get("edge_discovery_status") not in {"edge_linked", "edge_not_linked"}
-    ]
-    for index, label, result in invoke_many(
-        discovery_retry_requests, base_url=args.base_url, model=args.model,
-        workers=args.workers, max_tokens=args.edge_max_tokens,
-        timeout=args.timeout, seed=args.seed + 2100,
-        enable_thinking=True, temperature=0.0,
-    ):
-        task = edge_tasks[index]
-        task[label] = result
-        status, verdict = _parse_edge_result(task, result)
-        task["edge_discovery_status"] = status
-        task["edge_discovery_verdict"] = verdict
-        edge_results.append(result)
+        discover_requests = [
+            (index, "edge_discovery", graph.graph_edge_prompt(
+                task["earlier_node"], task["later_node"], task["spans"]
+            )) for index, task in enumerate(edge_tasks)
+        ]
+        for index, label, result in invoke_many(
+            discover_requests, base_url=args.base_url, model=args.model,
+            workers=args.workers, max_tokens=args.edge_max_tokens,
+            timeout=args.timeout, seed=args.seed + 2000,
+            enable_thinking=True, temperature=0.0,
+        ):
+            edge_tasks[index][label] = result
+            status, verdict = _parse_edge_result(edge_tasks[index], result)
+            edge_tasks[index]["edge_discovery_status"] = status
+            edge_tasks[index]["edge_discovery_verdict"] = verdict
+            edge_results.append(result)
+
+        discovery_retry_requests = [
+            (index, "edge_discovery_retry", _edge_retry_prompt(
+                task, task.get("edge_discovery_status", "missing"), challenge=False,
+            )) for index, task in enumerate(edge_tasks)
+            if task.get("edge_discovery_status") not in {"edge_linked", "edge_not_linked"}
+        ]
+        for index, label, result in invoke_many(
+            discovery_retry_requests, base_url=args.base_url, model=args.model,
+            workers=args.workers, max_tokens=args.edge_max_tokens,
+            timeout=args.timeout, seed=args.seed + 2100,
+            enable_thinking=True, temperature=0.0,
+        ):
+            task = edge_tasks[index]
+            task[label] = result
+            status, verdict = _parse_edge_result(task, result)
+            task["edge_discovery_status"] = status
+            task["edge_discovery_verdict"] = verdict
+            edge_results.append(result)
+    else:
+        # list mode: one call per window (all its nodes at once) instead of
+        # one call per pair. See quarl/trainer/ppo/memsp_ray_trainer.py's
+        # _multihop_graph_discover_edges for the production port of this
+        # same mechanism; program.md 2026-08-29 "DECISION: replace edge
+        # discovery's O(n^2) pairwise calls with one list-output call per
+        # window".
+        windows = []
+        for candidate_set_idx, task in enumerate(candidate_sets):
+            if task["node_status"] != "graph_nodes_extracted":
+                continue
+            ordered = ordered_window_nodes(task)
+            if len(ordered) < 2:
+                continue
+            labeled = [
+                (f"N{position + 1}", uid, node)
+                for position, (uid, node) in enumerate(ordered)
+            ]
+            windows.append({
+                "candidate_set_idx": candidate_set_idx, "task": task,
+                "labeled_nodes": labeled,
+                "node_by_label": {label: node for label, _uid, node in labeled},
+                "uid_by_label": {label: uid for label, uid, _node in labeled},
+            })
+        print(
+            f"enumerated {len(windows)} windows for list-output edge discovery "
+            f"(pairwise mode would have enumerated "
+            f"{len(candidate_edge_tasks(candidate_sets))} pairs)",
+            flush=True,
+        )
+
+        def _discovery_requests(window_indices, retry=False):
+            return [
+                (wi, "edge_discovery_list", (
+                    graph.graph_edge_list_retry_prompt(
+                        [(label, node) for label, _uid, node in
+                         windows[wi]["labeled_nodes"]],
+                        windows[wi]["task"]["spans"],
+                        windows[wi].get("discovery_status", "missing"),
+                    ) if retry else graph.graph_edge_list_prompt(
+                        [(label, node) for label, _uid, node in
+                         windows[wi]["labeled_nodes"]],
+                        windows[wi]["task"]["spans"],
+                    )
+                )) for wi in window_indices
+            ]
+
+        for wi, _label, result in invoke_many(
+            _discovery_requests(range(len(windows))), base_url=args.base_url,
+            model=args.model, workers=args.workers, max_tokens=args.edge_max_tokens,
+            timeout=args.timeout, seed=args.seed + 2000,
+            enable_thinking=True, temperature=0.0,
+        ):
+            status, parsed = (
+                graph.parse_graph_edge_list_verdict(
+                    result.get("raw", ""), windows[wi]["node_by_label"],
+                ) if result.get("ok") else ("edge_request_error", {})
+            )
+            windows[wi]["discovery_status"] = status
+            windows[wi]["discovery_result"] = parsed
+            edge_results.append(result)
+
+        pending = [
+            wi for wi, w in enumerate(windows)
+            if w.get("discovery_status") != "graph_edge_list_parsed"
+        ]
+        if pending:
+            for wi, _label, result in invoke_many(
+                _discovery_requests(pending, retry=True), base_url=args.base_url,
+                model=args.model, workers=args.workers, max_tokens=args.edge_max_tokens,
+                timeout=args.timeout, seed=args.seed + 2100,
+                enable_thinking=True, temperature=0.0,
+            ):
+                status, parsed = (
+                    graph.parse_graph_edge_list_verdict(
+                        result.get("raw", ""), windows[wi]["node_by_label"],
+                    ) if result.get("ok") else ("edge_request_error", {})
+                )
+                windows[wi]["discovery_status"] = status
+                windows[wi]["discovery_result"] = parsed
+                edge_results.append(result)
+
+        edge_tasks = []
+        for window in windows:
+            if window.get("discovery_status") != "graph_edge_list_parsed":
+                continue
+            task = window["task"]
+            uid_by_label, node_by_label = window["uid_by_label"], window["node_by_label"]
+            for proposed in window["discovery_result"]["edges"]:
+                edge_tasks.append({
+                    "edge_idx": len(edge_tasks),
+                    "candidate_set_idx": window["candidate_set_idx"],
+                    "stream_id": task["stream_id"],
+                    "session_index": task.get("session_index"),
+                    "window_id": task.get("window_id"),
+                    "spans": task["spans"],
+                    "earlier_node_uid": uid_by_label[proposed["from_node"]],
+                    "later_node_uid": uid_by_label[proposed["to_node"]],
+                    "earlier_node": node_by_label[proposed["from_node"]],
+                    "later_node": node_by_label[proposed["to_node"]],
+                    "edge_discovery_status": "edge_linked",
+                    "edge_discovery_verdict": {
+                        "decision": "linked",
+                        "relation_kind": proposed["relation_kind"],
+                        "shared_scope": proposed["shared_scope"],
+                        "earlier_witness": proposed["earlier_witness"],
+                        "later_witness": proposed["later_witness"],
+                    },
+                })
+        print(
+            f"list-output discovery proposed {len(edge_tasks)} edges from "
+            f"{len(windows)} windows",
+            flush=True,
+        )
 
     challenge_requests = [
         (index, "edge_challenge", graph.graph_edge_prompt(
@@ -611,26 +734,17 @@ def main() -> None:
     for task in edge_tasks:
         first = task.get("edge_discovery_verdict", {})
         second = task.get("edge_challenge_verdict", {})
-        agreed = (
-            task.get("edge_discovery_status") == "edge_linked"
-            and task.get("edge_challenge_status") == "edge_linked"
-            and graph.relation_kinds_compatible(
-                first.get("relation_kind"), second.get("relation_kind")
-            )
-        )
-        task["edge_agreed"] = agreed
-        if not agreed:
-            continue
-        # If either independent call declines to assert a named subtype, keep
-        # the open semantic relation. Accepting the edge is not permission to
-        # strengthen it into plan/outcome, progression, or causality.
-        task["edge_verdict"] = next(
-            (
-                verdict for verdict in (first, second)
-                if verdict.get("relation_kind") == "semantic_relation"
+        selected_verdict = graph.select_double_confirmed_edge_verdict(
+            task.get("edge_discovery_status", ""), first,
+            task.get("edge_challenge_status", ""), second,
+            require_relation_kind_compatibility=(
+                args.require_relation_kind_compatibility
             ),
-            second,
         )
+        task["edge_agreed"] = selected_verdict is not None
+        if selected_verdict is None:
+            continue
+        task["edge_verdict"] = selected_verdict
         relation_verified_edges.append(task)
     print(
         f"relation-verified {len(relation_verified_edges)} edges",
@@ -709,6 +823,18 @@ def main() -> None:
     _write_records(args.output_dir / "edges_partial.jsonl", edge_tasks)
 
     proposals, graph_build_status = connected_graph_plans(verified_edges)
+    if args.max_arity > 0:
+        before = len(proposals)
+        proposals = [
+            task for task in proposals
+            if int(task["plan"]["semantic_endpoint_arity"]) <= args.max_arity
+        ]
+        print(
+            f"arity cap <= {args.max_arity}: kept {len(proposals)}/{before} plans "
+            "(arity 4-5 graphs showed 0-25% approval vs ~42% for 2-3 in the "
+            "2026-08-29 baseline; see program.md)",
+            flush=True,
+        )
     deduplicated, seen_plans = [], set()
     semantic_plan_duplicates = 0
     for task in proposals:
@@ -866,13 +992,21 @@ def main() -> None:
                 if result.get("ok") else None
             )
             proposed = task["plan"]["edges"][edge_index]["relation_kind"]
+            # relation_kind is never rendered into the solver-facing question
+            # or answer -- it is an internal graph-construction label, not a
+            # claim the final question depends on. Requiring the independent
+            # composition-verifier to reproduce the exact same one-of-7
+            # category (rather than just confirming a real link exists)
+            # measurably rejects genuine edges: on a 174-window baseline probe
+            # (2026-08-29), 10 of 28 edge-composition failures were cases
+            # where the verifier agreed the facts were "linked" but named a
+            # different (frequently overlapping, e.g. state_progression vs
+            # plan_to_outcome) relation label. See outputs/inference_probe_
+            # 20260828/multihop_graph_discovery_baseline_v2/proposals.jsonl.
             task["gate_mh_edge_compositions"].append({
                 "edge_index": edge_index, "proposed_relation": proposed,
                 "verdict": verdict,
-                "passed": bool(verdict and verdict["scope_link"] == "linked"
-                               and graph.relation_kinds_compatible(
-                                   verdict["relation"], proposed
-                               )),
+                "passed": bool(verdict and verdict["scope_link"] == "linked"),
                 "result": result,
             })
         else:

@@ -23,7 +23,7 @@ sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, parse_ops,
     charged_text, render_memory, render_sessions, retrieve_entries_multiquery,
-    session_turn_queries,
+    session_turn_queries, writer_output_contract_text, writer_update_guidance_text,
 )
 
 
@@ -61,7 +61,9 @@ def roll_stream(client, model, stream_id, sessions, budget_cfg, max_tokens, toke
         )
         prompt = WRITER_OPS_TEMPLATE.format(
             budget=budget_words, bank_tokens=bank_tokens, bank_entries=len(entries),
-            shown_entries=len(working), memory=render_memory(working), sessions=rendered_session
+            shown_entries=len(working), memory=render_memory(working), sessions=rendered_session,
+            output_contract=writer_output_contract_text(),
+            update_guidance=writer_update_guidance_text(False),
         )
         try:
             r = client.chat.completions.create(

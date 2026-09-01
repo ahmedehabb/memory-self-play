@@ -11,12 +11,6 @@ CLI:  python -m quarl.memsp.plot_curves outputs/train_m7/curves.csv [--out-dir D
 import argparse
 import os
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import pandas as pd
-
 # validated categorical palette (light surface); fixed entity -> hue
 C_WRITER = "#2a78d6"   # blue
 C_SOLVER = "#1baf7a"   # aqua
@@ -61,6 +55,21 @@ def _val_line(ax, x, y, color, label):
 
 
 def plot_curves(csv_path: str, out_dir: str) -> list:
+    # Plotting is dashboard-only and the trainer deliberately treats it as
+    # best-effort.  Keep matplotlib optional at module import time so callers
+    # can still use helpers such as ``log_wandb_panels`` (and the rest of the
+    # MemSP package can be imported) in lean inference environments.
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import pandas as pd
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "plot_curves requires the optional matplotlib and pandas dependencies"
+        ) from exc
+
     df = pd.read_csv(csv_path)
     df.columns = [c.replace("memsp/", "") for c in df.columns]
     x = df["step"]

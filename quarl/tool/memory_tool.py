@@ -28,7 +28,31 @@ from uuid import uuid4
 import requests
 
 from verl.tools.base_tool import BaseTool
-from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
+from verl.tools.schemas import OpenAIFunctionToolSchema
+
+try:
+    # Newer veRL releases wrap multimodal tool output in a pydantic model.
+    from verl.tools.schemas import ToolResponse as _VerlToolResponse
+except ImportError:
+    _VerlToolResponse = None
+
+
+if _VerlToolResponse is None:
+    class ToolResponse(str):
+        """Text response compatible with Alibaba SSP's pinned veRL API.
+
+        The a970718 veRL commit expects tool responses to be strings.  Keeping
+        a ``text`` attribute also preserves the small unit-test and call-site
+        surface written against newer veRL's ToolResponse model.
+        """
+
+        def __new__(cls, text: Optional[str] = None, **_kwargs):
+            value = text or ""
+            response = super().__new__(cls, value)
+            response.text = text
+            return response
+else:
+    ToolResponse = _VerlToolResponse
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -51,7 +75,7 @@ class _MemoryToolBase(BaseTool):
     def get_openai_tool_schema(self) -> OpenAIFunctionToolSchema:
         return self.tool_schema
 
-    async def create(self, instance_id: Optional[str] = None, **kwargs) -> tuple[str, ToolResponse]:
+    async def create(self, instance_id: Optional[str] = None, **kwargs):
         if instance_id is None:
             instance_id = str(uuid4())
         episode_id = kwargs.get("episode_id")
@@ -110,6 +134,8 @@ class _MemoryToolBase(BaseTool):
             # question type. This value is never model-controlled.
             "bound_qtype": kwargs.get("bound_qtype"),
         }
+        if _VerlToolResponse is None:
+            return instance_id
         return instance_id, ToolResponse()
 
     def _post(self, endpoint: str, payload: dict) -> dict:

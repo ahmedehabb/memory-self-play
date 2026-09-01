@@ -22,6 +22,41 @@ from quarl.memsp import multihop_literal as literal
 relation_kinds_compatible = literal.relation_kinds_compatible
 
 
+def select_double_confirmed_edge_verdict(
+    discovery_status: str,
+    discovery_verdict: dict,
+    challenge_status: str,
+    challenge_verdict: dict,
+    *,
+    require_relation_kind_compatibility: bool = False,
+) -> Optional[dict]:
+    """Return a conservative label after two independent ``linked`` votes.
+
+    ``relation_kind`` is an internal graph-construction taxonomy, not a
+    solver-facing claim.  Two judges can therefore agree that the literal
+    records are linked while choosing neighbouring labels such as
+    ``plan_to_outcome`` and ``state_progression``.  Rejecting that edge makes
+    label wording an unintended hard gate before the separate, relation-hidden
+    necessity audit.
+
+    Keep the challenge verdict as the canonical re-audit decision when two
+    specific labels differ.  If either judge uses the open-ontology
+    ``semantic_relation`` fallback, retain that weaker label rather than
+    strengthening the edge to a named subtype.
+    """
+    if discovery_status != "edge_linked" or challenge_status != "edge_linked":
+        return None
+    if require_relation_kind_compatibility and not relation_kinds_compatible(
+        discovery_verdict.get("relation_kind"),
+        challenge_verdict.get("relation_kind"),
+    ):
+        return None
+    for verdict in (discovery_verdict, challenge_verdict):
+        if verdict.get("relation_kind") == "semantic_relation":
+            return verdict
+    return challenge_verdict
+
+
 GRAPH_PLAN_SYSTEM = (
     "You are a conservative evidence-graph analyst. Select only literal, "
     "connected, individually necessary facts from the displayed raw sessions."
@@ -110,6 +145,10 @@ answer category and one supported operator:
   answer category for the same named subject, or that category is explicitly comparable across
   named subjects. For example football and basketball can be distinct values of sports played.
   This does not claim that the episodes are the same event or that one caused the other.
+  Before choosing this operator, confirm BOTH values are independently necessary: if either
+  record alone could already answer a reasonable single-fact question about that category, the
+  pairing is not a valid multi-hop edge. Prefer not_linked over this operator whenever a question
+  about just one of the two values would already be a complete, natural question.
 - explicit_entity_refinement: the records give a broader entity and a narrower identity or member
   connected by explicit context or a reliable semantic containment relation. For example a country
   and a city in that country can be related even when they share no surface words. Reject when the
@@ -168,7 +207,8 @@ explicit_same_event_update, explicit_causal_chain, semantic_category_aggregation
 explicit_entity_refinement; otherwise use semantic_relation only for a precise recoverable relation.
 Copy one verbatim witness substring from each record. A category
 aggregation asks for distinct members/values and must not be redescribed as one event, progression,
-or cause. Otherwise reject it.
+or cause. It also requires both records to be independently necessary: reject it if either record
+alone would already answer a reasonable single-fact question about that category. Otherwise reject it.
 
 Return exactly one of:
 {{"decision":"not_linked","reason":"brief evidence-grounded failure"}}
@@ -207,6 +247,78 @@ Return exactly one JSON object:
 {{"decision":"necessary","reason":"specific two-sided ablation reason"}}
 or
 {{"decision":"not_necessary","reason":"specific null/independence failure"}}
+"""
+
+# List-output variant of GRAPH_EDGE_TEMPLATE: one call classifies every pair
+# among a window's already-extracted nodes, instead of one call per pair.
+# candidate_edge_tasks's C(n,2) pairwise enumeration produced 187 discovery
+# calls from a single 19-row conversation (see program.md 2026-08-29 entries)
+# -- this replaces that enumeration's LLM cost with one call per window,
+# without arbitrarily discarding far-apart pairs the way a distance cap does.
+# The taxonomy below is copied verbatim from GRAPH_EDGE_TEMPLATE: only the
+# framing (one call, many pairs, list output) changes, not the relation
+# rules themselves. Challenge and necessity are UNCHANGED downstream -- they
+# still re-verify each edge this proposes one at a time, exactly as they
+# already did for edges found by the old per-pair enumeration.
+GRAPH_EDGE_LIST_TEMPLATE = """Classify every linked relationship among the immutable atomic
+records below. Each record is independent; do not assume any two are related merely because they
+appear in the same list. List order is chronological (earliest first, current-session record
+last); it fixes each pair's earlier/later role, not a claim that a relationship exists.
+
+ATOMIC RECORDS (chronological order):
+{records}
+
+For every pair you consider, a link exists only through one specifically identifiable entity,
+explicit relation, or semantic answer category and one supported operator, applied with the
+chronologically earlier record in that pair as "earlier" and the later one as "later":
+- plan_to_outcome: earlier is a plan/attempt/unfinished goal and later reports its completed
+  realization. Another step, intention, promise, or related action is not an outcome.
+- state_progression: both give observably different values or completed stages of the same
+  persistent entity or explicit goal. Two statements that can both be true with no change are not
+  progression.
+- explicit_same_event_update: both identify the exact same event/project/object through bilateral
+  identity or an explicit back-reference, and each contributes a different fact.
+- explicit_causal_chain: a record explicitly says one endpoint caused or referred to the other.
+  Chronology, plausibility, and shared topic are not causality.
+- semantic_category_aggregation: the endpoints assert distinct values in one specific semantic
+  answer category for the same named subject, or that category is explicitly comparable across
+  named subjects. For example football and basketball can be distinct values of sports played.
+  This does not claim that the episodes are the same event or that one caused the other.
+  Before choosing this operator, confirm BOTH values are independently necessary: if either
+  record alone could already answer a reasonable single-fact question about that category, the
+  pairing is not a valid multi-hop edge. Prefer omitting the pair over this operator whenever a
+  question about just one of the two values would already be a complete, natural question.
+- explicit_entity_refinement: the records give a broader entity and a narrower identity or member
+  connected by explicit context or a reliable semantic containment relation. For example a country
+  and a city in that country can be related even when they share no surface words. Reject when the
+  identity/containment claim is uncertain, not merely because it is semantic rather than lexical.
+- semantic_relation: another precise relation supported by the two literal records that does not
+  fit the operators above. State that relation in shared_scope; never use this as a topical fallback.
+
+First test the independent-episode/null interpretation for every pair. Separate facts cannot
+support a shared event, progression, or cause merely through similarity. They may support
+semantic_category_aggregation only when they assert distinct requested values in one precise
+category without claiming any stronger connection. The same unchanged value adds a second node
+only when the task asks for a shared/continuous value and each record is independently necessary
+to establish that claim; a duplicate paraphrase is not another node.
+Preserve identity-changing modifiers and quantifiers: words such as another, different, other,
+first, or second cannot be erased to make two class-level nouns look identical. An unresolved
+pronoun or omitted object cannot borrow an antecedent that is absent from its atomic record. For
+every pair you report linked, copy one verbatim witness substring from each of its two records.
+Do not import neighbouring claims or an umbrella goal across records that were not paired.
+
+Return a JSON list with one entry for every pair you judge linked; omit every pair you judge
+not_linked instead of listing it. An empty list is valid when no pair links. Return exactly:
+[{{"from_node":"N1","to_node":"N3","relation_kind":"allowed operator","shared_scope":"...",
+"earlier_witness":"verbatim substring of N1","later_witness":"verbatim substring of N3"}}]
+
+from_node must be the chronologically earlier record's label in that pair and to_node the later
+one. Replace every ellipsis. shared_scope is a concise semantic category, persistent entity, or
+explicit relation supported by the two verbatim witnesses; it need not repeat identical surface
+words from both records. Express only the public relation/category role, not either private
+answer value. The witnesses, not dense similarity, must justify each edge. Protocol placeholders
+such as specific bilateral scope, actual scope, or concrete scope are invalid. Return the JSON
+list only, no surrounding object or prose.
 """
 
 GRAPH_PLAN_TEMPLATE = """Build one evidence graph from an immutable current anchor and ranked raw
@@ -330,8 +442,13 @@ PUBLIC GRAPH:
 {public_graph}
 
 Ask one coherent question through the named subjects, specific shared scopes, value-redacted claims,
-and the approved edge roles. A token such as [A1] marks the unknown value to request; preserve the
-claim's actual predicate, modality, negation, and temporal status around that token. Nodes with the
+and the approved edge roles. A token such as [A1] is an internal marker for YOUR OWN reasoning only,
+never something to output: it marks the unknown value to request. Replace it with natural
+fill-in-the-blank phrasing that asks for that value directly, preserving the claim's actual
+predicate, modality, negation, and temporal status -- for example, replace [A1] in "SUBJECT reported
+[A1] about SCOPE" with wording like "what SUBJECT reported about SCOPE", exactly as you would fill in
+a blank. The returned question must never contain a literal bracketed token like [A1] or [A2] -- that
+is a formatting failure, not a valid answer. Nodes with the
 same answer_group establish one shared unknown value;
 request that group once while making every member node necessary. Request different answer groups
 separately. When a value-redacted claim retains a distinctive public entity, object, place, event,
@@ -341,7 +458,7 @@ private value: it was deliberately removed. Do not collapse the graph into a gen
 "things", "events", or "activities", and do not invent a relationship between non-adjacent nodes.
 Recording timestamps are deliberately withheld because they are not event times. Use the graph's
 earlier/later roles and redacted claims; do not invent an event date or ask for a timestamp. Do not
-mention evidence, labels, nodes, graphs, turns, sessions, conversations, or retrieval.
+mention evidence, labels, tokens, nodes, graphs, turns, sessions, conversations, or retrieval.
 
 Return exactly {{"question":"..."}} and no other fields."""
 
@@ -494,6 +611,37 @@ def graph_edge_necessity_prompt(
             later=_atomic_record(later_node, spans),
         )},
     ]
+
+
+def graph_edge_list_prompt(
+    ordered_nodes: list[tuple[str, dict]], spans: list[dict],
+) -> list[dict]:
+    """Discover every linked pair among a window's nodes in one call.
+
+    ``ordered_nodes`` is ``[(node_id, node), ...]`` in chronological order
+    (the same order/labeling ``connected_graph_plans`` already uses), node_id
+    values like "N1".."Nk". Returns a list-output prompt; see
+    ``parse_graph_edge_list_verdict`` for the matching parser.
+    """
+    records = "\n\n".join(
+        f"RECORD {node_id}:\n{_atomic_record(node, spans)}"
+        for node_id, node in ordered_nodes
+    )
+    return [
+        {"role": "system", "content": GRAPH_EDGE_SYSTEM},
+        {"role": "user", "content": GRAPH_EDGE_LIST_TEMPLATE.format(records=records)},
+    ]
+
+
+def graph_edge_list_retry_prompt(
+    ordered_nodes: list[tuple[str, dict]], spans: list[dict], failure: str,
+) -> list[dict]:
+    messages = graph_edge_list_prompt(ordered_nodes, spans)
+    messages[-1]["content"] += (
+        f"\n\nSERIALIZATION RECOVERY: The previous response was malformed or "
+        f"invalid ({failure}). Re-evaluate silently and return the JSON list only."
+    )
+    return messages
 
 
 def graph_plan_serialization_repair_prompt(spans: list[dict]) -> list[dict]:
@@ -1028,6 +1176,79 @@ def parse_graph_edge_verdict(
     }
 
 
+def parse_graph_edge_list_verdict(
+    raw: str, node_by_id: dict[str, dict],
+) -> tuple[str, dict[str, Any]]:
+    """Parse a list-output discovery response against known, pre-labeled nodes.
+
+    Unlike ``parse_graph_edge_verdict`` (one call, one pair, decision required
+    either way), an omitted pair here silently means not_linked -- the model
+    only reports pairs it judges linked. Each entry is checked independently
+    with the identical code-side contracts ``parse_graph_edge_verdict`` uses
+    (allowed relation_kind, extractive witnesses, non-generic shared_scope) so
+    one malformed entry cannot smuggle an ungrounded edge past the others.
+    """
+    try:
+        obj = json.loads(literal._strip_leading_think(raw))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return "invalid_graph_edge_list_json", {}
+    if not isinstance(obj, list):
+        return "invalid_graph_edge_list_schema", {}
+    required = {
+        "from_node", "to_node", "relation_kind", "shared_scope",
+        "earlier_witness", "later_witness",
+    }
+    accepted, rejected = [], []
+    seen_pairs: set[tuple[str, str]] = set()
+    for index, entry in enumerate(obj):
+        if (
+            not isinstance(entry, dict) or set(entry) != required
+            or any(not isinstance(entry.get(key), str) or not entry[key].strip()
+                   for key in required)
+        ):
+            rejected.append({"index": index, "status": "invalid_graph_edge_list_entry"})
+            continue
+        from_id, to_id = entry["from_node"], entry["to_node"]
+        if (
+            from_id not in node_by_id or to_id not in node_by_id
+            or from_id == to_id
+            or (from_id, to_id) in seen_pairs
+            or entry["relation_kind"] not in literal.LITERAL_RELATION_KINDS
+        ):
+            rejected.append({"index": index, "status": "invalid_graph_edge_list_entry"})
+            continue
+        earlier_quote = node_by_id[from_id].get("support_quote", "")
+        later_quote = node_by_id[to_id].get("support_quote", "")
+        if not literal.extractive_phrase_occurs(entry["earlier_witness"], earlier_quote):
+            rejected.append({
+                "index": index, "status": "graph_edge_earlier_witness_not_extractive",
+            })
+            continue
+        if not literal.extractive_phrase_occurs(entry["later_witness"], later_quote):
+            rejected.append({
+                "index": index, "status": "graph_edge_later_witness_not_extractive",
+            })
+            continue
+        normalized_scope = literal._normalized_text(entry["shared_scope"])
+        if normalized_scope in {
+            "...", "scope", "shared scope", "specific scope",
+            "specific bilateral scope", "actual scope", "concrete scope",
+        }:
+            rejected.append({"index": index, "status": "graph_edge_scope_is_generic"})
+            continue
+        seen_pairs.add((from_id, to_id))
+        accepted.append({
+            "from_node": from_id, "to_node": to_id,
+            "relation_kind": entry["relation_kind"].strip(),
+            "shared_scope": entry["shared_scope"].strip(),
+            "earlier_witness": entry["earlier_witness"].strip(),
+            "later_witness": entry["later_witness"].strip(),
+        })
+    return "graph_edge_list_parsed", {
+        "proposed_count": len(obj), "edges": accepted, "rejected": rejected,
+    }
+
+
 def parse_graph_edge_necessity(raw: str) -> tuple[str, dict[str, str]]:
     """Parse the independent two-sided necessity decision."""
     try:
@@ -1168,6 +1389,17 @@ def graph_format_repair_prompt(
 
 
 def graph_question_contract_violation(question: str, plan: dict) -> Optional[str]:
+    # The public graph's own value_redacted_claim uses `[A1]`-style tokens as
+    # an internal marker (see graph_format_prompt) for the formatter to
+    # replace with natural empty-slot phrasing. Found 2026-08-31: a live
+    # audit sample showed these tokens leaking verbatim into the returned
+    # question ("How do Gina's [A1] and Jon's [A2] connect...") -- this
+    # check previously only looked for copied private answer VALUES, never
+    # for the formatter's own placeholder tokens, so this exact failure mode
+    # reached the generic downstream gate_format check instead of being
+    # caught and retried here within the graph pipeline's own repair loop.
+    if re.search(r"\[[AN]\d+\]", question):
+        return "question_leaks_placeholder_token"
     normalized_question = literal._normalized_text(question)
     components = [str(node["answer_component"]) for node in plan["nodes"]]
     for component in components:
@@ -1198,3 +1430,43 @@ def parse_graph_formatted_question(
     question = question.strip()
     violation = graph_question_contract_violation(question, plan)
     return (violation, None) if violation else ("parsed", question)
+
+
+def node_retry_prompt(task: dict, failure: str) -> list[dict]:
+    """Serialization-only recovery for a failed node-extraction response.
+
+    Shared by the offline probe (examples/memsp/probe_multihop_graph_
+    discovery.py) and MemSPRayTrainer's online graph-generation path so both
+    retry a contract failure identically.
+    """
+    messages = graph_node_prompt(task["spans"])
+    messages[-1]["content"] += (
+        f"\n\nCONTRACT RECOVERY: The previous extraction failed `{failure}`. "
+        "The semantic analysis was already attempted. Do not produce another extended analysis. "
+        "Serialize the unchanged records compactly: keep valid atomic facts, remove malformed "
+        "candidates, and return only the required JSON object."
+    )
+    return messages
+
+
+def edge_retry_prompt(task: dict, failure: str, *, challenge: bool) -> list[dict]:
+    """Serialization-only recovery for a failed edge-discovery/challenge response."""
+    messages = graph_edge_prompt(
+        task["earlier_node"], task["later_node"], task["spans"],
+        challenge=challenge,
+    )
+    messages[-1]["content"] += (
+        f"\n\nSERIALIZATION RECOVERY: The previous output failed `{failure}`. "
+        "Judge the same two immutable records once and return only one of the exact JSON "
+        "objects. Do not assume that the earlier verdict was linked."
+    )
+    return messages
+
+
+def parse_edge_result(task: dict, result: dict) -> tuple[str, dict]:
+    """Parse one edge-discovery/challenge generation result into (status, verdict)."""
+    if not result.get("ok"):
+        return "edge_request_error", {}
+    return parse_graph_edge_verdict(
+        result.get("raw", ""), task["earlier_node"], task["later_node"],
+    )

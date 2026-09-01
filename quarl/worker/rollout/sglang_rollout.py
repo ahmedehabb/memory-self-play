@@ -279,6 +279,36 @@ class QuarkSGLangRollout(SGLangRollout):
             kwargs = {**kwargs, "max_new_tokens": int(max_new_tokens)}
         return super().generate_sequences(prompts, **kwargs)
 
+    async def _handle_engine_generate(self, generation_prompt_ids, sampling_params, image_data=None):
+        """Honor trainer-selected per-role caps in the upstream multi-turn path.
+
+        Upstream ``_handle_engine_generate`` unconditionally replaces
+        ``sampling_params['max_new_tokens']`` with the rollout-wide response
+        length. That made MemSP's writer/trainable/prefix caps no-ops whenever
+        multi-turn mode was enabled (which is every production run). Preserve
+        the requested cap while still enforcing both tensor and context limits.
+        """
+        available = self.config.max_model_len - len(generation_prompt_ids) - 1
+        requested = int(
+            sampling_params.get("max_new_tokens", self.config.response_length)
+        )
+        max_new_tokens = min(requested, self.config.response_length, available)
+        if max_new_tokens < 1:
+            raise ValueError(
+                "no generation capacity remains: "
+                f"requested={requested}, response_length={self.config.response_length}, "
+                f"available={available}"
+            )
+        kwargs = sampling_params.copy()
+        kwargs["max_new_tokens"] = max_new_tokens
+        kwargs["n"] = 1
+        return await self._engine.async_generate(
+            input_ids=generation_prompt_ids,
+            sampling_params=kwargs,
+            return_logprob=False,
+            image_data=image_data,
+        )
+
     def _init_sampling_params(self, **kwargs):
         super()._init_sampling_params(**kwargs)
 

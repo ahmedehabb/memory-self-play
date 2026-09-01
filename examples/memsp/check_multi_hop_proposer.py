@@ -16,6 +16,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from quarl.memsp.stage2_prompts import entry_to_add_seed_op
 from quarl.memsp.live_proposer import (
     build_proposer_row,
     candidate_is_explicit_abstention,
@@ -55,11 +56,7 @@ def retrieve_exact_evidence(
     current = exact_turn_spans(new, "current")
     memory_call(base_url, "reset", {"episode_id": episode_id})
     try:
-        seeded = []
-        for entry in entries:
-            item = {"op": "add", **entry}
-            item["text"] = str(entry.get("fact", entry.get("text", "")))
-            seeded.append(item)
+        seeded = [entry_to_add_seed_op(entry) for entry in entries]
         written = memory_call(base_url, "write", {
             "episode_id": episode_id,
             "entries": seeded,
@@ -89,11 +86,7 @@ def retrieve_exact_evidence_bundles(
     current = exact_turn_spans(new, "current")
     memory_call(base_url, "reset", {"episode_id": episode_id})
     try:
-        seeded = []
-        for entry in entries:
-            item = {"op": "add", **entry}
-            item["text"] = str(entry.get("fact", entry.get("text", "")))
-            seeded.append(item)
+        seeded = [entry_to_add_seed_op(entry) for entry in entries]
         written = memory_call(base_url, "write", {
             "episode_id": episode_id,
             "entries": seeded,

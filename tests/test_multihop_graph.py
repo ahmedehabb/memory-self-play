@@ -3,14 +3,17 @@ import json
 from quarl.memsp.multihop_graph import (
     build_discovered_two_node_plan,
     graph_edge_endpoint_spans,
+    graph_edge_list_prompt,
     graph_edge_necessity_prompt,
     graph_edge_prompt,
     graph_expansion_prompt,
     graph_format_prompt,
     graph_node_prompt,
     graph_question_contract_violation,
+    parse_graph_edge_list_verdict,
     parse_graph_edge_verdict,
     parse_graph_edge_necessity,
+    select_double_confirmed_edge_verdict,
     graph_plan_prompt,
     parse_graph_expansion,
     parse_graph_formatted_question,
@@ -28,6 +31,7 @@ from quarl.memsp.multihop_graph_discovery import (
     connected_graph_plans,
     node_uid,
 )
+from quarl.trainer.ppo.memsp_ray_trainer import parse_planned_multihop_candidate
 
 
 def _spans():
@@ -152,6 +156,119 @@ def test_discovery_enumerates_historical_chain_and_materializes_three_nodes():
     assert statuses["planned"] == 2
 
 
+def _three_node_candidate_set():
+    raw = _three_node_plan()
+    historical_one = {**raw["nodes"][0], "source_kind": "historical"}
+    historical_two = {**raw["nodes"][1], "source_kind": "historical"}
+    current = {**raw["nodes"][2], "source_kind": "current"}
+    for node in (historical_one, historical_two, current):
+        node.pop("node_id")
+    return {
+        "candidate_set_idx": 0,
+        "stream_id": "stream",
+        "session_index": 2,
+        "window_id": "stream::k2j1",
+        "spans": _spans(),
+        "node_status": "graph_nodes_extracted",
+        "node_extraction_parsed": {"candidates": [
+            {"historical_node": historical_one, "current_node": current},
+            {"historical_node": historical_two, "current_node": current},
+        ]},
+    }, historical_one, historical_two, current
+
+
+def test_ordered_window_nodes_matches_candidate_edge_tasks_ordering():
+    from quarl.memsp.multihop_graph_discovery import ordered_window_nodes
+
+    candidate_set, historical_one, historical_two, current = _three_node_candidate_set()
+    ordered = ordered_window_nodes(candidate_set)
+
+    assert [node_uid(node) for _uid, node in ordered] == [
+        node_uid(historical_one), node_uid(historical_two), node_uid(current),
+    ]
+    # Same helper candidate_edge_tasks now delegates to -- pair count and
+    # identities must stay exactly what they were before the refactor.
+    all_edges = candidate_edge_tasks([candidate_set])
+    assert len(all_edges) == 3
+
+
+def test_graph_edge_list_prompt_labels_nodes_in_given_order():
+    candidate_set, historical_one, historical_two, current = _three_node_candidate_set()
+    labeled = [("N1", historical_one), ("N2", historical_two), ("N3", current)]
+
+    messages = graph_edge_list_prompt(labeled, candidate_set["spans"])
+
+    assert messages[0]["role"] == "system"
+    body = messages[1]["content"]
+    assert "RECORD N1:" in body and "RECORD N2:" in body and "RECORD N3:" in body
+    assert historical_one["support_quote"] in body
+    assert historical_two["support_quote"] in body
+    assert current["support_quote"] in body
+    # The answer_component field (the redactable value) must never leak into
+    # a link-discovery prompt -- only support_quote is shown per record.
+    assert "answer_component" not in body
+
+
+def test_parse_graph_edge_list_verdict_accepts_valid_and_rejects_bad_entries():
+    candidate_set, historical_one, historical_two, current = _three_node_candidate_set()
+    node_by_label = {"N1": historical_one, "N2": historical_two, "N3": current}
+
+    raw = json.dumps([
+        {  # valid: extractive witnesses, allowed relation_kind, real scope
+            "from_node": "N1", "to_node": "N2",
+            "relation_kind": "plan_to_outcome", "shared_scope": "my dance studio",
+            "earlier_witness": "planned to find a space",
+            "later_witness": "found a space",
+        },
+        {  # invalid: witness is not an extractive substring of N2/N3
+            "from_node": "N2", "to_node": "N3",
+            "relation_kind": "state_progression", "shared_scope": "my dance studio",
+            "earlier_witness": "found a space", "later_witness": "invented text",
+        },
+        {  # invalid: unknown node label
+            "from_node": "N1", "to_node": "N9",
+            "relation_kind": "plan_to_outcome", "shared_scope": "my dance studio",
+            "earlier_witness": "planned to find a space", "later_witness": "opened",
+        },
+        {  # invalid: relation_kind not in the allowed vocabulary
+            "from_node": "N1", "to_node": "N3",
+            "relation_kind": "made_up_operator", "shared_scope": "my dance studio",
+            "earlier_witness": "planned to find a space", "later_witness": "opened",
+        },
+        {  # invalid: generic placeholder shared_scope
+            "from_node": "N2", "to_node": "N3",
+            "relation_kind": "state_progression", "shared_scope": "specific scope",
+            "earlier_witness": "found a space", "later_witness": "opened",
+        },
+    ])
+
+    status, parsed = parse_graph_edge_list_verdict(raw, node_by_label)
+
+    assert status == "graph_edge_list_parsed"
+    assert parsed["proposed_count"] == 5
+    assert len(parsed["edges"]) == 1
+    accepted = parsed["edges"][0]
+    assert accepted["from_node"] == "N1" and accepted["to_node"] == "N2"
+    assert accepted["relation_kind"] == "plan_to_outcome"
+    assert len(parsed["rejected"]) == 4
+
+
+def test_parse_graph_edge_list_verdict_empty_list_is_valid():
+    status, parsed = parse_graph_edge_list_verdict("[]", {})
+    assert status == "graph_edge_list_parsed"
+    assert parsed["edges"] == [] and parsed["rejected"] == []
+
+
+def test_parse_graph_edge_list_verdict_rejects_non_list_top_level():
+    status, _parsed = parse_graph_edge_list_verdict(
+        '{"decision": "not_linked"}', {},
+    )
+    assert status == "invalid_graph_edge_list_schema"
+
+    status, _parsed = parse_graph_edge_list_verdict("not json", {})
+    assert status == "invalid_graph_edge_list_json"
+
+
 def test_graph_plan_still_supports_two_nodes_as_minimum():
     raw = _three_node_plan()
     raw["nodes"].pop(1)
@@ -270,6 +387,35 @@ def test_graph_formatter_uses_phrase_boundaries_not_raw_substrings_for_leakage()
     ) == "question_copies_answer_component"
 
 
+def test_graph_formatter_rejects_leaked_placeholder_tokens():
+    # Regression: a live audit sample showed the formatter leaving the
+    # internal [A1]/[A2] marker literally in the returned question ("How do
+    # Gina's [A1] and Jon's [A2] connect through their shared support
+    # quotes?") instead of replacing it with natural phrasing -- this check
+    # previously only looked for copied private answer VALUES, so this
+    # entire failure mode reached the generic downstream gate_format check
+    # (as "forbidden_evidence_label_reference") instead of being caught and
+    # retried here within the graph pipeline's own repair loop.
+    plan = {"nodes": [{"answer_component": "a dance studio"}]}
+    assert graph_question_contract_violation(
+        "How do Gina's [A1] and Jon's [A2] connect through their shared support quotes?",
+        plan,
+    ) == "question_leaks_placeholder_token"
+    assert graph_question_contract_violation(
+        "What did Jon and Gina each report about their shared support quotes?",
+        plan,
+    ) is None
+
+    status, question = parse_graph_formatted_question(
+        json.dumps({
+            "question": "How do Gina's [A1] and Jon's [A2] connect through their shared support quotes?",
+        }),
+        {"nodes": [{"answer_component": "a dance studio"}]},
+    )
+    assert status == "question_leaks_placeholder_token"
+    assert question is None
+
+
 def test_answer_extraction_preserves_articles_and_rejects_word_fragments():
     assert extractive_phrase_occurs("A Little Life", "I finished A Little Life yesterday.")
     assert extractive_phrase_occurs("The Who", "We listened to The Who.")
@@ -289,6 +435,26 @@ def test_graph_formatter_allows_public_operator_roles_without_values():
     }), plan)
     assert status == "parsed"
     assert question is not None
+
+
+def test_graph_question_only_formatter_restores_plan_answer_and_citations():
+    status, plan = parse_graph_plan(json.dumps(_three_node_plan()), _spans())
+    assert status == "planned"
+    raw = json.dumps({
+        "question": (
+            "What earlier plan, intermediate outcome, and later state did Jon "
+            "report for his dance studio?"
+        )
+    })
+
+    status, question, answer, evidence_ids = parse_planned_multihop_candidate(
+        raw, plan, "raw_session_graph_discovery"
+    )
+
+    assert status == "parsed"
+    assert question is not None
+    assert answer == plan["answer"]
+    assert evidence_ids == plan["selected_evidence_ids"]
 
 
 def test_graph_formatter_prompt_contains_only_public_graph():
@@ -660,3 +826,36 @@ def test_open_semantic_relation_is_compatible_but_specific_labels_are_not_collap
     assert relation_kinds_compatible("plan_to_outcome", "plan_to_outcome")
     assert not relation_kinds_compatible("plan_to_outcome", "explicit_causal_chain")
     assert not relation_kinds_compatible("", "semantic_relation")
+
+
+def test_double_link_confirmation_does_not_gate_on_internal_taxonomy_wording():
+    discovery = {
+        "relation_kind": "plan_to_outcome", "shared_scope": "dance studio",
+    }
+    challenge = {
+        "relation_kind": "state_progression", "shared_scope": "dance studio",
+    }
+
+    assert select_double_confirmed_edge_verdict(
+        "edge_linked", discovery, "edge_linked", challenge,
+    ) == challenge
+    assert select_double_confirmed_edge_verdict(
+        "edge_linked", discovery, "edge_linked", challenge,
+        require_relation_kind_compatibility=True,
+    ) is None
+    assert select_double_confirmed_edge_verdict(
+        "edge_linked", discovery, "edge_not_linked", {},
+    ) is None
+
+
+def test_double_link_confirmation_keeps_open_ontology_label_conservative():
+    discovery = {
+        "relation_kind": "semantic_relation", "shared_scope": "dance studio",
+    }
+    challenge = {
+        "relation_kind": "state_progression", "shared_scope": "dance studio",
+    }
+
+    assert select_double_confirmed_edge_verdict(
+        "edge_linked", discovery, "edge_linked", challenge,
+    ) == discovery

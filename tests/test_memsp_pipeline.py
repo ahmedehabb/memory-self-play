@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -15,11 +14,14 @@ from quarl.memsp.live_proposer import (
     gate_candidate, parse_candidate, temporal_answer_is_bare_relative,
 )
 from quarl.memsp.stage2_prompts import (
-    WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE,
+    WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_JSON_SCHEMA,
+    WRITER_OPS_TEMPLATE,
     apply_ops_locally,
-    attach_provenance, canonicalize_relative_date, parse_ops, retrieve_entries,
-    update_retention_score, validate_operation_targets, validate_update,
-    writer_ops_messages, writer_review_messages,
+    attach_provenance, canonicalize_relative_date, entry_to_add_seed_op,
+    normalize_entry, parse_ops, retrieve_entries,
+    solver_view, update_retention_score, validate_operation_targets,
+    validate_update, writer_ops_messages, writer_output_contract_text,
+    writer_review_messages, writer_update_guidance_text,
 )
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
@@ -254,6 +256,8 @@ def test_optimizer_step_attempt_count_uses_observed_minibatches():
 
 
 def test_role_survival_plot_is_written(tmp_path):
+    pytest.importorskip("matplotlib")
+    pd = pytest.importorskip("pandas")
     csv_path = tmp_path / "curves.csv"
     pd.DataFrame([{
         "step": 1,
@@ -329,6 +333,252 @@ def test_parse_ops_rejects_single_trailing_quote_suffix():
     assert diagnostics["contract_valid"] is False
     assert diagnostics["error"] == "invalid_json"
     assert parse_ops(payload + '" trailing prose') == []
+
+
+
+
+def test_parse_ops_accepts_delete_with_absorbed_into():
+    payload = json.dumps({
+        "add": [], "update": [], "delete": [{"id": "m40", "absorbed_into": "m9"}],
+    })
+    ops = parse_ops(payload)
+    assert ops == [{"op": "delete", "id": "m40", "absorbed_into": "m9"}]
+
+
+def test_parse_ops_delete_absorbed_into_still_optional():
+    payload = json.dumps({"add": [], "update": [], "delete": [{"id": "m40"}]})
+    ops = parse_ops(payload)
+    assert ops == [{"op": "delete", "id": "m40"}]
+
+
+def test_parse_ops_rejects_delete_absorbing_into_itself():
+    payload = json.dumps({
+        "add": [], "update": [], "delete": [{"id": "m40", "absorbed_into": "m40"}],
+    })
+    ops, diagnostics = parse_ops(payload, return_diagnostics=True)
+    assert ops == []
+    assert diagnostics["error"] == "operation_0_self_absorbed_into"
+
+
+def test_parse_ops_rejects_malformed_absorbed_into():
+    payload = json.dumps({
+        "add": [], "update": [], "delete": [{"id": "m40", "absorbed_into": "not-an-id"}],
+    })
+    ops, diagnostics = parse_ops(payload, return_diagnostics=True)
+    assert ops == []
+    assert diagnostics["error"] == "operation_0_invalid_absorbed_into"
+
+
+def test_validate_operation_targets_rejects_absorbed_into_unknown_or_co_deleted():
+    unknown = [{"op": "delete", "id": "m40", "absorbed_into": "m9"}]
+    assert validate_operation_targets(unknown, ["m40"]) == "unknown_target_id:m9"
+
+    co_deleted = [
+        {"op": "delete", "id": "m40", "absorbed_into": "m9"},
+        {"op": "delete", "id": "m9"},
+    ]
+    assert (
+        validate_operation_targets(co_deleted, ["m9", "m40"])
+        == "conflicting_target_id:m9"
+    )
+
+    # Two deletes absorbing into the same surviving id is fine -- consolidating
+    # three entries down to one, not a conflict over a single target.
+    two_into_one = [
+        {"op": "delete", "id": "m40", "absorbed_into": "m9"},
+        {"op": "delete", "id": "m41", "absorbed_into": "m9"},
+    ]
+    assert validate_operation_targets(two_into_one, ["m9", "m40", "m41"]) is None
+
+
+def test_local_ops_delete_absorbed_into_preserves_content_in_survivor_history():
+    old = [
+        {"id": "m9", "text": "Ravi got a new bike"},
+        {"id": "m40", "text": "Ravi has been riding his new mountain bike to work most days"},
+    ]
+    entries, next_id, stats = apply_ops_locally(
+        old,
+        [
+            {
+                "op": "update", "id": "m9", "update_kind": "refinement",
+                "text": "Ravi has been riding his new mountain bike to work most days",
+            },
+            {"op": "delete", "id": "m40", "absorbed_into": "m9"},
+        ],
+        budget_tokens=100,
+        next_id_start=40,
+        trust_content_update=True,
+    )
+    assert stats["applied"] == 2
+    assert stats["absorbed_via_delete"] == 1
+    assert [entry["id"] for entry in entries] == ["m9"]
+    survivor = entries[0]
+    assert survivor["fact"] == "Ravi has been riding his new mountain bike to work most days"
+    # m40's own content must still be recoverable, not silently gone --
+    # captured into the survivor's history, same guarantee CONSOLIDATE gives.
+    # (The sibling UPDATE also appended its own pre-update text to history,
+    # tagged "superseded" by merge_structured_entry -- a separate, older
+    # entry, not the one this test is about.)
+    absorbed_entries = [v for v in survivor["history"] if v["status"] == "merged_source"]
+    assert len(absorbed_entries) == 1
+    assert absorbed_entries[0]["fact"] == "Ravi has been riding his new mountain bike to work most days"
+    rendered = solver_view(survivor)
+    assert "MERGED_SOURCE" in rendered
+
+
+def test_local_ops_delete_without_absorbed_into_is_unchanged_hard_delete():
+    old = [
+        {"id": "m9", "text": "Ravi got a new bike"},
+        {"id": "m40", "text": "exact duplicate restatement"},
+    ]
+    entries, next_id, stats = apply_ops_locally(
+        old,
+        [{"op": "delete", "id": "m40"}],
+        budget_tokens=100,
+        next_id_start=40,
+    )
+    assert stats["absorbed_via_delete"] == 0
+    assert [entry["id"] for entry in entries] == ["m9"]
+    assert entries[0]["history"] == []
+
+
+def test_normalize_entry_never_stamps_derived_from():
+    # Regression: normalize_entry used to always stamp `derived_from` even
+    # after DERIVE was removed (2026-08-31). Every reconstruction boundary
+    # that spreads a normalized entry into a WriteEntry payload
+    # (`entry_to_add_seed_op`, memory_server.py's `/write`) sends whatever
+    # keys land here -- WriteEntry uses extra="forbid", so a leftover key it
+    # no longer recognizes fails the whole write with a 422, not a graceful
+    # skip. This crashed 3 real inference audits before being caught.
+    normalized = normalize_entry({
+        "id": "m1", "fact": "Alice moved to Berlin",
+        "source_span_ids": ["s1:1"], "derived_from": ["m2", "m3"],
+    })
+    assert "derived_from" not in normalized
+    assert "combines" not in normalized
+
+
+def test_entry_to_add_seed_op_strips_fields_write_entry_no_longer_accepts():
+    # A cached/legacy entry carrying stale derive/consolidate-era fields
+    # must still seed cleanly -- entry_to_add_seed_op is the boundary every
+    # reconstruction write goes through instead of spreading the raw dict.
+    legacy_entry = {
+        "id": "m1", "fact": "Alice moved to Berlin",
+        "source_span_ids": ["s1:1"], "source_sessions": [], "history": [],
+        "derived_from": ["m2", "m3"], "combines": ["m2", "m3"],
+    }
+    seeded = entry_to_add_seed_op(legacy_entry)
+    assert seeded["op"] == "add"
+    assert seeded["id"] == "m1"
+    assert seeded["text"] == "Alice moved to Berlin"
+    assert "derived_from" not in seeded
+    assert "combines" not in seeded
+
+
+def test_writer_review_diagnostic_surfaces_budget_violation():
+    """A schema-valid draft that would blow the budget must still be visible
+    to review -- otherwise commit-time rejection is invisible to the model,
+    since review is the last generation before the real memory write."""
+
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    draft = json.dumps({
+        "add": [{
+            "text": "one two three four five six seven eight nine ten",
+            "source_span_ids": ["s1:1"],
+        }],
+        "update": [], "delete": [],
+    })
+
+    captured = {}
+
+    def fake_generate(rows, *_args, **_kwargs):
+        captured["rows"] = rows
+        return SimpleNamespace(non_tensor_batch={})
+
+    trainer = SimpleNamespace(
+        tokenizer=FakeTokenizer(),
+        writer_native_thinking=True,
+        writer_trust_update_content=False,
+        dense_entry_max_tokens=0,
+        _prepare_solving_batch_from_data=lambda rows: rows,
+        _generate_role_trajectories=fake_generate,
+    )
+    draft_batch = SimpleNamespace(
+        batch={"responses": [draft]},
+        non_tensor_batch={"extra_info": [{}]},
+    )
+    context = {
+        "memory": "(empty)", "sessions": "[Session s1]", "budget": 3,
+        "bank_tokens": 0, "bank_entries": 0,
+        "source_span_ids": ["s1:1"], "addressable_ids": [], "entries": [],
+    }
+    run = MemSPRayTrainer._review_writer_trajectories.__get__(trainer)
+    run(draft_batch, [context], {}, phase="test", temperature=0.0, pass_index=1)
+
+    diag = json.loads(captured["rows"][0]["extra_info"]["writer_review_input_diagnostics"])
+    assert diag["contract_valid"] is False
+    assert "would_exceed_memory_budget" in diag["error"]
+    # The reviewer's own prompt must carry the same diagnostic, not just the
+    # bookkeeping copy in extra_info.
+    review_prompt = captured["rows"][0]["prompt"][-1]["content"]
+    assert "would_exceed_memory_budget" in review_prompt
+
+
+def test_writer_review_diagnostic_surfaces_entry_limit_violation():
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    draft = json.dumps({
+        "add": [{
+            "text": "one two three four five six seven eight nine ten",
+            "source_span_ids": ["s1:1"],
+        }],
+        "update": [], "delete": [],
+    })
+
+    captured = {}
+
+    def fake_generate(rows, *_args, **_kwargs):
+        captured["rows"] = rows
+        return SimpleNamespace(non_tensor_batch={})
+
+    trainer = SimpleNamespace(
+        tokenizer=FakeTokenizer(),
+        writer_native_thinking=True,
+        writer_trust_update_content=False,
+        dense_entry_max_tokens=3,
+        _prepare_solving_batch_from_data=lambda rows: rows,
+        _generate_role_trajectories=fake_generate,
+    )
+    draft_batch = SimpleNamespace(
+        batch={"responses": [draft]},
+        non_tensor_batch={"extra_info": [{}]},
+    )
+    context = {
+        "memory": "(empty)", "sessions": "[Session s1]", "budget": 1000,
+        "bank_tokens": 0, "bank_entries": 0,
+        "source_span_ids": ["s1:1"], "addressable_ids": [], "entries": [],
+    }
+    run = MemSPRayTrainer._review_writer_trajectories.__get__(trainer)
+    run(draft_batch, [context], {}, phase="test", temperature=0.0, pass_index=1)
+
+    diag = json.loads(captured["rows"][0]["extra_info"]["writer_review_input_diagnostics"])
+    assert diag["contract_valid"] is False
+    assert "entry_exceeds_dense_encoder_limit" in diag["error"]
 
 
 def test_async_request_preserves_unpadded_prompt_and_position_ids():
@@ -727,7 +977,7 @@ def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
         if state["phase"] == "evidence":
             direct_evidence = kwargs["direct_evidence_jsons"]
             assert kwargs["direct_question_quality_flags"] == [
-                True, False, False, True, False, False,
+                True, True, False, True, True, False,
             ]
             assert "seed_search_turns" not in kwargs
             assert len(direct_evidence) == len(mem_records)
@@ -1432,11 +1682,22 @@ def test_solver_verify_multihop_requires_every_cited_span():
         "relation_kind": "state_progression",
         "spans": spans, "sessions": [], "stream_id": "stream",
         "rng": random.Random(0),
+        "base": {"literal_plan": {
+            "relation_kind": "state_progression",
+            "historical_support_quote": "The dog is Rex.",
+            "current_support_quote": "Rex won.",
+            "selected_spans": [
+                {"span_id": "s1:1", "source_kind": "historical"},
+                {"span_id": "s2:1", "source_kind": "current"},
+            ],
+        }},
     }}
 
     _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    assert len(state["records"]) == 6
+    # The hidden composition audit has no candidate-disclosed support pass;
+    # support rows cover A/B/C plus the two leave-one-out ablations.
+    assert len(state["records"]) == 5
     assert mh[0]["passed"] is True
     assert mh[0]["composition"]["passed"] is True
     assert mh[0]["all_ablation_answer_contracts_valid"] is True
@@ -1502,12 +1763,275 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
         "relation_kind": "state_progression",
         "spans": spans, "sessions": [], "stream_id": "stream",
         "rng": random.Random(0),
+        "base": {"literal_plan": {
+            "relation_kind": "state_progression",
+            "historical_support_quote": "The dog is Rex.",
+            "current_support_quote": "Rex won.",
+            "selected_spans": [
+                {"span_id": "s1:1", "source_kind": "historical"},
+                {"span_id": "s2:1", "source_kind": "current"},
+            ],
+        }},
     }}
 
     _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
 
     assert mh[0]["passed"] is False
     assert mh[0]["all_ablation_answer_contracts_valid"] is False
+
+
+def test_solver_verify_multihop_graph_requires_every_edge_composition():
+    # raw_session_graph_discovery candidates carry one relation_kind PER EDGE
+    # under literal_plan["edge_literal_plans"], not the single top-level
+    # relation_kind the older literal architecture's plans have. Gate MH must
+    # run its composition audit once per edge and require ALL of them to
+    # pass -- a naive port that just overwrote a single composition_checks[k]
+    # entry per solver-batch row would let a later passing edge silently
+    # erase an earlier failing edge's result. Order the failing edge FIRST
+    # and the passing edge SECOND so that exact overwrite bug (last-write-
+    # wins) would report `passed=True` here; the correct AND-across-edges
+    # aggregation must still report `passed=False`.
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        phase = "support" if "direct_verification_candidates" in kwargs else "evidence"
+        state["phase"] = phase
+        # The support-verification pass re-invokes this same fake with a
+        # smaller (comp-record-excluded) batch; only the evidence-phase
+        # call reflects every add_record() this candidate produced.
+        if phase == "evidence":
+            state["records"] = mem_records
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        if state["phase"] == "evidence":
+            responses = [
+                "<verdict>Valid</verdict><answer>Rex</answer>",  # a
+                "<verdict>Valid</verdict><answer>Rex</answer>",  # b
+                "<answer>wrong</answer>",  # c
+                "<scope_link>none</scope_link>"
+                "<relation>state_progression</relation>",  # comp edge0: fails
+                "<scope_link>linked</scope_link>"
+                "<relation>explicit_causal_chain</relation>",  # comp edge1: passes
+                "<answer>wrong</answer>",  # mh without s1
+                "<answer>wrong</answer>",  # mh without s2
+                "<answer>wrong</answer>",  # mh without s3
+                "<answer>wrong</answer>",  # mh without s4
+            ]
+        else:
+            responses = [
+                "<answer>Correct</answer>",  # a
+                "<answer>Correct</answer>",  # b
+                "<answer>Incorrect</answer>",  # c
+                "<answer>Incorrect</answer>",  # mh without s1
+                "<answer>Incorrect</answer>",  # mh without s2
+                "<answer>Incorrect</answer>",  # mh without s3
+                "<answer>Incorrect</answer>",  # mh without s4
+            ]
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [
+                {"writer_idx": i} for i in range(len(responses))
+            ]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="run-a", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
+        qprop_verification_distractors=0,
+        qprop_verification_f1_threshold=0.5,
+        tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    spans = [
+        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
+        {"span_id": "s3:1", "text": "Rex is brown.", "session_id": "s3", "timestamp": "t3"},
+        {"span_id": "s4:1", "text": "Brown dogs are fast.", "session_id": "s4", "timestamp": "t4"},
+    ]
+    parsed = {0: {
+        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "relation_kind": "state_progression,explicit_causal_chain",
+        "spans": spans, "sessions": [], "stream_id": "stream",
+        "rng": random.Random(0),
+        "base": {"literal_plan": {
+            "edge_literal_plans": [
+                {
+                    "relation_kind": "state_progression",
+                    "historical_support_quote": "The dog is Rex.",
+                    "current_support_quote": "Rex won.",
+                    "selected_spans": [
+                        {"span_id": "s1:1", "source_kind": "historical"},
+                        {"span_id": "s2:1", "source_kind": "current"},
+                    ],
+                },
+                {
+                    "relation_kind": "explicit_causal_chain",
+                    "historical_support_quote": "Rex is brown.",
+                    "current_support_quote": "Brown dogs are fast.",
+                    "selected_spans": [
+                        {"span_id": "s3:1", "source_kind": "historical"},
+                        {"span_id": "s4:1", "source_kind": "current"},
+                    ],
+                },
+            ],
+        }},
+    }}
+
+    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    # 3 (a/b/c) + 2 (one comp record per edge) + 4 (one ablation per cited
+    # span) -- proves both edges were actually audited, not just one.
+    assert len(state["records"]) == 9
+    assert mh[0]["composition"]["passed"] is False
+    assert mh[0]["passed"] is False
+
+
+def test_solver_verify_multihop_graph_passes_when_every_edge_composes():
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        phase = "support" if "direct_verification_candidates" in kwargs else "evidence"
+        state["phase"] = phase
+        # The support-verification pass re-invokes this same fake with a
+        # smaller (comp-record-excluded) batch; only the evidence-phase
+        # call reflects every add_record() this candidate produced.
+        if phase == "evidence":
+            state["records"] = mem_records
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        if state["phase"] == "evidence":
+            responses = [
+                "<verdict>Valid</verdict><answer>Rex</answer>",  # a
+                "<verdict>Valid</verdict><answer>Rex</answer>",  # b
+                "<answer>wrong</answer>",  # c
+                "<scope_link>linked</scope_link>"
+                "<relation>state_progression</relation>",  # comp edge0: passes
+                "<scope_link>linked</scope_link>"
+                "<relation>explicit_causal_chain</relation>",  # comp edge1: passes
+                "<answer>wrong</answer>",  # mh without s1
+                "<answer>wrong</answer>",  # mh without s2
+                "<answer>wrong</answer>",  # mh without s3
+                "<answer>wrong</answer>",  # mh without s4
+            ]
+        else:
+            responses = [
+                "<answer>Correct</answer>",  # a
+                "<answer>Correct</answer>",  # b
+                "<answer>Incorrect</answer>",  # c
+                "<answer>Incorrect</answer>",  # mh without s1
+                "<answer>Incorrect</answer>",  # mh without s2
+                "<answer>Incorrect</answer>",  # mh without s3
+                "<answer>Incorrect</answer>",  # mh without s4
+            ]
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [
+                {"writer_idx": i} for i in range(len(responses))
+            ]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="run-a", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
+        qprop_verification_distractors=0,
+        qprop_verification_f1_threshold=0.5,
+        tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    spans = [
+        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
+        {"span_id": "s3:1", "text": "Rex is brown.", "session_id": "s3", "timestamp": "t3"},
+        {"span_id": "s4:1", "text": "Brown dogs are fast.", "session_id": "s4", "timestamp": "t4"},
+    ]
+    parsed = {0: {
+        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "relation_kind": "state_progression,explicit_causal_chain",
+        "spans": spans, "sessions": [], "stream_id": "stream",
+        "rng": random.Random(0),
+        "base": {"literal_plan": {
+            "edge_literal_plans": [
+                {
+                    "relation_kind": "state_progression",
+                    "historical_support_quote": "The dog is Rex.",
+                    "current_support_quote": "Rex won.",
+                    "selected_spans": [
+                        {"span_id": "s1:1", "source_kind": "historical"},
+                        {"span_id": "s2:1", "source_kind": "current"},
+                    ],
+                },
+                {
+                    "relation_kind": "explicit_causal_chain",
+                    "historical_support_quote": "Rex is brown.",
+                    "current_support_quote": "Brown dogs are fast.",
+                    "selected_spans": [
+                        {"span_id": "s3:1", "source_kind": "historical"},
+                        {"span_id": "s4:1", "source_kind": "current"},
+                    ],
+                },
+            ],
+        }},
+    }}
+
+    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+
+    assert mh[0]["composition"]["passed"] is True
+    assert mh[0]["passed"] is True
+
+
+def test_solver_verify_multihop_graph_rejects_invalid_edge_relation_kind():
+    # An edge whose relation_kind isn't in the immutable whitelist must hard-
+    # reject the whole candidate, the same contract the old single-edge
+    # literal architecture enforced -- just applied per-edge now.
+    trainer = SimpleNamespace(
+        run_namespace="run-a", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    spans = [
+        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
+    ]
+    parsed = {0: {
+        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+        "relation_kind": "not_a_real_relation",
+        "spans": spans, "sessions": [], "stream_id": "stream",
+        "rng": random.Random(0),
+        "base": {"literal_plan": {
+            "edge_literal_plans": [
+                {
+                    "relation_kind": "not_a_real_relation",
+                    "historical_support_quote": "The dog is Rex.",
+                    "current_support_quote": "Rex won.",
+                    "selected_spans": [
+                        {"span_id": "s1:1", "source_kind": "historical"},
+                        {"span_id": "s2:1", "source_kind": "current"},
+                    ],
+                },
+            ],
+        }},
+    }}
+
+    with pytest.raises(RuntimeError, match="no valid immutable relation_kind"):
+        trainer._solver_verify_gates_abc(parsed, {})
 
 
 def test_solver_verify_gate_a_preserves_cited_provenance_when_passed():
@@ -1560,10 +2084,7 @@ def test_solver_verify_gate_a_preserves_cited_provenance_when_passed():
     ]
     parsed = {0: {
         "q": "What is the dog's name?", "a": "Rex", "spans": spans,
-        "sessions": [{
-            "session_id": "s3", "timestamp": "t3",
-            "turns": [{"speaker": "Pat", "text": "Rex is also the winner."}],
-        }], "stream_id": "stream", "rng": random.Random(0),
+        "sessions": [], "stream_id": "stream", "rng": random.Random(0),
     }}
 
     gate_a, _gate_b, _gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
@@ -1640,7 +2161,7 @@ def test_solver_verify_gates_abc_ignores_external_memory_budget():
     assert 0 in gate_a and 0 in gate_b and 0 in gate_c  # coverage check: nothing left missing
     assert gate_b[0]["passed"] is True
     assert gate_b[0]["verification_mode"] == (
-        "candidate_hidden_answer_plus_direct_support"
+        "full_corpus_quality_and_answer_plus_direct_support"
     )
 
 
@@ -2005,6 +2526,79 @@ def test_numeric_slot_correction_is_not_lost_to_short_token_filtering():
     assert [entry["fact"] for entry in applied] == ["Alice is 35"]
 
 
+def test_trust_content_update_defaults_to_off():
+    # Without the flag, behavior is byte-for-byte the pre-existing default:
+    # a genuine (non-numeric) enrichment is still preserved as a fresh ADD.
+    old = {"id": "m1", "fact": "Emily likes to play cricket"}
+    new = {
+        "op": "update", "id": "m1", "update_kind": "refinement",
+        "fact": "Emily loves to play cricket with friends",
+    }
+    assert validate_update(old, new) == (False, "semantic_update_requires_audit")
+    applied, _, stats = apply_ops_locally(
+        [old], [new], budget_tokens=100, next_id_start=1
+    )
+    assert stats["updates_preserved_as_adds"] == 1
+    assert len(applied) == 2
+    assert applied[0]["fact"] == "Emily likes to play cricket"
+
+
+def test_trust_content_update_applies_genuine_enrichment_directly():
+    # Matches the reference design: UPDATE with a related memory_id and new
+    # content is trusted and actually replaces the current text -- not just
+    # a numeric-slot change -- while the old fact is preserved in history,
+    # never silently discarded.
+    old = {"id": "m1", "fact": "Emily likes to play cricket"}
+    new = {
+        "op": "update", "id": "m1", "update_kind": "refinement",
+        "fact": "Emily loves to play cricket with friends",
+    }
+    assert validate_update(old, new, trust_content_update=True) == (
+        True, "trusted_content_update",
+    )
+    applied, _, stats = apply_ops_locally(
+        [old], [new], budget_tokens=100, next_id_start=1,
+        trust_content_update=True,
+    )
+    assert stats["updates_preserved_as_adds"] == 0
+    assert len(applied) == 1
+    assert applied[0]["id"] == "m1"
+    assert applied[0]["fact"] == "Emily loves to play cricket with friends"
+    # The old fact is not destroyed: it is in the entry's own history and
+    # renders to the solver as a prior state, not silently gone.
+    assert len(applied[0]["history"]) == 1
+    assert applied[0]["history"][0]["fact"] == "Emily likes to play cricket"
+    rendered = solver_view(applied[0])
+    assert "Emily likes to play cricket" in rendered
+    assert "CURRENT: Emily loves to play cricket with friends" in rendered
+
+
+def test_trust_content_update_still_rejects_empty_content():
+    old = {"id": "m1", "fact": "Emily likes to play cricket"}
+    new = {"op": "update", "id": "m1", "update_kind": "correction", "fact": "  "}
+    assert validate_update(old, new, trust_content_update=True) == (
+        False, "empty_update_content",
+    )
+
+
+def test_trust_content_update_still_treats_exact_noop_as_noop():
+    old = {"id": "m1", "fact": "Emily likes to play cricket"}
+    new = {"op": "update", "id": "m1", "update_kind": "correction", "fact": "Emily likes to play cricket"}
+    assert validate_update(old, new, trust_content_update=True) == (
+        True, "exact_noop",
+    )
+
+
+def test_writer_update_guidance_text_matches_trust_mode():
+    default_text = writer_update_guidance_text(False)
+    assert "mechanically restricted" in default_text
+    assert "differ solely in a numeric value" in default_text
+
+    trusted_text = writer_update_guidance_text(True)
+    assert "enriches, refines, or corrects" in trusted_text
+    assert "differ solely in a numeric value" not in trusted_text
+
+
 def test_correction_update_requires_same_relation_not_same_person_or_photo():
     old = {
         "id": "m57",
@@ -2077,6 +2671,50 @@ def test_writer_working_set_is_bounded_and_query_relevant():
     assert hits == [entries[0]]
 
 
+class _FakeDenseRetriever:
+    """Stand-in for WriterMemoryDenseRetriever: ranks by a fixed, caller-set
+    order instead of loading a real embedding model, so this test doesn't
+    need torch/transformers."""
+
+    def __init__(self, order):
+        self.order = order
+        self.calls = []
+
+    def rank(self, entries, query):
+        self.calls.append(query)
+        return list(self.order)
+
+
+def test_writer_working_set_dense_retriever_overrides_bm25_ranking():
+    entries = [
+        {"id": "m1", "text": "Alice adopted a dog named Max."},
+        {"id": "m2", "text": "Bob moved to Munich."},
+        {"id": "m3", "text": "Caroline started pottery classes."},
+    ]
+    # BM25 would pick m1 for this query (shares no tokens with any entry, so
+    # BM25 falls back to "most recent"); force the dense path to instead
+    # surface m3 first, proving retrieve_entries defers to dense_retriever
+    # when one is supplied.
+    fake = _FakeDenseRetriever(order=[2, 0, 1])
+    hits = retrieve_entries(
+        entries, "unrelated query text", topk=1, dense_retriever=fake,
+    )
+    assert hits == [entries[2]]
+    assert fake.calls == ["unrelated query text"]
+
+
+def test_writer_working_set_dense_retriever_empty_query_falls_back_to_recent():
+    entries = [
+        {"id": "m1", "text": "Alice adopted a dog named Max."},
+        {"id": "m2", "text": "Bob moved to Munich."},
+        {"id": "m3", "text": "Caroline started pottery classes."},
+    ]
+    fake = _FakeDenseRetriever(order=[0, 1, 2])
+    hits = retrieve_entries(entries, "", topk=1, dense_retriever=fake)
+    assert hits == [entries[-1]]
+    assert fake.calls == []  # never invoked for an empty query
+
+
 def test_writer_ops_parser_rejects_unprompted_line_format_atomically():
     assert parse_ops(
         "<memory_ops>\nADD Alice adopted a dog.\nDELETE 12\n</memory_ops>"
@@ -2088,7 +2726,6 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     assert "</memory_ops>" not in WRITER_OPS_TEMPLATE
     assert "<think>" not in WRITER_OPS_TEMPLATE
     assert "span ledger in the native think block" not in WRITER_OPS_TEMPLATE
-    assert "bare JSON object" in WRITER_OPS_TEMPLATE
     assert WRITER_OPS_JSON_SCHEMA["required"] == ["add", "update", "delete"]
     update_id_pattern = WRITER_OPS_JSON_SCHEMA["properties"]["update"]["items"][
         "properties"
@@ -2103,13 +2740,51 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     rendered = WRITER_OPS_TEMPLATE.format(
         bank_tokens=0, budget=100, bank_entries=0, shown_entries=0,
         memory="- (empty)", sessions="[span_id=s1:1] Alice: I moved.",
+        output_contract=writer_output_contract_text(),
+        update_guidance=writer_update_guidance_text(False),
     )
+    assert "bare JSON object" in rendered
     examples = re.findall(r"^  (\{\"add\":.*\})$", rendered, re.MULTILINE)
-    assert len(examples) == 2
+    assert len(examples) == 3
     for example in examples:
         payload = json.loads(example)
         assert set(payload) == {"add", "update", "delete"}
     assert r'escape it as `\"`' in rendered
+
+
+def test_writer_output_contract_text():
+    base = writer_output_contract_text()
+    assert "bare JSON object" in base
+    assert "derive" not in base
+    assert "consolidate" not in base
+    assert "absorbed_into" not in base
+    examples = re.findall(r'^  (\{"add":.*\})$', base, re.MULTILINE)
+    assert len(examples) == 3
+    for example in examples:
+        payload = json.loads(example)
+        assert set(payload) == {"add", "update", "delete"}
+    # The third example demonstrates induction -- an ordinary ADD, no schema
+    # change, so it needs no flag and is always shown.
+    induction_example = json.loads(examples[2])
+    assert induction_example["add"]
+    assert induction_example["update"] == []
+    assert induction_example["delete"] == []
+
+
+def test_writer_output_contract_text_trust_update_shows_consolidation_example():
+    # Manual consolidation only actually lands as an in-place UPDATE (not a
+    # preserved-as-add) when trust_content_update is on -- showing it here
+    # otherwise would anchor a behavior the run can't honor.
+    trusted = writer_output_contract_text(trust_content_update=True)
+    assert "absorbed_into" in trusted
+    examples = re.findall(r'^  (\{"add":.*\})$', trusted, re.MULTILINE)
+    assert len(examples) == 4
+    consolidation_example = json.loads(examples[3])
+    assert consolidation_example["add"] == []
+    assert consolidation_example["update"][0]["id"] == "m9"
+    assert consolidation_example["delete"][0] == {
+        "id": "m40", "absorbed_into": "m9",
+    }
 
 
 def test_writer_few_shot_teaches_boundary_without_repair_or_think_tags():

@@ -736,6 +736,10 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
 
         Returns (verdict, new_q, new_a): verdict in {"unique", "relabeled", "reject"}.
         """
+        # Never silently substitute lexical/full-corpus retrieval for the
+        # production dense audit. Callers that intentionally need the legacy
+        # full-dialog behavior must make that choice explicitly (``gate_b``
+        # below does so for the offline Factory pipeline).
         if audit_spans is None:
             return {
                 "verdict": "reject", "question": q, "answer": a,
@@ -817,7 +821,12 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
                 "reason": "unsupported_verdict", "raw": out, "n_audit_spans": len(corpus)}
 
     def gate_b(self, q, a, spans, sessions, rng):
-        details = self.gate_b_details(q, a, spans, sessions, rng)
+        # This compatibility API predates the production dense retriever and
+        # explicitly means a complete chronological closed-dialog audit.
+        details = self.gate_b_details(
+            q, a, spans, sessions, rng,
+            audit_spans=chronological_spans(sessions),
+        )
         return details["verdict"], details["question"], details["answer"]
 
     def gate_c_details(self, q, a):

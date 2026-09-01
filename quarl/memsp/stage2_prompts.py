@@ -8,6 +8,7 @@ trainer so prompts and parsing never drift apart.
 
 import json
 import re
+import threading
 from datetime import timedelta
 from dateutil import parser as date_parser
 from typing import Dict, List, Tuple
@@ -76,7 +77,18 @@ WRITER_OPS_JSON_SCHEMA = {
                 "type": "object", "additionalProperties": False,
                 "required": ["id"],
                 "properties": {
-                    "id": {"type": "string", "pattern": r"^m[1-9]\d*$"}
+                    "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
+                    # Optional. Names a surviving id whose content now fully
+                    # covers this deleted entry's -- typically because a
+                    # sibling UPDATE in the same transaction just rewrote
+                    # that entry's text to include it (manual, ops-only
+                    # consolidation: UPDATE the survivor + DELETE the
+                    # redundant one, no dedicated CONSOLIDATE op needed).
+                    # When present, the environment appends this entry's own
+                    # content into the survivor's history before removing it,
+                    # so nothing is silently lost even if the writer's
+                    # judgment turns out wrong.
+                    "absorbed_into": {"type": "string", "pattern": r"^m[1-9]\d*$"},
                 },
             },
         },
@@ -126,9 +138,11 @@ WRITER_REVIEW_TEMPLATE = """Review the draft memory transaction against the evid
 
 Do a literal span-by-span coverage audit before responding. In particular, recover durable facts hidden in short follow-ups (for example, an answer such as "They were awestruck and humbled" must be resolved against the adjacent question), pronouns and demonstratives, question premises, exact list members, names, relationships, reasons, beliefs, quantities, places, and temporal wording. Preserve every truth-conditional qualifier and modality: `most reptiles` must not become `reptiles`; `might`, `considering`, `plans to`, `used to`, and `cannot` must not become completed or unconditional facts. Preserve distinct facts that could answer different questions as distinct atomic operations. A span may be left uncited only when it contains no new durable fact or when its full fact is already represented by the draft or retrieved bank. Do not invent information merely to cite every span.
 
-Keep any correct draft operation. Fix or remove unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank; UPDATE only a displayed id for the same person and exact same state/event; DELETE only an exact duplicate or explicit retraction. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
+Keep any correct draft operation. Fix or remove unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank. UPDATE only a displayed id when the old and new complete facts share the identical wording frame and differ solely in a numeric value; record every other progression/correction/refinement as a new ADD so the old dated fact remains independently retrievable. DELETE only a duplicate (exact wording or clear paraphrase) whose complete content survives elsewhere, an explicit retraction, or a redundant entry just folded into a sibling UPDATE via `absorbed_into`. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
 
-Return all three arrays, even when empty. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation.
+CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total). The complete transaction is atomic: if its resulting bank exceeds {budget} tokens, every operation is rejected. Stay within the remaining budget by avoiding redundant facts and omitting facts already completely represented; never sacrifice answer-bearing detail merely to shorten text.
+
+Return the `add`/`update`/`delete` arrays, even when empty. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation.
 
 PARSER DIAGNOSTIC FOR THE DRAFT:
 {diagnostic}
@@ -155,6 +169,9 @@ def writer_review_messages(
     diagnostic: str,
     unreferenced_spans: List[str],
     native_thinking: bool = False,
+    budget: int | str = "unknown",
+    bank_tokens: int | str = "unknown",
+    bank_entries: int | str = "unknown",
 ) -> List[dict]:
     """Build the compact second-pass writer coverage/contract review chat.
 
@@ -170,8 +187,109 @@ def writer_review_messages(
         draft=str(draft).strip() or "(empty or truncated)",
         diagnostic=str(diagnostic).strip() or "unknown",
         unreferenced_spans=(", ".join(map(str, unreferenced_spans)) or "(none)"),
+        budget=budget,
+        bank_tokens=bank_tokens,
+        bank_entries=bank_entries,
     )
     return writer_ops_messages(task, native_thinking=native_thinking)
+
+
+def writer_output_contract_text(trust_content_update: bool = False) -> str:
+    """Render the OUTPUT CONTRACT bullet: worked JSON examples, seen before
+    the memory bank/session text -- the model's strongest anchor.
+
+    2026-08-31: DERIVE/CONSOLIDATE (split from a single MERGE op earlier the
+    same session) were removed after landing at 0 usage twice -- val
+    preflight and a full 32-branch self-play run, both zero, even with a
+    front-loaded populated worked example in this exact anchor. Manual
+    consolidation via UPDATE (rewrite the survivor) + DELETE (retire the
+    redundant entry, `absorbed_into` capturing its content into the
+    survivor's history) covers the one case CONSOLIDATE was for, using ops
+    that already have real, validated usage -- see `writer_update_guidance_
+    text` and the DELETE guidance in `WRITER_OPS_TEMPLATE`.
+
+    Also always shows a third example, INDUCTION: a real memory system connects
+    evidence, not just files it -- when >=2 RETRIEVED entries jointly imply a fact
+    none states alone and NEW evidence confirms the connection, ADD the implied
+    fact (see the INDUCTION rule in ``WRITER_OPS_TEMPLATE``). This needs no schema
+    change and no flag: it is an ordinary ADD citing a NEW SESSION span, exactly
+    like any other, so it is safe to demonstrate unconditionally.
+
+    ``trust_content_update`` (default False) adds a fourth worked example
+    demonstrating manual consolidation directly in this anchor -- but only
+    when the run can actually make good on it: a genuine content rewrite of
+    the survivor (not just a numeric-slot edit) needs UPDATE's trust mode to
+    actually land as an in-place update rather than being preserved as a
+    disconnected ADD (see ``validate_update``'s docstring). Showing this
+    pattern here when the run cannot honor it would anchor a behavior that
+    silently doesn't achieve what the example implies.
+    """
+    base = (
+        "- OUTPUT CONTRACT: after any native reasoning, emit exactly one bare JSON object and end the response\n"
+        "  immediately after its closing brace. Do not add XML, Markdown, prose, a span ledger, or a second\n"
+        "  serialization around it. ALWAYS include all three keys `add`, `update`, `delete`; use `[]` when a\n"
+        "  key has no operations. Do not put an `op` field inside an item:\n"
+        '  {"add":[{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}],"update":[{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}],"delete":[{"id":"m3"}]}\n'
+        "  When a turn genuinely introduces only new facts, still emit all three keys, with `update`/`delete`\n"
+        "  as empty arrays, exactly like this:\n"
+        '  {"add":[{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}],"update":[],"delete":[]}\n'
+        "  A real memory system also connects evidence, not just files it: when RETRIEVED entries m19\n"
+        "  (\"Caroline discussed her transgender journey\") and m222 (\"Melanie admired Caroline's courage as a\n"
+        "  transgender person\") jointly imply something neither states outright, and new evidence confirms it,\n"
+        "  ADD the implied fact -- both sources stay in the bank untouched, this is purely additive:\n"
+        '  {"add":[{"text":"Caroline is a transgender woman","source_span_ids":["s9:3"]}],"update":[],"delete":[]}'
+    )
+    if not trust_content_update:
+        return base
+    return (
+        base + "\n"
+        "  A real memory system also cleans up after itself, not just appends: when two RETRIEVED entries turn\n"
+        "  out to describe the same evolving fact and one is now genuinely redundant, UPDATE the one you keep\n"
+        "  with the fuller/current text, and DELETE the other with `absorbed_into` pointing at the kept id --\n"
+        "  this is the same manual consolidation shown in the DELETE rule below, and it looks like this:\n"
+        '  {"add":[],"update":[{"id":"m9","update_kind":"refinement","text":"Ravi has been riding his new mountain bike to work most days","source_span_ids":["s5:2"]}],"delete":[{"id":"m40","absorbed_into":"m9"}]}'
+    )
+
+
+def writer_update_guidance_text(trust_content_update: bool = False) -> str:
+    """Render the UPDATE bullet, matching whether content trust is enabled.
+
+    Default text keeps UPDATE restricted to a proven-safe pure numeric-slot
+    change; anything else (a genuine progression, correction, or refinement)
+    is told to use ADD instead, since destructive replacement otherwise
+    cannot be proven safe from the id/update_kind alone (see
+    ``validate_update``'s docstring for why an external judge and trusting
+    the writer's own ``update_kind`` label were both ruled out).
+
+    When ``trust_content_update`` is set, that restriction is lifted: UPDATE
+    enriches, refines, or corrects an existing entry -- its new text is
+    trusted directly, without needing to differ only in a numeric value.
+    The old fact is never actually discarded even here: the environment
+    preserves it in the entry's own history (visible to the solver as a
+    prior state), so a wrong or overly bold update still keeps the old
+    answer-bearing fact retrievable.
+    """
+    if not trust_content_update:
+        return (
+            "- UPDATE is mechanically restricted because a model-selected id and `update_kind` cannot prove\n"
+            "  that destructive replacement is safe. Use it only when the complete old and new facts have the\n"
+            "  same wording frame and differ solely in a numeric value (for example, `has 2 dogs` -> `has 3\n"
+            "  dogs`). An item in the `update` array has exactly `id,update_kind,text,source_span_ids`; it\n"
+            "  never has `op`. For any other progression, correction, or refinement, ADD the complete new\n"
+            "  dated fact instead; the old fact remains independently retrievable. An unsafe UPDATE is also\n"
+            "  preserved as an ADD by the environment, but counts as a wrong-target warning, so emit the\n"
+            "  truthful ADD directly."
+        )
+    return (
+        "- UPDATE enriches, refines, or corrects an existing entry: the fact refers to the SAME entity or\n"
+        "  event as the targeted id and its new text supersedes the old one, without needing to differ only\n"
+        "  in a number. An item in the `update` array has exactly `id,update_kind,text,source_span_ids`; it\n"
+        "  never has `op`. Target the id whose CURRENT state this genuinely continues, corrects, or adds\n"
+        "  detail to -- never a different person's or a different event's entry. The environment preserves\n"
+        "  the old fact in the entry's own history rather than discarding it, so use UPDATE whenever the new\n"
+        "  text is really about the same evolving state; use ADD only for a genuinely new, independent fact."
+    )
+
 
 WRITER_OPS_TEMPLATE = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
@@ -235,26 +353,39 @@ Rules:
   paraphrase of a retrieved entry: the bank already carries entries that are word-for-word
   duplicates of each other, and each one wastes budget and displaces a distinct fact from the
   solver's bounded retrieval results. If the fact is already present and unchanged, emit no
-  operation for it; if it is present but has moved on, UPDATE that id. The environment does not
+  operation for it; if it is present but has moved on, record the new state as a new fact. The environment does not
   semantically deduplicate the bank for you: assume every ADD consumes memory budget and competes
-  with distinct answer-bearing facts. Err toward UPDATE of a displayed same-key entry or omitting
-  an unchanged fact whenever it is already covered.
-- UPDATE when new evidence concerns the SAME person and SAME state/event and progresses, corrects,
-  or refines a RETRIEVED entry. An item in the `update` array has exactly
-  `id,update_kind,text,source_span_ids`; it never has `op`.
-  Use `progression` for a real state transition (applied -> accepted -> started; injured -> recovered),
-  `correction` only when new evidence says the earlier claim was wrong, and `refinement` only when it
-  adds detail about the exact same event/state without dropping any still-valid detail. The environment
-  preserves the old version with its timestamp in searchable history, so questions about the old state
-  remain answerable; `text` is the complete new current fact, not a lossy summary. Only displayed ids
-  are valid. A repeated unchanged fact needs no operation.
+  with distinct answer-bearing facts. Omit an unchanged fact whenever it is already covered.
+- INDUCTION: a real memory system also connects evidence, not just files it. When >=2 RETRIEVED
+  entries are each about a different specific episode but jointly imply one fact that no single
+  entry states outright, and the NEW evidence confirms or triggers that connection, ADD the implied
+  fact as its own new entry -- cite the NEW SESSION span(s) that confirm it (never a retrieved
+  entry's `m` id; those stay in the bank on their own). Keep every source entry untouched: this is
+  additive, never a reason to UPDATE or DELETE the sources, since each remains independently
+  answer-bearing about its own episode. Only add the induced fact when the entries genuinely
+  jointly imply it -- sharing a broad topic or person is not enough on its own.
+{update_guidance}
+  Only displayed ids are valid. A repeated unchanged fact needs no operation.
 - When RETRIEVED EXISTING MEMORY WORKING SET is `(empty)`, there are no addressable ids:
   `update` and `delete` must both be empty arrays. Never guess that an id such as `m0` exists.
-- DELETE only (a) an exact duplicate entry whose complete answer-bearing content survives in another
-  bank entry, or (b) a claim the speaker explicitly retracts as false/never having happened. A normal
-  state change or contradiction uses UPDATE so the old dated state survives in history. "Same broad
-  topic," "old," "less detailed," and "could be consolidated" are never sufficient. Never mass-delete.
-  An item in the `delete` array has exactly `id`; it never has `op`.
+- A real long-term memory does not just grow: it also retires what has become redundant, so the
+  budget keeps holding distinct facts instead of restatements. DELETE only (a) a duplicate entry --
+  exact wording or a clear paraphrase -- whose complete answer-bearing content survives in another
+  bank entry, (b) a claim the speaker explicitly retracts as false/never having happened, or (c) a
+  redundant entry you have just folded into a sibling UPDATE in this same response: set
+  `absorbed_into` to that UPDATE's id and the environment records this entry's content in the
+  survivor's own history before removing it, so nothing is lost even if the judgment turns out
+  wrong. Case (c) is how you manually consolidate two partial, overlapping bank entries into one
+  enriched entry using only UPDATE+DELETE: UPDATE the entry you are keeping so its text now covers
+  both, then DELETE the other with `absorbed_into` pointing at the kept id -- do not do this for two
+  entries that are each independently answer-bearing about a different specific episode. A normal
+  state change or contradiction still uses a new ADD so the old dated state survives. "Same broad
+  topic," "old," and "less detailed" are never sufficient on their own -- the complete content must
+  actually survive elsewhere. Never mass-delete. An item in the `delete` array has `id`, and
+  optionally `absorbed_into` for case (c); it never has `op`. Example case (c): m9 says
+  "Ravi got a new bike" and m40 says "Ravi has been riding his new mountain bike to work most days" --
+  `{{"id":"m9","update_kind":"refinement","text":"Ravi has been riding his new mountain bike to work most days","source_span_ids":[...]}}`
+  in `update`, plus `{{"id":"m40","absorbed_into":"m9"}}` in `delete`.
 - Keep the final memory state under {budget} model tokens. The complete response is one atomic
   transaction: either every operation applies and the final state fits, or none apply. Array
   order does not create temporary capacity. Never target one id more than once in a response.
@@ -270,18 +401,18 @@ Rules:
   could answer different questions, (2) remove paraphrase duplicates, both among your own new
   operations and against the retrieved working set -- for every remaining ADD, confirm no retrieved
   entry already states that fact, and convert it to an UPDATE of that id or drop it if one does,
-  (3) every cited value starts
+  (3) separately scan the displayed RETRIEVED entries themselves (not just your new operations)
+  for a pair that already say the same evolving fact -- a real memory system consolidates what it
+  finds redundant, not just what it is about to add: when you find one, UPDATE the entry you are
+  keeping and DELETE the other with `absorbed_into` set, exactly as shown above, (4) separately
+  check whether the RETRIEVED entries, read together with what the NEW evidence just confirmed,
+  jointly imply a fact that no single entry states outright -- if so, ADD that induced fact citing
+  the confirming NEW SESSION span, exactly as shown above, (5) every cited
+  value starts
   with `s` and comes verbatim from a displayed NEW SESSION span_id (memory ids start with `m` and
-  can never be citations), and (4) every operation has exactly the fields required by its schema.
+  can never be citations), and (6) every operation has exactly the fields required by its schema.
 - Check coverage and operation choice once, then emit the transaction without drafting it repeatedly.
-- OUTPUT CONTRACT: after any native reasoning, emit exactly one bare JSON object and end the response
-  immediately after its closing brace. Do not add XML, Markdown, prose, a span ledger, or a second
-  serialization around it. ALWAYS include all three keys `add`, `update`, `delete`; use `[]` when a
-  key has no operations. Do not put an `op` field inside an item:
-  {{"add":[{{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}}],"update":[{{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}}],"delete":[{{"id":"m3"}}]}}
-  When a turn genuinely introduces only new facts, still emit all three keys, with `update`/`delete`
-  as empty arrays, exactly like this:
-  {{"add":[{{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}}],"update":[],"delete":[]}}
+{output_contract}
 - Emit compact single-line JSON. The JSON syntax uses double quotes; avoid decorative quotation
   marks inside `text`. If a literal quote is answer-bearing, escape it as `\\\"` in the string.
 - The typed arrays may contain as many operations as needed. Do not write ids or source_sessions
@@ -545,6 +676,22 @@ def normalize_entry(entry: dict) -> dict:
     })
 
 
+def entry_to_add_seed_op(entry: dict) -> dict:
+    """Build a reconstruction-only ADD op from an already-built/cached entry.
+
+    Every boundary that reseeds the memory service from a state it already
+    built elsewhere (val reconstruction, prefix-cache seeding, read-only
+    search snapshots) must not spread the raw entry dict into the op:
+    ``WriteEntry`` uses ``extra="forbid"``, so a field the current schema no
+    longer accepts (like the now-removed ``derived_from``, still present on
+    entries serialized by an older run/cache) fails the whole write with a
+    422, not a graceful skip. ``normalize_entry`` already produces exactly
+    the field set ``WriteEntry`` accepts for a reconstruction ADD.
+    """
+    normalized = normalize_entry(entry)
+    return {"op": "add", **normalized, "text": normalized["fact"]}
+
+
 def validate_memory_state(entries: List[dict]) -> Tuple[Dict[str, dict], int]:
     """Validate and normalize a serialized memory bank without losing IDs.
 
@@ -590,7 +737,9 @@ def validate_memory_state(entries: List[dict]) -> Tuple[Dict[str, dict], int]:
         for version in normalized["history"]:
             if not isinstance(version, dict) or not str(version.get("fact") or "").strip():
                 raise ValueError(f"memory entry {entry_id!r} has malformed history")
-            if version.get("status", "superseded") not in {"superseded", "retracted"}:
+            if version.get("status", "superseded") not in {
+                "superseded", "retracted", "merged_source",
+            }:
                 raise ValueError(f"memory entry {entry_id!r} has invalid history status")
             if not isinstance(version.get("source_sessions", []), list) or any(
                 not isinstance(source, dict)
@@ -736,15 +885,39 @@ _UPDATE_STOP = {
     "with", "now", "new",
 }
 
-def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
+def validate_update(
+    old_entry: dict, new_op: dict, *, trust_content_update: bool = False,
+) -> Tuple[bool, str]:
     """Allow only mechanically provable updates before semantic verification.
 
     Token overlap, stopword tables, and hand-written relation aliases cannot
     prove that two facts describe the same state/event. A rejected UPDATE is
     not lost: every caller preserves the proposed fact as a fresh ADD while
     retaining the old entry. Until a frozen relation-hidden writer audit is
-    wired in, only an exact no-op or a number replacement in an otherwise
-    identical syntactic frame is safe to merge automatically.
+    wired in, by default only an exact no-op or a number replacement in an
+    otherwise identical syntactic frame is safe to merge automatically.
+
+    ``trust_content_update`` (default False, so existing callers/behavior
+    are unchanged) is the explicit, self-play-consistent alternative to the
+    two options ruled out for this project: an external judge model, and
+    trusting the writer's own ``update_kind`` label (tried before this
+    function existed -- a destructive write could relabel itself
+    "progression" to bypass the safeguard; see the call sites' own history
+    for why ``update_kind`` is never consulted here even now). Instead of
+    adding a second model to verify the writer's own claim, this trusts the
+    ``id`` the writer already had to get right (it must be an addressable,
+    existing entry -- validated by the caller before this function ever
+    runs) plus the writer's own new content, exactly as in the reference
+    "UPDATE enriches/refines/corrects an existing memory_id without
+    removing prior factual information" design this project's own writer
+    prompt already asks for. The "without removing prior information" half
+    of that contract is enforced by every caller: an accepted update is
+    applied via ``merge_structured_entry``, which appends the OLD fact into
+    the entry's own ``history`` (rendered to the solver, never silently
+    dropped) rather than discarding it -- so trusting the content here does
+    not reopen a destructive-overwrite risk, it only changes which updates
+    ever reach that always-preserving apply step instead of being routed to
+    a disconnected fresh ADD.
     """
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     old_fact, new_fact = old["fact"].strip(), new["fact"].strip()
@@ -753,6 +926,10 @@ def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
     old_words, new_words = old_norm.split(), new_norm.split()
     if old_norm == new_norm:
         return True, "exact_noop"
+    if trust_content_update:
+        if not new_norm:
+            return False, "empty_update_content"
+        return True, "trusted_content_update"
     if old_norm and old_norm in new_norm and len(new_words) > len(old_words) + 5:
         return False, "append_consolidation"
     old_frame = ["<NUM>" if word.isdigit() else word for word in old_words]
@@ -797,12 +974,103 @@ def update_retention_score(old_entry: dict, new_op: dict) -> float:
     return len(old_content & new_content) / len(old_content)
 
 
-def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[dict]:
-    """Return a bounded lexical working set while keeping the full bank external.
+class WriterMemoryDenseRetriever:
+    """Cached dense retrieval over the writer's own memory bank entries.
 
-    Retrieval is deliberately deterministic and uses the same tokenization family
-    as the memory server.  Empty/non-lexical queries return the newest entries so
-    the writer can still inspect recent state without rendering the whole bank.
+    2026-09-01: the writer's working-set retrieval was BM25-only (lexical),
+    while the solver's own /search endpoint and the multi-hop raw-session
+    retriever (`RawSessionDenseRetriever` in multihop_literal.py) both
+    already support dense embeddings -- and the multi-hop one has never
+    used anything else. Direct user feedback, from prior trial: dense
+    retrieval outperforms BM25 here. BM25 can only ever surface an
+    existing entry that shares literal tokens with the new session text;
+    it structurally cannot surface a paraphrase or a semantically related
+    but differently-worded entry, which is exactly the visibility a
+    redundancy scan (DELETE `absorbed_into`) or an inductive synthesis
+    (the ADD-based INDUCTION rule) needs. Mirrors RawSessionDenseRetriever's
+    caching approach (keyed by rendered text, not by mutable entry id,
+    since an UPDATE changes an entry's rendered text and must not reuse a
+    stale cached vector for it).
+    """
+
+    QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+    def __init__(self, model_path: str, device: str = "cpu"):
+        from quarl.tool.memory_server import DenseEncoder
+        if not str(model_path or "").strip():
+            raise ValueError("writer dense retrieval needs an embedding model")
+        self.model_path = str(model_path)
+        self.device = str(device)
+        self.encoder = DenseEncoder(self.model_path, self.device)
+        self._cache: dict[str, list] = {}
+        self._lock = threading.Lock()
+
+    def _encode_cached(self, texts: List[str]) -> List[list]:
+        missing = list(dict.fromkeys(text for text in texts if text not in self._cache))
+        for start in range(0, len(missing), 128):
+            chunk = missing[start : start + 128]
+            encoded_groups = self.encoder.encode_documents(chunk)
+            for text, embeddings in zip(chunk, encoded_groups):
+                # solver_view renders one bounded entry; a single chunk is
+                # expected, but average multiple chunks defensively rather
+                # than silently dropping tail content on an unusually long
+                # entry.
+                if len(embeddings) == 1:
+                    vector = list(map(float, embeddings[0]))
+                else:
+                    dims = len(embeddings[0])
+                    vector = [
+                        sum(chunk_vec[d] for chunk_vec in embeddings) / len(embeddings)
+                        for d in range(dims)
+                    ]
+                self._cache[text] = vector
+        return [self._cache[text] for text in texts]
+
+    def rank(self, entries: List[dict], query: str) -> List[int]:
+        """Return every entry index in the working set, best match first."""
+        if not entries:
+            return []
+        texts = [solver_view(e) for e in entries]
+        with self._lock:
+            doc_vectors = self._encode_cached(texts)
+            query_vector = self._encode_cached([f"{self.QUERY_PREFIX}{query}"])[0]
+        scores = [
+            sum(left * right for left, right in zip(query_vector, doc_vector))
+            for doc_vector in doc_vectors
+        ]
+        return sorted(range(len(entries)), key=lambda i: scores[i], reverse=True)
+
+
+_WRITER_DENSE_RETRIEVER: WriterMemoryDenseRetriever | None = None
+
+
+def configure_writer_dense_retrieval(
+    model_path: str, device: str = "cpu",
+) -> WriterMemoryDenseRetriever:
+    """Configure the process-wide writer-memory encoder exactly once per model."""
+    global _WRITER_DENSE_RETRIEVER
+    wanted = (str(model_path), str(device))
+    current = _WRITER_DENSE_RETRIEVER
+    if current is None or (current.model_path, current.device) != wanted:
+        _WRITER_DENSE_RETRIEVER = WriterMemoryDenseRetriever(*wanted)
+    return _WRITER_DENSE_RETRIEVER
+
+
+def retrieve_entries(
+    entries: List[dict], query: str, topk: int = 24,
+    dense_retriever: "WriterMemoryDenseRetriever | None" = None,
+) -> List[dict]:
+    """Return a bounded working set while keeping the full bank external.
+
+    Lexical (BM25) by default; deterministic and uses the same tokenization
+    family as the memory server. Empty/non-lexical queries return the newest
+    entries so the writer can still inspect recent state without rendering
+    the whole bank.
+
+    ``dense_retriever`` (default None, so existing callers/behavior are
+    unchanged), when supplied, replaces BM25 with dense cosine-similarity
+    ranking over the same rendered entry text -- see
+    ``WriterMemoryDenseRetriever``'s docstring for why.
     """
     if not entries:
         return []
@@ -811,6 +1079,11 @@ def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[di
         return []
     if len(entries) <= topk:
         return [dict(e) for e in entries]
+    if dense_retriever is not None:
+        if not query.strip():
+            return [dict(e) for e in entries[-topk:]]
+        ranked = dense_retriever.rank(entries, query)[:topk]
+        return [dict(entries[i]) for i in ranked]
     from rank_bm25 import BM25Okapi
 
     tokenize = lambda value: re.findall(r"\w+", value.lower())
@@ -823,18 +1096,21 @@ def retrieve_entries(entries: List[dict], query: str, topk: int = 24) -> List[di
     eligible = [i for i, tokens in enumerate(docs) if q_set.intersection(tokens)]
     ranked = sorted(eligible, key=lambda i: (float(scores[i]), i), reverse=True)[:topk]
     # No overlap is safer as an empty working set than unrelated memories that
-    # encourage destructive UPDATE/DELETE operations.
+    # encourage destructive UPDATE/DELETE operations. (BM25 path only --
+    # dense similarity has no natural "zero overlap" analog, so the dense
+    # path above always returns its top-k by score.)
     return [dict(entries[i]) for i in ranked]
 
 
 def retrieve_entries_multiquery(
     entries: List[dict], queries: List[str], topk: int = 24,
     per_query_topk: int = 4,
+    dense_retriever: "WriterMemoryDenseRetriever | None" = None,
 ) -> List[dict]:
     """Rank-interleave a bounded working set across individual new turns.
 
-    Concatenating a two-session ingestion window into one giant BM25 query
-    lets frequent names/common words dominate and can hide the one old entry
+    Concatenating a two-session ingestion window into one giant query lets
+    frequent names/common words dominate and can hide the one old entry
     that a specific new turn should UPDATE. The global near-duplicate gate then
     sees the hidden match only after generation and can merely skip the ADD;
     the writer never had its id and therefore could not choose UPDATE.
@@ -843,6 +1119,9 @@ def retrieve_entries_multiquery(
     and deduplicate ids under the same global cap. This is deterministic and
     changes only which existing entries the writer is allowed to address; the
     complete bank remains external.
+
+    ``dense_retriever`` (default None) is forwarded to ``retrieve_entries``
+    unchanged -- see its docstring.
     """
     if not entries:
         return []
@@ -852,7 +1131,7 @@ def retrieve_entries_multiquery(
     if len(entries) <= topk:
         return [dict(entry) for entry in entries]
     ranked_per_query = [
-        retrieve_entries(entries, str(query), per_query_topk)
+        retrieve_entries(entries, str(query), per_query_topk, dense_retriever=dense_retriever)
         for query in queries if str(query).strip()
     ]
     selected, seen = [], set()
@@ -891,6 +1170,15 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     commands, or double serialization) is a contract failure and executes zero
     operations. One malformed operation invalidates the complete response;
     valid siblings are never extracted from an invalid model output.
+
+    2026-08-31: this used to also gate two additional arrays, ``derive`` and
+    ``consolidate`` (a MERGE op combining >=2 existing entries into one,
+    later split into these two single-purpose ops). Removed after landing at
+    0 usage twice -- val preflight and a full 32-branch self-play run, both
+    zero, even with a front-loaded populated worked example. Manual
+    consolidation via UPDATE + DELETE's optional ``absorbed_into`` (see
+    below) covers the one real case CONSOLIDATE was for, using ops that
+    already have real, validated usage.
     """
     diagnostics = {
         "partial": False,
@@ -925,17 +1213,20 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         payload = json.loads(scope)
     except (json.JSONDecodeError, TypeError):
         return reject("invalid_json")
-    if not isinstance(payload, dict) or set(payload) != {"add", "update", "delete"}:
+    kinds = ("add", "update", "delete")
+    if not isinstance(payload, dict):
         return reject("invalid_top_level_schema")
-    if any(not isinstance(payload[kind], list) for kind in ("add", "update", "delete")):
+    if set(payload) != set(kinds):
+        return reject("invalid_top_level_schema")
+    if any(not isinstance(payload[kind], list) for kind in kinds):
         return reject("operations_not_list")
     raw_operations = [
         {"op": kind, **raw}
-        for kind in ("add", "update", "delete")
+        for kind in kinds
         for raw in payload[kind]
         if isinstance(raw, dict)
     ]
-    raw_count = sum(len(payload[kind]) for kind in ("add", "update", "delete"))
+    raw_count = sum(len(payload[kind]) for kind in kinds)
     if len(raw_operations) != raw_count:
         return reject("operation_not_object", raw_count)
     diagnostics["raw_operations"] = len(raw_operations)
@@ -971,13 +1262,28 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
             required = {"op", "id"}
         else:
             error = f"operation_{index}_invalid_kind"
-        if error is None and set(raw) != required:
+        # delete's `absorbed_into` is optional (manual UPDATE+DELETE
+        # consolidation, see WRITER_OPS_JSON_SCHEMA) -- everything else keeps
+        # the exact-match contract.
+        if error is None and kind == "delete":
+            if set(raw) - required - {"absorbed_into"} or required - set(raw):
+                error = f"operation_{index}_invalid_fields"
+        elif error is None and set(raw) != required:
             error = f"operation_{index}_invalid_fields"
         if error is None and kind in ("update", "delete") and (
             not isinstance(raw["id"], str)
             or not re.fullmatch(r"m[1-9]\d*", raw["id"])
         ):
             error = f"operation_{index}_invalid_id"
+        if error is None and kind == "delete" and "absorbed_into" in raw:
+            absorbed_into = raw["absorbed_into"]
+            if (
+                not isinstance(absorbed_into, str)
+                or not re.fullmatch(r"m[1-9]\d*", absorbed_into)
+            ):
+                error = f"operation_{index}_invalid_absorbed_into"
+            elif absorbed_into == raw["id"]:
+                error = f"operation_{index}_self_absorbed_into"
         if error is None and kind in ("add", "update"):
             if not isinstance(raw["text"], str) or not raw["text"].strip():
                 error = f"operation_{index}_invalid_text"
@@ -1022,6 +1328,11 @@ def validate_operation_targets(ops: List[dict], addressable_ids) -> str | None:
     """
     addressable = {str(value) for value in addressable_ids}
     targeted = set()
+    # A delete's optional absorbed_into must name a ready survivor: shown in
+    # the pre-write bank, and not itself being deleted in this same
+    # transaction (that would silently drop the absorbed content -- nothing
+    # would remain to hold it).
+    deleted_ids = {str(op["id"]) for op in ops if op.get("op") == "delete"}
     for op in ops:
         if op.get("op") not in ("update", "delete"):
             continue
@@ -1031,12 +1342,19 @@ def validate_operation_targets(ops: List[dict], addressable_ids) -> str | None:
         if target in targeted:
             return f"conflicting_target_id:{target}"
         targeted.add(target)
+        if op["op"] == "delete" and op.get("absorbed_into"):
+            absorbed_into = str(op["absorbed_into"])
+            if absorbed_into not in addressable:
+                return f"unknown_target_id:{absorbed_into}"
+            if absorbed_into in deleted_ids:
+                return f"conflicting_target_id:{absorbed_into}"
     return None
 
 
 def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
                       next_id_start: int, count_tokens=None,
                       entry_token_limit=None, count_entry_tokens=None,
+                      trust_content_update: bool = False,
                       ) -> Tuple[List[dict], int, Dict[str, int]]:
     """Apply ops to a python-side store with the same semantics as memory_server.
 
@@ -1057,7 +1375,7 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     stats = {
         "applied": 0, "skipped_unknown_id": 0, "skipped_conflicting_id": 0,
         "skipped_budget": 0, "skipped_entry_limit": 0, "transaction_rejected": 0,
-        "updates_preserved_as_adds": 0,
+        "updates_preserved_as_adds": 0, "absorbed_via_delete": 0,
     }
 
     if count_tokens is None:
@@ -1087,7 +1405,9 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
             touched_ids.add(new_id)
         elif op["op"] in ("update", "delete"):
             if op["op"] == "update":
-                valid_update, update_reason = validate_update(staged[op["id"]], op)
+                valid_update, update_reason = validate_update(
+                    staged[op["id"]], op, trust_content_update=trust_content_update,
+                )
                 # update_kind is proposer-controlled metadata, not proof that
                 # two facts describe the same state/event.  Applying this only
                 # to "correction" let an identical destructive write bypass the
@@ -1116,6 +1436,32 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
                         f"preserved_update::{op['id']}->{new_id}::{update_reason}"
                     ] = 1
             else:
+                absorbed_into = op.get("absorbed_into")
+                if absorbed_into:
+                    # Manual consolidation via UPDATE + DELETE, the two ops
+                    # that already have real, validated usage (a dedicated
+                    # CONSOLIDATE op was removed after landing at 0 usage
+                    # twice, see parse_ops's docstring): this content is
+                    # judged fully redundant with (or just folded into, by a
+                    # sibling UPDATE) the survivor, so capture it into the
+                    # survivor's own history before removing the id -- never
+                    # a bare, unrecoverable delete.
+                    # Trusting the writer's own id-targeting for the same
+                    # reason UPDATE's trust_content_update does: no external
+                    # judge, no frame-matching. If the judgment is wrong the
+                    # content still survives, just retitled "absorbed"
+                    # rather than independently retrievable under its own id.
+                    source = normalize_entry(staged[op["id"]])
+                    survivor = normalize_entry(staged[absorbed_into])
+                    survivor["history"] = survivor["history"] + [{
+                        "fact": source["fact"],
+                        "source_sessions": source["source_sessions"],
+                        "source_span_ids": source["source_span_ids"],
+                        "status": "merged_source",
+                    }]
+                    staged[absorbed_into] = survivor
+                    touched_ids.add(absorbed_into)
+                    stats["absorbed_via_delete"] += 1
                 del staged[op["id"]]
 
     # Prefix refresh applies transactions locally instead of through the

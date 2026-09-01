@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Real (not smoke) Stage-4 training arm: identical bootstrap (own dedicated
+# memory server, readiness poll, SEARCH_IP/MEMORY_SERVER_URL wiring) to
+# scripts/launch_smoke_gate.sh, but against the real 138/44-row stage4
+# train/val files and a real step count instead of the 19/25-row smoke
+# subset and 1 total step. Use this once launch_smoke_gate.sh has cleared a
+# new axis/config; see that script's own header for why the smoke gate
+# exists first.
+#
+# Usage: srun --overlap --jobid=<id> --ntasks=1 --nodes=1 \
+#          bash scripts/launch_real_training.sh <RUN_NAME> [STAGED_REPO]
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+    echo "usage: $0 RUN_NAME [STAGED_REPO]" >&2
+    exit 2
+fi
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/ssp_runtime.sh"
+ssp_activate
+WS=$SSP_WORKSPACE_ROOT
+CANONICAL_REPO=$SSP_REPO_ROOT
+STAGED_REPO=${2:-${STAGED_REPO:-$CANONICAL_REPO}}
+RUN_NAME=$1
+QWEN_REVISION=${QWEN_REVISION:-b968826d9c46dd6066d109eabc6255188de91218}
+# train_s4_scratch.sh requires ACTOR_PATH under $SSP_HF_HOME/hub specifically
+# (a deliberate reproducibility guard); the flat $SSP_MODEL_ROOT/Qwen3-8B
+# download does not satisfy it. See scripts/setup_ssp_models.sh's second,
+# cache-layout download and program.md 2026-08-29 "three more cluster-
+# migration launcher bugs" entry.
+ACTOR_PATH=${ACTOR_PATH:-$SSP_HF_HOME/hub/models--Qwen--Qwen3-8B/snapshots/$QWEN_REVISION}
+MEMORY_PORT=${MEMORY_PORT:-18199}
+NODE_HOST=$(hostname -s)
+SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_memory_server.log
+# Ray's useful crash evidence normally lives only on the compute node's local
+# scratch and disappeared with all three 2026-08-30 registration failures.
+# Give every attempt its own Ray root (also preventing stale session/address
+# reuse inside a long-held allocation) and preserve the session logs on exit.
+# Kept deliberately short: Ray's plasma_store socket path (RAY_TMPDIR +
+# /ray/session_<timestamp>_<pid>/sockets/plasma_store) must fit inside
+# AF_UNIX's 107-byte limit. A long RUN_NAME embedded here (e.g.
+# "train_20260830_a_baseline_gatemh_on") pushed it over and made every
+# 2026-08-30 real-training attempt fail in ray.init() itself. /tmp is
+# node-local, so the PID alone is already unique -- no need for RUN_NAME.
+RAY_TMPDIR=${TMPDIR:-/tmp}/sr$$
+RAY_DIAGNOSTIC_DIR=$CANONICAL_REPO/outputs/ray_diagnostics/$RUN_NAME
+export RAY_TMPDIR
+unset RAY_ADDRESS
+mkdir -p "$RAY_TMPDIR"
+
+# WANDB_API_KEY/HF_TOKEN live in the repo .env, not the caller's environment
+# (a systemd-run transient unit starts with a near-empty env, and even an
+# interactive srun --overlap shell doesn't source .env on its own).
+if [[ -f "$CANONICAL_REPO/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$CANONICAL_REPO/.env"
+    set +a
+fi
+
+# LOGGER defaults to tensorboard on, and tensorboard's precompiled _pb2.py
+# files were built against an older protobuf than this env's installed one,
+# so `from tensorboard.compat.proto import event_pb2` dies with "Descriptors
+# cannot be created directly" the instant Tracking() constructs its
+# tensorboard adapter (verl/utils/tracking.py). Standard documented
+# workaround, not a version downgrade: fall back to the pure-Python protobuf
+# implementation so the precompiled descriptors load without the C++
+# extension's stricter check.
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+
+export PYTHONPATH="$SSP_VERL_ROOT:$STAGED_REPO"
+export HF_HOME=$SSP_HF_HOME
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+
+# Shared-filesystem allocation ownership guard.  The systemd unit and numeric
+# Slurm step are the durable controller evidence; this atomic lock prevents a
+# second launcher from racing between those observations.  A failed mkdir is
+# never treated as stale automatically: ownership must first be resolved from
+# the unit, numeric step, and compute-node processes.
+if [[ -z "${SLURM_JOB_ID:-}" || ! "$SLURM_JOB_ID" =~ ^[0-9]+$ ]]; then
+    echo "FATAL: launch_real_training.sh requires a numeric SLURM_JOB_ID" >&2
+    exit 2
+fi
+ALLOCATION_LOCK_ROOT=$CANONICAL_REPO/outputs/hourly_monitor/allocation_locks
+ALLOCATION_LOCK=$ALLOCATION_LOCK_ROOT/$SLURM_JOB_ID.lockdir
+mkdir -p "$ALLOCATION_LOCK_ROOT"
+if ! mkdir "$ALLOCATION_LOCK"; then
+    echo "FATAL: allocation $SLURM_JOB_ID already has a trainer owner: $ALLOCATION_LOCK" >&2
+    exit 73
+fi
+ALLOCATION_LOCK_HELD=true
+
+python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
+    --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
+    --tokenizer "$ACTOR_PATH" --embedding_model "$SSP_MODEL_ROOT/bge-small-en-v1.5" \
+    --embedding_device cpu --embedding_provider hf \
+    >"$SERVICE_LOG" 2>&1 &
+MEMORY_PID=$!
+cleanup() {
+    local ray_session ray_target
+    mkdir -p "$RAY_DIAGNOSTIC_DIR"
+    for ray_session in "$RAY_TMPDIR"/ray/session_*; do
+        [[ -d "$ray_session/logs" ]] || continue
+        ray_target=$RAY_DIAGNOSTIC_DIR/$(basename "$ray_session")
+        mkdir -p "$ray_target"
+        cp -a "$ray_session/logs" "$ray_target/" 2>/dev/null || true
+    done
+    kill "$MEMORY_PID" 2>/dev/null || true
+    wait "$MEMORY_PID" 2>/dev/null || true
+    if [[ "${ALLOCATION_LOCK_HELD:-false}" == true ]]; then
+        # rmdir succeeds only for the exact empty directory this process
+        # acquired.  Unexpected contents leave the lock in place for audit.
+        rmdir "$ALLOCATION_LOCK" 2>/dev/null || true
+        ALLOCATION_LOCK_HELD=false
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# LD_LIBRARY_PATH=$CONDA_PREFIX/lib (exported above, needed for GPU library
+# loading) makes the system curl binary pick up a conda-bundled libssl that
+# conflicts with /lib64/libldap.so.2 ("symbol lookup error: undefined symbol:
+# EVP_md2") on this cluster's system libraries -- curl fails every attempt
+# regardless of whether the server is actually up. Use the already-activated
+# Python's own urllib instead, which isn't affected by this LD_LIBRARY_PATH
+# override.
+http_ok() {
+    python3 -c "
+import sys, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=2)
+except Exception:
+    sys.exit(1)
+" "$1"
+}
+for _attempt in $(seq 1 120); do
+    if http_ok "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json"; then
+        break
+    fi
+    if ! kill -0 "$MEMORY_PID" 2>/dev/null; then
+        echo "FATAL: memory server exited; see $SERVICE_LOG" >&2
+        exit 2
+    fi
+    sleep 1
+done
+http_ok "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" || {
+    echo "FATAL: memory server did not become ready; see $SERVICE_LOG" >&2
+    exit 2
+}
+
+export REPO_OVERRIDE=$STAGED_REPO
+export DATA_REPO_OVERRIDE=$CANONICAL_REPO
+export OUTPUT_ROOT=$CANONICAL_REPO/outputs
+export ACTOR_PATH
+export RUN_NAME
+export EXPERIMENT_NAME=${RUN_NAME#train_}
+# Fixed small train/val split (2026-08-30): the full 8-train/2-val split
+# used almost the entire 10-conversation corpus for training, leaving no
+# genuinely held-out conversations for a final, never-model-selected-on
+# test set. train=conv-30,43 (48 rows) / val=conv-26,49 (44 rows, same val
+# streams as every historical baseline in this repo) / test=the other 6
+# conversations (conv-41,42,44,47,48,50; stage4_small_writer_test.parquet)
+# held out entirely -- not read by any training launcher, only by a
+# separate final-evaluation pass. Every arm must use the same train/val
+# files for results to be comparable; do not override per-arm.
+export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_train.parquet}
+export VAL_FILE=${VAL_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_val.parquet}
+export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
+export SEARCH_IP=$NODE_HOST
+export TOTAL_STEPS=${TOTAL_STEPS:-20}
+# One epoch over the small 48-row train set (train_batch_size=8) is only 6
+# steps -- with TOTAL_EPOCHS=1 the trainer correctly stops there even
+# though TOTAL_STEPS asks for more, exiting status=0 (not a crash) at
+# "6/20". Default epochs high enough that TOTAL_STEPS is always the
+# actual binding constraint.
+export TOTAL_EPOCHS=${TOTAL_EPOCHS:-10}
+export SAVE_FREQ=${SAVE_FREQ:-10}
+export TEST_FREQ=${TEST_FREQ:-5}
+export BATCH_SIZE=${BATCH_SIZE:-8}
+export MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
+# Do not let Ray interpret the physical host CPU count as its Slurm budget.
+# Use this step's sched_getaffinity mask and cap at 16: enough for the driver,
+# TaskRunner and four colocated GPU workers without recreating an unbounded
+# raylet thread/resource pool on these long-held allocations.
+AVAILABLE_CPUS=$(python3 -c 'import os; print(len(os.sched_getaffinity(0)))')
+if (( AVAILABLE_CPUS < 6 )); then
+    echo "FATAL: Ray training needs at least 6 CPUs in the Slurm step; affinity exposes $AVAILABLE_CPUS" >&2
+    exit 2
+fi
+if (( AVAILABLE_CPUS < 16 )); then
+    export RAY_NUM_CPUS=$AVAILABLE_CPUS
+else
+    export RAY_NUM_CPUS=16
+fi
+export WRITER_N=${WRITER_N:-4}
+export ROLLOUT_N=${ROLLOUT_N:-4}
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
+export MAX_SEARCH_CALLS=3
+export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
+export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
+export SOLVER_REASON_ONLY_AFTER_SEARCH=1
+# train_s4_scratch.sh's own default is console,tensorboard,wandb -- unlike
+# the smoke gate (which deliberately forces console-only for throwaway
+# 1-step runs), a real training arm should keep that default so it actually
+# gets tracked.
+export LOGGER=${LOGGER:-console,tensorboard,wandb}
+
+cd "$STAGED_REPO"
+set +e
+bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
+    memsp.m7.enable_solver_verification=true \
+    memsp.m7.verification_f1_threshold=0.5 \
+    memsp.m7.gate_a_hard_reject=false \
+    memsp.m7.gate_b_hard_reject=false \
+    memsp.m7.gate_t_hard_reject=false \
+    memsp.m7.gate_c_hard_reject=false \
+    memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
+    memsp.gates.enable_gate_d="${ENABLE_GATE_D:-false}" \
+    memsp.disable_near_duplicate_gate=true \
+    memsp.validation_max_batches="${VALIDATION_MAX_BATCHES:-999}"
+status=$?
+set -e
+echo "REAL_TRAINING_RESULT status=$status run=$RUN_NAME staged_repo=$STAGED_REPO"
+exit "$status"

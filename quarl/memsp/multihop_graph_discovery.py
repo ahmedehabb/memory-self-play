@@ -37,19 +37,50 @@ def node_position(node: dict, spans: list[dict]) -> tuple[int, int, str]:
     return max(positions)
 
 
-def candidate_edge_tasks(candidate_sets: list[dict]) -> list[dict]:
-    """Enumerate every chronological node pair, including historical chains."""
+def ordered_window_nodes(task: dict) -> list[tuple[str, dict]]:
+    """Collect one window's unique extracted nodes in chronological order.
+
+    Shared by ``candidate_edge_tasks`` (pairwise enumeration) and the
+    trainer's one-shot list-discovery path (``memsp_ray_trainer.py``'s
+    ``_multihop_graph_discover_edges``) so both see identically-ordered,
+    identically-deduplicated node pools and identically-assigned N-labels.
+    """
+    nodes = {}
+    for candidate in task["node_extraction_parsed"]["candidates"]:
+        for node in (candidate["historical_node"], candidate["current_node"]):
+            nodes.setdefault(node_uid(node), node)
+    return sorted(nodes.items(), key=lambda item: (
+        node_position(item[1], task["spans"]), item[0],
+    ))
+
+
+def candidate_edge_tasks(
+    candidate_sets: list[dict], max_pairs_per_window: int = 0,
+) -> list[dict]:
+    """Enumerate chronological node pairs, including historical chains.
+
+    ``combinations(ordered, 2)`` is O(n^2) in the number of nodes a single
+    window extracts -- offline-probe-fine (a one-time measurement), but at
+    training time this runs every step and, on real conversations, produced
+    187 edge-discovery LLM calls from one 19-row smoke conversation alone
+    (some windows extract 10+ nodes -> C(10,2)=45 pairs each), directly
+    driving both step wall-clock time and the OOM at the writer's
+    subsequent gradient update (see program.md 2026-08-29 entries). ``max_
+    pairs_per_window`` (0 = unlimited, the offline probe's own exact prior
+    behavior -- this default is unchanged so past offline measurements
+    stay comparable) caps each window's *valid* (evidence-disjoint,
+    distinct-position) pairs to the ``max_pairs_per_window`` closest by
+    chronological distance: a node pair spanning many turns is both a
+    weaker candidate for a coherent multi-hop link and, empirically, no
+    less likely to fail the later necessity/challenge gates than a nearby
+    one, so trimming the long tail first is the least lossy cut available.
+    """
     edge_tasks = []
     for task in candidate_sets:
         if task["node_status"] != "graph_nodes_extracted":
             continue
-        nodes = {}
-        for candidate in task["node_extraction_parsed"]["candidates"]:
-            for node in (candidate["historical_node"], candidate["current_node"]):
-                nodes.setdefault(node_uid(node), node)
-        ordered = sorted(nodes.items(), key=lambda item: (
-            node_position(item[1], task["spans"]), item[0],
-        ))
+        ordered = ordered_window_nodes(task)
+        window_pairs = []
         for (left_uid, left), (right_uid, right) in combinations(ordered, 2):
             if set(left["evidence_ids"]) & set(right["evidence_ids"]):
                 continue
@@ -59,6 +90,16 @@ def candidate_edge_tasks(candidate_sets: list[dict]) -> list[dict]:
                 continue
             if left_position > right_position:
                 left_uid, right_uid, left, right = right_uid, left_uid, right, left
+                left_position, right_position = right_position, left_position
+            distance = (
+                right_position[0] - left_position[0],
+                right_position[1] - left_position[1],
+            )
+            window_pairs.append((distance, left_uid, right_uid, left, right))
+        if max_pairs_per_window > 0 and len(window_pairs) > max_pairs_per_window:
+            window_pairs.sort(key=lambda item: item[0])
+            window_pairs = window_pairs[:max_pairs_per_window]
+        for _, left_uid, right_uid, left, right in window_pairs:
             edge_tasks.append({
                 "edge_idx": len(edge_tasks),
                 "candidate_set_idx": task["candidate_set_idx"],

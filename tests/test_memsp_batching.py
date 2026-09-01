@@ -60,6 +60,34 @@ def test_writer_working_set_rank_interleaves_turn_queries():
     assert [entry["id"] for entry in selected] == ["m3", "m2"]
 
 
+def test_writer_working_set_multiquery_forwards_dense_retriever():
+    entries = [
+        {"id": "m1", "fact": "Alice runs marathons."},
+        {"id": "m2", "fact": "Bob cooks ramen."},
+        {"id": "m3", "fact": "Alice adopted a dog."},
+    ]
+
+    class _FakeDenseRetriever:
+        def __init__(self):
+            self.calls = []
+
+        def rank(self, ranked_entries, query):
+            self.calls.append(query)
+            # Always prefer m2 regardless of query, to prove the multiquery
+            # wrapper is actually deferring to this retriever's ranking
+            # rather than falling back to BM25.
+            ids = [e["id"] for e in ranked_entries]
+            return sorted(range(len(ranked_entries)), key=lambda i: ids[i] != "m2")
+
+    fake = _FakeDenseRetriever()
+    selected = retrieve_entries_multiquery(
+        entries, ["Alice dog", "Bob ramen"], topk=2, per_query_topk=1,
+        dense_retriever=fake,
+    )
+    assert [entry["id"] for entry in selected] == ["m2"]
+    assert fake.calls == ["Alice dog", "Bob ramen"]
+
+
 def test_unique_question_selection_never_cycle_pads_or_rewrites():
     questions = [
         {"q": "Where does Alice live?", "a": "Berlin", "_prop_k": 0},

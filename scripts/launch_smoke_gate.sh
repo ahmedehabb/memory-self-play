@@ -17,33 +17,57 @@ if [[ $# -lt 1 ]]; then
     exit 2
 fi
 
-WS=/hkfs/work/workspace/scratch/tum_eyi5958-myspace3
-CANONICAL_REPO=$WS/projects/harness/SSP
-STAGED_REPO=${2:-$WS/projects/harness/SSP_staging.Nu1yW6}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/ssp_runtime.sh"
+ssp_activate
+WS=$SSP_WORKSPACE_ROOT
+CANONICAL_REPO=$SSP_REPO_ROOT
+STAGED_REPO=${2:-${STAGED_REPO:-$CANONICAL_REPO}}
 RUN_NAME=$1
-ACTOR_PATH=$WS/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+QWEN_REVISION=${QWEN_REVISION:-b968826d9c46dd6066d109eabc6255188de91218}
+# train_s4_scratch.sh requires ACTOR_PATH under $SSP_HF_HOME/hub specifically
+# (a deliberate reproducibility guard); the flat $SSP_MODEL_ROOT/Qwen3-8B
+# download does not satisfy it. See scripts/setup_ssp_models.sh's second,
+# cache-layout download and program.md 2026-08-29 "three more cluster-
+# migration launcher bugs" entry.
+ACTOR_PATH=${ACTOR_PATH:-$SSP_HF_HOME/hub/models--Qwen--Qwen3-8B/snapshots/$QWEN_REVISION}
 MEMORY_PORT=${MEMORY_PORT:-18199}
 NODE_HOST=$(hostname -s)
 SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_smoke_memory_server.log
 
-source "$WS/miniconda3/etc/profile.d/conda.sh"
-conda activate "$WS/miniconda3/envs/ssp_ms3"
-export PYTHONPATH="$WS/projects/harness/verl:$STAGED_REPO"
-export HF_HOME=$WS/hf_home
+export PYTHONPATH="$SSP_VERL_ROOT:$STAGED_REPO"
+export HF_HOME=$SSP_HF_HOME
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 
 python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
     --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
-    --tokenizer "$ACTOR_PATH" --embedding_model BAAI/bge-small-en-v1.5 \
+    --tokenizer "$ACTOR_PATH" --embedding_model "$SSP_MODEL_ROOT/bge-small-en-v1.5" \
     --embedding_device cpu --embedding_provider hf \
     >"$SERVICE_LOG" 2>&1 &
 MEMORY_PID=$!
 trap 'kill "$MEMORY_PID" 2>/dev/null || true; wait "$MEMORY_PID" 2>/dev/null || true' EXIT INT TERM
 
+# LD_LIBRARY_PATH=$CONDA_PREFIX/lib (exported above, needed for GPU library
+# loading) makes the system curl binary pick up a conda-bundled libssl that
+# conflicts with /lib64/libldap.so.2 ("symbol lookup error: undefined symbol:
+# EVP_md2") on this cluster's system libraries -- curl fails every attempt
+# regardless of whether the server is actually up. Use the already-activated
+# Python's own urllib instead, which isn't affected by this LD_LIBRARY_PATH
+# override.
+http_ok() {
+    python3 -c "
+import sys, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=2)
+except Exception:
+    sys.exit(1)
+" "$1"
+}
 for _attempt in $(seq 1 120); do
-    if curl -fsS --max-time 2 "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" >/dev/null; then
+    if http_ok "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json"; then
         break
     fi
     if ! kill -0 "$MEMORY_PID" 2>/dev/null; then
@@ -52,7 +76,7 @@ for _attempt in $(seq 1 120); do
     fi
     sleep 1
 done
-curl -fsS --max-time 2 "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" >/dev/null || {
+http_ok "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" || {
     echo "FATAL: smoke memory server did not become ready; see $SERVICE_LOG" >&2
     exit 2
 }
@@ -67,21 +91,21 @@ export TRAIN_FILE=$CANONICAL_REPO/data/streams/smoke_conv30_train.parquet
 export VAL_FILE=$CANONICAL_REPO/data/streams/smoke_conv49_val.parquet
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST
-export TOTAL_STEPS=1
-export TOTAL_EPOCHS=1
-export SAVE_FREQ=1
-export TEST_FREQ=1
-export BATCH_SIZE=8
-export MINI_BATCH_SIZE=8
-export WRITER_N=4
-export ROLLOUT_N=4
+export TOTAL_STEPS=${TOTAL_STEPS:-1}
+export TOTAL_EPOCHS=${TOTAL_EPOCHS:-1}
+export SAVE_FREQ=${SAVE_FREQ:-1}
+export TEST_FREQ=${TEST_FREQ:-1}
+export BATCH_SIZE=${BATCH_SIZE:-8}
+export MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
+export WRITER_N=${WRITER_N:-4}
+export ROLLOUT_N=${ROLLOUT_N:-4}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
 export MAX_SEARCH_CALLS=3
 # Same values a real arm uses -- this is what makes the gate meaningful.
 export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
 export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
 export SOLVER_REASON_ONLY_AFTER_SEARCH=1
-export LOGGER=console
+export LOGGER=${LOGGER:-console}
 
 cd "$STAGED_REPO"
 set +e
@@ -92,7 +116,7 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_b_hard_reject=false \
     memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \
-    memsp.m7.enable_gate_mh=false \
+    memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
     memsp.gates.enable_gate_d="${ENABLE_GATE_D:-false}" \
     memsp.disable_near_duplicate_gate=true \
     memsp.validation_max_batches=4
