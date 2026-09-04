@@ -435,12 +435,12 @@ def test_temporal_proposer_receives_objective_granularity_hints():
     assert "no invented event day" in prompt
 
 
-@pytest.mark.parametrize("qtype", ["single_hop", "temporal", "retention"])
+@pytest.mark.parametrize("qtype", ["single_hop", "temporal"])
 def test_atomic_proposer_requires_full_bank_retrieval_specific_anchor(qtype):
     spans = [{
         "span_id": "s30:1",
         "session_id": "s30",
-        "source_kind": "historical" if qtype == "retention" else "current",
+        "source_kind": "current",
         "timestamp": "23 October 2023",
         "text": "Dave: I restored a car last year and sold it to a collector.",
     }]

@@ -690,9 +690,6 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # to disable for a specific run without editing this script.
 LOGGER=${LOGGER:-console,tensorboard,wandb}
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
-# The shared pre-write baseline cancels inside writer GRPO groups and doubles
-# reward-evaluation inference. Keep it as an explicit diagnostic opt-in only.
-WRITER_DELTA_F1=${WRITER_DELTA_F1:-false}
 WRITER_HIDDEN_REPLAY_PATH=${WRITER_HIDDEN_REPLAY_PATH:-null}
 WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG:-0}
 MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
@@ -939,7 +936,6 @@ python3 -m quarl.main_rl \
     memsp.stage=4 \
     memsp.inference_only=${INFERENCE_ONLY} \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
-    memsp.writer_delta_f1=${WRITER_DELTA_F1} \
     memsp.writer_hidden_replay_path=${WRITER_HIDDEN_REPLAY_PATH} \
     memsp.writer_hidden_replay_max_per_dialog=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \

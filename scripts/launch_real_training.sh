@@ -241,7 +241,7 @@ set +e
 bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.enable_solver_verification=true \
     memsp.m7.verification_f1_threshold=0.5 \
-    memsp.m7.gate_a_hard_reject=false \
+    memsp.m7.gate_a_hard_reject=true \
     memsp.m7.gate_b_hard_reject=false \
     memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \

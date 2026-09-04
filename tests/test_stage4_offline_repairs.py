@@ -243,26 +243,17 @@ def test_atomic_prompts_name_observed_premise_and_event_identity_failures():
     assert "Do not turn 'we' into a named companion" in QTYPE_GENERATION_RULES[
         "single_hop"
     ]
-    assert "A description is not a proper name" in QTYPE_GENERATION_RULES[
-        "retention"
-    ]
     assert "not when the speaker shared it" in QTYPE_GENERATION_RULES[
         "temporal"
     ]
     assert "Never emit the context-free template" in QTYPE_GENERATION_RULES[
         "single_hop"
     ]
-    assert "Photo-description questions are low priority" in (
-        QTYPE_GENERATION_RULES["retention"]
-    )
     assert "quality gate rejects generic caption-description probes" in (
         QTYPE_GENERATION_RULES["single_hop"]
     )
     assert "does not identify the dog's name" in QTYPE_GENERATION_RULES[
         "temporal"
-    ]
-    assert "Bare conversational placeholders" in QTYPE_GENERATION_RULES[
-        "retention"
     ]
 
 
@@ -374,15 +365,15 @@ def test_schema_example_never_teaches_a_label_missing_from_compact_bundle():
         "w", "stream", "multi_hop", [current, historical], 0,
         context_spans=[current],
     )["prompt"][1]["content"]
-    retention = build_proposer_row(
-        "w", "stream", "retention", [historical], 0,
+    single = build_proposer_row(
+        "w", "stream", "single_hop", [historical], 0,
         context_spans=[historical],
     )["prompt"][1]["content"]
 
     assert '"evidence_ids":["E1","E2"]' in multi
     assert "E9" not in multi
-    assert '"evidence_ids":["E1"]' in retention
-    assert "E3" not in retention
+    assert '"evidence_ids":["E1"]' in single
+    assert "E3" not in single
 
 
 def test_explicit_proposer_abstention_is_distinct_from_malformed_output():
@@ -408,16 +399,12 @@ def test_solver_distinguishes_singular_selection_from_real_aggregation():
 
 def test_gate_a_has_an_explicit_contract_for_every_generated_qtype():
     rules = MemSPRayTrainer.QUESTION_QUALITY_TYPE_RULES
-    assert set(rules) == {"single_hop", "multi_hop", "temporal", "retention"}
+    assert set(rules) == {"single_hop", "multi_hop", "temporal"}
     assert "current and one historical" in rules["multi_hop"]
     assert "life stages" in rules["temporal"]
-    assert "speech act" in rules["retention"]
     assert "last month" in MemSPRayTrainer.TIME_ANSWER_RULE
     assert "never an invented day" in MemSPRayTrainer.TIME_ANSWER_RULE
     assert "last week" in MemSPRayTrainer.TIME_ANSWER_RULE
-    assert "Never import a purpose, cause, category, time" in (
-        QTYPE_GENERATION_RULES["retention"]
-    )
 
 
 def test_gate_a_uses_a_compact_general_falsification_contract():

@@ -35,7 +35,6 @@ from quarl.memsp.live_proposer import (
     filter_multihop_search_results,
     multihop_evidence_bundles,
     multihop_search_queries,
-    retention_evidence_bundles,
 )
 from quarl.memsp.question_factory import span_has_event_time
 from quarl.memsp.stage2_prompts import (
@@ -55,10 +54,9 @@ DEFAULT_OUTPUT = Path(
     "outputs/analysis/stage4_generation_gate_repairs/architecture_stats.json"
 )
 QUOTA = {
-    "single_hop": 0.25,
-    "multi_hop": 0.25,
-    "temporal": 0.25,
-    "retention": 0.25,
+    "single_hop": 1 / 3,
+    "multi_hop": 1 / 3,
+    "temporal": 1 / 3,
 }
 
 
@@ -204,7 +202,6 @@ def audit(prefix_path: Path, sessions_path: Path, topk: int, qprop_n: int) -> di
             bundles, backend="bm25"
         )
         frontier_bundles = frontier_multihop_bundles(bundles)
-        retention = retention_evidence_bundles(prefix, new, entries)
         feasible = feasible_stage4_qtypes(
             prefix,
             new,
@@ -252,7 +249,6 @@ def audit(prefix_path: Path, sessions_path: Path, topk: int, qprop_n: int) -> di
             "memory_entries": len(entries),
             "current_turns": len(current),
             "temporal_citable_turns": len(temporal_spans),
-            "retention_bundles": len(retention),
             "multi_hop_query_count": len(current),
             "multi_hop_nonempty_queries": sum(bool(hits) for hits in search_results),
             "multi_hop_bundles": len(bundles),

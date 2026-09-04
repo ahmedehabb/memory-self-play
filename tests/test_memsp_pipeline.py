@@ -49,6 +49,8 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     grouped_stage4_question_sources,
     load_hidden_writer_replay_bank,
     prefix_challenger_passes_promotion_gate,
+    prefix_challenger_qa_pass_rate,
+    _latest_snapshot_entries,
     qproposer_update_indices,
     role_update_order_for_step,
     select_prefix_candidate,
@@ -2874,6 +2876,82 @@ def test_promotion_gate_passes_open_when_incumbent_coverage_unknown():
     )
     assert passes is True
     assert reason == "promoted"
+
+
+def test_qa_pass_rate_is_open_when_no_probes_harvested_yet():
+    # A stream with nothing in the retention reservoir yet must not be
+    # treated as 0% answerable -- that's "unmeasured," not "failing."
+    assert prefix_challenger_qa_pass_rate([], []) == 1.0
+    assert prefix_challenger_qa_pass_rate(
+        [{"id": "m1", "source_span_ids": ["s1:1"]}], []
+    ) == 1.0
+
+
+def test_qa_pass_rate_scores_structural_evidence_coverage():
+    entries = [
+        {"id": "m1", "source_span_ids": ["s1:1", "s1:2"]},
+        {"id": "m2", "source_span_ids": ["s2:5"]},
+    ]
+    probes = [
+        {"evidence_ids": ["s1:1"]},   # covered by m1
+        {"evidence_ids": ["s2:5"]},   # covered by m2
+        {"evidence_ids": ["s3:9"]},   # not covered by anything
+    ]
+    assert prefix_challenger_qa_pass_rate(entries, probes) == pytest.approx(2 / 3)
+
+
+def test_promotion_gate_rejects_qa_regression_even_with_fine_coverage():
+    entries_ok = [{"id": "m1", "source_span_ids": ["s1:1"]}]
+    entries_lost = [{"id": "m1", "source_span_ids": ["s9:9"]}]
+    probes = [{"evidence_ids": ["s1:1"]}]
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.99},
+        incumbent_coverage=0.10,  # raw coverage looks fine, even improved
+        tolerance=0.03,
+        incumbent_entries=entries_ok,
+        challenger_entries=entries_lost,
+        reservoir_probes=probes,
+    )
+    assert passes is False
+    assert reason == "qa_regression"
+
+
+def test_promotion_gate_allows_qa_drop_within_tolerance():
+    entries_ok = [{"id": "m1", "source_span_ids": ["s1:1", "s2:2", "s3:3", "s4:4"]}]
+    entries_dropped_one = [{"id": "m1", "source_span_ids": ["s2:2", "s3:3", "s4:4"]}]
+    probes = [
+        {"evidence_ids": ["s1:1"]}, {"evidence_ids": ["s2:2"]},
+        {"evidence_ids": ["s3:3"]}, {"evidence_ids": ["s4:4"]},
+    ]
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.99},
+        incumbent_coverage=0.10,
+        tolerance=0.30,  # 1/4 = 0.25 drop, inside tolerance
+        incumbent_entries=entries_ok,
+        challenger_entries=entries_dropped_one,
+        reservoir_probes=probes,
+    )
+    assert passes is True
+    assert reason == "promoted"
+
+
+def test_promotion_gate_qa_check_is_a_noop_without_reservoir_probes():
+    # Purely additive: omitting the new params must reproduce old behavior.
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.68},
+        incumbent_coverage=0.70,
+        tolerance=0.03,
+    )
+    assert passes is True
+    assert reason == "promoted"
+
+
+def test_latest_snapshot_entries_picks_the_highest_index():
+    assert _latest_snapshot_entries(None) == []
+    assert _latest_snapshot_entries({}) == []
+    assert _latest_snapshot_entries({
+        0: [{"id": "m1"}], 2: [{"id": "m2"}], 1: [{"id": "m3"}],
+    }) == [{"id": "m2"}]
 
 
 def test_role_update_order_can_rotate_without_dropping_a_role():

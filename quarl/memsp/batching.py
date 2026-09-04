@@ -2,7 +2,7 @@
 
 import random
 import re
-from math import gcd, lcm
+from math import gcd
 from typing import Callable, Dict, List, Optional, Sequence
 
 # 2026-09-01: question-text Jaccard (below) only catches a duplicate when the
@@ -307,47 +307,48 @@ def align_question_groups(
     writer_n: int,
     rollout_n: int,
     world_size: int,
-    include_shared_baseline: bool,
     seed: int,
 ) -> tuple[List[List[dict]], int]:
-    """Randomly remove the minimal complete question units needed for dispatch.
+    """Pad, never drop, to the minimal complete question units dispatch needs.
 
     A selected question creates ``writer_n * rollout_n`` post-write
-    trajectories. Delta-F1 additionally creates ``rollout_n`` trajectories for
-    the one shared pre-write memory. Both generated batches must split evenly
-    over ``world_size``. No prompt or rollout is duplicated; when alignment is
-    necessary, the same question is removed before both post and baseline
-    assembly so causal reward pairs remain symmetric.
+    trajectories, which must split evenly over ``world_size``. 2026-09-04:
+    was random removal of real, already-gate-passed questions to hit that
+    multiple -- pure lost signal for a shape constraint that has nothing to
+    do with question quality (user objection: "why do we even set a
+    constraint on it, I don't want it"). Now pads up to the next multiple by
+    duplicating existing (memory, question) units instead: a duplicate
+    creates its own independent GRPO group over the SAME content, which is
+    valid, unbiased extra signal on a question already judged worth
+    testing -- not double-counted advantage, since GRPO's group-relative
+    normalization is computed per-uid, and two independent groups testing
+    the same pair are exactly as safe as one group with twice the
+    rollout_n. No masking/exclusion machinery needed. Same bounded cost as
+    the old removal (at most ``required_multiple - 1`` extra units), just
+    spent generating real signal instead of discarding it.
     """
     if writer_n <= 0 or rollout_n <= 0 or world_size <= 0:
         raise ValueError("writer_n, rollout_n, and world_size must be positive")
 
-    post_multiple = world_size // gcd(world_size, writer_n * rollout_n)
-    baseline_multiple = (
-        world_size // gcd(world_size, rollout_n)
-        if include_shared_baseline else 1
-    )
-    required_multiple = lcm(post_multiple, baseline_multiple)
+    required_multiple = world_size // gcd(world_size, writer_n * rollout_n)
     total = sum(len(group) for group in question_groups)
-    remove_count = total % required_multiple
-    if remove_count == 0:
+    pad_count = (-total) % required_multiple
+    if pad_count == 0:
         return [list(group) for group in question_groups], 0
 
+    # total > 0 here (pad_count == 0 already returned for total == 0), so
+    # locations is always nonempty -- there is always something to duplicate.
     locations = [
         (group_index, question_index)
         for group_index, group in enumerate(question_groups)
         for question_index in range(len(group))
     ]
-    random.Random(seed).shuffle(locations)
-    removed = set(locations[:remove_count])
-    aligned = [
-        [
-            question for question_index, question in enumerate(group)
-            if (group_index, question_index) not in removed
-        ]
-        for group_index, group in enumerate(question_groups)
-    ]
-    return aligned, remove_count
+    rng = random.Random(seed)
+    padded = [list(group) for group in question_groups]
+    for _ in range(pad_count):
+        group_index, question_index = rng.choice(locations)
+        padded[group_index].append(dict(padded[group_index][question_index]))
+    return padded, pad_count
 
 
 def solver_metrics_by_qtype(

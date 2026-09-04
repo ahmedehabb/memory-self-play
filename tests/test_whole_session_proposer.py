@@ -20,9 +20,6 @@ from quarl.memsp.live_proposer import (
     feasible_stage4_qtypes,
     min_evidence_ids,
     parse_candidate_details,
-    provenance_turn_ids,
-    raw_retention_evidence_bundles,
-    retention_evidence_bundles,
     sample_stage4_qtype,
     stage4_evidence_pool,
 )
@@ -71,46 +68,20 @@ def test_temporal_shows_the_session_and_keeps_all_raw_turns_citable():
     assert [span["span_id"] for span in citable] == [f"s2:{i}" for i in range(1, 6)]
 
 
-def test_retention_generation_uses_complete_raw_session_not_writer_memory():
+def test_retention_is_never_live_generated():
+    """2026-09-04: retention removed from live generation entirely -- a
+    freshly-generated retention question tests a fact the CURRENT writer
+    candidates structurally cannot influence if already lost upstream (real
+    causal-credit problem). Retention testing is filled by resampling
+    previously-verified reservoir questions instead, not by asking
+    stage4_evidence_pool/feasible_stage4_qtypes for it."""
     prefix, new, memory = _window()
-    citable, context, distance = stage4_evidence_pool(
-        prefix, new, "retention", random.Random(0), memory_entries=memory
-    )
-    assert [span["span_id"] for span in context] == [
-        "s1:1", "s1:2", "s1:3", "s1:4",
-    ]
-    assert citable == context
-    assert distance == 1
-
-    raw_bundles = raw_retention_evidence_bundles(prefix, new)
-    assert len(raw_bundles) == 1
-    assert raw_bundles[0]["learned_memory_used_for_generation"] is False
-    assert raw_bundles[0]["bundle_id"] == "retention_raw::s1"
-
-    # The legacy provenance helper remains available for auditing old runs,
-    # but it no longer defines production retention question opportunities.
-    bundles = retention_evidence_bundles(prefix, new, memory)
-    assert [bundle["memory_id"] for bundle in bundles] == ["m7", "m8"]
-    assert [[span["span_id"] for span in bundle["spans"]] for bundle in bundles] == [
-        ["s1:1"], ["s1:3"],
-    ]
-    assert [[span["span_id"] for span in bundle["context_spans"]] for bundle in bundles] == [
-        ["s1:1", "s1:2"], ["s1:2", "s1:3", "s1:4"],
-    ]
-
-
-def test_retention_without_memory_provenance_still_exposes_writer_omissions():
-    prefix, new, _ = _window()
     feasible = feasible_stage4_qtypes(
-        prefix, new, [], multi_hop_available=True
+        prefix, new, memory, multi_hop_available=True
     )
-    assert {"single_hop", "multi_hop", "retention"} <= feasible
-    citable, context, distance = stage4_evidence_pool(
-        prefix, new, "retention", random.Random(0), memory_entries=[]
-    )
-    assert citable == context
-    assert distance == 1
-    assert retention_evidence_bundles(prefix, new, []) == []
+    assert "retention" not in feasible
+    with pytest.raises(ValueError, match="does not build 'retention' pools"):
+        stage4_evidence_pool(prefix, new, "retention", random.Random(0), memory_entries=memory)
 
 
 def test_literal_multihop_defers_generic_bridge_semantics_to_model_gate():
@@ -141,14 +112,6 @@ def test_literal_multihop_defers_generic_bridge_semantics_to_model_gate():
         "information_need": "which clubs they joined",
     }
     assert literal_coherence_contract_violation(vacuous_value) is None
-
-
-def test_provenance_turn_ids_ignores_malformed_sources():
-    assert provenance_turn_ids([
-        {"source_span_ids": ["s1:1", "not-a-span", "s2:4"]},
-        {"source_span_ids": None},
-        {},
-    ]) == {"s1:1", "s2:4"}
 
 
 def test_temporal_prompt_prints_the_whole_session_as_semantically_citable():
@@ -316,7 +279,7 @@ def test_qtype_is_redrawn_per_candidate_so_one_window_covers_the_quota():
     """The collapse this replaced: one qtype per (window, step) meant a whole
     window's candidate set attempted one task, and 16 samples of one prompt are
     paraphrases of each other by construction."""
-    quota = {"single_hop": 0.25, "multi_hop": 0.25, "temporal": 0.25, "retention": 0.25}
+    quota = {"single_hop": 1 / 3, "multi_hop": 1 / 3, "temporal": 1 / 3}
     drawn = {
         sample_stage4_qtype(quota, random.Random(slot), set(quota))
         for slot in range(16)
@@ -326,17 +289,16 @@ def test_qtype_is_redrawn_per_candidate_so_one_window_covers_the_quota():
 
 def test_qtype_schedule_has_exact_counts_instead_of_random_underfill():
     quota = {
-        "single_hop": 0.25,
-        "multi_hop": 0.25,
-        "temporal": 0.25,
-        "retention": 0.25,
+        "single_hop": 1 / 3,
+        "multi_hop": 1 / 3,
+        "temporal": 1 / 3,
     }
     schedule = allocate_stage4_qtypes(
-        quota, set(quota), 16, random.Random(7)
+        quota, set(quota), 15, random.Random(7)
     )
-    assert len(schedule) == 16
+    assert len(schedule) == 15
     assert {qtype: schedule.count(qtype) for qtype in quota} == {
-        qtype: 4 for qtype in quota
+        qtype: 5 for qtype in quota
     }
 
 
@@ -350,12 +312,6 @@ def test_temporal_life_stage_is_eligible_at_the_same_granularity_as_prompt_and_g
         [], new, "temporal", random.Random(0)
     )
     assert [span["span_id"] for span in citable] == ["s2:1"]
-
-
-def test_retention_is_infeasible_without_a_prefix():
-    _, new, memory = _window()
-    feasible = feasible_stage4_qtypes([], new, memory, multi_hop_available=False)
-    assert "retention" not in feasible
 
 
 def test_temporal_without_an_obvious_time_phrase_remains_semantically_audited():
@@ -390,17 +346,17 @@ def test_temporal_relations_do_not_need_a_lexical_time_regex_match():
 
 def test_infeasible_weight_is_redistributed_over_the_quota_not_dumped_on_one_type():
     """Renormalizing keeps the remaining types in their configured proportions;
-    substituting a fixed type would hand all of temporal's 25% to single_hop."""
-    quota = {"single_hop": 0.1, "multi_hop": 0.1, "temporal": 0.7, "retention": 0.1}
-    feasible = {"single_hop", "multi_hop", "retention"}
+    substituting a fixed type would hand all of temporal's 80% to single_hop."""
+    quota = {"single_hop": 0.1, "multi_hop": 0.1, "temporal": 0.8}
+    feasible = {"single_hop", "multi_hop"}
     drawn = [
         sample_stage4_qtype(quota, random.Random(slot), feasible)
         for slot in range(400)
     ]
     assert set(drawn) == feasible
-    # temporal's weight spread evenly over three equal-weight types (~1/3 each),
-    # rather than single_hop absorbing all of it (~0.8)
-    assert 0.25 < drawn.count("single_hop") / len(drawn) < 0.42
+    # temporal's weight spread evenly over the two equal-weight remaining
+    # types (~1/2 each), rather than single_hop absorbing all of it (~0.9)
+    assert 0.4 < drawn.count("single_hop") / len(drawn) < 0.6
 
 
 def test_a_qtype_the_episode_cannot_carry_is_never_drawn():
@@ -431,7 +387,11 @@ def test_missing_context_spans_raises_rather_than_reviving_the_excerpt_prompt():
         build_proposer_row("w", "s", "single_hop", citable, index=0)
 
 
-def test_whole_session_qtypes_are_the_non_multihop_stage4_types():
-    from quarl.memsp.question_factory import QTYPES
-
-    assert set(WHOLE_SESSION_QTYPES) == set(QTYPES) - {"multi_hop"}
+def test_whole_session_qtypes_no_longer_includes_retention():
+    """2026-09-04: retention removed from live generation. question_factory.
+    QTYPES is the legacy offline-factory module's own constant and is
+    deliberately NOT kept in lockstep any more -- the two are allowed to
+    diverge now that retention only exists on the live-generation side as
+    a reservoir-recycled label, never a thing WHOLE_SESSION_QTYPES builds
+    a pool for."""
+    assert set(WHOLE_SESSION_QTYPES) == {"single_hop", "temporal"}

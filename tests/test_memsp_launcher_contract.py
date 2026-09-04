@@ -83,15 +83,6 @@ def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
     assert "disable_near_duplicate_gate: true" in config
 
 
-def test_production_writer_reward_skips_shared_delta_baseline_by_default():
-    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
-        encoding="utf-8"
-    )
-    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
-    assert "writer_delta_f1: false" in config
-    assert "WRITER_DELTA_F1=${WRITER_DELTA_F1:-false}" in launcher
-
-
 def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
     launcher = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
     config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(

@@ -8,14 +8,21 @@ minimax surrogate r = 4*s*(1-s), zero at s=0 and s=1, maximal at s=0.5.
 
 Gates come from question_factory, so the live proposer and the offline factory
 apply the same verification. Prompts no longer do: atomic/temporal questions see
-the current session, retention sees an earlier raw session without consulting
-writer output, and cross-time multi-hop sees a small query-linked current/history
-bundle. Every live prompt has the proposer cite the turns it used. Memory
-solvability is measured only after generation, so a writer omission remains
-visible instead of deleting its own test question.
+the current session, and cross-time multi-hop sees a small query-linked
+current/history bundle. Every live prompt has the proposer cite the turns it
+used.
 There is no offline pool anymore (removed 2026-07-27, user directive): a dialog
 with zero valid candidates contributes no questions at all -- see
 grouped_stage4_question_sources in memsp_ray_trainer.py.
+
+Retention is not live-generated (removed 2026-09-04, user directive): a
+freshly-generated retention question tests a fact the CURRENT writer
+candidates structurally cannot influence if it was already lost upstream,
+a real causal-credit problem GRPO's own group-mean-centering does not fix
+when candidates diverge for reasons unrelated to that fact. Retention
+testing is instead filled by resampling previously-verified live proposer
+questions from a growing reservoir, filtered to current pre-write
+answerability -- see memsp_ray_trainer.py.
 """
 
 import json
@@ -57,9 +64,16 @@ PROPOSER_SYSTEM = (
 # treats as its evidence; the remaining turns are shown as context only. The
 # eligibility filters the old span sampling enforced implicitly (temporal needs
 # an event-time turn) survive as that subset, so widening the VIEW does not
-# widen what counts as valid evidence. Retention deliberately does not require
-# M_k provenance: requiring it let the writer define and shrink its own exam.
-WHOLE_SESSION_QTYPES = ("single_hop", "temporal", "retention")
+# widen what counts as valid evidence.
+#
+# 2026-09-04: retention removed from live generation entirely (user directive
+# -- a freshly-generated retention question tests a fact the CURRENT writer
+# candidates structurally cannot influence if it was already lost upstream,
+# a real causal-credit problem; see program.md same-day entries). Retention
+# testing is being replaced by resampling previously-verified live proposer
+# questions from a growing reservoir, filtered to current pre-write
+# answerability -- no new retention-specific generation needed.
+WHOLE_SESSION_QTYPES = ("single_hop", "temporal")
 
 # Temporal questions use an absolute/anchored answer contract.  Keep this
 # detector deliberately broader than the old ``\d+ <unit> ago`` expression:
@@ -407,22 +421,20 @@ WHOLE_SESSION_INSTRUCTIONS = {
         "The timestamp is context, not automatically the event date. Never invent a day, month, year, "
         "or finer precision that the cited turns do not determine."
     ),
-    "retention": (
-        "Write ONE factual question about a durable long-term-memory fact in the EARLIER raw "
-        "session below. Choose the fact directly from the literal session; do not assume it was "
-        "already preserved by a memory writer. Ask about the underlying fact, not "
-        "what a speaker said, told, asked, thanked, or promised, and not a greeting, acknowledgement, "
-        "generic encouragement, or vague intention to report back. The answer must be a short span: "
-        "an entity, name, place, activity, state, or number."
-    ),
 }
 
 QTYPE_GENERATION_RULES = {
     "multi_hop": (
         "TYPE-SPECIFIC CHECKS:\n"
         "- Cite at least one CURRENT turn and at least one turn from an EARLIER session -- a question "
-        "answerable from only one of the two conversations is not multi-hop; write a single_hop or "
-        "retention question instead by returning empty question/answer/evidence_ids here.\n"
+        "answerable from only one of the two conversations is not multi-hop; write a single_hop "
+        "question instead by returning empty question/answer/evidence_ids here.\n"
+        "- Before finalizing evidence_ids, check each cited label against the pool below: does it carry "
+        "the '| from an earlier session' marker? Two facts both marked as earlier-session (even from two "
+        "DIFFERENT earlier sessions) is not multi-hop, no matter how compelling the connection between "
+        "them feels -- for example, citing a tattoo's meaning from one earlier session and a dance "
+        "piece's name from another earlier session is not multi-hop even if they share a theme; that "
+        "pairing needs a genuine current-session turn to qualify, or must be abstained on entirely.\n"
         "- The connection must be real, not just a shared topic. 'X mentioned cars in session 1 and "
         "session 5' is not enough on its own -- there must be something genuinely worth asking about "
         "the relationship between the two facts (what changed, what led to what, how they compare).\n"
@@ -492,36 +504,6 @@ QTYPE_GENERATION_RULES = {
         "For example, ask when Dave restored the car he later sold to a collector, not generically "
         "when Dave restored 'the car'."
     ),
-    "retention": (
-        "TYPE-SPECIFIC CHECKS:\n"
-        "- Citable turns are exact raw turns from one earlier session. Choose a durable declarative "
-        "fact yourself and cite every source needed for its complete answer. Whether a deployed "
-        "memory bank retained that fact is tested only after this grounded question is formed.\n"
-        "- Use [--] context only to resolve who/what an E-labelled phrase refers to. Never import a "
-        "purpose, cause, category, time, or other question premise solely from [--]. If that premise "
-        "is absent from the E-labelled text, ask a narrower question that the E-labelled text states.\n"
-        "- Do not expand 'we', 'they', or another group reference into named companions unless an "
-        "E-labelled source names those members. Ask about the named speaker instead when that is all "
-        "the citable evidence establishes.\n"
-        "- Prefer durable facts that remain useful later: identity, relationship, possession, "
-        "preference, activity, location, achievement, substantive plan, or state.\n"
-        "- Prefer a speaker-specific memory fact over public trivia, and preserve planning, "
-        "hypothetical, approximate, and uncertain wording instead of presenting it as accomplished.\n"
-        "- Do not ask for a current/latest state unless the cited evidence itself establishes that "
-        "time scope.\n"
-        "- A description is not a proper name. If the evidence says only 'a service-focused online "
-        "group', ask what kind of group it was, not what its name was. Do not turn conversational "
-        "recall ('I remember you mentioning ...') into a durable named-person fact unless the citable "
-        "source locally identifies that person and the underlying fact.\n"
-        "- Photo-description questions are low priority. If used, name a unique supported owner, "
-        "event, or object anchor; never ask only what 'the shared photo' depicts, because earlier "
-        "memory can contain several photos and the resulting question is not retrieval-specific. "
-        "Do not infer a title or proper name from a generic image caption. The quality gate rejects "
-        "generic caption-description probes; prefer a speaker-specific textual fact.\n"
-        "- The answer must be a self-contained value. Bare conversational placeholders such as "
-        "'that', 'it', 'this', 'something', or 'my fam' do not identify a durable fact; choose a "
-        "different assertion unless the citable text explicitly resolves the referent."
-    ),
 }
 
 
@@ -571,7 +553,11 @@ Rules:
   expresses quantity/type, or is needed for the answer to remain grammatical and faithful. For
   example, keep `A Little Life`, `The Who`, and `an MRI` when those are the supported values.
 - The answer must identify its value outside the dialogue. Never return an unresolved demonstrative
-  or placeholder such as "that", "it", "this", "something", or "my fam".
+  or placeholder such as "that", "it", "this", "something", or "my fam". A vague noun phrase leaning
+  on "the" plus a generic word is the same failure even when grammatical: "the charity thing" and
+  "the new team" do not identify anything outside the dialogue either. If the cited turns name the
+  actual charity, team, or thing, use that name; if they only gesture at it, choose a different
+  question or abstain instead of answering with the vague phrase.
 - Decide the answer shape before writing the question. A singular question gets one value; a plural,
   list, count, "which ... and why", or other multi-part question must include every requested part.
   The complete answer may be distributed across several citable turns; cite all of them when it is.
@@ -588,6 +574,10 @@ Rules:
   the people, events, and time periods. This includes an E-number itself: never write a question
   like "What event was the trophy from that turn linked to?" -- the reader has no idea what label
   you mean. Name the thing directly ("the trophy Jon received") instead of pointing at its label.
+  A bare E-number after an ordinary word is the same violation: "...mentioned in E4" or "...the
+  store concept in E1" leaks the label exactly as much as writing "[E4]" would -- there is no
+  bracket requirement, any appearance of the label text itself is forbidden. Name the fact directly
+  ("Gina's store concept") instead of pointing at where it came from.
 - If no such question exists, return empty question and answer strings and an empty evidence_ids list.
 
 CONVERSATION:
@@ -817,46 +807,21 @@ def render_evidence_pool(context_spans: list, labels: Dict[str, str]) -> str:
     return "\n".join(lines)
 
 
-def provenance_turn_ids(memory_entries: list) -> set:
-    """Exact raw turn IDs that pre-write M_k demonstrably represents.
-
-    A retention probe may only target a fact the writer can actually still
-    observe: it must start from an M_k entry with trusted source provenance,
-    never from arbitrary old history the writer never sees. Resolving that to
-    exact turn IDs lets retention select within an `exact_turn_spans` pool.
-    """
-    ids = set()
-    for entry in memory_entries or []:
-        for source_id in entry.get("source_span_ids", []) or []:
-            if re.fullmatch(r"s\d+:\d+", str(source_id), re.I):
-                ids.add(str(source_id))
-    return ids
-
-
-def retention_prefix_sessions(prefix_sessions: list, memory_entries: Optional[list]) -> list:
-    """Indices of prefix sessions holding a turn that pre-write M_k represents."""
-    provenance = provenance_turn_ids(memory_entries)
-    return [
-        index for index, session in enumerate(prefix_sessions)
-        if any(
-            f"{session['session_id']}:{turn}" in provenance
-            for turn in range(1, len(session.get("turns", [])) + 1)
-        )
-    ]
-
-
 def feasible_stage4_qtypes(
     prefix_sessions: list, new_sessions: list,
     memory_entries: Optional[list] = None, *, multi_hop_available: bool,
 ) -> set:
     """Which qtypes this episode can actually support.
 
-    Not every type is structurally possible in every window: retention needs at
-    least one earlier raw session, temporal needs current raw dialogue that a
-    semantic proposer can inspect, and multi_hop needs a query-linked cross-time bundle: a
-    substantive current turn plus historical raw provenance retrieved through
-    shared distinctive content. Mere speaker-name/filler matches do not make
-    multi-hop generation feasible.
+    Not every type is structurally possible in every window: temporal needs
+    current raw dialogue that a semantic proposer can inspect, and multi_hop
+    needs a query-linked cross-time bundle: a substantive current turn plus
+    historical raw provenance retrieved through shared distinctive content.
+    Mere speaker-name/filler matches do not make multi-hop generation
+    feasible. Retention is never live-generated (2026-09-04, see
+    WHOLE_SESSION_QTYPES) -- its quota share is filled by resampling
+    previously-verified questions from the proposer reservoir instead, so it
+    never appears here.
 
     Computing this BEFORE the draw is what lets the quota be renormalized over
     feasible types instead of substituting a fixed type for an impossible one.
@@ -875,11 +840,6 @@ def feasible_stage4_qtypes(
         # abstain when no supported temporal fact exists; Gate A/T remain
         # authoritative over emitted candidates.
         feasible.add("temporal")
-    # Retention questions are formed from literal history before any memory
-    # sufficiency check. Otherwise a writer omission removes the corresponding
-    # question opportunity and the writer silently defines its own exam.
-    if raw_retention_evidence_bundles(prefix_sessions, new_sessions):
-        feasible.add("retention")
     if multi_hop_available:
         feasible.add("multi_hop")
     return feasible
@@ -1043,17 +1003,6 @@ def stage4_evidence_pool(
     `feasible_stage4_qtypes` -- so a question's type can never quietly become
     something other than what the quota selected.
     """
-    if qtype == "retention":
-        bundles = raw_retention_evidence_bundles(prefix_sessions, new_sessions)
-        if not bundles:
-            raise ValueError(
-                "retention needs at least one earlier raw session; "
-                "draw from feasible_stage4_qtypes instead"
-            )
-        bundle = rng.choice(bundles)
-        distance = max(bundle["distance_by_span"].values(), default=0)
-        return bundle["spans"], bundle["context_spans"], distance
-
     context = exact_turn_spans(new_sessions, "current")
     if not context:
         raise ValueError(
@@ -1084,115 +1033,6 @@ def exact_turn_spans(sessions: list, source_kind: str) -> list:
                 "source_kind": source_kind,
             })
     return spans
-
-
-def raw_retention_evidence_bundles(
-    prefix_sessions: list,
-    new_sessions: list,
-) -> list[dict]:
-    """Build writer-independent retention opportunities from literal history.
-
-    One bundle is one complete earlier session. All its turns remain visible
-    and citable, just like the current-session single-hop view; the proposer is
-    responsible for choosing a durable declarative fact and may abstain when a
-    session contains none. No memory entry, retrieval score, or writer-produced
-    summary participates in question formation. Downstream sufficiency and
-    solver evaluation then reveal whether the deployed bank actually retained
-    the selected fact.
-    """
-    newest = len(prefix_sessions) + len(new_sessions) - 1
-    bundles = []
-    for session_index, session in enumerate(prefix_sessions):
-        spans = exact_turn_spans([session], "historical")
-        if not spans:
-            continue
-        distance = newest - session_index
-        bundles.append({
-            "bundle_id": f"retention_raw::{session['session_id']}",
-            "session_id": str(session["session_id"]),
-            "spans": spans,
-            "context_spans": [dict(span) for span in spans],
-            "distance_by_span": {
-                str(span["span_id"]): distance for span in spans
-            },
-            "generation_source": "exact_prefix_sessions_only",
-            "learned_memory_used_for_generation": False,
-        })
-    return bundles
-
-
-def retention_evidence_bundles(
-    prefix_sessions: list,
-    new_sessions: list,
-    memory_entries: Optional[list],
-    *,
-    context_radius: int = 1,
-) -> list[dict]:
-    """Build one raw-evidence bundle per provenance-backed memory entry.
-
-    Retention is a property of an existing memory entry, not of a randomly
-    selected historical session.  The old pool selected a session first and
-    then exposed every provenance turn in it.  That mixed unrelated memories
-    and could split a multi-source memory fact across sessions.  Here each
-    bundle follows one validated entry's complete raw provenance. Only local
-    neighboring turns are visible for reference resolution. Showing the full
-    source session made a one-label task contain dozens of attractive but
-    uncitable facts; the checkpoint then invented labels for those facts. The
-    provenance turns remain the only citable evidence.
-    """
-    if context_radius < 0:
-        raise ValueError("context_radius must be non-negative")
-    if not prefix_sessions or not memory_entries:
-        return []
-    validated, _ = validate_memory_state(memory_entries)
-    prefix_spans = exact_turn_spans(prefix_sessions, "historical")
-    span_by_id = {span["span_id"]: span for span in prefix_spans}
-    session_index = {
-        str(session["session_id"]): index
-        for index, session in enumerate(prefix_sessions)
-    }
-    newest = len(prefix_sessions) + len(new_sessions) - 1
-    bundles = []
-    for memory_id, entry in validated.items():
-        source_ids = []
-        for source_id in entry.get("source_span_ids", []) or []:
-            source_id = str(source_id)
-            if source_id in span_by_id and source_id not in source_ids:
-                source_ids.append(source_id)
-        if not source_ids:
-            continue
-        citable = [dict(span_by_id[source_id]) for source_id in source_ids]
-        context_ids = set()
-        for source_id in source_ids:
-            match = re.fullmatch(r"(.+):(\d+)", source_id)
-            if match is None:
-                continue
-            session_id, turn_index = match.group(1), int(match.group(2))
-            session = prefix_sessions[session_index[session_id]]
-            for neighbor in range(
-                max(1, turn_index - context_radius),
-                min(
-                    len(session.get("turns", [])),
-                    turn_index + context_radius,
-                ) + 1,
-            ):
-                context_ids.add(f"{session_id}:{neighbor}")
-        context = [
-            dict(span) for span in prefix_spans
-            if str(span["span_id"]) in context_ids
-        ]
-        distance_by_span = {
-            span["span_id"]: newest - session_index[str(span["session_id"])]
-            for span in citable
-        }
-        bundles.append({
-            "bundle_id": f"retention::{memory_id}",
-            "memory_id": str(memory_id),
-            "spans": citable,
-            "context_spans": context,
-            "distance_by_span": distance_by_span,
-        })
-    return bundles
 
 
 def historical_spans_from_retrieved_ids(
@@ -1614,9 +1454,7 @@ def build_proposer_row(
     not rendered. Earlier stage-4 prompts prepended ``[mN]`` memory entries to
     a citable ``[EN]`` conversation. The proposer then cited the visually
     adjacent memory ids (especially for temporal questions), even though every
-    parser/gate accepts only E labels. Retention feasibility is already derived
-    from M_k provenance before this function is called, and post-write
-    actionability is tested downstream, so the summarized bank adds no needed
+    parser/gate accepts only E labels; the summarized bank adds no needed
     information here and only leaks a second citation namespace.
 
     context_spans: the full set of turns to SHOW, of which ``spans`` is the
@@ -1627,8 +1465,8 @@ def build_proposer_row(
     diversity retry (see the caller in memsp_ray_trainer.py). Independent
     temperature-sampled attempts against the SAME unchanged evidence pool
     (temporal/single_hop have no per-attempt input variation, unlike
-    retention/multi_hop which draw a different bundle each time -- see
-    program.md 2026-09-03 entries) were found to converge on the literal
+    multi_hop which draws a different bundle each time -- see program.md
+    2026-09-03 entries) were found to converge on the literal
     same question far more often than genuinely distinct ones. This lists
     what THIS round already proposed and asks for something different --
     negative feedback from the model's own prior output, never a suggested

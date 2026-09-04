@@ -134,7 +134,7 @@ class _StubTokenizer:
 
 def _trainer_stub(
     mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty",
-    grounded_credit=0.3, delta_f1=False,
+    grounded_credit=0.3,
     coverage_gap_enable=False, coverage_gap_reward=0.5,
     search_efficiency_penalty=0.0, answer_reward_metric="token_f1",
 ):
@@ -148,7 +148,6 @@ def _trainer_stub(
         writer_transaction_rejected_penalty=invalid_penalty,
         writer_grounded_credit=grounded_credit,
         writer_type_balanced_reward=True,
-        writer_delta_f1=delta_f1,
         solver_search_efficiency_penalty=search_efficiency_penalty,
         answer_reward_metric=answer_reward_metric,
         dense_entry_max_tokens=512,
@@ -175,8 +174,6 @@ def _trainer_stub(
 def _writer_reward(
     mem_records, solver_answers, gold_answers, budget=None, n_tokens=None,
     judge_passes=None, grounded_credit=0.3,
-    baseline_answers=None, baseline_judge_passes=None, baseline_n_tokens=0,
-    delta_f1=False, baseline_same_memory=False,
     answer_reward_metric="token_f1",
     exact_duplicate_penalty=0.0, near_duplicate_attempt_penalty=0.0,
     near_duplicate_attempt_penalty_cap=0.1,
@@ -185,13 +182,9 @@ def _writer_reward(
 ):
     """One writer (i=0) with len(solver_answers) questions, each answered by
     exactly one solver rollout. Returns the writer's scalar reward.
-
-    baseline_answers (optional, same length as solver_answers): the solver's
-    answers against the PRE-write memory, for exercising writer_delta_f1.
     """
     stub = _trainer_stub(
         grounded_credit=grounded_credit,
-        delta_f1=delta_f1,
         answer_reward_metric=answer_reward_metric,
     )
     stub.writer_exact_duplicate_penalty = exact_duplicate_penalty
@@ -219,46 +212,8 @@ def _writer_reward(
         rec["n_tokens"] = n_tokens
     c = [list(judge_passes) if judge_passes is not None else [1] * n_q]
     questions_per_mem = [[{"kind": "new", "qtype": "single_hop"} for _ in range(n_q)]]
-    baseline_gen, writer_group_index = None, None
-    if baseline_answers is not None:
-        baseline_gen = _dp(
-            (n_q, 4),
-            non_tensor_batch={
-                "extra_info": np.array(
-                    [{"answer": g, "qtype": "single_hop", "writer_idx": 0, "q_idx": j}
-                     for j, g in enumerate(gold_answers)],
-                    dtype=object,
-                )
-            },
-        )
-        # batch_decode is called twice (post-write solver_batch, then this
-        # baseline) against the SAME stub tokenizer -- swap the canned text
-        # in between via a tiny wrapper that serves each call's own list.
-        texts_by_call = iter([solver_answers, baseline_answers])
-        stub.tokenizer = SimpleNamespace(
-            batch_decode=lambda ids, skip_special_tokens=True, _it=texts_by_call: next(_it),
-            encode=lambda text, add_special_tokens=False: text.split(),
-        )
-        writer_group_index = [0]  # one writer candidate (i=0) -> baseline group 0
-    baseline_records = (
-        [{
-            "n_tokens": baseline_n_tokens,
-            "budget": rec.get("budget", 512),
-            "memory_text": (
-                rec.get("memory_text") if baseline_same_memory
-                else "__different_baseline_memory__"
-            ),
-        }]
-        if baseline_answers is not None else None
-    )
-    baseline_c = (
-        [list(baseline_judge_passes or [0] * n_q)]
-        if baseline_answers is not None else None
-    )
     writer_rewards, _, metrics, _ = MemSPRayTrainer._compute_memsp_rewards(
         stub, writer_batch, solver_batch, [rec], c, questions_per_mem,
-        baseline_gen=baseline_gen, writer_group_index=writer_group_index,
-        baseline_c=baseline_c, baseline_records=baseline_records,
     )
     # reward is placed at the last real response token (index 3 here)
     return float(writer_rewards[0, 3]), metrics
@@ -494,7 +449,7 @@ def test_writer_exact_duplicate_penalty_is_response_capped():
     assert reward == pytest.approx(0.9)
 
 
-def test_writer_resource_charges_are_action_relative_even_without_delta_f1():
+def test_writer_resource_charges_are_action_relative():
     reward, _ = _writer_reward(
         mem_records=[{
             "n_tokens": 450,
@@ -511,7 +466,6 @@ def test_writer_resource_charges_are_action_relative_even_without_delta_f1():
         solver_answers=["<search>q</search><answer>Paris</answer>"],
         gold_answers=["Paris"],
         grounded_credit=0.0,
-        delta_f1=False,
         exact_duplicate_penalty=0.1,
         quality_penalty_cap=0.1,
     )
@@ -535,125 +489,6 @@ def test_writer_reward_no_longer_weights_retention_over_new():
         gold_answers=["Paris", "London"],
     )
     assert good_new_bad_retention == pytest.approx(good_retention_bad_new, abs=1e-6)
-
-
-def test_delta_f1_disabled_by_default_matches_raw_f1_even_with_baseline_data():
-    """writer_delta_f1=False (the explicit rollback) ignores baseline
-    data and reproduce today's raw-F1 behavior exactly -- this is the
-    disable/rollback path: flipping the flag off must be a true no-op."""
-    without_baseline, _ = _writer_reward(
-        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
-        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
-    )
-    with_baseline_but_disabled, _ = _writer_reward(
-        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
-        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
-        baseline_answers=["<search>q</search><answer>Paris</answer>"],  # perfect baseline too
-        delta_f1=False,
-    )
-    assert with_baseline_but_disabled == pytest.approx(without_baseline, abs=1e-6)
-
-
-def test_delta_f1_zeroes_credit_for_facts_the_pre_write_memory_already_answered():
-    """The core case this mechanism exists for: a retention question the OLD
-    memory could already answer must not inflate the reward for THIS write,
-    even though post-write F1 is also perfect."""
-    reward, metrics = _writer_reward(
-        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
-        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
-        baseline_answers=["<search>q</search><answer>Paris</answer>"],  # pre-write already correct
-        grounded_credit=0.0, delta_f1=True,
-    )
-    # post F1=1.0, pre F1=1.0 -> delta=0.0 -> content reward ~0 (minus tiny size_pen)
-    assert reward == pytest.approx(-0.05 * 50 / 512, abs=1e-6)
-    assert metrics["memsp/writer_reward_baseline_f1_component_mean"] == pytest.approx(1.0, abs=1e-6)
-
-
-def test_delta_f1_credits_genuinely_new_content_the_baseline_could_not_answer():
-    """A fact the pre-write memory had no way to answer, now answered
-    correctly post-write, should score close to raw F1 (delta ~= post - 0)."""
-    reward, metrics = _writer_reward(
-        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
-        solver_answers=["<search>q</search><answer>Paris</answer>"], gold_answers=["Paris"],
-        baseline_answers=["<search>q</search><answer>I don't know</answer>"],  # pre-write: no info
-        grounded_credit=0.0, delta_f1=True,
-    )
-    size_pen = 0.05 * 50 / 512
-    assert reward == pytest.approx(1.0 - size_pen, abs=1e-6)
-    assert metrics["memsp/writer_reward_baseline_f1_component_mean"] == pytest.approx(0.0, abs=1e-6)
-
-
-def test_delta_f1_can_go_negative_when_write_makes_retrieval_worse():
-    """A write that displaces/dilutes previously-retrievable content (the
-    documented over-consolidation failure mode) should show up as negative
-    delta -- raw F1 alone can't distinguish this from 'just mediocre'."""
-    reward, _ = _writer_reward(
-        mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
-        solver_answers=["<search>q</search><answer>wrong</answer>"], gold_answers=["Paris"],
-        baseline_answers=["<search>q</search><answer>Paris</answer>"],  # pre-write: was correct
-        grounded_credit=0.0, delta_f1=True,
-    )
-    size_pen = 0.05 * 50 / 512
-    # post F1=0, pre F1=1 -> delta=-1.0
-    assert reward == pytest.approx(-1.0 - size_pen, abs=1e-6)
-
-
-def test_causal_noop_memory_has_exact_zero_despite_independent_sample_noise():
-    reward, metrics = _writer_reward(
-        mem_records=[{
-            "n_tokens": 50, "budget": 512, "entries": [{"fact": "Paris"}],
-            "memory_text": "- Paris", "overflow": False,
-        }],
-        # Deliberately disagreeing stochastic samples. Identical environment
-        # state means neither difference belongs to the writer action.
-        solver_answers=["<search>q</search><answer>wrong</answer>"],
-        gold_answers=["Paris"],
-        judge_passes=[0],
-        baseline_answers=["<search>q</search><answer>Paris</answer>"],
-        baseline_judge_passes=[1],
-        baseline_n_tokens=50,
-        grounded_credit=0.3,
-        delta_f1=True,
-        baseline_same_memory=True,
-    )
-    assert reward == pytest.approx(0.0, abs=1e-6)
-    assert metrics["memsp/writer_reward_f1_component_mean"] == pytest.approx(0.0)
-    assert metrics["memsp/writer_reward_grounded_component_mean"] == pytest.approx(0.0)
-
-
-def test_causal_writer_reward_does_not_charge_inherited_memory_size():
-    reward, _ = _writer_reward(
-        mem_records=[{
-            "n_tokens": 500, "budget": 1000, "entries": [{"fact": "old"}],
-            "overflow": False,
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        baseline_answers=["<search>q</search><answer>Paris</answer>"],
-        baseline_n_tokens=500,
-        grounded_credit=0.0,
-        delta_f1=True,
-    )
-    assert reward == pytest.approx(0.0, abs=1e-6)
-
-
-def test_causal_writer_reward_subtracts_inherited_grounded_support():
-    reward, metrics = _writer_reward(
-        mem_records=[{
-            "n_tokens": 100, "budget": 1000, "entries": [{"fact": "old"}],
-            "overflow": False,
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        judge_passes=[1],
-        baseline_answers=["<search>q</search><answer>Paris</answer>"],
-        baseline_judge_passes=[1],
-        baseline_n_tokens=100,
-        grounded_credit=0.3,
-        delta_f1=True,
-    )
-    assert reward == pytest.approx(0.0, abs=1e-6)
-    assert metrics["memsp/writer_reward_grounded_component_mean"] == pytest.approx(0.0)
 
 
 # --------------------------------------------------------------- solver reward
@@ -984,12 +819,12 @@ def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questio
 def test_solver_prompt_exposes_only_interface_not_reward_formula():
     stub = _trainer_stub(
         mu=0.01, invalid_penalty=-1.0, reward_type="one_minus_acc",
-        grounded_credit=0.3, delta_f1=True, search_efficiency_penalty=0.05,
+        grounded_credit=0.3, search_efficiency_penalty=0.05,
     )
     writer = MemSPRayTrainer._writer_reward_contract(stub)
     solver = MemSPRayTrainer._solver_reward_contract(stub, True)
     proposer = MemSPRayTrainer._qproposer_reward_contract(stub)
-    assert "0.7 * (post-write minus pre-write solver token-F1)" in writer
+    assert "0.7 * (post-write solver token-F1)" in writer
     assert "0.01 * (post-write minus pre-write memory tokens)" in writer
     assert "retrieval encoder's hard limit of 512 tokens" in writer
     assert "every raw evidence span selected for the question" in writer

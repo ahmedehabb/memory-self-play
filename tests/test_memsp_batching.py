@@ -1,4 +1,5 @@
 import sys
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -353,40 +354,39 @@ def test_solver_prompt_shuffle_preserves_pair_rows_and_attribution():
     ] == [row["extra_info"]["question"] for row in shuffled]
 
 
-def test_question_alignment_never_duplicates_and_keeps_delta_pairs_symmetric():
+def test_question_alignment_pads_by_duplication_and_never_drops_a_real_question():
     groups = [
         [{"q": "q0"}, {"q": "q1"}, {"q": "q2"}],
         [{"q": "q3"}, {"q": "q4"}],
     ]
-    aligned, dropped = align_question_groups(
+    aligned, padded = align_question_groups(
         groups,
         writer_n=4,
-        rollout_n=2,
-        world_size=4,
-        include_shared_baseline=True,
+        rollout_n=3,
+        world_size=8,
         seed=9,
     )
     retained = [question["q"] for group in aligned for question in group]
-    assert dropped == 1
-    assert len(retained) == 4
-    assert len(set(retained)) == 4
-    assert set(retained) < {f"q{index}" for index in range(5)}
-    assert (len(retained) * 4 * 2) % 4 == 0  # post-write trajectories
-    assert (len(retained) * 2) % 4 == 0  # shared pre-write trajectories
+    counts = Counter(retained)
+    assert padded == 1
+    assert len(retained) == 6
+    # Every original question survives; exactly one is duplicated to pad.
+    assert set(counts) == {f"q{index}" for index in range(5)}
+    assert sorted(counts.values()) == [1, 1, 1, 1, 2]
+    assert (len(retained) * 4 * 3) % 8 == 0  # post-write trajectories split evenly
 
 
 def test_question_alignment_is_noop_when_batches_already_split_evenly():
     groups = [[{"q": "q0"}], [{"q": "q1"}], [{"q": "q2"}]]
-    aligned, dropped = align_question_groups(
+    aligned, padded = align_question_groups(
         groups,
         writer_n=4,
         rollout_n=2,
         world_size=4,
-        include_shared_baseline=False,
         seed=9,
     )
     assert aligned == groups
-    assert dropped == 0
+    assert padded == 0
 
 
 def test_solver_metrics_by_qtype_does_not_let_a_dominant_qtype_hide_a_collapsed_one():

@@ -154,13 +154,7 @@ memsp:
   # wrappers, a wrong top-level schema, or one malformed child operation
   # invalidates the complete response and executes zero operations. No sibling
   # salvage, suffix repair, coercion, or graduated partial-operation reward.
-  # Production uses post-write utility. The pre-write baseline is shared by
-  # every writer_n alternative and therefore cancels under GRPO centering. A
-  # replay over 568 real groups from five runs found 100% winner agreement
-  # between delta and post-only reward (centered correlation >=0.9999), while
-  # the baseline required an extra solver and sufficiency pass. Enable only
-  # for an explicit causal-diagnostic audit, never as the training default.
-  writer_delta_f1: false
+  # Production uses post-write utility.
   # Optional inference/ablation bank of previously accepted, machine-generated
   # questions. Questions are hidden from the writer and filtered by exact
   # stream/evidence-session eligibility. Zero keeps production behavior
@@ -512,8 +506,16 @@ memsp:
                                   # samples per episode; solver training remains n=4
     verification_temperature: 0.0  # deterministic current-policy verification
     verification_f1_threshold: 0.5  # min mean narrow answer-equivalence score.
-    gate_a_hard_reject: false  # preserve current-solver grounding/quality disagreement
-                               # for review; one shared-policy sample is not gold
+    gate_a_hard_reject: true  # 2026-09-04: flipped to the proven default -- live
+                              # multi-hop review found real circular/ungrounded
+                              # answers (near-zero empirical F1 against an
+                              # independent solver read) that only Gate A catches;
+                              # the original soft default traced to a since-fixed
+                              # verification-format bug, and the "durably confirmed
+                              # win" claim for soft Gate A did not replicate on a
+                              # later base (program.md 2026-09-04 gate_a_hard_reject
+                              # decision; see program.md V56 entry for the
+                              # non-replication).
     gate_b_hard_reject: false  # current-solver closed-dialog answerability is
                                # a capability diagnostic, not question
                                # validity: a solver temporal/reasoning miss
