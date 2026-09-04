@@ -558,6 +558,11 @@ Rules:
   outcome from an E-labelled cited turn (for example, "the car he later sold to a collector"). If
   the citable evidence supplies no retrieval-specific anchor, choose a different fact. Never use the
   recording timestamp as that anchor unless the raw text states it is the event time.
+- The distinctive anchor above always comes from a cited turn's CONTENT, never from citing the
+  turn's own E-label. A photo with nothing distinctive to say about it besides its own content
+  (describing that would leak the answer) is not a fixable referent by citing its label either --
+  choose a different fact, or abstain. "The photo shared in [E4]" and "the photo shared in E4" are
+  the exact same forbidden pattern: the reader has no E-labels to resolve it by, brackets or not.
 - Do NOT include the answer in the question.
 - Answer with the shortest COMPLETE evidence-grounded phrase or list, not a sentence. Preserve every
   item, cause, consequence, and identifying qualifier requested; do not shorten a specific answer
