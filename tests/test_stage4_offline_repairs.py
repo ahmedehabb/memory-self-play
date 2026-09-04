@@ -18,7 +18,6 @@ from examples.memsp.probe_multihop_raw_session_search import (
     memory_coverage_diagnostics,
 )
 from quarl.memsp.live_proposer import (
-    MULTIHOP_PROMPT,
     QTYPE_GENERATION_RULES,
     allocate_stage4_qtypes,
     build_proposer_row,
@@ -267,12 +266,6 @@ def test_atomic_prompts_name_observed_premise_and_event_identity_failures():
     ]
 
 
-def test_multi_hop_prompt_does_not_encode_a_lexical_semantic_gate():
-    assert "generic umbrellas" not in MULTIHOP_PROMPT
-    assert "explicitly state the directional link" not in MULTIHOP_PROMPT
-    assert "perform the same leave-one-out test as the gate" not in MULTIHOP_PROMPT
-
-
 def test_multi_hop_planner_does_not_treat_order_as_a_relationship():
     assert "arbitrary chronology" in LITERAL_PLAN_TEMPLATE
     assert "parallel facts" in LITERAL_PLAN_TEMPLATE
@@ -507,20 +500,6 @@ def test_multihop_composition_projection_binds_exact_selected_endpoints():
     assert projected[0]["source_span_ids"] == ["s1:2"]
     assert "Distracting adjacent claim" not in json.dumps(projected)
     assert "Another convenient claim" not in json.dumps(projected)
-
-
-def test_multihop_generation_preflights_exact_endpoints_before_formatting():
-    trainer_source = (REPO / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
-    probe_source = (
-        REPO / "examples/memsp/probe_multihop_raw_session_pair_plans.py"
-    ).read_text()
-
-    assert "literal_composition_endpoint_spans" in trainer_source
-    assert 'stage="literal_composition_preflight"' in trainer_source
-    assert 'phase="qproposer_composition_replan"' in trainer_source
-    assert "literal_composition_preflight" in trainer_source
-    assert "composition_preflight_passed" in probe_source
-    assert "composition_relation_not_independently_recovered" in probe_source
 
 
 def test_multihop_composition_evidence_exposes_only_raw_provenance():
@@ -1710,7 +1689,19 @@ def test_multihop_acceptance_probe_never_defaults_to_a_template_fallback():
     assert "enable_thinking=not serialization_only" in probe
 
 
-def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(monkeypatch):
+def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
+    monkeypatch,
+):
+    """2026-09-03: replaces the old plan/formatter integration test -- the
+    relation_kind/literal-plan/formatter pipeline it validated end to end is
+    disabled completely per explicit user decision (program.md 2026-09-03
+    "DECISION: remove graph/relation multi-hop machinery"). Multi-hop now
+    runs the same search-then-free-synthesis flow this test checks: exactly
+    two generation phases (search-plan, then the ordinary combined
+    "qproposer" call every qtype already shares), no plan/refine/
+    composition-preflight/formatter phases, no relation_kind anywhere in
+    the final prompt or task record.
+    """
     import quarl.trainer.ppo.memsp_ray_trainer as trainer_module
 
     class FakeGeneration:
@@ -1746,7 +1737,7 @@ def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(mon
         },
     ]}
     trainer.multi_hop_cfg = {
-        "generation_architecture": "raw_session_literal_plan_then_format",
+        "generation_architecture": "raw_session_free_synthesis",
         "searches_per_window": 1,
         "hits_per_search": 1,
         "refinements_per_window": 1,
@@ -1758,6 +1749,10 @@ def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(mon
     trainer.stage4_quota = {"multi_hop": 1.0}
     trainer.qprop_n = 2
     trainer.qprop_temperature = 0.7
+    trainer.qprop_reward_type = "one_minus_acc"
+    trainer.qprop_coverage_gap_enable = False
+    trainer.qprop_coverage_gap_reward = 0.0
+    trainer.qprop_invalid_penalty = 0.0
     trainer.data_seed = 7
     trainer.global_steps = 3
     trainer.tokenizer = type("Tokenizer", (), {
@@ -1774,43 +1769,25 @@ def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(mon
             "query": "Maria yoga documentary",
         }]
     })
-    abstain_json = json.dumps({
-        "decision": "abstain",
-        "reason": "the documentary is not the earlier goal for this outcome",
-    })
-    refinement_json = json.dumps({
-        "decision": "search",
-        "target_operator": "plan_to_outcome",
-        "missing_endpoint": "Maria's earlier aerial-yoga goal",
-        "query": "Maria aerial yoga earlier goal",
-    })
-    plan_json = json.dumps({
-        "decision": "compose",
-        "current_evidence_ids": ["E1"],
-        "historical_evidence_ids": ["E2"],
-        "relation_kind": "plan_to_outcome",
-        "historical_subject": "Maria",
-        "current_subject": "Maria",
-        "shared_scope": "aerial yoga",
-        "historical_support_quote": "Maria: I hope to start aerial yoga.",
-        "current_support_quote": "Maria: I finally started aerial yoga.",
-        "historical_answer_component": "hope to start aerial yoga",
-        "current_answer_component": "finally started aerial yoga",
-        "information_need": "Maria's earlier aerial-yoga goal and its later outcome",
-    })
-    formatter_json = json.dumps({
-        "question": (
-            "What was Maria's earlier goal involving aerial yoga, and what "
-            "outcome did she report later?"
-        )
-    })
-    leaking_formatter_json = json.dumps({
-        "question": "When did Maria hope to start and finally start aerial yoga?"
-    })
-    composition_verdict = (
-        "<scope_link>linked</scope_link>"
-        "<relation>plan_to_outcome</relation>"
-    )
+    final_question_jsons = [
+        json.dumps({
+            "question": (
+                "What was Maria's earlier goal involving aerial yoga, and what "
+                "outcome did she report later?"
+            ),
+            "answer": "hoped to start aerial yoga; finally started aerial yoga",
+            "evidence_ids": ["E1", "E2"],
+        }),
+        json.dumps({
+            "question": (
+                "What documentary did Maria watch before finally starting "
+                "aerial yoga?"
+            ),
+            "answer": "a yoga documentary",
+            "evidence_ids": ["E1", "E2"],
+        }),
+    ]
+    final_question_json = final_question_jsons[0]
 
     import quarl.memsp.multihop_literal as literal_module
 
@@ -1820,13 +1797,7 @@ def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(mon
     )
 
     def raw_search(historical, queries, **_kwargs):
-        wanted_session = (
-            "s1" if "earlier goal" in queries[0] else "s2"
-        )
-        hit = next(
-            span for span in historical
-            if span["session_id"] == wanted_session
-        )
+        hit = next(span for span in historical if span["session_id"] == "s1")
         return [dict(hit)], [[dict(hit)]]
 
     monkeypatch.setattr(literal_module, "search_raw_turns", raw_search)
@@ -1837,22 +1808,11 @@ def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(mon
         assert n == 1
         if phase == "qproposer_search":
             return FakeGeneration([search_json for _ in rows])
-        if phase == "qproposer_plan":
-            # This compose object cites a quote absent from the first topical
-            # hit. The same-evidence repair must run before retrieval changes.
-            return FakeGeneration([plan_json for _ in rows])
-        if phase == "qproposer_plan_repair_1":
-            return FakeGeneration([abstain_json for _ in rows])
-        if phase == "qproposer_search_refined":
-            return FakeGeneration([refinement_json for _ in rows])
-        if phase == "qproposer_plan_refined":
-            return FakeGeneration([plan_json for _ in rows])
-        if phase == "qproposer_composition_preflight":
-            return FakeGeneration([composition_verdict for _ in rows])
         if phase == "qproposer":
-            return FakeGeneration([leaking_formatter_json for _ in rows])
-        if phase == "qproposer_format_retry_1":
-            return FakeGeneration([formatter_json for _ in rows])
+            return FakeGeneration([
+                final_question_jsons[index % len(final_question_jsons)]
+                for index in range(len(rows))
+            ])
         raise AssertionError(phase)
 
     trainer._generate_role_trajectories = generate
@@ -1868,38 +1828,24 @@ def test_live_proposer_runs_raw_search_plan_then_literal_plan_then_formatter(mon
 
     generated, tasks = trainer._propose_questions(batch, {})
 
-    assert phases == [
-        "qproposer_search", "qproposer_plan", "qproposer_plan_repair_1",
-        "qproposer_search_refined",
-        "qproposer_plan_refined", "qproposer_composition_preflight",
-        "qproposer",
-    ]
+    # Only search-plan generation, then the same combined "qproposer" call
+    # every qtype shares -- no plan/refine/composition-preflight/formatter
+    # phases at all.
+    assert phases == ["qproposer_search", "qproposer"]
     assert phase_temperatures == {
         "qproposer_search": 0.0,
-        "qproposer_plan": 0.0,
-        "qproposer_plan_repair_1": 0.0,
-        "qproposer_search_refined": 0.0,
-        "qproposer_plan_refined": 0.0,
-        "qproposer_composition_preflight": 0.0,
         "qproposer": 0.7,
     }
-    # Possessive/modality paraphrases are no longer rejected through lexical
-    # matching inside the formatter. The downstream semantic quality gate sees
-    # the question and evidence and owns that decision.
-    assert generated.batch["responses"] == [
-        leaking_formatter_json, leaking_formatter_json,
-    ]
-    assert all(task["literal_plan_status"] == "planned" for task in tasks)
-    assert all(task["generation_architecture"].startswith("raw_session") for task in tasks)
-    assert all(task["retrieved_memory_ids"] == [] for task in tasks)
+    assert generated.batch["responses"] == final_question_jsons
     assert all(
-        task["evidence_bundle_metadata"]["learned_memory_used_for_generation"] is False
+        task["generation_architecture"] == "raw_session_free_synthesis"
         for task in tasks
     )
-    assert all(
-        task["evidence_bundle_metadata"]["refinement_round"] == 1
-        for task in tasks
-    )
+    # No relation_kind/taxonomy vocabulary anywhere in the task records or
+    # the prompt this test's mocked "qproposer" phase would have received.
+    for task in tasks:
+        assert "literal_plan" not in task or not task["literal_plan"]
+        assert task.get("literal_plan_status") in (None, "")
 
 
 def test_dual_store_coverage_attributes_historical_and_current_omissions():

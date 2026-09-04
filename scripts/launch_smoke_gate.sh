@@ -101,8 +101,10 @@ export WRITER_N=${WRITER_N:-4}
 export ROLLOUT_N=${ROLLOUT_N:-4}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
 export MAX_SEARCH_CALLS=3
-# Same values a real arm uses -- this is what makes the gate meaningful.
-export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
+# 2026-09-02: was an explicit PREFIX_REFRESH_N_CANDIDATES=3 override "to
+# match what a real arm uses" -- train_s4_scratch.sh's own default
+# (bootstrap_max_attempts=3, challenger_attempts=1) already is what a real
+# arm uses now, so this smoke gate needs no override to stay meaningful.
 export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
 export SOLVER_REASON_ONLY_AFTER_SEARCH=1
 export LOGGER=${LOGGER:-console}

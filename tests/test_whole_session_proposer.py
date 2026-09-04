@@ -185,6 +185,48 @@ def test_temporal_prompt_demonstrates_shared_natural_date_style():
     assert "Never invent a day, month, year" in prompt
 
 
+def test_prior_attempt_questions_absent_by_default():
+    """2026-09-03: no diversity-retry hint when nothing precedes this attempt."""
+    prefix, new, memory = _window()
+    citable, context, _ = stage4_evidence_pool(
+        prefix, new, "temporal", random.Random(0), memory_entries=memory
+    )
+    prompt = build_proposer_row(
+        "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
+    )["prompt"][1]["content"]
+    assert "ALREADY PROPOSED" not in prompt
+
+
+def test_prior_attempt_questions_shown_without_restricting_citability():
+    """2026-09-03: the diversity-retry hint lists prior questions and asks
+    for something different, but must never narrow what's citable -- every
+    turn stays in the prompt exactly as without the hint (see program.md
+    2026-09-03: a prior draft that narrowed citable evidence for temporal
+    silently broke valid answers; this must never repeat that)."""
+    prefix, new, memory = _window()
+    citable, context, _ = stage4_evidence_pool(
+        prefix, new, "temporal", random.Random(0), memory_entries=memory
+    )
+    baseline_prompt = build_proposer_row(
+        "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
+    )["prompt"][1]["content"]
+    retry_prompt = build_proposer_row(
+        "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
+        prior_attempt_questions=["When did Nia return?", "When did Dave move?"],
+    )["prompt"][1]["content"]
+
+    assert "ALREADY PROPOSED THIS ROUND" in retry_prompt
+    assert "When did Nia return?" in retry_prompt
+    assert "When did Dave move?" in retry_prompt
+    assert "genuinely different question" in retry_prompt
+    # every turn shown in the baseline prompt is still shown, unrestricted
+    for turn in new[0]["turns"]:
+        assert turn["text"] in retry_prompt
+    for label in range(1, 6):
+        assert f"[E{label} |" in retry_prompt
+    assert baseline_prompt.count("[E") == retry_prompt.count("[E")
+
+
 def test_session_prompt_forbids_unsupported_premises_and_photo_wrappers():
     prefix, new, memory = _window()
     citable, context, _ = stage4_evidence_pool(

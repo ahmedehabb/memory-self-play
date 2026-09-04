@@ -9,8 +9,16 @@ OVERFIT_LAUNCHER = REPO_ROOT / "scripts" / "launch_overfit_ladder.sh"
 SMOKE_LAUNCHER = REPO_ROOT / "scripts" / "launch_smoke_gate.sh"
 INFERENCE_LAUNCHER = REPO_ROOT / "scripts" / "launch_inference_audit.sh"
 REAL_TRAINING_LAUNCHER = REPO_ROOT / "scripts" / "launch_real_training.sh"
+FIXED_BANK_DIAGNOSTIC_LAUNCHER = REPO_ROOT / "scripts" / "run_fixed_bank_diagnostic.sh"
 ZERO_SHOT_EVAL = REPO_ROOT / "examples" / "memsp" / "eval_zero_shot.py"
 V34_LAUNCHER = REPO_ROOT / "outputs" / ".launch_v34_gate_reward_novelty_fixes.sh"
+
+
+def test_checkpoint_load_contents_defaults_to_full_resume():
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "CHECKPOINT_LOAD_CONTENTS=${CHECKPOINT_LOAD_CONTENTS:-'[model,optimizer,extra]'}" in launcher
+    assert "actor_rollout_ref.actor.checkpoint.load_contents=${CHECKPOINT_LOAD_CONTENTS}" in launcher
 
 
 def test_search_budget_derives_rollout_horizon_with_answer_recovery():
@@ -75,6 +83,15 @@ def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
     assert "disable_near_duplicate_gate: true" in config
 
 
+def test_production_writer_reward_skips_shared_delta_baseline_by_default():
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
+        encoding="utf-8"
+    )
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    assert "writer_delta_f1: false" in config
+    assert "WRITER_DELTA_F1=${WRITER_DELTA_F1:-false}" in launcher
+
+
 def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
     launcher = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
     config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
@@ -95,8 +112,11 @@ def test_overfit_ladder_uses_exact_small_batch_role_balance():
     assert "ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-4}" in train_launcher
     assert "memsp.role_optimizer_steps=${ROLE_OPTIMIZER_STEPS}" in train_launcher
     assert "role_optimizer_steps_writer: 4" in config
-    assert "role_optimizer_steps_solver: 4" in config
+    assert "role_optimizer_steps_solver: 8" in config
     assert "role_optimizer_steps_qproposer: 4" in config
+    assert "ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-8}" in train_launcher
+    assert "ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,qproposer,solver]'}" in train_launcher
+    assert "role_update_order: [writer, qproposer, solver]" in config
     assert "ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}" in ladder
 
 
@@ -149,6 +169,87 @@ def test_real_training_preserves_per_attempt_ray_crash_evidence():
     assert 'ALLOCATION_LOCK=$ALLOCATION_LOCK_ROOT/$SLURM_JOB_ID.lockdir' in launcher
     assert 'if ! mkdir "$ALLOCATION_LOCK"' in launcher
     assert 'rmdir "$ALLOCATION_LOCK"' in launcher
+
+
+def test_real_training_no_longer_overrides_prefix_refresh_candidates():
+    launcher = REAL_TRAINING_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "export PREFIX_REFRESH_N_CANDIDATES" not in launcher
+    assert "export PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS" not in launcher
+    assert "export PREFIX_REFRESH_CHALLENGER_ATTEMPTS" not in launcher
+
+
+def test_train_launcher_prefix_refresh_bootstrap_and_challenger_defaults():
+    train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert (
+        "PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS="
+        "${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS:-3}" in train_launcher
+    )
+    assert (
+        "PREFIX_REFRESH_CHALLENGER_ATTEMPTS="
+        "${PREFIX_REFRESH_CHALLENGER_ATTEMPTS:-1}" in train_launcher
+    )
+    assert (
+        "memsp.prefix_refresh.bootstrap_max_attempts="
+        "${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS}" in train_launcher
+    )
+    assert (
+        "memsp.prefix_refresh.challenger_attempts="
+        "${PREFIX_REFRESH_CHALLENGER_ATTEMPTS}" in train_launcher
+    )
+    assert "PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES" not in train_launcher
+
+
+def test_smoke_gate_and_ladder_no_longer_override_prefix_refresh_candidates():
+    smoke = SMOKE_LAUNCHER.read_text(encoding="utf-8")
+    ladder = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "export PREFIX_REFRESH_N_CANDIDATES" not in smoke
+    assert "export PREFIX_REFRESH_N_CANDIDATES" not in ladder
+
+
+def test_fixed_bank_diagnostic_requires_ckpt_and_memory_snapshot(tmp_path):
+    import subprocess
+
+    result = subprocess.run(
+        ["bash", str(FIXED_BANK_DIAGNOSTIC_LAUNCHER), "run_name"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+
+    missing_ckpt = tmp_path / "no_such_ckpt"
+    fixed_memory = tmp_path / "step_0000_memory.json"
+    fixed_memory.write_text("{}", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", str(FIXED_BANK_DIAGNOSTIC_LAUNCHER), "run_name",
+         str(missing_ckpt), str(fixed_memory)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "CKPT_DIR does not exist" in result.stderr
+
+    real_ckpt = tmp_path / "ckpt"
+    real_ckpt.mkdir()
+    missing_memory = tmp_path / "no_such_memory.json"
+    result = subprocess.run(
+        ["bash", str(FIXED_BANK_DIAGNOSTIC_LAUNCHER), "run_name",
+         str(real_ckpt), str(missing_memory)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "FIXED_MEMORY_JSON does not exist" in result.stderr
+
+
+def test_fixed_bank_diagnostic_sets_val_only_resume_and_fixed_memory_path():
+    launcher = FIXED_BANK_DIAGNOSTIC_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "export VAL_ONLY=True" in launcher
+    assert "export RESUME_MODE=resume_path" in launcher
+    assert "export RESUME_FROM_PATH" in launcher
+    assert "export VALIDATION_FIXED_MEMORY_PATH" in launcher
+    assert 'exec bash "$SCRIPT_DIR/launch_real_training.sh"' in launcher
 
 
 def test_zero_shot_eval_reuses_current_role_protocols():

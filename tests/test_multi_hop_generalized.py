@@ -158,14 +158,23 @@ def test_retrieval_identity_and_provenance_corruption_fail_loudly():
 
 
 def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
+    """2026-09-03: multi_hop now goes through the same free-form
+    SESSION_PROMPT path as every other qtype -- one combined pool, no
+    CURRENT/RETRIEVED split, no relation_kind or relation-label vocabulary
+    at all (see program.md 2026-09-03 "DECISION: remove graph/relation
+    multi-hop machinery").
+    """
     prefix, new, memory = _window()
     spans = exact_turn_spans(new, "current")
     spans += historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
-    row = build_proposer_row("w", "stream", "multi_hop", spans, 0)
+    row = build_proposer_row(
+        "w", "stream", "multi_hop", spans, 0, context_spans=spans,
+    )
     prompt = row["prompt"][1]["content"]
-    assert "CURRENT EVIDENCE BUNDLE:" in prompt
-    assert "RETRIEVED HISTORICAL EVIDENCE:" in prompt
-    assert "relation label" in prompt
+    assert "CURRENT EVIDENCE BUNDLE:" not in prompt
+    assert "RETRIEVED HISTORICAL EVIDENCE:" not in prompt
+    assert "relation label" not in prompt
+    assert "relation_kind" not in prompt
     assert '"evidence_ids"' in prompt
     assert "Allowed relations" not in prompt
     assert "fact_from_excerpt" not in prompt
@@ -177,6 +186,35 @@ def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
         assert f"[{label} | timestamp=" in prompt
     for span_id in labels.values():
         assert span_id not in prompt
+
+
+def test_multihop_prompt_marks_historical_spans_so_the_model_can_tell_them_apart():
+    """2026-09-03: without any CURRENT/RETRIEVED section split, the model has
+    no way to know which E-labels are from the ongoing conversation versus
+    an earlier session except an explicit per-span marker -- live generation
+    showed the model's own reasoning misidentifying a historical span as
+    current, and every candidate in that step then failed the multi_hop
+    cross-session citation contract (program.md 2026-09-03 "v12 live
+    verification, bug #3"). This is a factual origin marker, not a relation
+    classification, so it does not reintroduce any relation-kind taxonomy.
+    """
+    prefix, new, memory = _window()
+    current_spans = exact_turn_spans(new, "current")
+    historical_spans = historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
+    spans = current_spans + historical_spans
+    prompt = build_proposer_row(
+        "w", "stream", "multi_hop", spans, 0, context_spans=spans,
+    )["prompt"][1]["content"]
+    labels = evidence_label_map(spans)
+    label_by_span = {span_id: label for label, span_id in labels.items()}
+    for span in current_spans:
+        label = label_by_span[span["span_id"]]
+        line = next(l for l in prompt.splitlines() if l.startswith(f"[{label} |"))
+        assert "from an earlier session" not in line
+    for span in historical_spans:
+        label = label_by_span[span["span_id"]]
+        line = next(l for l in prompt.splitlines() if l.startswith(f"[{label} |"))
+        assert "from an earlier session" in line
 
 
 def test_multihop_keeps_each_current_query_with_only_its_retrieved_history():
@@ -271,7 +309,9 @@ def test_multihop_labels_follow_prompt_reading_order():
     spans = exact_turn_spans(new, "current")
     spans += historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
     labels = evidence_label_map(spans)
-    prompt = build_proposer_row("w", "stream", "multi_hop", spans, 0)["prompt"][1]["content"]
+    prompt = build_proposer_row(
+        "w", "stream", "multi_hop", spans, 0, context_spans=spans,
+    )["prompt"][1]["content"]
     positions = [prompt.index(f"[{label} |") for label in sorted(labels, key=lambda x: int(x[1:]))]
     assert positions == sorted(positions)
     current_ids = {s["span_id"] for s in spans if s.get("source_kind") == "current"}
@@ -281,17 +321,24 @@ def test_multihop_labels_follow_prompt_reading_order():
 
 
 def test_multihop_prompt_requires_minimal_complete_answers_without_length_cap():
+    """2026-09-03: multi_hop's answer-format guidance now comes from the
+    same generic SESSION_PROMPT rules block every qtype shares, not a
+    multi-hop-specific "no fixed character or word cap" sentence -- the
+    generic rules convey the same no-truncation intent in different words.
+    """
     prefix, new, memory = _window()
     spans = exact_turn_spans(new, "current")
     # Production multi-hop views always contain both temporal sides. This test
     # only inspects prompt wording, so mark one fixture turn historical rather
     # than constructing an impossible current-only multi-hop prompt.
     spans[-1] = {**spans[-1], "source_kind": "historical"}
-    prompt = build_proposer_row("w", "stream", "multi_hop", spans, 0)["prompt"][1]["content"]
+    prompt = build_proposer_row(
+        "w", "stream", "multi_hop", spans, 0, context_spans=spans,
+    )["prompt"][1]["content"]
     assert "120 characters" not in prompt
     normalized_prompt = " ".join(prompt.casefold().split())
-    assert "no fixed character or word cap" in normalized_prompt
-    assert "leading speaker prefix" in prompt
+    assert "do not shorten a specific answer" in normalized_prompt
+    assert "preserve every" in normalized_prompt
 
 
 def test_candidate_parser_keeps_long_but_complete_answer_values():

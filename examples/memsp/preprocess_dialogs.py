@@ -39,7 +39,20 @@ UPDATE_SIGNALS = re.compile(
 
 
 def load_locomo(path: Path):
-    """LoCoMo: conversation.session_k lists of {speaker, dia_id, text, blip_caption?}. QA dropped."""
+    """LoCoMo: conversation.session_k lists of {speaker, dia_id, text, blip_caption?}. QA dropped.
+
+    2026-09-01: the `[shared photo: {caption}]` bracket format is a live
+    detection anchor elsewhere (`live_proposer._SHARED_PHOTO_RE`, plus
+    proposer prompt text warning about this exact caption) -- kept intact
+    on purpose. What changed is the misleading suffix: "shared photo"
+    alone asserts the speaker deliberately shared an image AND primes the
+    writer/proposer to identify whoever the caption describes as the
+    speaker. BLIP only describes the pixels; it has no access to who sent
+    the message or who (if anyone) is pictured. A caption like "a man
+    doing a squat" says nothing about whether that man is the speaker,
+    someone else, or a stock photo -- identity/ownership must come from
+    the dialogue text itself, never inferred from the caption alone.
+    """
     streams = []
     for sample in json.load(open(path)):
         conv = sample["conversation"]
@@ -49,7 +62,11 @@ def load_locomo(path: Path):
             for t in conv[f"session_{k}"] or []:
                 text = t.get("text") or ""
                 if t.get("blip_caption"):
-                    text = f"{text} [shared photo: {t['blip_caption']}]".strip()
+                    text = (
+                        f"{text} [shared photo: {t['blip_caption']} -- depicts only what is "
+                        "described; who sent it and who/what is pictured are NOT established "
+                        "by this caption alone, only by the dialogue text]"
+                    ).strip()
                 turns.append({"speaker": t["speaker"], "text": text})
             if turns:
                 sessions.append({

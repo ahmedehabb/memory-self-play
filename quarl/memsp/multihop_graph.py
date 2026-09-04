@@ -454,7 +454,30 @@ request that group once while making every member node necessary. Request differ
 separately. When a value-redacted claim retains a distinctive public entity, object, place, event,
 or predicate, preserve that retrieval anchor in the question or a faithful semantic paraphrase.
 Do not invent an anchor when the evidence exposes none. Do not guess or state any
-private value: it was deliberately removed. Do not collapse the graph into a generic request for
+private value: it was deliberately removed. Weave every requested value into ONE flowing question -- never two questions stapled together with
+"and" (for example "What did SUBJECT report about SCOPE, and what is SUBJECT planning about SCOPE?"
+is two questions, not one; a real question naturally requiring both facts reads more like "What is
+SUBJECT planning to do at the SCOPE they mentioned?", where the earlier report is presupposed context
+for the later request rather than a separately-asked half). If the graph's roles cannot be woven into
+one natural question this way, that is a signal the underlying edge may not have been a genuine single
+question in the first place. When every edge's relation_kind is semantic_category_aggregation, the
+nodes are parallel distinct values in one shared category rather than an earlier report feeding a
+later one. Default to ONE quantified plural request naming how many/which values are wanted, built
+from THIS graph's own specific scope and subjects: "What are the N things SUBJECT has done/said/
+reported about SCOPE?" for one subject with several values, "Who has SCOPE_VERB, NAME1 or NAME2?" for
+a yes/either comparison, "What did both NAME1 and NAME2 SCOPE_VERB?" when both values are wanted
+side by side -- these name the shape, not phrases to reuse verbatim or pad with a generic trailing
+clause like "across both X and Y" when X/Y add no real information (never repeat the same scope
+twice, never bolt on a list of vague nouns like "their reported actions and experiences" just to
+gesture at multiple nodes). Writing a separate "what did/has SUBJECT [verb] about SCOPE" clause for
+each node and chaining them with commas/"and" is the specific failure this quantified-request shape
+exists to replace -- treat that enumerate-one-clause-per-node pattern as never acceptable for a
+semantic_category_aggregation graph, not merely as a style to avoid when a cleaner option is handy: a
+question with more than one such clause, or more than one "and" joining full clauses rather than
+joining items inside a single list, is a stapling failure regardless of how many nodes the graph has
+-- so is a technically-one-sentence question that still reads as a clause dump. When two or more
+nodes share one subject, name that subject once, not once per node ("Maria, John, and John" is a
+bug, not a list). Do not collapse the graph into a generic request for
 "things", "events", or "activities", and do not invent a relationship between non-adjacent nodes.
 Recording timestamps are deliberately withheld because they are not event times. Use the graph's
 earlier/later roles and redacted claims; do not invent an event date or ask for a timestamp. Do not

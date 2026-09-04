@@ -363,18 +363,27 @@ def test_noncanonical_explicit_memory_ids_are_rejected(client, entry_id):
     assert response.json()["ok"] is False
 
 
-def test_unknown_edit_rejects_all_sibling_operations(client):
-    rejected = client.post("/write", json={
+def test_unknown_edit_target_is_skipped_not_the_whole_transaction(client):
+    # Changed 2026-09-02: an unknown UPDATE/DELETE target id used to reject
+    # the WHOLE transaction -- see drop_invalid_target_ops's docstring in
+    # stage2_prompts.py for the measured impact (round 6: writer op-kind
+    # share 98-100% ADD / ~0% DELETE / 0-2% UPDATE at every step of every
+    # arm, including the untrained step-0 base checkpoint). This now
+    # follows the same individual-skip precedent already used for a
+    # near-duplicate ADD: drop only the offending op, apply the rest.
+    result = client.post("/write", json={
         "episode_id": "unknown-atomic",
         "entries": [
-            {"op": "add", "text": "must not survive"},
+            {"op": "add", "text": "must survive"},
             {"op": "delete", "id": "m999"},
         ],
     }).json()
-    assert rejected["ok"] is False
-    assert client.post("/dump", json={
-        "episode_id": "unknown-atomic",
-    }).json()["entries"] == []
+    assert result["ok"] is True
+    assert result["bad_target_ids_skipped"] == [
+        {"op": "delete", "id": "m999", "reason": "unknown_id"}
+    ]
+    dump = client.post("/dump", json={"episode_id": "unknown-atomic"}).json()
+    assert [e["fact"] for e in dump["entries"]] == ["must survive"]
 
 
 def test_write_skips_near_duplicate_add_without_failing_the_transaction(client):
@@ -720,7 +729,14 @@ def test_delete_absorbed_into_preserves_content_in_survivor_history(client):
     assert absorbed[0]["fact"] == "Ravi has been riding his new mountain bike to work most days"
 
 
-def test_delete_absorbed_into_rejects_self_unknown_and_co_deleted_target(client):
+def test_delete_absorbed_into_self_still_hard_rejects_unknown_and_co_deleted_skip_only_that_op(client):
+    # Changed 2026-09-02: an unknown/co-deleted absorbed_into target used to
+    # reject the WHOLE transaction; it now drops only the one delete that
+    # named the bad absorbed_into (never a bare, silently-lossy delete in
+    # its place -- see the comment at its call site), same individual-skip
+    # precedent as an unknown UPDATE/DELETE target id. absorbed_into
+    # targeting ITSELF is a structural/format error, not a target-existence
+    # one, and still hard-rejects the whole transaction unchanged.
     seeded = client.post("/write", json={
         "episode_id": "absorb-reject-e1",
         "entries": [
@@ -730,22 +746,33 @@ def test_delete_absorbed_into_rejects_self_unknown_and_co_deleted_target(client)
     }).json()
     m1, m2 = (r["id"] for r in seeded["results"])
 
-    # absorbed_into targeting itself.
+    # absorbed_into targeting itself: still a hard, whole-transaction reject.
     r = client.post("/write", json={
         "episode_id": "absorb-reject-e1",
         "entries": [{"op": "delete", "id": m1, "absorbed_into": m1}],
     }).json()
     assert r["ok"] is False
+    dump = client.post("/dump", json={"episode_id": "absorb-reject-e1"}).json()
+    assert {entry["id"] for entry in dump["entries"]} == {m1, m2}
 
-    # absorbed_into targeting an id not in the bank.
+    # absorbed_into targeting an id not in the bank: the delete is skipped,
+    # not the transaction rejected -- here it was the only op, so nothing
+    # changes, but the response itself is now ok=True.
     r = client.post("/write", json={
         "episode_id": "absorb-reject-e1",
         "entries": [{"op": "delete", "id": m1, "absorbed_into": "m999"}],
     }).json()
-    assert r["ok"] is False
+    assert r["ok"] is True
+    assert r["bad_target_ids_skipped"] == [
+        {"op": "delete", "id": m1, "reason": "unknown_absorbed_into_id"}
+    ]
+    dump = client.post("/dump", json={"episode_id": "absorb-reject-e1"}).json()
+    assert {entry["id"] for entry in dump["entries"]} == {m1, m2}
 
     # absorbed_into targeting an id that is also being deleted in the same
-    # transaction -- nothing would remain to hold the absorbed content.
+    # transaction: that one delete (m1 -> absorbed into m2) is skipped since
+    # nothing would remain to hold the absorbed content, but the sibling,
+    # independent delete of m2 itself is unrelated and still applies.
     r = client.post("/write", json={
         "episode_id": "absorb-reject-e1",
         "entries": [
@@ -753,11 +780,12 @@ def test_delete_absorbed_into_rejects_self_unknown_and_co_deleted_target(client)
             {"op": "delete", "id": m2},
         ],
     }).json()
-    assert r["ok"] is False
-
-    # Neither rejected transaction actually touched the bank.
+    assert r["ok"] is True
+    assert r["bad_target_ids_skipped"] == [
+        {"op": "delete", "id": m1, "reason": "conflicting_absorbed_into_id"}
+    ]
     dump = client.post("/dump", json={"episode_id": "absorb-reject-e1"}).json()
-    assert {entry["id"] for entry in dump["entries"]} == {m1, m2}
+    assert {entry["id"] for entry in dump["entries"]} == {m1}
 
 
 def test_delete_without_absorbed_into_is_unchanged_hard_delete(client):
@@ -985,7 +1013,10 @@ def test_existing_episode_rejects_silent_budget_change(client):
     assert [entry["fact"] for entry in dump["entries"]] == ["one two"]
 
 
-def test_conflicting_fields_and_repeated_targets_reject_atomically(client):
+def test_conflicting_content_fields_still_rejects_atomically(client):
+    # Conflicting fact/text is a schema-level content error, not a
+    # target-id error -- unlike the repeated-target case below, this is
+    # unchanged by the 2026-09-02 fix and still hard-rejects.
     conflicting = client.post("/write", json={
         "episode_id": "conflicting-content",
         "entries": [{"op": "add", "fact": "Alice moved", "text": "Bob moved"}],
@@ -993,6 +1024,15 @@ def test_conflicting_fields_and_repeated_targets_reject_atomically(client):
     assert conflicting["ok"] is False
     assert client.post("/dump", json={"episode_id": "conflicting-content"}).json()["entries"] == []
 
+
+def test_repeated_target_skips_only_the_conflicting_op(client):
+    # Changed 2026-09-02: a repeated/conflicting target id used to reject
+    # the WHOLE transaction; it now drops only the later, conflicting op.
+    # Here the UPDATE's new text isn't a same-frame numeric edit, so
+    # validate_update preserves it as a fresh ADD rather than an in-place
+    # edit (unrelated to this fix) -- "m1" still counts as touched by that
+    # attempt, so the sibling DELETE of "m1" is the one skipped as
+    # conflicting.
     assert client.post("/write", json={
         "episode_id": "repeated-target", "entries": ["original"],
     }).json()["ok"]
@@ -1003,9 +1043,12 @@ def test_conflicting_fields_and_repeated_targets_reject_atomically(client):
             {"op": "delete", "id": "m1"},
         ],
     }).json()
-    assert repeated["ok"] is False
-    assert "conflicting target" in repeated["error"]
-    assert client.post("/dump", json={"episode_id": "repeated-target"}).json()["entries"][0]["fact"] == "original"
+    assert repeated["ok"] is True
+    assert repeated["bad_target_ids_skipped"] == [
+        {"op": "delete", "id": "m1", "reason": "conflicting_target_id"}
+    ]
+    dump = client.post("/dump", json={"episode_id": "repeated-target"}).json()
+    assert {entry["fact"] for entry in dump["entries"]} == {"original", "first update"}
 
 
 @pytest.mark.parametrize("field,value", [
@@ -1179,7 +1222,7 @@ def test_write_accepts_long_entry_when_dense_encoder_chunks_losslessly(client, m
     assert len(hits) == 1
 
 
-def test_write_add_then_delete_same_id_in_one_transaction_rejects_without_crash(client, monkeypatch):
+def test_write_add_then_delete_same_id_in_one_transaction_does_not_crash(client, monkeypatch):
     # Regression test (2026-08-02): a batch containing an add/update for id
     # X followed later, in the same transaction, by a delete of X left X in
     # touched_ids (populated when the add/update was processed) while
@@ -1187,7 +1230,13 @@ def test_write_add_then_delete_same_id_in_one_transaction_rejects_without_crash(
     # size-check loop then did staged[eid] unconditionally and crashed the
     # whole ASGI worker with an unhandled KeyError, taking down every trainer
     # process connected to this server (a single malformed-looking but
-    # legal-per-op-schema transaction should never do that).
+    # legal-per-op-schema transaction should never do that). The no-crash
+    # guarantee is the point of this test and is unchanged by the
+    # 2026-09-02 fix; the transaction's outcome changed from a hard reject
+    # to a partial success, since "m1" is invented within this same
+    # transaction and so isn't addressable yet when the delete runs --
+    # exactly the unknown-target-id case that fix now skips instead of
+    # voiding the whole response (the ADD still applies).
     monkeypatch.setattr(memory_server, "_dense_encoder", _FixedMaxPositionsDenseEncoder())
     r = client.post("/write", json={
         "episode_id": "add-then-delete-same-id",
@@ -1200,9 +1249,12 @@ def test_write_add_then_delete_same_id_in_one_transaction_rejects_without_crash(
     })
     assert r.status_code == 200
     body = r.json()
-    assert body["ok"] is False
+    assert body["ok"] is True
+    assert body["bad_target_ids_skipped"] == [
+        {"op": "delete", "id": "m1", "reason": "unknown_id"}
+    ]
     d = client.post("/dump", json={"episode_id": "add-then-delete-same-id"}).json()
-    assert d["entries"] == []
+    assert [e["fact"] for e in d["entries"]] == ["temporary fact"]
 
 
 def test_dense_search_min_score_filters_irrelevant_entries(client, monkeypatch):

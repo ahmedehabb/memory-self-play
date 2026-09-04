@@ -28,7 +28,7 @@ import re
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -83,39 +83,6 @@ _EMPTY_OBSERVATION_MARKERS = (
     "invalid search query",
 )
 
-
-def parse_planned_multihop_candidate(
-    response: str, plan: dict, generation_architecture: str,
-) -> Tuple[str, Optional[str], Optional[str], List[str]]:
-    """Parse a question-only formatter and restore its approved hidden fields.
-
-    Both planned multi-hop architectures deliberately hide the answer and
-    evidence IDs from the formatter. The semantic/graph plan is the source of
-    truth for those values; routing a graph response through the generic
-    one-shot candidate parser incorrectly rejects every otherwise-valid graph
-    question for omitting fields it was explicitly forbidden to emit.
-    """
-    if generation_architecture == "raw_session_graph_discovery":
-        from quarl.memsp.multihop_graph import parse_graph_formatted_question
-
-        status, question = parse_graph_formatted_question(response, plan)
-    elif generation_architecture == "raw_session_literal_plan_then_format":
-        from quarl.memsp.multihop_literal import parse_formatted_question
-
-        status, question = parse_formatted_question(response, plan)
-    else:
-        raise ValueError(
-            "planned multi-hop candidate has unsupported generation architecture: "
-            f"{generation_architecture!r}"
-        )
-    if not question:
-        return status, None, None, []
-    return (
-        status,
-        question,
-        str(plan["answer"]),
-        list(plan["selected_evidence_ids"]),
-    )
 
 def _mean_or_zero(values: List[float]) -> float:
     return float(np.mean(values)) if len(values) else 0.0
@@ -553,6 +520,92 @@ def grouped_stage4_question_sources(
     return sources
 
 
+def evidence_session_number(source_id: object) -> Optional[int]:
+    """Return the one-based LoCoMo session number from an exact span id."""
+    match = re.fullmatch(r"s(\d+):\d+", str(source_id), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def load_hidden_writer_replay_bank(path: Optional[str]) -> Dict[str, List[dict]]:
+    """Load and validate an immutable JSONL replay bank by stream."""
+    if path in (None, "", "null"):
+        return {}
+    bank = defaultdict(list)
+    with open(str(path), encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            required = ("stream_id", "q", "a", "qtype", "evidence_ids")
+            if not isinstance(row, dict) or any(not row.get(key) for key in required):
+                raise ValueError(f"invalid writer replay row {line_number} in {path}")
+            if not isinstance(row["evidence_ids"], list):
+                raise ValueError(f"writer replay evidence_ids must be a list at row {line_number}")
+            bank[str(row["stream_id"])].append(dict(row))
+    return dict(bank)
+
+
+def select_hidden_writer_replay(
+    bank: Dict[str, List[dict]], writer_extras: List[dict], *, writer_n: int,
+    max_per_dialog: int, seed: int,
+) -> List[List[dict]]:
+    """Select identical, temporally eligible hidden probes per writer group.
+
+    Selection never consults candidate memory content. A writer therefore
+    cannot remove a fact from its own exam by omitting it from memory.
+    """
+    if writer_n <= 0 or len(writer_extras) % writer_n:
+        raise ValueError("writer extras must contain complete writer groups")
+    if max_per_dialog < 0:
+        raise ValueError("max_per_dialog must be non-negative")
+    selected = []
+    for start in range(0, len(writer_extras), writer_n):
+        extras = writer_extras[start:start + writer_n]
+        stream_ids = {str(extra.get("stream_id", "")) for extra in extras}
+        cutoffs = {int(extra.get("k", 0)) + int(extra.get("j", 1)) for extra in extras}
+        if len(stream_ids) != 1 or len(cutoffs) != 1:
+            raise ValueError("writer alternatives disagree on stream or session cutoff")
+        stream_id, cutoff = next(iter(stream_ids)), next(iter(cutoffs))
+        eligible, seen = [], set()
+        for question in bank.get(stream_id, []):
+            evidence = [
+                value for value in (
+                    question.get("evidence_ids")
+                    or question.get("selected_evidence_ids")
+                    or []
+                ) if evidence_session_number(value) is not None
+            ]
+            if not evidence or max(evidence_session_number(value) for value in evidence) > cutoff:
+                continue
+            key = (
+                " ".join(str(question.get("q", "")).lower().split()),
+                " ".join(str(question.get("a", "")).lower().split()),
+            )
+            if not all(key) or key in seen:
+                continue
+            seen.add(key)
+            eligible.append(dict(question))
+        rng = random.Random(stable_int_seed(stream_id, cutoff, seed, "writer_hidden_replay"))
+        rng.shuffle(eligible)
+        reward_limit = (max_per_dialog + 1) // 2
+        evaluation_limit = max_per_dialog // 2
+        chosen = []
+        for split, limit in (("reward", reward_limit), ("evaluation", evaluation_limit)):
+            split_questions = [
+                question for question in eligible
+                if str(question.get("split", "reward")) == split
+            ]
+            chosen.extend(select_diverse_questions(
+                split_questions, limit,
+                qtype_order=["single_hop", "multi_hop", "temporal", "retention"],
+            ))
+        selected.append([
+            {**question, "kind": f"hidden_replay_{question.get('split', 'reward')}"}
+            for question in chosen
+        ])
+    return selected
+
+
 def writer_grounding_hint(
     entries: List[dict], evidence_ids: List[str],
 ) -> Tuple[str, List[str]]:
@@ -667,22 +720,115 @@ def qproposer_update_indices(
 
 
 def select_prefix_candidate(
-    scored: List[Tuple[int, float, int, int]], floor: float
+    scored: List[Tuple[int, float, int, int, int]], floor: float
 ) -> Optional[int]:
-    """Return the safest candidate that clears the contract-validity floor.
+    """Return the safest STEADY-STATE REFRESH candidate (an incumbent exists).
 
-    ``None`` is an intentional safety result: callers with an installed cache
-    retain it, while bootstrap callers fail loudly. Selecting a below-floor
-    candidate would make the configured floor observational only.
+    Used only once bootstrap has installed a cache for every stream -- see
+    `select_prefix_candidate_first_valid` for the bootstrap-only selector.
+    ``None`` means the single challenger (`challenger_attempts` is currently
+    enforced to be exactly 1 -- see its __init__ validation) didn't clear
+    the floor; the caller retains the incumbent cache rather than treating
+    this as fatal, since one already exists.
 
     Within the floor, minimize atomically rejected session transactions before
-    maximizing final tokens. The previous token-only ranking could prefer a
-    bloated trajectory even after it silently lost a whole session to budget.
+    maximizing final tokens. This ranking key is legacy and, with exactly one
+    challenger, unreachable in practice: `prefix_challenger_passes_
+    promotion_gate` -- not this ranking -- is what protects the incumbent's
+    coverage from a hoarding-biased challenger. Kept only as the historical
+    record of the bias this mechanism replaced; `challenger_attempts != 1`
+    is rejected at config-validation time specifically because ranking
+    multiple challengers this way would silently reintroduce it.
     """
     survivors = [candidate for candidate in scored if candidate[1] >= floor]
     return min(
         survivors, key=lambda candidate: (candidate[2], -candidate[3])
     )[0] if survivors else None
+
+
+def _bootstrap_candidate_rejection_reason(
+    contract_valid_rate: float, rejections: int, final_entries: int, floor: float,
+) -> Optional[str]:
+    """Classify why a bootstrap candidate is/isn't installable.
+
+    ``None`` means the candidate is healthy enough to install: structurally
+    valid is necessary but not sufficient here either -- a candidate can be
+    100% contract-valid JSON while every session emitted zero applicable
+    ops (final_entries == 0) or had an atomically rejected transaction, and
+    bootstrap has no incumbent to fall back to if that gets installed.
+    Shared between `select_prefix_candidate_first_valid` (to decide) and the
+    refresh loop (to log a reason for every non-selected attempt, not just
+    the chosen one), so the two can't drift apart.
+    """
+    if contract_valid_rate < floor:
+        return "below_contract_floor"
+    if rejections > 0:
+        return "transaction_rejected"
+    if final_entries <= 0:
+        return "empty_memory"
+    return None
+
+
+def select_prefix_candidate_first_valid(
+    scored: List[Tuple[int, float, int, int, int]], floor: float
+) -> Optional[int]:
+    """Return the first BOOTSTRAP candidate (by generation order) that is
+    contract-valid, has zero rejected transactions, and has a nonempty final
+    memory -- first-valid-of-N, never best-of-N.
+
+    Used only while no incumbent cache exists yet for a stream. Unlike
+    `select_prefix_candidate`, this never ranks by final token count: during
+    bootstrap there is no incumbent to protect from a hoarding-biased
+    ranking, but there's also no reason to introduce one, since a later
+    refresh will already have a real promotion gate. Checking only contract-
+    validity (an earlier version of this function did) is not enough on its
+    own -- a candidate can be 100% contract-valid JSON with a rejected
+    transaction or zero final entries, which the steady-state promotion gate
+    would reject but bootstrap has no incumbent to fall back to if installed
+    unchecked. ``None`` means every `bootstrap_max_attempts` draw failed one
+    of these checks; the caller treats this as fatal (no cache exists yet
+    for this stream to fall back to).
+    """
+    for candidate_idx, contract_valid_rate, rejections, _tokens, final_entries in scored:
+        if _bootstrap_candidate_rejection_reason(
+            contract_valid_rate, rejections, final_entries, floor
+        ) is None:
+            return candidate_idx
+    return None
+
+
+def prefix_challenger_passes_promotion_gate(
+    challenger_stats: dict, incumbent_coverage: Optional[float], tolerance: float,
+) -> Tuple[bool, str]:
+    """Decide whether a steady-state refresh challenger replaces its incumbent.
+
+    A constraint, not a reward to maximize: passing does not mean "the best
+    possible challenger," only "not measurably worse than what's installed."
+    Ranking challengers by coverage would recreate the same hoarding
+    incentive this whole mechanism exists to remove.
+
+    `incumbent_coverage=None` means this stream has no recorded coverage yet
+    (shouldn't happen once bootstrap is tracked correctly, but fail open
+    rather than block promotion on a bookkeeping gap -- the contract-
+    validity/rejection/nonempty checks below still apply).
+
+    Returns ``(passes, reason)``; `reason` is always populated (even on
+    pass) so every promotion decision is logged, not just failures.
+    """
+    if challenger_stats["transaction_rejections"] > 0:
+        return False, "transaction_rejected"
+    if challenger_stats["final_entries"] <= 0:
+        return False, "empty_memory"
+    if incumbent_coverage is not None:
+        coverage_drop = incumbent_coverage - challenger_stats["emitted_source_span_coverage"]
+        if coverage_drop > tolerance:
+            # A fixed category, not `f"...{coverage_drop}"`: the exact delta
+            # is already recoverable from the refresh record's own
+            # challenger/incumbent coverage fields, and embedding it here
+            # would make this string useless as a Counter aggregation key
+            # (every distinct delta becomes its own "reason").
+            return False, "coverage_regression"
+    return True, "promoted"
 
 
 def deduplicate_exact_writer_operations(
@@ -882,9 +1028,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # malformed, which previously gave some invalid writers reward 1.0.
         # The response is never repaired or coerced.
         self.mu = float(mcfg.get("mu_size_penalty", 0.05))
-        self.writer_invalid_penalty = float(mcfg.get("writer_invalid_penalty", -1.0))
+        # R1's writer_content_reward_valid_only_mean stayed flat/noisy (0.31-0.38)
+        # across steps 1-8 while writer_reward_mean climbed steadily in lockstep
+        # with writer_contract_valid_rate (0.72 -> 0.97): the reward signal was
+        # tracking format compliance, not content quality. In GRPO, a few -1.0
+        # outliers per rollout group drag the group mean down enough that
+        # advantage for the VALID transactions in that group ends up dominated
+        # by the valid/invalid split rather than by differences in their
+        # content. -0.5 is still clearly worse than any plausible valid
+        # outcome (worst valid ~= -0.15, since writer_quality_penalty_cap=0.1)
+        # but no longer so many multiples larger that it swamps the content
+        # signal within a group.
+        self.writer_invalid_penalty = float(mcfg.get("writer_invalid_penalty", -0.5))
         self.writer_transaction_rejected_penalty = float(
-            mcfg.get("writer_transaction_rejected_penalty", -1.0)
+            mcfg.get("writer_transaction_rejected_penalty", -0.5)
         )
         self.writer_grounded_credit = float(mcfg.get("writer_grounded_credit", 0.3))
         if not 0.0 <= self.writer_grounded_credit <= 1.0:
@@ -964,19 +1121,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.role_optimizer_steps = int(mcfg.get("role_optimizer_steps", 4))
         if self.role_optimizer_steps < 1:
             raise ValueError("memsp.role_optimizer_steps must be >= 1")
-        # Optional per-role overrides on top of the uniform role_optimizer_steps
-        # above -- e.g. Skill-Self-Play (arXiv 2607.22529) gives its solver ~3x
-        # its proposer's optimizer steps (15 vs 5 for tool-calling). Each
-        # defaults to the uniform value, so an unset override changes nothing.
+        # Per-role overrides on top of the uniform role_optimizer_steps. The
+        # solver defaults to 2x because it is the final task policy and recent
+        # fixed validation has not tracked the changing self-play training F1.
+        # Explicit config values remain authoritative for ablations.
+        role_step_defaults = {
+            "writer": self.role_optimizer_steps,
+            "solver": 2 * self.role_optimizer_steps,
+            "qproposer": self.role_optimizer_steps,
+        }
         self.role_optimizer_steps_by_role = {
-            role: int(mcfg.get(f"role_optimizer_steps_{role}", self.role_optimizer_steps))
+            role: int(mcfg.get(f"role_optimizer_steps_{role}", role_step_defaults[role]))
             for role in ("writer", "solver", "qproposer")
         }
         for role, steps in self.role_optimizer_steps_by_role.items():
             if steps < 1:
                 raise ValueError(f"memsp.role_optimizer_steps_{role} must be >= 1")
         configured_order = mcfg.get(
-            "role_update_order", ["writer", "solver", "qproposer"]
+            "role_update_order", ["writer", "qproposer", "solver"]
         )
         self.role_update_order = [str(role) for role in configured_order]
         # Validate at construction rather than discovering a typo after the
@@ -1117,20 +1279,78 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             raise ValueError("memsp.prefix_refresh.max_new_tokens must fit rollout response_length")
         self.prefix_refresh_max_age = int(refresh_cfg.get("max_age_steps", 5))
         self.prefix_refresh_kl_threshold = float(refresh_cfg.get("kl_threshold", 0.02))
-        # Best-of-N refresh (2026-07-20): a single temperature=0 refresh rollout
-        # is one dice roll standing in for "current policy behavior" for up to
-        # max_age_steps training steps; an unlucky sparse sample gets locked in
-        # with no recovery path (verified: dense-only ablation's cached entries
-        # dropped 116->27 at one refresh and never recovered, while a healthier
-        # arm dipped as low but kept bouncing back). Sampling N independent full
-        # rollouts and keeping the richest one that stays contract-valid does
-        # not change refresh cadence/staleness at all -- same on/off-policy
-        # trade-off as before -- it only reduces the chance that cadence is
-        # spent caching a degenerate single draw. n_candidates=1 reproduces the
-        # exact prior behavior (temperature forced to 0.0 in that case).
-        self.prefix_refresh_n_candidates = int(refresh_cfg.get("n_candidates", 1))
-        if self.prefix_refresh_n_candidates < 1:
-            raise ValueError("memsp.prefix_refresh.n_candidates must be at least 1")
+        # 2026-09-02: was a single `n_candidates` used identically for both
+        # bootstrap (no incumbent cache exists yet for any stream) and every
+        # later refresh, selected by (fewest rejections, then most final
+        # tokens). That tiebreak is exactly why per-stream LoCoMo source-span
+        # coverage measurably fell 6-16 points from step 0 to step 20 across
+        # every completed round-6/7 arm (program.md 2026-09-02): with writer
+        # behavior already ~98-100% ADD / ~0% DELETE / 0-2% UPDATE, "most
+        # tokens" rewards whichever rollout hoarded the most text, not the
+        # most correct memory. But n_candidates=1 everywhere isn't safe
+        # either -- a single temperature=0 bootstrap rollout is one dice roll
+        # standing in for "current policy behavior" with no recovery path if
+        # it's unlucky (verified: dense-only ablation's cached entries
+        # dropped 116->27 at one refresh and never recovered; K6 crashed
+        # outright with contract_valid=0.000 across all 4 bootstrap
+        # conversations from a single bad draw -- see program.md's
+        # "n_candidates=1 is fragile for bootstrap" lesson, 2026-08-31/
+        # 2026-09-02). These two failure modes need different fixes because
+        # bootstrap and steady-state refresh are different problems:
+        # bootstrap has no incumbent to protect, so it needs retries, not
+        # ranking; steady-state refresh has an incumbent worth protecting,
+        # so it needs a promotion gate, not more candidates.
+        #
+        # bootstrap_max_attempts: only used while self._online_prefixes is
+        # still empty (i.e. every stream, on the very first successful
+        # refresh only). Generates this many independent candidates and
+        # selects the FIRST one (by generation order, never by token count)
+        # that clears contract_valid_floor -- first-valid-of-N, not
+        # best-of-N. Matches the historical fix's generation count (3) so
+        # bootstrap reliability is unchanged; only the selection rule
+        # within that budget changes.
+        self.prefix_refresh_bootstrap_max_attempts = int(
+            refresh_cfg.get("bootstrap_max_attempts", 3)
+        )
+        if self.prefix_refresh_bootstrap_max_attempts < 1:
+            raise ValueError(
+                "memsp.prefix_refresh.bootstrap_max_attempts must be at least 1"
+            )
+        # challenger_attempts: used for every refresh after bootstrap, where
+        # every stream already has an incumbent cache. One challenger per
+        # stream, gated against that stream's own incumbent (see
+        # prefix_challenger_passes_promotion_gate) rather than ranked
+        # against siblings -- promotion, not selection. Enforced to exactly
+        # 1 (2026-09-02, external review): select_prefix_candidate's
+        # (rejections, -tokens) ranking is still there for >1 challengers,
+        # and it would silently reintroduce the exact token-hoarding bias
+        # this whole mechanism exists to remove. There's no principled
+        # reason yet to support multiple steady-state challengers -- revisit
+        # this constraint only alongside a real reason to want >1 (e.g.
+        # sequential retry-after-gate-failure, which would need its own,
+        # not-token-ranked, selection rule).
+        self.prefix_refresh_challenger_attempts = int(
+            refresh_cfg.get("challenger_attempts", 1)
+        )
+        if self.prefix_refresh_challenger_attempts != 1:
+            raise ValueError(
+                "memsp.prefix_refresh.challenger_attempts must currently be "
+                "exactly 1 -- see this field's __init__ comment for why"
+            )
+        # Minimal non-regression promotion gate (program.md 2026-09-02):
+        # reject a structurally-valid challenger if its per-stream LoCoMo
+        # source-span coverage would regress by more than this many absolute
+        # points versus the currently-installed cache for that stream. This
+        # is a constraint, not a reward to maximize -- deliberately not
+        # "maximize coverage," which would just recreate the hoarding
+        # incentive this whole fix is removing.
+        self.prefix_refresh_coverage_tolerance = float(
+            refresh_cfg.get("coverage_tolerance", 0.03)
+        )
+        if not 0.0 <= self.prefix_refresh_coverage_tolerance <= 1.0:
+            raise ValueError(
+                "memsp.prefix_refresh.coverage_tolerance must be in [0, 1]"
+            )
         self.prefix_refresh_temperature = float(refresh_cfg.get("temperature", 0.7))
         self.prefix_refresh_contract_valid_floor = float(
             refresh_cfg.get("contract_valid_floor", 0.7)
@@ -1175,9 +1395,30 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 self.writer_retrieval_embedding_device,
             )
         self._online_prefixes: Dict[str, Dict[int, List[dict]]] = {}
+        # Per-stream LoCoMo source-span coverage of the currently-installed
+        # cache, used only by the promotion gate to detect a challenger that
+        # would regress coverage. Populated whenever a stream's cache is set
+        # (bootstrap or promoted challenger); a retained-incumbent stream
+        # keeps its prior value untouched, matching the fact the cache
+        # itself didn't change.
+        self._online_prefix_coverage: Dict[str, float] = {}
         self._prefix_refresh_step = -1
         self._prefix_refresh_requested = False
         self.questions_per_dialog = int(mcfg.get("questions_per_dialog", 4))
+        self.writer_hidden_replay_path = mcfg.get("writer_hidden_replay_path")
+        self.writer_hidden_replay_max_per_dialog = int(
+            mcfg.get("writer_hidden_replay_max_per_dialog", 0)
+        )
+        if self.writer_hidden_replay_max_per_dialog < 0:
+            raise ValueError("memsp.writer_hidden_replay_max_per_dialog must be non-negative")
+        self.writer_hidden_replay_bank = load_hidden_writer_replay_bank(
+            self.writer_hidden_replay_path
+        )
+        if self.writer_hidden_replay_max_per_dialog and not self.writer_hidden_replay_bank:
+            raise ValueError(
+                "writer hidden replay was requested but writer_hidden_replay_path "
+                "did not load any questions"
+            )
         self.writer_n = int(self.sp_config.get("proposer", {}).get("n", 4))
         self.data_seed = int(self.config.data.get("seed", 1))
         self.memory_server_url = mcfg.get("memory_server_url", "http://localhost:8100").rstrip("/")
@@ -1450,18 +1691,39 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             "--require-stored-probes; raw conversations are never truncated."
                         )
             # multi_hop's generation instructions are fully implemented
-            # (question_factory.GEN_INSTRUCTIONS) but were never a key in this
-            # default quota, so the live proposer never sampled it -- verified
-            # zero multi_hop questions across every training run's trajectories
-            # regardless of config, while it's 69/308 (22%) of official
-            # validation questions and stuck at F1 0.22-0.28 there (vs
-            # 0.41-0.47 for single_hop/temporal, which the proposer does
-            # sample). open_domain has no implemented generation instruction
-            # at all (inherently harder to auto-verify; left as a known,
-            # architectural gap, not a quota bug).
+            # (question_factory.GEN_INSTRUCTIONS) and IS a key in this quota,
+            # but real-training/audit data (2026-09-01) shows the equal-weight
+            # quota above massively under-realizes it in practice: audit-041
+            # measured candidate_share=6.25% against a 25% target -- multi_hop
+            # bundles (a genuine query-linked cross-time pair, see
+            # feasible_stage4_qtypes) are simply far rarer to find than a
+            # same-session single_hop/temporal/retention opportunity, so most
+            # windows renormalize multi_hop's weight away entirely. Validation
+            # is ~22-29% multi_hop, so the realized training exposure and the
+            # scored exposure badly mismatch -- likely the single biggest
+            # uncorrected explanation for multi_hop staying the weakest qtype
+            # (F1 0.16-0.38) across every arm this session, independent of the
+            # retrieval/prompt fixes already made. Boosted multi_hop's target
+            # weight well above parity (0.25->0.40, others rebalanced down) to
+            # bias whichever windows DO have a feasible multi_hop bundle
+            # toward actually using it, partially compensating for the much
+            # lower feasibility rate rather than pretending equal nominal
+            # weight produces equal realized exposure.
+            #
+            # open_domain has no implemented generation instruction at all.
+            # Its LoCoMo solver contract (SOLVER_QTYPE_RULES["open_domain"])
+            # is public-knowledge inference from a retrieved personal fact
+            # (e.g. a stored city maps to its country) -- NOT enumeration --
+            # so building real generation+verification for it is a genuine
+            # new feature (extracting facts with a well-known public mapping,
+            # then verifying the inferred label), not a quota tweak.
+            # Deliberately deferred rather than rushed: a wrong first attempt
+            # would inject bad/unanswerable training questions, which is
+            # worse than the current known gap. Left as a documented,
+            # intentional gap, matching this comment's own prior verdict.
             self.stage4_quota = dict(m7.get(
                 "stage4_quota",
-                {"single_hop": 0.25, "multi_hop": 0.25, "temporal": 0.25, "retention": 0.25},
+                {"single_hop": 0.20, "multi_hop": 0.40, "temporal": 0.20, "retention": 0.20},
             ))
             # Multi-hop proposer retrieval has its own explicit top-k settings:
             # solver-topk experiments must not also multiply the proposer's
@@ -1579,14 +1841,48 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "graph_require_relation_kind_compatibility": bool(mh_cfg.get(
                     "graph_require_relation_kind_compatibility", False
                 )),
+                # Open-vocabulary category grouping architecture
+                # (quarl/memsp/multihop_open_category.py), added 2026-09-02.
+                # Same node-extraction discipline as the graph architecture,
+                # but the relation between nodes is discovered by pure-code
+                # dense-embedding grouping on a model-authored category
+                # label instead of 3 LLM calls (discover/challenge/
+                # necessity) -- see that module's own docstring for why.
+                # Validated standalone against 400 real LoCoMo candidate
+                # sets (program.md, 2026-09-02) before this wiring; node
+                # extraction is generation-only (temperature 0.0, no PPO
+                # credit), exactly like the graph architecture's own node
+                # stage -- only the shared formatter call is PPO-trainable.
+                "open_category_similarity_threshold": float(
+                    mh_cfg.get("open_category_similarity_threshold", 0.78)
+                ),
+                "open_category_max_group_size": int(
+                    mh_cfg.get("open_category_max_group_size", 3)
+                ),
+                "open_category_node_max_tokens": int(
+                    mh_cfg.get("open_category_node_max_tokens", 8192)
+                ),
+                "open_category_node_retries": int(
+                    mh_cfg.get("open_category_node_retries", 1)
+                ),
             }
             if self.multi_hop_cfg["generation_architecture"] not in (
+                "raw_session_free_synthesis",
+                # 2026-09-03: the plan/relation-taxonomy architectures below
+                # are disabled completely (program.md 2026-09-03 "DECISION:
+                # remove graph/relation multi-hop machinery") -- multi_hop
+                # tasks are hardcoded to raw_session_free_synthesis
+                # regardless of this config value (see the
+                # "generation_architecture" hardcoding note in
+                # _propose_questions). Kept accepted here only so an old
+                # launch script's config value doesn't hard-crash startup;
+                # it has no effect on what actually runs.
                 "raw_session_literal_plan_then_format",
                 "raw_session_graph_discovery",
+                "raw_session_open_category",
             ):
                 raise ValueError(
-                    "only raw_session_literal_plan_then_format or "
-                    "raw_session_graph_discovery are supported for multi-hop "
+                    "only raw_session_free_synthesis is supported for multi-hop "
                     "generation; writer-summary one-shot generation failed the "
                     "acceptance audit"
                 )
@@ -2064,16 +2360,27 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     def _refresh_online_prefixes(self) -> Dict[str, float]:
         """Chronologically rebuild canonical prefix states with the current policy.
 
-        Draws `prefix_refresh_n_candidates` independent full-stream rollouts (a
-        single deterministic one when n_candidates==1, matching prior behavior
-        exactly) and, per stream, keeps the richest candidate whose own writer
-        contract-valid rate clears `prefix_refresh_contract_valid_floor` -- see
-        the n_candidates comment in __init__ for why. Each candidate is a
-        complete, independently-generated trajectory; per-stream selection never
-        mixes entries across candidates, so the cached state always remains
+        Bootstrap (no stream has an installed cache yet) and steady-state
+        refresh (every stream already does) use different candidate counts
+        and different selection rules -- see the `bootstrap_max_attempts`/
+        `challenger_attempts` comment in __init__ for why. Bootstrap draws
+        `bootstrap_max_attempts` independent full-stream rollouts per stream
+        and keeps the first one (by generation order, never by token count)
+        whose own writer contract-valid rate clears
+        `prefix_refresh_contract_valid_floor`. Steady-state refresh draws
+        `challenger_attempts` (default 1, deterministic) and only replaces
+        the incumbent cache if the challenger also passes
+        `prefix_challenger_passes_promotion_gate` -- structurally valid is
+        necessary but no longer sufficient. Each candidate is a complete,
+        independently-generated trajectory; per-stream selection never mixes
+        entries across candidates, so the cached state always remains
         something one coherent writer rollout actually produced.
         """
-        n_candidates = self.prefix_refresh_n_candidates
+        bootstrapping = not self._online_prefixes
+        n_candidates = (
+            self.prefix_refresh_bootstrap_max_attempts if bootstrapping
+            else self.prefix_refresh_challenger_attempts
+        )
         temperature = 0.0 if n_candidates == 1 else self.prefix_refresh_temperature
         # Training-only ladder cutoff: do not expose a truncated stage's online
         # prefixes to later sessions merely because validation intentionally
@@ -2096,7 +2403,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         totals = Counter()
         refresh_records = []
         retained_streams = 0
+        promoted_streams = 0
+        promotion_reasons: Counter = Counter()
         bootstrap_failures = []
+        # Coverage of the currently-installed cache BEFORE this refresh, for
+        # the incumbent/accepted-cache/delta metrics below. Snapshotted here
+        # (not read from self._online_prefix_coverage after the loop) since
+        # the loop mutates that dict in place as streams get promoted.
+        incumbent_coverage_before = dict(self._online_prefix_coverage)
+        # Steady-state only (bootstrap has no "challenger vs incumbent"
+        # framing -- there's no incumbent yet): coverage of whatever this
+        # refresh actually generated, regardless of promotion outcome. Lets
+        # a run of all-retained streams still show what the writer produced
+        # instead of a metrics dict that looks like the writer did nothing.
+        challenger_coverage_values: List[float] = []
+        bootstrap_attempts_generated = 0
+        bootstrap_first_attempt_pass_streams = 0
+        bootstrap_retry_success_streams = 0
         for sid in self.stream_sessions:
             scored = []
             for cand_idx, (cand_snapshots, cand_totals, cand_records, cand_stream_stats) in enumerate(candidates):
@@ -2108,23 +2431,76 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     stats["contract_valid_rate"],
                     stats["transaction_rejections"],
                     stats["final_tokens"],
+                    stats["final_entries"],
                 ))
             if not scored:
                 raise RuntimeError(f"prefix refresh produced no candidate at all for stream={sid}")
-            winner_idx = select_prefix_candidate(
-                scored, self.prefix_refresh_contract_valid_floor
+            if bootstrapping:
+                bootstrap_attempts_generated += len(scored)
+            selector = (
+                select_prefix_candidate_first_valid if bootstrapping
+                else select_prefix_candidate
             )
-            if winner_idx is None:
-                # Keep the best failed attempt in the raw audit artifact, but
-                # never install it as state. At bootstrap there is no safe
-                # state to retain, so finish collecting diagnostics and abort.
-                audit_idx = max(scored, key=lambda value: (value[1], -value[2], value[3]))[0]
-                _, _, candidate_records, _ = candidates[audit_idx]
+            winner_idx = selector(scored, self.prefix_refresh_contract_valid_floor)
+            gate_reason = None
+            if winner_idx is not None and not bootstrapping:
+                # Structurally valid is necessary but not sufficient outside
+                # bootstrap: an incumbent exists and is worth protecting.
+                challenger_stats = candidates[winner_idx][3][sid]
+                passes, gate_reason = prefix_challenger_passes_promotion_gate(
+                    challenger_stats,
+                    self._online_prefix_coverage.get(sid),
+                    self.prefix_refresh_coverage_tolerance,
+                )
+                promotion_reasons[gate_reason] += 1
+                if not passes:
+                    winner_idx = None
+            if not bootstrapping:
+                # Exactly one candidate is ever scored here
+                # (challenger_attempts is enforced to 1) -- record what it
+                # generated regardless of whether it gets promoted.
+                challenger_coverage_values.append(
+                    candidates[scored[0][0]][3][sid]["emitted_source_span_coverage"]
+                )
+            elif winner_idx is not None:
+                if winner_idx == scored[0][0]:
+                    bootstrap_first_attempt_pass_streams += 1
+                else:
+                    bootstrap_retry_success_streams += 1
+
+            # Write EVERY generated candidate's records, tagged with its own
+            # index/selection/rejection-reason -- not just the winner or one
+            # "best failed" pick (external review, 2026-09-02: the previous
+            # version only ever wrote one candidate per stream, so the audit
+            # artifact couldn't answer "which attempt succeeded" or "why did
+            # attempt N fail" during a multi-attempt bootstrap).
+            for cand_idx, contract_valid_rate, rejections, _tokens, final_entries in scored:
+                if cand_idx == winner_idx:
+                    reason = None
+                elif bootstrapping:
+                    reason = _bootstrap_candidate_rejection_reason(
+                        contract_valid_rate, rejections, final_entries,
+                        self.prefix_refresh_contract_valid_floor,
+                    ) or "not_needed_earlier_candidate_selected"
+                else:
+                    reason = gate_reason or "below_contract_floor"
+                _, _, candidate_records, _ = candidates[cand_idx]
                 refresh_records.extend({
                     **record,
-                    "selected_for_cache": False,
-                    "cache_retained": sid in self._online_prefixes,
+                    "candidate_index": cand_idx,
+                    "candidate_selected": cand_idx == winner_idx,
+                    "candidate_rejection_reason": reason,
+                    # Legacy names, kept for any existing artifact reader:
+                    # describe what happened to the STREAM this refresh, so
+                    # they're identical across every candidate row for a
+                    # given stream (unlike the candidate_* fields above).
+                    "selected_for_cache": cand_idx == winner_idx,
+                    "cache_retained": (
+                        winner_idx is None and sid in self._online_prefixes
+                    ),
                 } for record in candidate_records if record["stream_id"] == sid)
+
+            if winner_idx is None:
                 if sid in self._online_prefixes:
                     snapshots[sid] = {
                         int(index): [dict(entry) for entry in entries]
@@ -2132,23 +2508,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     }
                     retained_streams += 1
                     logger.warning(
-                        "prefix refresh stream=%s: no candidate cleared floor=%s; "
-                        "retaining the previously installed cache",
-                        sid, self.prefix_refresh_contract_valid_floor,
+                        "prefix refresh stream=%s: retaining previously installed "
+                        "cache (%s)", sid,
+                        gate_reason or "no_candidate_cleared_floor",
                     )
                 else:
                     bootstrap_failures.append((sid, max(score[1] for score in scored)))
                 continue
-            cand_snapshots, cand_totals, cand_records, _ = candidates[winner_idx]
+            cand_snapshots, cand_totals, cand_records, cand_stream_stats_all = candidates[winner_idx]
             snapshots[sid] = cand_snapshots[sid]
+            self._online_prefix_coverage[sid] = (
+                cand_stream_stats_all[sid]["emitted_source_span_coverage"]
+            )
+            promoted_streams += 1
             totals.update({k: cand_totals.get(f"{sid}::{k}", 0) for k in
                            ("emitted", "invalid", "partial", "zero_op_responses",
                             "applied", "skipped_unknown_id", "skipped_budget",
                             "skipped_entry_limit", "source_spans",
                             "source_spans_emitted")})
-            refresh_records.extend({
-                **record, "selected_for_cache": True, "cache_retained": False,
-            } for record in cand_records if record["stream_id"] == sid)
 
         if bootstrap_failures:
             refresh_dir = os.path.join(
@@ -2175,6 +2552,37 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self._prefix_refresh_step = self.global_steps
         self._prefix_refresh_requested = False
         n_states = sum(len(v) for v in snapshots.values())
+        # Installed-cache metrics: what training will actually read from
+        # next, regardless of whether it came from a promotion this refresh
+        # or a retained incumbent. Computed from the final `snapshots`
+        # (== the new self._online_prefixes) so a refresh where every
+        # challenger was rejected still reports real, nonzero numbers
+        # instead of the promoted-only `totals` Counter's zeros.
+        accepted_cache_entries = 0
+        accepted_cache_tokens = 0
+        for session_map in snapshots.values():
+            if not session_map:
+                continue
+            last_t = max(session_map)
+            entries = session_map[last_t]
+            accepted_cache_entries += len(entries)
+            accepted_cache_tokens += sum(
+                len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
+                for entry in entries
+            )
+        mean_incumbent_coverage = (
+            sum(incumbent_coverage_before.values()) / len(incumbent_coverage_before)
+            if incumbent_coverage_before else 0.0
+        )
+        mean_accepted_coverage = (
+            sum(self._online_prefix_coverage.values())
+            / len(self._online_prefix_coverage)
+            if self._online_prefix_coverage else 0.0
+        )
+        mean_challenger_coverage = (
+            sum(challenger_coverage_values) / len(challenger_coverage_values)
+            if challenger_coverage_values else 0.0
+        )
         refresh_dir = os.path.join(
             os.path.dirname(self.config.trainer.default_local_dir),
             "prefix_refresh_trajectories",
@@ -2189,7 +2597,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         print(
             f"[MemSP] on-policy prefix refresh at step {self.global_steps}: "
             f"{len(snapshots)} streams, {n_states} states, "
-            f"n_candidates={n_candidates}, "
+            f"bootstrapping={bootstrapping}, n_candidates={n_candidates}, "
+            f"promoted={promoted_streams}, retained={retained_streams}, "
+            f"promotion_reasons={dict(promotion_reasons)}, "
+            f"incumbent_coverage={mean_incumbent_coverage:.4f}, "
+            f"challenger_coverage={mean_challenger_coverage:.4f}, "
+            f"accepted_cache_coverage={mean_accepted_coverage:.4f}, "
             f"ops={dict(totals)}"
         )
         return {
@@ -2212,12 +2625,56 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 + totals.get("skipped_budget", 0)
                 + totals.get("skipped_entry_limit", 0)
             ),
+            # Legacy name/definition, kept unchanged: emitted-operation
+            # coverage of only the candidates PROMOTED this refresh (0 if
+            # every stream was retained, which reads as "the writer emitted
+            # nothing," not "nothing changed" -- see the accepted_cache_*
+            # metrics below for what's actually installed and about to be
+            # trained/validated against).
             "memsp/prefix_emitted_source_span_coverage": float(
                 totals.get("source_spans_emitted", 0)
                 / max(1, totals.get("source_spans", 0))
             ),
             "memsp/prefix_refresh_candidates": float(n_candidates),
+            "memsp/prefix_refresh_bootstrapping": float(bootstrapping),
             "memsp/prefix_refresh_streams_retained": float(retained_streams),
+            "memsp/prefix_refresh_streams_promoted": float(promoted_streams),
+            "memsp/prefix_refresh_coverage_regressions": float(
+                promotion_reasons.get("coverage_regression", 0)
+            ),
+            "memsp/prefix_refresh_transaction_rejected_gate": float(
+                promotion_reasons.get("transaction_rejected", 0)
+            ),
+            "memsp/prefix_refresh_empty_memory_gate": float(
+                promotion_reasons.get("empty_memory", 0)
+            ),
+            # Three separate views (external review, 2026-09-02): what the
+            # writer just generated this refresh (challenger, steady-state
+            # only -- 0.0 during bootstrap, where there's no incumbent to
+            # compare against), what was installed before this refresh
+            # (incumbent), and what's installed now regardless of source
+            # (accepted_cache). A run where every challenger is rejected
+            # must still show a real, nonzero accepted_cache_coverage.
+            "memsp/prefix_challenger_coverage": float(mean_challenger_coverage),
+            "memsp/prefix_incumbent_coverage": float(mean_incumbent_coverage),
+            "memsp/prefix_accepted_cache_coverage": float(mean_accepted_coverage),
+            "memsp/prefix_coverage_delta": float(
+                mean_accepted_coverage - mean_incumbent_coverage
+            ),
+            "memsp/prefix_accepted_cache_entries": float(accepted_cache_entries),
+            "memsp/prefix_accepted_cache_tokens": float(accepted_cache_tokens),
+            "memsp/prefix_bootstrap_attempts_generated": float(
+                bootstrap_attempts_generated
+            ),
+            "memsp/prefix_bootstrap_first_attempt_pass_streams": float(
+                bootstrap_first_attempt_pass_streams
+            ),
+            "memsp/prefix_bootstrap_retry_success_streams": float(
+                bootstrap_retry_success_streams
+            ),
+            "memsp/prefix_bootstrap_all_attempts_failed_streams": float(
+                len(bootstrap_failures)
+            ),
         }
 
     def _build_validation_prefixes(
@@ -2307,7 +2764,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         from quarl.memsp.stage2_prompts import (
             WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally,
-            attach_provenance, render_memory, render_sessions,
+            attach_provenance, drop_invalid_target_ops, render_memory,
+            render_sessions,
             render_writer_review_memory, retrieve_entries_multiquery,
             session_turn_queries,
             validate_operation_targets, writer_ops_messages,
@@ -2629,7 +3087,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     (entry.get("id") for entry in states[candidate_idx][sid]),
                 )
                 if target_error:
-                    ops = []
+                    # 2026-09-02: this candidate is still flagged
+                    # contract_valid=False below -- selection above still
+                    # prefers a genuinely clean alternate (first-pass/
+                    # recovery) when one exists, exactly as before. But if
+                    # none does, this cached/prefix memory used to build
+                    # every subsequent training and validation step's
+                    # starting bank should not lose every OTHER good op to
+                    # one bad target id either -- see
+                    # drop_invalid_target_ops's own docstring for why.
+                    ops, _dropped_target_ops = drop_invalid_target_ops(
+                        ops,
+                        (entry.get("id") for entry in states[candidate_idx][sid]),
+                    )
                     diagnostics.update({
                         "partial": True, "contract_valid": False,
                         "invalid_operations": max(1, len(parsed_ops)),
@@ -2694,7 +3164,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         (entry.get("id") for entry in candidate_state[sid]),
                     )
                     if fallback_target_error:
-                        fallback_ops = []
+                        # 2026-09-02: see the matching comment above -- drop
+                        # only the specific bad-id op from this independent
+                        # fallback candidate rather than discarding it
+                        # entirely, same reasoning as
+                        # drop_invalid_target_ops's own docstring.
+                        fallback_ops, _dropped_fallback_ops = drop_invalid_target_ops(
+                            fallback_ops,
+                            (entry.get("id") for entry in candidate_state[sid]),
+                        )
                     if fallback_ops:
                         fallback_state, fallback_next_id, fallback_stats = (
                             apply_ops_locally(
@@ -2825,12 +3303,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             for sid in self.stream_sessions:
                 valid, total = stream_contract_counts[candidate_idx][sid]
                 final_tokens = 0
+                final_entries = 0
                 if snapshots[candidate_idx][sid]:
                     last_t = max(snapshots[candidate_idx][sid])
+                    final_entries = len(snapshots[candidate_idx][sid][last_t])
                     final_tokens = sum(
                         len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
                         for entry in snapshots[candidate_idx][sid][last_t]
                     )
+                stream_spans = totals[candidate_idx].get(f"{sid}::source_spans", 0)
+                stream_spans_emitted = totals[candidate_idx].get(
+                    f"{sid}::source_spans_emitted", 0
+                )
                 per_stream_stats[sid] = {
                     "contract_valid_rate": valid / max(1, total),
                     "transaction_rejections": sum(
@@ -2839,6 +3323,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         if record.get("stream_id") == sid
                     ),
                     "final_tokens": final_tokens,
+                    "final_entries": final_entries,
+                    # Used only by the promotion gate (prefix_challenger_
+                    # passes_promotion_gate) to compare a challenger against
+                    # its incumbent's own last-recorded coverage -- NOT
+                    # exposed as a candidate-selection ranking key, since
+                    # maximizing this directly would recreate the hoarding
+                    # incentive the token-count tiebreak used to have.
+                    "emitted_source_span_coverage": (
+                        stream_spans_emitted / max(1, stream_spans)
+                    ),
                 }
             candidates.append((
                 snapshots[candidate_idx], totals[candidate_idx],
@@ -2943,8 +3437,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         """Stage 2: seed the episode store with cached M_k, apply the writer's
         ADD/UPDATE/DELETE ops as one atomic server transaction, then commit."""
         from quarl.memsp.stage2_prompts import (
-            attach_provenance, entry_to_add_seed_op, parse_ops, update_retention_score,
-            validate_operation_targets, validate_update,
+            attach_provenance, drop_invalid_target_ops, entry_to_add_seed_op, parse_ops,
+            update_retention_score, validate_operation_targets, validate_update,
         )
 
         responses = self.tokenizer.batch_decode(writer_batch.batch["responses"], skip_special_tokens=True)
@@ -3061,18 +3555,31 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             addressable_ids = {
                 str(entry.get("id")) for entry in mk if entry.get("id") is not None
             }
-            target_error = validate_operation_targets(ops, addressable_ids)
-            if target_error:
-                ops = []
-                parse_diagnostics.update({
-                    "partial": True, "contract_valid": False,
-                    "invalid_operations": max(1, len(parsed_ops)),
-                    "valid_operations": 0, "valid_operation_frac": 0.0,
-                    "error": target_error,
-                })
-                partial_parse = True
-                invalid_ops = max(1, len(parsed_ops))
-                valid_op_frac = 0.0
+            # 2026-09-02: was `target_error = validate_operation_targets(...)
+            # if target_error: ops = []` -- one bad UPDATE/DELETE target id
+            # discarded every sibling ADD too, and downstream reward applied
+            # `writer_invalid_penalty` (-1.0, the largest-magnitude reward
+            # term) to the ENTIRE transaction. Measured impact: round 6
+            # (R1-R4) writer op-kind share was 98-100% ADD / ~0% DELETE /
+            # 0-2% UPDATE at every validation step of every arm, including
+            # step 0 (the untrained base checkpoint) -- a structural
+            # incentive asymmetry ADD cannot trigger, not something RL
+            # training caused. Now only the offending op is dropped, exactly
+            # like a near-duplicate ADD is already skipped individually a
+            # few lines below ("partial credit, not a contract failure").
+            # See drop_invalid_target_ops's own docstring for the full
+            # analysis.
+            # 2026-09-02: capture the op-kind mix BEFORE dropping, not just
+            # after. op_kinds below (used for memsp/writer_op_share_*) only
+            # ever reflected SURVIVING ops -- an attempted UPDATE/DELETE
+            # that got dropped for a bad target id silently vanished from
+            # that metric entirely, undercounting real attempt rate exactly
+            # when it matters most (measuring whether this session's
+            # drop_invalid_target_ops fix changed how often UPDATE/DELETE
+            # is even attempted, not just how often it survives).
+            attempted_op_kinds = Counter(str(o.get("op", "add")) for o in ops)
+            ops, dropped_target_ops = drop_invalid_target_ops(ops, addressable_ids)
+            bad_target_op_count = len(dropped_target_ops)
             new_source_span_ids = [
                 f"{session['session_id']}:{turn_index}"
                 for session in source_sessions
@@ -3090,6 +3597,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
             overflow, applied = False, 0
             op_failures = Counter()
+            if bad_target_op_count:
+                op_failures["bad_target_id"] = bad_target_op_count
             near_duplicate_skips = []
             transaction_rejection = None
             if ops:
@@ -3101,7 +3610,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 if out.get("ok"):
                     skipped = out.get("near_duplicates_skipped") or []
                     near_duplicate_skips = list(skipped)
-                    applied = len(ops) - len(skipped)
+                    # Prevalidation (drop_invalid_target_ops, above) already
+                    # strips bad-target ops before this call, so this should
+                    # normally be empty; still accounted for defensively in
+                    # case the addressable set changed between generation
+                    # and write, or another caller skips prevalidation.
+                    server_skipped_targets = out.get("bad_target_ids_skipped") or []
+                    if server_skipped_targets:
+                        op_failures["bad_target_id"] += len(server_skipped_targets)
+                    applied = len(ops) - len(skipped) - len(server_skipped_targets)
                     if skipped:
                         # Partial credit, not a contract failure: every op that
                         # wasn't a near-duplicate still applied (server-side
@@ -3209,6 +3726,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # / 0 delete: memory is effectively append-only, which no
                 # existing metric would have revealed.
                 "op_kinds": Counter(str(o.get("op", "add")) for o in ops),
+                "attempted_op_kinds": attempted_op_kinds,
                 "partial_parse": partial_parse,
                 "invalid_ops": invalid_ops,
                 "valid_op_frac": valid_op_frac,
@@ -4968,16 +5486,31 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics["memsp/writer_mean_ops_per_write"] = float(np.mean([
                 r.get("n_ops", 0) for r in mem_records
             ]))
-            for reason in ("budget", "dense_entry_limit", "unknown_id", "near_duplicate", "other"):
+            for reason in (
+                "budget", "dense_entry_limit", "unknown_id", "near_duplicate",
+                "bad_target_id", "other",
+            ):
                 metrics[f"memsp/ops_failed_{reason}"] = sum(
                     r.get("op_failures", {}).get(reason, 0) for r in mem_records
                 )
             op_kinds = Counter()
+            attempted_op_kinds = Counter()
             for r in mem_records:
                 op_kinds.update(r.get("op_kinds") or {})
+                attempted_op_kinds.update(r.get("attempted_op_kinds") or {})
             total_ops = max(1, sum(op_kinds.values()))
+            # 2026-09-02: attempted_* counts UPDATE/DELETE before
+            # drop_invalid_target_ops removes a bad-target-id op, so a
+            # widening gap between attempted and applied here -- not just a
+            # low applied share on its own -- is the real signal that the
+            # policy is trying UPDATE/DELETE more but still getting ids
+            # wrong, versus genuinely not attempting them at all.
+            total_attempted_ops = max(1, sum(attempted_op_kinds.values()))
             for kind in ("add", "update", "delete"):
                 metrics[f"memsp/writer_op_share_{kind}"] = op_kinds.get(kind, 0) / total_ops
+                metrics[f"memsp/writer_op_share_attempted_{kind}"] = (
+                    attempted_op_kinds.get(kind, 0) / total_attempted_ops
+                )
 
         return (
             self._place_last_token(writer_vals, writer_batch),
@@ -5449,6 +5982,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             live, self.live_questions_max,
                             qtype_order=list(self.stage4_quota),
                         ))
+                    hidden_replay_per_dialog = select_hidden_writer_replay(
+                        self.writer_hidden_replay_bank,
+                        list(writer_extras),
+                        writer_n=self.writer_n,
+                        max_per_dialog=self.writer_hidden_replay_max_per_dialog,
+                        seed=self.data_seed,
+                    )
+                    reward_questions_per_dialog = [
+                        list(live) + list(hidden)
+                        for live, hidden in zip(live_per_dialog, hidden_replay_per_dialog)
+                    ]
                     # Variable question counts already align the post-write
                     # solver batch under the default 4 writers x 2 rollouts.
                     # The shared pre-write delta-F1 baseline has only one
@@ -5457,8 +6001,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     # randomly selected COMPLETE question units symmetrically
                     # before both paths; never duplicate prompts or split
                     # rollout groups merely for distributed dispatch.
-                    live_per_dialog, alignment_dropped = align_question_groups(
-                        live_per_dialog,
+                    reward_questions_per_dialog, alignment_dropped = align_question_groups(
+                        reward_questions_per_dialog,
                         writer_n=self.writer_n,
                         rollout_n=self.rollout_n,
                         world_size=ws,
@@ -5474,7 +6018,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     # All GRPO alternatives receive the identical live probe
                     # set (apples-to-apples writer credit).
                     q_sources = grouped_stage4_question_sources(
-                        list(writer_extras), live_per_dialog, writer_n=self.writer_n,
+                        list(writer_extras), reward_questions_per_dialog,
+                        writer_n=self.writer_n,
                     )
                     for qs in q_sources:
                         if not qs:
@@ -5493,7 +6038,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     all_q = [q for qs in questions_per_mem for q in qs]
                     n_total = max(1, len(all_q))
                     denom = max(1, self.questions_per_dialog)
-                    unique_counts = [len(qs) for qs in live_per_dialog]
+                    unique_counts = [len(qs) for qs in reward_questions_per_dialog]
                     question_mix_metrics = {
                         "memsp/questions_requested_live_frac": self.live_questions_max / denom,
                         "memsp/questions_realized_live_frac": sum(
@@ -5512,11 +6057,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "memsp/questions_dropped_for_alignment": float(
                             alignment_dropped
                         ),
+                        "memsp/writer_hidden_replay_requested": float(
+                            sum(len(qs) for qs in hidden_replay_per_dialog)
+                        ),
+                        "memsp/writer_hidden_replay_realized": float(sum(
+                            str(q.get("kind", "")).startswith("hidden_replay_")
+                            for qs in reward_questions_per_dialog for q in qs
+                        )),
                         "memsp/dialogs_skipped_no_live_frac": sum(
-                            1 for qs in live_per_dialog if not qs
-                        ) / max(1, len(live_per_dialog)),
+                            1 for qs in reward_questions_per_dialog if not qs
+                        ) / max(1, len(reward_questions_per_dialog)),
                     }
-                    selected_once = [q for qs in live_per_dialog for q in qs]
+                    selected_once = [q for qs in reward_questions_per_dialog for q in qs]
                     for qtype in self.stage4_quota:
                         question_mix_metrics[
                             f"memsp/questions_selected_frac_{qtype}"
@@ -6900,400 +7452,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "memory reasoning task, not vagueness, conversational wording, or an unsupported answer."
         )
 
-    def _multihop_graph_extract_nodes(
-        self, candidate_sets: List[dict], timing_raw: Dict,
-    ) -> None:
-        """Node-extraction stage of the graph multi-hop architecture.
-
-        Generation-only (temperature 0.0, no PPO credit), mirroring the
-        literal pipeline's plan stage. Ports examples/memsp/
-        probe_multihop_graph_discovery.py's node-extraction + one retry
-        tier onto the trainer's batched-rollout call pattern. Populates
-        each candidate_set in place with node_status/node_extraction_parsed,
-        matching the shape quarl.memsp.multihop_graph_discovery.
-        candidate_edge_tasks expects.
-        """
-        from quarl.memsp import multihop_graph as graph
-        from quarl.memsp.multihop_graph import node_retry_prompt
-        from quarl.memsp.multihop_literal import generation_row
-
-        node_rows = [
-            generation_row(
-                graph.graph_node_prompt(task["spans"]),
-                index=index, window_id=task["window_id"],
-                stream_id=task["stream_id"], qtype="multi_hop",
-                stage="graph_node_extraction",
-            )
-            for index, task in enumerate(candidate_sets)
-        ]
-        if node_rows:
-            node_batch = self._prepare_solving_batch_from_data(node_rows)
-            node_gen = self._generate_role_trajectories(
-                node_batch, timing_raw, phase="qproposer_graph_node", n=1,
-                temperature=0.0,
-            )
-            node_responses = self.tokenizer.batch_decode(
-                node_gen.batch["responses"], skip_special_tokens=True
-            )
-            for task, response in zip(candidate_sets, node_responses):
-                status, extraction = graph.parse_graph_node_candidates(
-                    response, task["spans"]
-                )
-                task["node_status"] = status
-                task["node_extraction_parsed"] = extraction
-                task["node_attempts"] = [{"status": status, "response": response}]
-        for retry in range(1, self.multi_hop_cfg["graph_node_retries"] + 1):
-            pending = [
-                index for index, task in enumerate(candidate_sets)
-                if task.get("node_status") != "graph_nodes_extracted"
-                and not (
-                    task.get("node_status") == "no_valid_graph_node_pairs"
-                    and task.get("node_extraction_parsed", {}).get(
-                        "candidate_count"
-                    ) == 0
-                )
-            ]
-            if not pending:
-                break
-            retry_rows = [
-                generation_row(
-                    node_retry_prompt(
-                        candidate_sets[index], candidate_sets[index]["node_status"]
-                    ),
-                    index=row_index, window_id=candidate_sets[index]["window_id"],
-                    stream_id=candidate_sets[index]["stream_id"], qtype="multi_hop",
-                    stage=f"graph_node_extraction_retry_{retry}",
-                )
-                for row_index, index in enumerate(pending)
-            ]
-            retry_batch = self._prepare_solving_batch_from_data(retry_rows)
-            retry_gen = self._generate_role_trajectories(
-                retry_batch, timing_raw, phase=f"qproposer_graph_node_retry_{retry}",
-                n=1, temperature=0.0,
-            )
-            retry_responses = self.tokenizer.batch_decode(
-                retry_gen.batch["responses"], skip_special_tokens=True
-            )
-            for index, response in zip(pending, retry_responses):
-                task = candidate_sets[index]
-                status, extraction = graph.parse_graph_node_candidates(
-                    response, task["spans"]
-                )
-                task["node_status"] = status
-                task["node_extraction_parsed"] = extraction
-                task["node_attempts"].append({"status": status, "response": response})
-
-    def _multihop_graph_discover_edges(
-        self, candidate_sets: List[dict], timing_raw: Dict,
-    ) -> List[dict]:
-        """Edge discovery/challenge/necessity stages; returns necessity-verified edges.
-
-        Generation-only (temperature 0.0), no PPO credit. Ports the probe's
-        three-pass audit (independent discovery, adversarial challenge,
-        relation-hidden necessity) onto the trainer's batched calls. The
-        discovery-vs-challenge exact relation_kind match (`relation_
-        verified_edges` below) is carried over unmodified from the probe --
-        see program.md 2026-08-29 "DECISION: wire the graph multihop
-        architecture" entry: this is a known, measured, NOT-yet-fixed
-        over-strict pattern, deliberately left as-is for this port so
-        training matches what was actually validated offline, not an
-        additional untested change bundled into the same step.
-        """
-        from quarl.memsp import multihop_graph as graph
-        from quarl.memsp.multihop_graph import edge_retry_prompt, parse_edge_result
-        from quarl.memsp.multihop_graph_discovery import ordered_window_nodes
-        from quarl.memsp.multihop_literal import generation_row
-
-        # One list-output discovery call per window replaces the old
-        # candidate_edge_tasks() C(n,2) pairwise enumeration + one discovery
-        # call per pair (187 calls from a single 19-row conversation; see
-        # program.md 2026-08-29 "DECISION: replace edge discovery's O(n^2)
-        # pairwise calls with one list-output call per window"). Each
-        # window's nodes are given to the model once, labeled N1..Nk in
-        # chronological order (matching connected_graph_plans's own
-        # labeling), and it returns every pair it judges linked. Challenge,
-        # necessity, and everything after are UNCHANGED below: they consume
-        # the same edge_tasks shape regardless of how discovery populated it.
-        windows = []
-        for candidate_set_idx, task in enumerate(candidate_sets):
-            if task["node_status"] != "graph_nodes_extracted":
-                continue
-            ordered = ordered_window_nodes(task)
-            if len(ordered) < 2:
-                continue
-            labeled = [
-                (f"N{position + 1}", uid, node)
-                for position, (uid, node) in enumerate(ordered)
-            ]
-            windows.append({
-                "candidate_set_idx": candidate_set_idx,
-                "task": task,
-                "labeled_nodes": labeled,
-                "node_by_label": {label: node for label, _uid, node in labeled},
-                "uid_by_label": {label: uid for label, uid, _node in labeled},
-            })
-        if not windows:
-            return []
-
-        def _run_discovery_stage(window_indices, phase, retry_failure=None):
-            rows = [
-                generation_row(
-                    (
-                        graph.graph_edge_list_prompt(
-                            [(label, node) for label, _uid, node in
-                             windows[wi]["labeled_nodes"]],
-                            windows[wi]["task"]["spans"],
-                        )
-                        if retry_failure is None
-                        else graph.graph_edge_list_retry_prompt(
-                            [(label, node) for label, _uid, node in
-                             windows[wi]["labeled_nodes"]],
-                            windows[wi]["task"]["spans"],
-                            windows[wi].get("discovery_status", "missing"),
-                        )
-                    ),
-                    index=row_index, window_id=windows[wi]["task"]["window_id"],
-                    stream_id=windows[wi]["task"]["stream_id"], qtype="multi_hop",
-                    stage=phase,
-                )
-                for row_index, wi in enumerate(window_indices)
-            ]
-            if not rows:
-                return
-            batch = self._prepare_solving_batch_from_data(rows)
-            gen = self._generate_role_trajectories(
-                batch, timing_raw, phase=phase, n=1, temperature=0.0,
-            )
-            responses = self.tokenizer.batch_decode(
-                gen.batch["responses"], skip_special_tokens=True
-            )
-            for wi, response in zip(window_indices, responses):
-                status, parsed = graph.parse_graph_edge_list_verdict(
-                    response, windows[wi]["node_by_label"],
-                )
-                windows[wi]["discovery_status"] = status
-                windows[wi]["discovery_result"] = parsed
-
-        pending = list(range(len(windows)))
-        _run_discovery_stage(pending, "qproposer_graph_edge_discovery")
-        for retry in range(1, self.multi_hop_cfg["graph_edge_retries"] + 1):
-            pending = [
-                wi for wi in pending
-                if windows[wi].get("discovery_status") != "graph_edge_list_parsed"
-            ]
-            if not pending:
-                break
-            _run_discovery_stage(
-                pending, f"qproposer_graph_edge_discovery_retry_{retry}",
-                retry_failure=True,
-            )
-
-        edge_tasks = []
-        for window in windows:
-            if window.get("discovery_status") != "graph_edge_list_parsed":
-                continue
-            task = window["task"]
-            uid_by_label = window["uid_by_label"]
-            node_by_label = window["node_by_label"]
-            for proposed in window["discovery_result"]["edges"]:
-                earlier_uid = uid_by_label[proposed["from_node"]]
-                later_uid = uid_by_label[proposed["to_node"]]
-                earlier_node = node_by_label[proposed["from_node"]]
-                later_node = node_by_label[proposed["to_node"]]
-                edge_tasks.append({
-                    "edge_idx": len(edge_tasks),
-                    "candidate_set_idx": window["candidate_set_idx"],
-                    "stream_id": task["stream_id"],
-                    "session_index": task.get("session_index"),
-                    "window_id": task.get("window_id"),
-                    "spans": task["spans"],
-                    "earlier_node_uid": earlier_uid,
-                    "later_node_uid": later_uid,
-                    "earlier_node": earlier_node,
-                    "later_node": later_node,
-                    "edge_discovery_status": "edge_linked",
-                    "edge_discovery_verdict": {
-                        "decision": "linked",
-                        "relation_kind": proposed["relation_kind"],
-                        "shared_scope": proposed["shared_scope"],
-                        "earlier_witness": proposed["earlier_witness"],
-                        "later_witness": proposed["later_witness"],
-                    },
-                })
-        if not edge_tasks:
-            return []
-
-        def _run_edge_stage(requests_fn, status_key, verdict_key, phase, filter_fn=None):
-            indices = [
-                index for index, task in enumerate(edge_tasks)
-                if filter_fn is None or filter_fn(task)
-            ]
-            rows = [
-                generation_row(
-                    requests_fn(edge_tasks[index]),
-                    index=row_index, window_id=edge_tasks[index]["window_id"],
-                    stream_id=edge_tasks[index]["stream_id"], qtype="multi_hop",
-                    stage=phase,
-                )
-                for row_index, index in enumerate(indices)
-            ]
-            if not rows:
-                return
-            batch = self._prepare_solving_batch_from_data(rows)
-            gen = self._generate_role_trajectories(
-                batch, timing_raw, phase=phase, n=1, temperature=0.0,
-            )
-            responses = self.tokenizer.batch_decode(
-                gen.batch["responses"], skip_special_tokens=True
-            )
-            for index, response in zip(indices, responses):
-                task = edge_tasks[index]
-                status, verdict = parse_edge_result(task, {"ok": True, "raw": response})
-                task[status_key] = status
-                task[verdict_key] = verdict
-
-        # Discovery is already populated above (edge_discovery_status is
-        # "edge_linked" for every edge_task here, by construction -- the
-        # list-output parser only ever emits accepted, code-verified edges).
-        # Challenge still independently re-verifies each one, exactly as it
-        # did for edges the old per-pair enumeration found.
-        _run_edge_stage(
-            lambda t: graph.graph_edge_prompt(t["earlier_node"], t["later_node"], t["spans"], challenge=True),
-            "edge_challenge_status", "edge_challenge_verdict", "qproposer_graph_edge_challenge",
-            filter_fn=lambda t: t.get("edge_discovery_status") == "edge_linked",
-        )
-        for retry in range(1, self.multi_hop_cfg["graph_edge_retries"] + 1):
-            _run_edge_stage(
-                lambda t: edge_retry_prompt(t, t.get("edge_challenge_status", "missing"), challenge=True),
-                "edge_challenge_status", "edge_challenge_verdict",
-                f"qproposer_graph_edge_challenge_retry_{retry}",
-                filter_fn=lambda t: (
-                    t.get("edge_discovery_status") == "edge_linked"
-                    and t.get("edge_challenge_status") not in {"edge_linked", "edge_not_linked"}
-                ),
-            )
-
-        relation_verified_edges = []
-        for task in edge_tasks:
-            first = task.get("edge_discovery_verdict", {})
-            second = task.get("edge_challenge_verdict", {})
-            selected_verdict = graph.select_double_confirmed_edge_verdict(
-                task.get("edge_discovery_status", ""), first,
-                task.get("edge_challenge_status", ""), second,
-                require_relation_kind_compatibility=self.multi_hop_cfg[
-                    "graph_require_relation_kind_compatibility"
-                ],
-            )
-            task["edge_agreed"] = selected_verdict is not None
-            if selected_verdict is None:
-                continue
-            task["edge_verdict"] = selected_verdict
-            relation_verified_edges.append(task)
-
-        double_linked = [
-            task for task in edge_tasks
-            if task.get("edge_discovery_status") == "edge_linked"
-            and task.get("edge_challenge_status") == "edge_linked"
-        ]
-        taxonomy_disagreements = [
-            task for task in double_linked
-            if not graph.relation_kinds_compatible(
-                (task.get("edge_discovery_verdict") or {}).get("relation_kind"),
-                (task.get("edge_challenge_verdict") or {}).get("relation_kind"),
-            )
-        ]
-        self._last_graph_prepass_metrics.update({
-            "qprop/graph_edges_discovered": float(sum(
-                task.get("edge_discovery_status") == "edge_linked"
-                for task in edge_tasks
-            )),
-            "qprop/graph_edges_challenge_linked": float(sum(
-                task.get("edge_challenge_status") == "edge_linked"
-                for task in edge_tasks
-            )),
-            "qprop/graph_edges_double_linked": float(len(double_linked)),
-            "qprop/graph_edge_taxonomy_disagreements": float(
-                len(taxonomy_disagreements)
-            ),
-            "qprop/graph_edges_entering_necessity": float(
-                len(relation_verified_edges)
-            ),
-            "qprop/graph_relation_kind_compatibility_required": float(
-                self.multi_hop_cfg[
-                    "graph_require_relation_kind_compatibility"
-                ]
-            ),
-        })
-
-        def _run_necessity_stage(indices, phase):
-            rows = [
-                generation_row(
-                    graph.graph_edge_necessity_prompt(
-                        edge_tasks[index]["earlier_node"], edge_tasks[index]["later_node"],
-                        edge_tasks[index]["spans"],
-                    ),
-                    index=row_index, window_id=edge_tasks[index]["window_id"],
-                    stream_id=edge_tasks[index]["stream_id"], qtype="multi_hop",
-                    stage=phase,
-                )
-                for row_index, index in enumerate(indices)
-            ]
-            if not rows:
-                return
-            batch = self._prepare_solving_batch_from_data(rows)
-            gen = self._generate_role_trajectories(
-                batch, timing_raw, phase=phase, n=1, temperature=0.0,
-            )
-            responses = self.tokenizer.batch_decode(
-                gen.batch["responses"], skip_special_tokens=True
-            )
-            for index, response in zip(indices, responses):
-                status, verdict = graph.parse_graph_edge_necessity(response)
-                edge_tasks[index]["edge_necessity_status"] = status
-                edge_tasks[index]["edge_necessity_verdict"] = verdict
-
-        agreed_indices = [
-            i for i, task in enumerate(edge_tasks) if task.get("edge_agreed")
-        ]
-        _run_necessity_stage(agreed_indices, "qproposer_graph_edge_necessity")
-        for retry in range(1, self.multi_hop_cfg["graph_edge_retries"] + 1):
-            pending = [
-                i for i in agreed_indices
-                if edge_tasks[i].get("edge_necessity_status") not in {
-                    "edge_necessary", "edge_not_necessary",
-                }
-            ]
-            _run_necessity_stage(pending, f"qproposer_graph_edge_necessity_retry_{retry}")
-
-        verified = [
-            task for task in relation_verified_edges
-            if task.get("edge_necessity_status") == "edge_necessary"
-        ]
-        self._last_graph_prepass_metrics[
-            "qprop/graph_edges_necessity_passed"
-        ] = float(len(verified))
-        return verified
-
-    def _multihop_graph_build_plans(self, verified_edges: List[dict]) -> List[dict]:
-        """connected_graph_plans + semantic-plan dedup; returns approved-plan
-        bundles ready for the shared formatter stage. No generation here."""
-        from quarl.memsp.multihop_graph_discovery import connected_graph_plans
-
-        proposals, _build_status = connected_graph_plans(verified_edges)
-        deduplicated, seen_plans = [], set()
-        for task in proposals:
-            plan = task["plan"]
-            key = (
-                str(task["stream_id"]),
-                tuple(sorted(plan["selected_evidence_ids"])),
-                " ".join(plan["answer"].casefold().split()),
-            )
-            if key in seen_plans:
-                continue
-            seen_plans.add(key)
-            deduplicated.append(task)
-        return deduplicated
-
     def _propose_questions(self, batch: DataProto, timing_raw: Dict) -> Tuple[DataProto, List[dict]]:
         """``qprop_n`` INDEPENDENTLY drawn proposer prompts per dialog, one rollout each.
 
@@ -7330,35 +7488,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         baseline is the batch, not a per-prompt group.
         """
         self._last_graph_prepass_metrics = {}
-        from quarl.memsp import multihop_graph as graph
         from quarl.memsp.live_proposer import (
             WHOLE_SESSION_QTYPES, allocate_stage4_qtypes, build_proposer_row,
             coverage_target_for_qtype, exact_turn_spans,
             feasible_stage4_qtypes,
             raw_retention_evidence_bundles, stage4_evidence_pool,
         )
-        from quarl.memsp.question_factory import render_search_result_json
+        # 2026-09-04: only the search-plan-generation imports remain --
+        # the plan/refine/composition-preflight machinery (relation-kind
+        # taxonomy, graph_discovery, open_category) is removed completely.
+        # See program.md 2026-09-03 "DECISION: remove graph/relation
+        # multi-hop machinery" and 2026-09-04 "code review" entries.
         from quarl.memsp.multihop_literal import (
-            PLAN_SERIALIZATION_FAILURES as literal_multihop_plan_serialization_failures,
             SEARCH_CONTRACT_FAILURES as literal_multihop_search_contract_failures,
-            composition_endpoint_spans as literal_composition_endpoint_spans,
             configure_raw_session_dense_retriever,
-            contextualized_historical_hits,
-            dense_retrieval_queries as literal_dense_retrieval_queries,
-            format_prompt as literal_multihop_format_prompt,
-            format_repair_prompt as literal_multihop_format_repair_prompt,
             generation_row as literal_multihop_generation_row,
-            parse_formatted_question as parse_literal_multihop_formatted_question,
-            parse_plan as parse_literal_multihop_plan,
-            parse_refined_search as parse_literal_multihop_refined_search,
             parse_search_plan as parse_literal_multihop_search_plan,
-            plan_repair_prompt as literal_multihop_plan_repair_prompt,
-            plan_serialization_repair_prompt as literal_multihop_plan_serialization_repair_prompt,
-            plan_prompt as literal_multihop_plan_prompt,
             raw_session_candidate_sets,
-            refinement_priority as literal_multihop_refinement_priority,
-            refine_search_prompt as literal_multihop_refine_search_prompt,
-            search_raw_turns as search_literal_raw_turns,
             search_contract_repair_prompt as literal_multihop_search_contract_repair_prompt,
             search_prompt as literal_multihop_search_prompt,
             search_serialization_repair_prompt as literal_multihop_search_serialization_repair_prompt,
@@ -7491,596 +7637,70 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 searches_per_window=self.multi_hop_cfg["searches_per_window"],
                 hits_per_search=self.multi_hop_cfg["hits_per_search"],
             ) if search_status == "search_planned" else []
-            # Literal-architecture processing (plan/refine/composition-
-            # preflight, ~500 lines below) reads dialog["multihop_pairs"] via
-            # loops over its contents -- leaving it empty for graph-
-            # architecture runs makes that entire block a no-op for them
-            # without needing to touch or re-indent any of it. The graph
-            # pipeline instead consumes the always-populated
-            # multihop_raw_candidate_sets field directly (see the graph-
-            # architecture block right after the literal filter below). This
-            # still runs the literal search-PLANNING generation call above
-            # even in graph mode (its output is simply unused there) -- a
-            # known, deliberate inefficiency, not a correctness issue; see
-            # program.md 2026-08-29 "DECISION: wire the graph multihop
-            # architecture".
-            dialog["multihop_pairs"] = (
-                dialog["multihop_raw_candidate_sets"]
-                if self.multi_hop_cfg["generation_architecture"]
-                == "raw_session_literal_plan_then_format"
-                else []
-            )
 
-        # Semantic opportunity discovery is one pass per current anchor and
-        # ranked raw-hit set, not one independent gamble per hit. Retrieval rank
-        # establishes only topical similarity; the planner chooses the evidence
-        # IDs or abstains. Contract-invalid sets never consume a final slot.
-        # Plan trajectories are generation-only and receive no PPO credit.
-        semantic_rows, semantic_refs = [], []
-        for dialog_index, dialog in enumerate(dialog_inputs):
-            for pair_index, pair in enumerate(dialog["multihop_pairs"]):
-                semantic_rows.append(literal_multihop_generation_row(
-                    literal_multihop_plan_prompt(
-                        pair["spans"], search_intent=pair.get("search")
-                    ),
-                    index=len(semantic_rows),
-                    window_id=dialog["window_id"],
-                    stream_id=dialog["stream_id"],
-                    qtype="multi_hop",
-                    stage="literal_semantic_plan_prepass",
-                ))
-                semantic_refs.append((dialog_index, pair_index))
-        semantic_responses = []
-        if semantic_rows:
-            semantic_batch = self._prepare_solving_batch_from_data(semantic_rows)
-            semantic_gen = self._generate_role_trajectories(
-                semantic_batch, timing_raw, phase="qproposer_plan", n=1,
-                temperature=0.0,
-            )
-            semantic_responses = self.tokenizer.batch_decode(
-                semantic_gen.batch["responses"], skip_special_tokens=True
-            )
-        for (dialog_index, pair_index), response in zip(
-            semantic_refs, semantic_responses
-        ):
-            pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-            status, plan = parse_literal_multihop_plan(response, pair["spans"])
-            pair["literal_plan_response"] = response
-            pair["literal_plan_status"] = status
-            pair["literal_plan"] = plan
-            pair["literal_plan_attempts"] = [{
-                "attempt": 0, "status": status, "response": response,
-            }]
-
-        for retry in range(
-            1, int(self.multi_hop_cfg.get("plan_retries", 1)) + 1
-        ):
-            repair_rows, repair_refs = [], []
-            for dialog_index, dialog in enumerate(dialog_inputs):
-                for pair_index, pair in enumerate(dialog["multihop_pairs"]):
-                    if pair.get("literal_plan_status") in {"planned", "abstained"}:
-                        continue
-                    serialization_only = (
-                        pair.get("literal_plan_status")
-                        in literal_multihop_plan_serialization_failures
-                    )
-                    repair_rows.append(literal_multihop_generation_row(
-                        (
-                            literal_multihop_plan_serialization_repair_prompt(
-                                pair["spans"]
-                            )
-                            if serialization_only
-                            else literal_multihop_plan_repair_prompt(
-                                pair["spans"],
-                                failure=pair["literal_plan_status"],
-                                previous_raw=pair.get("literal_plan_response", ""),
-                                attempt=retry,
-                            )
-                        ),
-                        index=len(repair_rows),
-                        window_id=dialog["window_id"],
-                        stream_id=dialog["stream_id"],
-                        qtype="multi_hop",
-                        stage=f"literal_semantic_plan_repair_{retry}",
-                    ))
-                    repair_refs.append((dialog_index, pair_index))
-            if not repair_rows:
-                break
-            repair_batch = self._prepare_solving_batch_from_data(repair_rows)
-            repair_gen = self._generate_role_trajectories(
-                repair_batch, timing_raw,
-                phase=f"qproposer_plan_repair_{retry}", n=1,
-                temperature=0.0,
-            )
-            repair_responses = self.tokenizer.batch_decode(
-                repair_gen.batch["responses"], skip_special_tokens=True
-            )
-            for (dialog_index, pair_index), response in zip(
-                repair_refs, repair_responses
-            ):
-                pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-                status, plan = parse_literal_multihop_plan(
-                    response, pair["spans"]
-                )
-                pair["literal_plan_response"] = response
-                pair["literal_plan_status"] = status
-                pair["literal_plan"] = plan
-                pair.setdefault("literal_plan_attempts", []).append({
-                    "attempt": retry, "status": status, "response": response,
-                })
-
-        # A real second retrieval turn is allowed only after the planner has
-        # inspected and rejected the first ranked hit set.  It keeps the same
-        # current anchor and asks for one operator-specific missing endpoint;
-        # it cannot broaden the topic or repeatedly sample alternative final
-        # questions. Limit the number per dialog so malformed evidence pools do
-        # not turn abstention into an unbounded search loop.
-        refinement_rows, refinement_refs = [], []
-        for dialog_index, dialog in enumerate(dialog_inputs):
-            refinable_pairs = [
-                (priority, pair_index, pair)
-                for pair_index, pair in enumerate(dialog["multihop_pairs"])
-                if (
-                    priority := literal_multihop_refinement_priority(
-                        pair.get("literal_plan_status", ""),
-                        pair.get("literal_plan"),
-                    )
-                ) is not None
-            ]
-            refinable_pairs.sort(key=lambda item: (item[0], item[1]))
-            failed_pairs = [
-                (pair_index, pair)
-                for _priority, pair_index, pair in refinable_pairs[
-                    : int(self.multi_hop_cfg.get("refinements_per_window", 1))
-                ]
-            ]
-            selected = {pair_index for pair_index, _pair in failed_pairs}
-            for pair_index, pair in enumerate(dialog["multihop_pairs"]):
-                if pair.get("literal_plan_status") == "planned":
-                    pair["refine_status"] = "not_needed"
-                elif literal_multihop_refinement_priority(
-                    pair.get("literal_plan_status", ""),
-                    pair.get("literal_plan"),
-                ) is None:
-                    pair["refine_status"] = "refine_not_evidence_failure"
-                elif pair_index not in selected:
-                    pair["refine_status"] = "refine_window_quota_exhausted"
-            for pair_index, pair in failed_pairs:
-                failure = (
-                    (pair.get("literal_plan") or {}).get("reason")
-                    or pair.get("literal_plan_status")
-                    or "planner_abstained"
-                )
-                refinement_rows.append(literal_multihop_generation_row(
-                    literal_multihop_refine_search_prompt(
-                        pair["spans"],
-                        previous_query=pair["search"]["query"],
-                        failure=failure,
-                    ),
-                    index=len(refinement_rows),
-                    window_id=dialog["window_id"],
-                    stream_id=dialog["stream_id"],
-                    qtype="multi_hop",
-                    stage="literal_refined_search_prepass",
-                ))
-                refinement_refs.append((dialog_index, pair_index))
-        refinement_responses = []
-        if refinement_rows:
-            refinement_batch = self._prepare_solving_batch_from_data(
-                refinement_rows
-            )
-            refinement_gen = self._generate_role_trajectories(
-                refinement_batch, timing_raw,
-                phase="qproposer_search_refined", n=1, temperature=0.0,
-            )
-            refinement_responses = self.tokenizer.batch_decode(
-                refinement_gen.batch["responses"], skip_special_tokens=True
-            )
-
-        refined_plan_rows, refined_plan_refs = [], []
-        for (dialog_index, pair_index), response in zip(
-            refinement_refs, refinement_responses
-        ):
-            dialog = dialog_inputs[dialog_index]
-            original = dialog["multihop_pairs"][pair_index]
-            status, refined = parse_literal_multihop_refined_search(
-                response, previous_query=original["search"]["query"]
-            )
-            original["refine_search_response"] = response
-            original["refine_status"] = status
-            original["refined_search"] = refined
-            if status != "refine_search_planned":
-                continue
-            refined_retrieval_queries = literal_dense_retrieval_queries({
-                **original["search"],
-                "query": refined["query"],
-                "missing_endpoint": refined["missing_endpoint"],
-            })
-            expanded_hits, _raw = search_literal_raw_turns(
-                dialog["historical_turns"], refined_retrieval_queries,
-                topk=max(self.multi_hop_cfg["hits_per_search"] * 4, 8),
-                limit=max(self.multi_hop_cfg["hits_per_search"] * 4, 8),
-            )
-            old_hit_ids = set(original.get("search_hit_span_ids", []))
-            hits = [
-                hit for hit in expanded_hits
-                if str(hit["span_id"]) not in old_hit_ids
-            ][: self.multi_hop_cfg["hits_per_search"]]
-            if not hits:
-                original["refine_status"] = "refine_no_new_hits"
-                continue
-            current = [
-                dict(span) for span in original["spans"]
-                if span.get("source_kind") == "current"
-            ]
-            hit_ids = [str(hit["span_id"]) for hit in hits]
-            refined_pair = {
-                "pair_id": (
-                    f"{original['pair_id']}::refine1::{'-'.join(hit_ids)}"
-                ),
-                "search_index": original.get("search_index", 0),
-                "search_rank": None,
-                "search": {
-                    **original["search"],
-                    "query": refined["query"],
-                    "target_operator": refined["target_operator"],
-                    "missing_endpoint": refined["missing_endpoint"],
-                },
-                "search_hit_count": len(hits),
-                "search_hit_span_ids": hit_ids,
-                "retrieval_queries": refined_retrieval_queries,
-                "search_results": [],
-                "spans": current + contextualized_historical_hits(hits),
-                "refinement_round": 1,
-                "refinement_of_pair_id": original["pair_id"],
-                "refine_search_response": response,
-                "refine_status": "refine_candidate_built",
-            }
-            dialog["multihop_pairs"].append(refined_pair)
-            refined_pair_index = len(dialog["multihop_pairs"]) - 1
-            refined_plan_rows.append(literal_multihop_generation_row(
-                literal_multihop_plan_prompt(
-                    refined_pair["spans"], search_intent=refined_pair.get("search")
-                ),
-                index=len(refined_plan_rows),
-                window_id=dialog["window_id"],
-                stream_id=dialog["stream_id"],
-                qtype="multi_hop",
-                stage="literal_refined_semantic_plan_prepass",
-            ))
-            refined_plan_refs.append((dialog_index, refined_pair_index))
-        refined_plan_responses = []
-        if refined_plan_rows:
-            refined_plan_batch = self._prepare_solving_batch_from_data(
-                refined_plan_rows
-            )
-            refined_plan_gen = self._generate_role_trajectories(
-                refined_plan_batch, timing_raw,
-                phase="qproposer_plan_refined", n=1,
-                temperature=0.0,
-            )
-            refined_plan_responses = self.tokenizer.batch_decode(
-                refined_plan_gen.batch["responses"], skip_special_tokens=True
-            )
-        for (dialog_index, pair_index), response in zip(
-            refined_plan_refs, refined_plan_responses
-        ):
-            pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-            status, plan = parse_literal_multihop_plan(response, pair["spans"])
-            pair["literal_plan_response"] = response
-            pair["literal_plan_status"] = status
-            pair["literal_plan"] = plan
-            pair["literal_plan_attempts"] = [{
-                "attempt": 0, "status": status, "response": response,
-            }]
-        for retry in range(
-            1, int(self.multi_hop_cfg.get("plan_retries", 1)) + 1
-        ):
-            repair_rows, repair_refs = [], []
-            for dialog_index, pair_index in refined_plan_refs:
-                pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-                if pair.get("literal_plan_status") in {"planned", "abstained"}:
-                    continue
-                serialization_only = (
-                    pair.get("literal_plan_status")
-                    in literal_multihop_plan_serialization_failures
-                )
-                repair_rows.append(literal_multihop_generation_row(
-                    (
-                        literal_multihop_plan_serialization_repair_prompt(
-                            pair["spans"]
-                        )
-                        if serialization_only
-                        else literal_multihop_plan_repair_prompt(
-                            pair["spans"], failure=pair["literal_plan_status"],
-                            previous_raw=pair.get("literal_plan_response", ""),
-                            attempt=retry,
-                        )
-                    ),
-                    index=len(repair_rows),
-                    window_id=dialog_inputs[dialog_index]["window_id"],
-                    stream_id=dialog_inputs[dialog_index]["stream_id"],
-                    qtype="multi_hop",
-                    stage=f"literal_refined_plan_repair_{retry}",
-                ))
-                repair_refs.append((dialog_index, pair_index))
-            if not repair_rows:
-                break
-            repair_batch = self._prepare_solving_batch_from_data(repair_rows)
-            repair_gen = self._generate_role_trajectories(
-                repair_batch, timing_raw,
-                phase=f"qproposer_refined_plan_repair_{retry}", n=1,
-                temperature=0.0,
-            )
-            repair_responses = self.tokenizer.batch_decode(
-                repair_gen.batch["responses"], skip_special_tokens=True
-            )
-            for (dialog_index, pair_index), response in zip(
-                repair_refs, repair_responses
-            ):
-                pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-                status, plan = parse_literal_multihop_plan(
-                    response, pair["spans"]
-                )
-                pair["literal_plan_response"] = response
-                pair["literal_plan_status"] = status
-                pair["literal_plan"] = plan
-                pair.setdefault("literal_plan_attempts", []).append({
-                    "attempt": retry, "status": status, "response": response,
-                })
-
-        # A syntactically valid semantic plan is still only a proposer claim.
-        # Before spending a formatter rollout, ask the same self-play policy to
-        # recover the relation from the two exact extractive support clauses.
-        # The proposed relation, question, and combined answer remain hidden.
-        # Whole source turns are deliberately not shown: otherwise a verifier
-        # can validate convenient neighbouring clauses instead of the selected
-        # answer endpoints.  This is a general model decision, not a Python
-        # entity/verb classifier.
-        def composition_preflight_messages(pair: dict) -> list[dict]:
-            endpoints = literal_composition_endpoint_spans(
-                pair["literal_plan"], pair["spans"]
-            )
-            information_json = render_search_result_json(
-                endpoints, include_provenance=True
-            )
-            return [
-                {"role": "system", "content": self.SOLVER_SYSTEM},
-                {
-                    "role": "user",
-                    "content": self.SOLVER_COMPOSITION_VERIFICATION_TEMPLATE.format(
-                        information_json=information_json
-                    ),
-                },
-            ]
-
-        preflight_rows, preflight_refs = [], []
-        for dialog_index, dialog in enumerate(dialog_inputs):
-            for pair_index, pair in enumerate(dialog["multihop_pairs"]):
-                if pair.get("literal_plan_status") != "planned":
-                    continue
-                preflight_rows.append(literal_multihop_generation_row(
-                    composition_preflight_messages(pair),
-                    index=len(preflight_rows),
-                    window_id=dialog["window_id"],
-                    stream_id=dialog["stream_id"],
-                    qtype="multi_hop",
-                    stage="literal_composition_preflight",
-                ))
-                preflight_refs.append((dialog_index, pair_index))
-        preflight_responses = []
-        if preflight_rows:
-            preflight_batch = self._prepare_solving_batch_from_data(
-                preflight_rows
-            )
-            preflight_gen = self._generate_role_trajectories(
-                preflight_batch, timing_raw,
-                phase="qproposer_composition_preflight", n=1,
-                temperature=0.0,
-            )
-            preflight_responses = self.tokenizer.batch_decode(
-                preflight_gen.batch["responses"], skip_special_tokens=True
-            )
-        for (dialog_index, pair_index), response in zip(
-            preflight_refs, preflight_responses
-        ):
-            pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-            verdict = _parse_composition_verdict(response)
-            relation = str(pair["literal_plan"].get("relation_kind", ""))
-            # relation_kind never reaches the solver-facing question/answer;
-            # requiring the independent verifier to name the same one-of-7
-            # category (rather than just confirm a real link) measurably
-            # rejects genuine edges on overlapping categories (e.g.
-            # state_progression vs plan_to_outcome) -- see the 2026-08-29
-            # multihop graph-discovery baseline probe.
-            passed = bool(verdict and verdict["scope_link"] == "linked")
-            pair["literal_composition_preflight"] = {
-                "passed": passed,
-                "proposed_relation": relation,
-                "verdict": verdict,
-                "response": response,
-                "attempt": 0,
-            }
-
-        # One bounded same-evidence re-plan is allowed after disagreement.  It
-        # may choose another retrieved historical hit, but cannot change the
-        # immutable current anchor, issue another search, or rationalize the
-        # rejected endpoint pair.  A second disagreement is a final abstention
-        # from question generation for this candidate set.
-        composition_repair_rows, composition_repair_refs = [], []
-        for dialog_index, pair_index in preflight_refs:
-            pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-            if pair["literal_composition_preflight"]["passed"]:
-                continue
-            composition_repair_rows.append(literal_multihop_generation_row(
-                literal_multihop_plan_repair_prompt(
-                    pair["spans"],
-                    failure="composition_relation_not_independently_recovered",
-                    previous_raw=json.dumps(
-                        pair.get("literal_plan") or {}, ensure_ascii=False
-                    ),
-                    attempt=1,
-                ),
-                index=len(composition_repair_rows),
-                window_id=dialog_inputs[dialog_index]["window_id"],
-                stream_id=dialog_inputs[dialog_index]["stream_id"],
-                qtype="multi_hop",
-                stage="literal_composition_replan",
-            ))
-            composition_repair_refs.append((dialog_index, pair_index))
-        composition_repair_responses = []
-        if composition_repair_rows:
-            repair_batch = self._prepare_solving_batch_from_data(
-                composition_repair_rows
-            )
-            repair_gen = self._generate_role_trajectories(
-                repair_batch, timing_raw, phase="qproposer_composition_replan",
-                n=1, temperature=0.0,
-            )
-            composition_repair_responses = self.tokenizer.batch_decode(
-                repair_gen.batch["responses"], skip_special_tokens=True
-            )
-        composition_recheck_rows, composition_recheck_refs = [], []
-        for (dialog_index, pair_index), response in zip(
-            composition_repair_refs, composition_repair_responses
-        ):
-            pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-            status, plan = parse_literal_multihop_plan(response, pair["spans"])
-            pair["literal_plan_response"] = response
-            pair["literal_plan_status"] = status
-            pair["literal_plan"] = plan
-            pair.setdefault("literal_plan_attempts", []).append({
-                "attempt": "composition_replan_1",
-                "status": status,
-                "response": response,
-            })
-            if status != "planned":
-                pair["literal_composition_preflight"] = {
-                    "passed": False,
-                    "proposed_relation": "",
-                    "verdict": None,
-                    "response": "",
-                    "attempt": 1,
-                    "replan_status": status,
-                }
-                continue
-            composition_recheck_rows.append(literal_multihop_generation_row(
-                composition_preflight_messages(pair),
-                index=len(composition_recheck_rows),
-                window_id=dialog_inputs[dialog_index]["window_id"],
-                stream_id=dialog_inputs[dialog_index]["stream_id"],
-                qtype="multi_hop",
-                stage="literal_composition_preflight_recheck",
-            ))
-            composition_recheck_refs.append((dialog_index, pair_index))
-        composition_recheck_responses = []
-        if composition_recheck_rows:
-            recheck_batch = self._prepare_solving_batch_from_data(
-                composition_recheck_rows
-            )
-            recheck_gen = self._generate_role_trajectories(
-                recheck_batch, timing_raw,
-                phase="qproposer_composition_preflight_recheck", n=1,
-                temperature=0.0,
-            )
-            composition_recheck_responses = self.tokenizer.batch_decode(
-                recheck_gen.batch["responses"], skip_special_tokens=True
-            )
-        for (dialog_index, pair_index), response in zip(
-            composition_recheck_refs, composition_recheck_responses
-        ):
-            pair = dialog_inputs[dialog_index]["multihop_pairs"][pair_index]
-            verdict = _parse_composition_verdict(response)
-            relation = str(pair["literal_plan"].get("relation_kind", ""))
-            # See the matching preflight check above: relation_kind is not
-            # solver-facing, so only require a confirmed link, not category
-            # agreement.
-            pair["literal_composition_preflight"] = {
-                "passed": bool(verdict and verdict["scope_link"] == "linked"),
-                "proposed_relation": relation,
-                "verdict": verdict,
-                "response": response,
-                "attempt": 1,
-            }
-
+        # 2026-09-04: the plan/refine/composition-preflight machinery
+        # (literal_plan_then_format's semantic planner, graph_discovery,
+        # open_category -- relation-kind taxonomy classification) is
+        # removed completely, per explicit user decision -- see program.md
+        # 2026-09-03 "DECISION: remove graph/relation multi-hop machinery"
+        # and 2026-09-04 "code review" entries. Real inspection of selected
+        # training candidates from BOTH graph_discovery and open_category
+        # found the same quality defects either way (verbatim first-person
+        # answer leakage, run-on "what are the two things" questions with
+        # question/answer mismatches) -- these lived in the SHARED
+        # downstream composition step neither architecture actually
+        # changed, not in the relation-discovery mechanism itself, so
+        # removing the mechanism and keeping the model's own free judgment
+        # (no relation_kind, no similarity threshold, no forced template)
+        # was the fix, not a swap between the two. multihop_planned_pairs
+        # stays initialized here -- the free-synthesis replacement right
+        # below appends its one combined pool per dialog to it.
         for dialog in dialog_inputs:
-            dialog["multihop_planned_pairs"] = [
-                pair for pair in dialog["multihop_pairs"]
-                if pair.get("literal_plan_status") == "planned"
-                and bool(
-                    (pair.get("literal_composition_preflight") or {}).get(
-                        "passed", False
-                    )
-                )
-            ]
+            dialog["multihop_planned_pairs"] = []
 
-        if self.multi_hop_cfg["generation_architecture"] == "raw_session_graph_discovery":
-            # Variable-arity graph pipeline (node-extraction -> edge
-            # discovery/challenge/necessity -> connected_graph_plans), all
-            # generation-only (temperature 0.0, no PPO credit) exactly like
-            # the literal plan stage it replaces. See program.md 2026-08-29
-            # "DECISION: wire the graph multihop architecture" for the full
-            # design contract. dialog["multihop_pairs"] is empty for this
-            # architecture (see above), so multihop_planned_pairs was just
-            # set to [] by the literal filter for every dialog; this block
-            # populates it instead from multihop_raw_candidate_sets, which
-            # was computed unconditionally regardless of architecture.
-            candidate_sets = []
-            candidate_set_dialog_index = []
-            for dialog_index, dialog in enumerate(dialog_inputs):
-                for pair in dialog["multihop_raw_candidate_sets"]:
-                    candidate_sets.append({
-                        "candidate_set_idx": len(candidate_sets),
-                        "window_id": dialog["window_id"],
-                        "stream_id": dialog["stream_id"],
-                        "session_index": dialog.get("k"),
-                        "spans": pair["spans"],
-                    })
-                    candidate_set_dialog_index.append(dialog_index)
-            if candidate_sets:
-                self._last_graph_prepass_metrics.update({
-                    "qprop/graph_dialogs": float(len(dialog_inputs)),
-                    "qprop/graph_candidate_sets": float(len(candidate_sets)),
-                })
-                self._multihop_graph_extract_nodes(candidate_sets, timing_raw)
-                self._last_graph_prepass_metrics[
-                    "qprop/graph_candidate_sets_nodes_extracted"
-                ] = float(sum(
-                    task.get("node_status") == "graph_nodes_extracted"
-                    for task in candidate_sets
-                ))
-                verified_edges = self._multihop_graph_discover_edges(
-                    candidate_sets, timing_raw
-                )
-                approved = self._multihop_graph_build_plans(verified_edges)
-                self._last_graph_prepass_metrics[
-                    "qprop/graph_plans_approved_pre_formatter"
-                ] = float(len(approved))
-                for bundle in approved:
-                    dialog_index = candidate_set_dialog_index[bundle["candidate_set_idx"]]
-                    selected_ids = "-".join(
-                        str(value)
-                        for value in bundle["plan"]["selected_evidence_ids"]
-                    )
-                    dialog_inputs[dialog_index]["multihop_planned_pairs"].append({
-                        "pair_id": (
-                            f"graph::{bundle['stream_id']}::"
-                            f"{bundle['window_id']}::"
-                            f"{bundle['candidate_set_idx']}::{selected_ids}"
-                        ),
-                        "spans": bundle["spans"],
-                        "literal_plan": bundle["plan"],
-                        "literal_plan_status": "planned",
-                        "literal_plan_response": None,
-                        "literal_composition_preflight": {"passed": True},
-                        "generation_architecture": "raw_session_graph_discovery",
-                    })
-            self._last_graph_prepass_metrics[
-                "qprop/graph_dialogs_with_approved_plan"
-            ] = float(sum(
-                bool(dialog["multihop_planned_pairs"])
-                for dialog in dialog_inputs
-            ))
+        # Free-synthesis replacement: build_proposer_row's ordinary
+        # WHOLE_SESSION_INSTRUCTIONS/QTYPE_GENERATION_RULES["multi_hop"]
+        # path (same free-form contract as single_hop/temporal/retention --
+        # {"question","answer","evidence_ids"}, no plan/formatter split)
+        # now does the composing directly from whatever the search-plan
+        # step above actually found, with the model free to abstain when
+        # nothing has a real connection worth asking about. One pool per
+        # dialog: the union of every current-anchor and retrieved-historical
+        # span across all of that dialog's raw_session_candidate_sets
+        # (deduplicated by span_id), so the model sees everything its own
+        # search turned up at once rather than one query's result in
+        # isolation.
+        for dialog_index, dialog in enumerate(dialog_inputs):
+            pool_by_id: Dict[str, dict] = {}
+            for pair in dialog["multihop_raw_candidate_sets"]:
+                for span in pair["spans"]:
+                    pool_by_id[str(span["span_id"])] = span
+            if not pool_by_id:
+                continue
+            # Current-session spans first, then retrieved-historical ones --
+            # dict-insertion order alone doesn't guarantee this (a query can
+            # surface a historical span before later current-turn spans get
+            # added), and the model should read "what's happening now"
+            # before "what was found by searching the past."
+            pool = [
+                span for span in pool_by_id.values()
+                if span.get("source_kind") == "current"
+            ] + [
+                span for span in pool_by_id.values()
+                if span.get("source_kind") != "current"
+            ]
+            if not any(span.get("source_kind") != "current" for span in pool):
+                continue  # nothing retrieved from an earlier session -- not multi-hop
+            dialog["multihop_planned_pairs"].append({
+                "pair_id": f"free_synthesis::{dialog['stream_id']}::{dialog['window_id']}",
+                "spans": pool,
+            })
+        self._last_graph_prepass_metrics[
+            "qprop/graph_dialogs_with_approved_plan"
+        ] = float(sum(
+            bool(dialog["multihop_planned_pairs"])
+            for dialog in dialog_inputs
+        ))
 
         rows, tasks = [], []
         for dialog in dialog_inputs:
@@ -8127,7 +7747,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     base_seed=self.data_seed,
                 )),
                 capacities={
-                    "multi_hop": len(multihop_bundles),
+                    # 2026-09-03: no cap for multi_hop any more. This cap
+                    # existed to stop the OLD plan-based architecture from
+                    # duplicating one of several scarce pre-paired
+                    # (current-anchor, historical-hit) bundles -- each
+                    # bundle really was one opportunity. The free-synthesis
+                    # redesign collapsed that into ONE combined pool per
+                    # dialog (dialog["multihop_planned_pairs"] now holds at
+                    # most a single entry), so this cap silently capped
+                    # every feasible window to exactly 1 multi_hop slot
+                    # regardless of stage4_quota, starving supply to ~5.5%
+                    # of candidates instead of its configured 40% share
+                    # (see program.md 2026-09-03 "v12 result" entry). One
+                    # combined pool supports many distinct questions from
+                    # independent temperature-sampled attempts, the same
+                    # way temporal/single_hop's whole-session pool already
+                    # does uncapped -- see program.md 2026-09-03 "DECISION:
+                    # remove graph/relation multi-hop machinery".
                     "retention": len(retention_bundles),
                 },
             )
@@ -8171,40 +7807,29 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 evidence_bundle_id = None
                 evidence_bundle_metadata = {}
                 if qtype == "multi_hop":
-                    # Rotate over LLM-selected raw-session query/hit pairs. The
-                    # semantic planner still must approve each pair and may
-                    # abstain; retrieval rank is never treated as a relation.
+                    # 2026-09-03: free-synthesis replacement for the
+                    # disabled graph/relation-kind pipeline -- see the
+                    # dialog["multihop_planned_pairs"] construction above.
+                    # One bundle per dialog (the full deduplicated union of
+                    # everything the search-plan step found), not a
+                    # per-pair rotation: the model needs to see everything
+                    # it turned up at once to freely judge what, if
+                    # anything, has a real connection worth asking about --
+                    # a single query's isolated hit set can't support that
+                    # judgment. Every span (current AND historical) is fully
+                    # citable context, exactly like every other qtype's
+                    # evidence pool; nothing hidden, nothing pre-selected.
                     bundle = multihop_bundles[
                         bundle_cursor[qtype] % len(multihop_bundles)
                     ]
                     bundle_cursor[qtype] += 1
                     spans = [dict(span) for span in bundle["spans"]]
-                    context_spans = [
-                        dict(span) for span in spans
-                        if span.get("source_kind") == "current"
-                    ]
+                    context_spans = list(spans)
                     evidence_bundle_id = bundle["pair_id"]
                     evidence_bundle_metadata = {
-                        "generation_source": "exact_prefix_sessions_only",
+                        "generation_source": "raw_session_free_synthesis",
                         "learned_memory_used_for_generation": False,
                         "search_status": dialog["multihop_search_status"],
-                        "search_index": int(bundle.get("search_index", 0)),
-                        # Grouped ranked-hit sets deliberately have no single
-                        # retrieval rank; the semantic planner chooses one of
-                        # their E-labels. Keep the legacy numeric artifact
-                        # field stable without calling int(None).
-                        "search_rank": int(bundle.get("search_rank") or 0),
-                        "search_query": str(bundle.get("search", {}).get("query", "")),
-                        "search_current_fact": str(
-                            bundle.get("search", {}).get("current_fact", "")
-                        ),
-                        "refinement_round": int(
-                            bundle.get("refinement_round", 0)
-                        ),
-                        "refinement_of_pair_id": bundle.get(
-                            "refinement_of_pair_id"
-                        ),
-                        "refine_status": bundle.get("refine_status"),
                         "raw_pair_count": len(raw_multihop_bundles),
                         "semantic_plan_count": len(multihop_bundles),
                     }
@@ -8263,44 +7888,41 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 required_evidence_ids = coverage_target_for_qtype(
                     qtype, spans, {}, rng,
                 )
-                if qtype == "multi_hop":
-                    # Every allocated multi-hop bundle already passed the
-                    # semantic-plan prepass. The final candidate trajectory is
-                    # therefore only the answer-hiding formatter; semantic
-                    # content and citations remain immutable in task metadata.
-                    # bundle["literal_plan"] holds either architecture's
-                    # approved plan (the graph pipeline's variable-arity dict
-                    # reuses this same key -- see program.md 2026-08-29 "DECISION:
-                    # wire the graph multihop architecture" for why); both
-                    # graph_format_prompt and literal_multihop_format_prompt
-                    # take the identical (plan, spans) shape.
-                    if bundle.get("generation_architecture") == "raw_session_graph_discovery":
-                        format_prompt = graph.graph_format_prompt(bundle["literal_plan"], spans)
-                    else:
-                        format_prompt = literal_multihop_format_prompt(bundle["literal_plan"], spans)
-                    row = literal_multihop_generation_row(
-                        format_prompt,
-                        index=len(rows), window_id=wid, stream_id=stream_id,
-                        qtype=qtype, stage="literal_question_formatter",
-                    )
-                else:
-                    row = build_proposer_row(
-                        wid, stream_id, qtype, spans, index=len(rows),
-                        memory_text=None, context_spans=context_spans,
-                        composition_mode=composition_mode,
-                        required_evidence_ids=required_evidence_ids,
-                    )
-                    row["prompt"][1]["content"] += self._qproposer_reward_contract()
+                # 2026-09-03: multi_hop now goes through the same
+                # free-form build_proposer_row/SESSION_PROMPT path as every
+                # other qtype -- no plan/formatter split, no relation_kind.
+                # See the disabled-architecture note above
+                # dialog["multihop_planned_pairs"] construction.
+                row = build_proposer_row(
+                    wid, stream_id, qtype, spans, index=len(rows),
+                    memory_text=None, context_spans=context_spans,
+                    composition_mode=composition_mode,
+                    required_evidence_ids=required_evidence_ids,
+                )
+                row["prompt"][1]["content"] += self._qproposer_reward_contract()
                 rows.append(row)
                 tasks.append({"window_id": wid, "stream_id": stream_id, "qtype": qtype,
                               "spans": spans, "sessions": prefix + new,
                               "distance_by_span": span_distance,
                               "cited_evidence": context_spans is not None,
+                              "context_spans": context_spans,
+                              "required_evidence_ids": list(required_evidence_ids),
                               "composition_mode": composition_mode,
                               "evidence_bundle_id": evidence_bundle_id,
                               "evidence_bundle_metadata": evidence_bundle_metadata,
+                              # 2026-09-03: hardcoded, not read from
+                              # self.multi_hop_cfg["generation_architecture"]
+                              # -- that config value may still say
+                              # raw_session_graph_discovery/open_category in
+                              # existing launch scripts, which would make
+                              # _gate_proposals's planned_multihop_architecture
+                              # check try the disabled plan-based parsing
+                              # path (expecting a literal_plan/
+                              # literal_plan_status this task no longer has)
+                              # instead of the generic parse_candidate_details
+                              # path every other qtype already uses.
                               "generation_architecture": (
-                                  self.multi_hop_cfg["generation_architecture"]
+                                  "raw_session_free_synthesis"
                                   if qtype == "multi_hop" else "one_shot"
                               ),
                               "literal_plan_response": (
@@ -8360,86 +7982,141 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             first_gen.select_idxs([candidate_index])
             for candidate_index in range(len(tasks))
         ]
-        for candidate_index, (task, response) in enumerate(
-            zip(tasks, first_responses)
-        ):
-            if task["qtype"] != "multi_hop":
-                continue
-            formatter_status, _question, _answer, _evidence_ids = (
-                parse_planned_multihop_candidate(
-                    response,
-                    task["literal_plan"],
-                    task.get("generation_architecture"),
-                )
-            )
-            task["literal_formatter_status"] = formatter_status
-            task["literal_formatter_attempts"] = [{
-                "attempt": 0,
-                "status": formatter_status,
-                "response": response,
-            }]
+        # 2026-09-04: the plan-based formatter-retry step (which restored a
+        # semantic plan's hidden answer/citations into a question-only
+        # formatter response) is removed completely along with the rest of
+        # the plan-based architectures -- free-synthesis candidates use the
+        # same generic parse_candidate_details path as every other qtype,
+        # with no separate formatter pass. See program.md 2026-09-03
+        # "DECISION: remove graph/relation multi-hop machinery" and
+        # 2026-09-04 "code review" entries.
 
-        # Formatter-only retries are safe: the already-approved semantic plan,
-        # answer, citations, subjects, and shared scope cannot change.  This
-        # recovers JSON/answer-leak wording failures without allowing a failed
-        # evidence pair to manufacture a new relation during a retry.
-        for attempt in range(1, self.multi_hop_cfg["formatter_retries"] + 1):
-            pending = [
-                index for index, task in enumerate(tasks)
-                if task["qtype"] == "multi_hop"
-                and task.get("literal_formatter_status") != "parsed"
-            ]
-            if not pending:
-                break
-            def _format_repair_prompt(index):
-                task = tasks[index]
-                if task.get("generation_architecture") == "raw_session_graph_discovery":
-                    return graph.graph_format_repair_prompt(
-                        task["literal_plan"], task["spans"],
-                        failure=task["literal_formatter_status"], attempt=attempt,
+        # 2026-09-03: temporal/single_hop/multi_hop diversity retry -- see
+        # program.md 2026-09-03 entries. temporal/single_hop's evidence pool
+        # is identical on every independent attempt (unlike retention,
+        # which draws a different bundle per attempt via bundle_cursor
+        # above), so temperature-sampled attempts against the same window
+        # routinely converged on the literal same question (measured: 3-4
+        # of 8 dialogs per step with ALL candidates textually identical,
+        # even at raised temperature -- a temperature-only fix was tested
+        # and did not help). multi_hop joined this group once its slot cap
+        # was removed (program.md 2026-09-03 "v12 result" -- it used to be
+        # capped at 1 attempt per window via bundle_cursor/len(bundles), so
+        # duplication was structurally impossible; now it can draw several
+        # independent attempts against the same one combined pool, the
+        # same shape of risk temporal/single_hop already had). Each retry
+        # round shows the model what every OTHER candidate in its group
+        # currently reads (its own real generated output, updated after
+        # each round), and asks for something genuinely different -- every
+        # turn stays fully citable, nothing about what to ask is suggested
+        # or restricted. Lightweight duplicate check only (regex question-
+        # text extraction, same exact-text + 0.7 Jaccard test as
+        # select_diverse_questions); the full gate pipeline still runs
+        # exactly once, downstream, on whichever response (original or the
+        # last retry) ends up here.
+        #
+        # A single retry pass measurably helped temporal/single_hop but did
+        # not eliminate the problem (14/16 window/qtype groups with a
+        # duplicate at step 1, 10/16 at step 2 of the live v11 check -- see
+        # program.md). Looping up to _QPROP_DIVERSITY_RETRY_MAX_ROUNDS
+        # bounded rounds lets a candidate that still collides after one
+        # retry get another chance, rather than accepting the first
+        # retry's result unconditionally.
+        _QPROP_DIVERSITY_RETRY_MAX_ROUNDS = 3
+        diversity_groups: Dict[tuple, List[int]] = {}
+        for candidate_index, task in enumerate(tasks):
+            if task["qtype"] in ("temporal", "single_hop", "multi_hop"):
+                diversity_groups.setdefault(
+                    (task["window_id"], task["qtype"]), []
+                ).append(candidate_index)
+
+        def _extract_question(response: str) -> Optional[str]:
+            match = re.search(r'"question"\s*:\s*"((?:[^"\\]|\\.)*)"', response)
+            return " ".join(match.group(1).split()) if match else None
+
+        def _extract_answer(response: str) -> Optional[str]:
+            match = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', response)
+            return " ".join(match.group(1).split()) if match else None
+
+        current_responses: Dict[int, str] = dict(enumerate(first_responses))
+        for round_index in range(1, _QPROP_DIVERSITY_RETRY_MAX_ROUNDS + 1):
+            diversity_retry_indices: List[int] = []
+            for indices in diversity_groups.values():
+                seen_texts: List[str] = []
+                seen_tokens: List[set] = []
+                seen_answers: List[str] = []
+                for candidate_index in indices:
+                    response = current_responses[candidate_index]
+                    question = _extract_question(response)
+                    if not question:
+                        continue
+                    tokens = set(re.findall(r"\w+", question.lower()))
+                    # A paraphrase can score well under the question-text
+                    # Jaccard threshold while asking the identical
+                    # underlying fact -- live data showed 5 differently
+                    # worded questions in one window all resolving to the
+                    # same answer ("Boston parks") (program.md 2026-09-03
+                    # "v12 result -- supply fix verified"). An exact
+                    # normalized-answer match within the same window/qtype
+                    # group is a much stronger duplicate signal than
+                    # question wording overlap for exactly this case.
+                    answer = _extract_answer(response)
+                    normalized_answer = (
+                        " ".join(answer.lower().split()) if answer else None
                     )
-                return literal_multihop_format_repair_prompt(
-                    task["literal_plan"], task["spans"],
-                    failure=task["literal_formatter_status"], attempt=attempt,
-                )
-            retry_rows = [
-                literal_multihop_generation_row(
-                    _format_repair_prompt(index),
-                    index=row_index,
-                    window_id=tasks[index]["window_id"],
-                    stream_id=tasks[index]["stream_id"],
-                    qtype="multi_hop",
-                    stage=f"literal_question_formatter_retry_{attempt}",
-                )
-                for row_index, index in enumerate(pending)
-            ]
-            retry_batch = self._prepare_solving_batch_from_data(retry_rows)
-            retry_gen = self._generate_role_trajectories(
-                retry_batch, timing_raw,
-                phase=f"qproposer_format_retry_{attempt}", n=1,
+                    is_dup = (
+                        question in seen_texts
+                        or any(
+                            len(tokens & prev) / max(1, len(tokens | prev)) >= 0.7
+                            for prev in seen_tokens
+                        )
+                        or (
+                            normalized_answer is not None
+                            and normalized_answer in seen_answers
+                        )
+                    )
+                    if is_dup:
+                        diversity_retry_indices.append(candidate_index)
+                    else:
+                        seen_texts.append(question)
+                        seen_tokens.append(tokens)
+                        if normalized_answer is not None:
+                            seen_answers.append(normalized_answer)
+
+            if not diversity_retry_indices:
+                break
+
+            retry_rows = []
+            for row_index, candidate_index in enumerate(diversity_retry_indices):
+                task = tasks[candidate_index]
+                group_key = (task["window_id"], task["qtype"])
+                prior_questions = [
+                    q for q in (
+                        _extract_question(current_responses[i])
+                        for i in diversity_groups[group_key] if i != candidate_index
+                    ) if q
+                ]
+                retry_rows.append(build_proposer_row(
+                    task["window_id"], task["stream_id"], task["qtype"],
+                    task["spans"], index=row_index,
+                    context_spans=task["context_spans"],
+                    composition_mode=task["composition_mode"],
+                    required_evidence_ids=task["required_evidence_ids"],
+                    prior_attempt_questions=prior_questions,
+                ))
+            diversity_retry_batch = self._prepare_solving_batch_from_data(retry_rows)
+            diversity_retry_gen = self._generate_role_trajectories(
+                diversity_retry_batch, timing_raw,
+                phase=f"qproposer_diversity_retry_{round_index}", n=1,
                 temperature=self.qprop_temperature,
             )
             retry_responses = self.tokenizer.batch_decode(
-                retry_gen.batch["responses"], skip_special_tokens=True
+                diversity_retry_gen.batch["responses"], skip_special_tokens=True
             )
-            for row_index, (candidate_index, response) in enumerate(
-                zip(pending, retry_responses)
-            ):
-                task = tasks[candidate_index]
-                status, _question, _answer, _evidence_ids = (
-                    parse_planned_multihop_candidate(
-                        response,
-                        task["literal_plan"],
-                        task.get("generation_architecture"),
-                    )
-                )
-                task["literal_formatter_status"] = status
-                task["literal_formatter_attempts"].append({
-                    "attempt": attempt,
-                    "status": status,
-                    "response": response,
-                })
-                final_rows[candidate_index] = retry_gen.select_idxs([row_index])
+            for row_index, candidate_index in enumerate(diversity_retry_indices):
+                final_rows[candidate_index] = diversity_retry_gen.select_idxs([row_index])
+                current_responses[candidate_index] = retry_responses[row_index]
+
         return DataProto.concat(final_rows), tasks
 
     def _solver_verify_gates_abc(
@@ -8512,8 +8189,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             chronological_spans, render_search_result_json, render_spans,
         )
         from quarl.memsp.multihop_literal import (
-            LITERAL_RELATION_KINDS,
-            composition_endpoint_spans,
             configure_raw_session_dense_retriever,
             search_raw_turns,
         )
@@ -8621,41 +8296,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             add_record("c", k, eid_c, [], question)
 
             if getattr(self, "qprop_enable_gate_mh", False) and spec.get("qtype") == "multi_hop":
-                literal_plan = dict(
-                    (spec.get("base") or {}).get("literal_plan") or {}
-                )
-                # raw_session_graph_discovery plans compose 2..N nodes and
-                # carry one relation_kind PER EDGE under edge_literal_plans
-                # (see multihop_graph.parse_graph_plan), not a single
-                # top-level relation_kind -- that scalar shape only exists
-                # for the older raw_session_literal_plan_then_format
-                # architecture's exactly-one-edge plans. Falling back to
-                # [literal_plan] when edge_literal_plans is absent keeps the
-                # literal architecture's behavior here byte-for-byte
-                # unchanged (a single-element loop over the same dict the
-                # old code checked directly).
-                edge_plans = literal_plan.get("edge_literal_plans") or [literal_plan]
-                for edge_index, edge_plan in enumerate(edge_plans):
-                    proposed_relation = str(edge_plan.get("relation_kind", ""))
-                    if proposed_relation not in LITERAL_RELATION_KINDS:
-                        raise RuntimeError(
-                            "multi-hop candidate has no valid immutable relation_kind: "
-                            f"candidate={k}, edge={edge_index}, "
-                            f"relation={proposed_relation!r}"
-                        )
-                    eid_comp = (
-                        f"qpropverifyMHComposition::"
-                        f"{getattr(self, 'memory_namespace', self.run_namespace)}::"
-                        f"{spec['stream_id']}::s{self.global_steps}::k{k}::"
-                        f"edge{edge_index}"
-                    )
-                    composition_spans = composition_endpoint_spans(
-                        edge_plan, combined_a
-                    )
-                    add_record(
-                        "comp", k, eid_comp, composition_spans, question,
-                        removed_span_id=f"__edge{edge_index}",
-                    )
+                # 2026-09-04: the per-edge relation_kind/composition-
+                # preflight check (which only applied to the now-removed
+                # plan-based architectures) is gone -- see program.md
+                # 2026-09-03 "DECISION: remove graph/relation multi-hop
+                # machinery" and 2026-09-04 "code review" entries. The
+                # leave-one-out "mh" ablation below (remove each cited
+                # span, verify the answer is no longer supported) already
+                # provides real per-span necessity verification for every
+                # multi_hop candidate, and never depended on relation_kind.
                 for removed in spec["spans"]:
                     remaining = [
                         span for span in spec["spans"]
@@ -9187,25 +8836,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     all(item["candidate_support_contract_valid_samples"])
                     for item in ablations
                 )
-                composition = composition_checks.get(k)
-                if composition is None:
-                    raise RuntimeError(
-                        f"gate_MH composition audit missing for candidate {k}"
-                    )
+                # 2026-09-04: the "comp" relation_kind/endpoint audit (which
+                # only ever applied to the now-removed plan-based
+                # architectures) is gone -- see program.md 2026-09-03
+                # "DECISION: remove graph/relation multi-hop machinery" and
+                # 2026-09-04 "code review" entries. The leave-one-out "mh"
+                # ablation above already verifies every cited span is
+                # necessary, without depending on relation_kind.
                 results["mh"][k] = {
                     "passed": (
                         all_contract_valid
                         and maximum < self.qprop_verification_f1_threshold
-                        and composition["passed"]
                     ),
                     "max_ablation_candidate_support_score": maximum,
                     "all_ablation_answer_contracts_valid": all_contract_valid,
                     "threshold": self.qprop_verification_f1_threshold,
                     "ablations": ablations,
-                    "composition": composition,
-                    "verification_mode": (
-                        "exact_endpoint_composition_plus_context_leave_one_out"
-                    ),
+                    "verification_mode": "context_leave_one_out_only",
                 }
         # A/B audit the question and answer it before the candidate is
         # disclosed. Partial answer-token similarity remains deliberately
@@ -9273,89 +8920,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # against exactly the turns it cited, not the pool it was offered.
             cites = t["qtype"] == "multi_hop" or t.get("cited_evidence", False)
             labels = evidence_label_map(t["spans"]) if cites else None
-            generation_architecture = t.get("generation_architecture")
-            planned_multihop_architecture = (
-                t["qtype"] == "multi_hop"
-                and generation_architecture in {
-                    "raw_session_literal_plan_then_format",
-                    "raw_session_graph_discovery",
-                }
+            # 2026-09-04: the plan-based architectures (literal_plan_then_
+            # format, graph_discovery, open_category) are removed
+            # completely -- every multi_hop task's generation_architecture
+            # is hardcoded to raw_session_free_synthesis regardless of
+            # config, so it always goes through the same generic
+            # parse_candidate_details path every other qtype already uses.
+            # See program.md 2026-09-03 "DECISION: remove graph/relation
+            # multi-hop machinery" and 2026-09-04 "code review" entries.
+            q, a, evidence_ids = parse_candidate_details(
+                responses[k],
+                qtype=t["qtype"],
+                allowed_evidence_ids=set(span_by_id),
+                evidence_label_map=labels,
+                require_evidence=cites,
             )
-            if planned_multihop_architecture:
-                plan_status = t.get("literal_plan_status")
-                plan = t.get("literal_plan") or {}
-                if plan_status != "planned":
-                    base = {
-                        "distance": 0,
-                        "infeasible_qtypes": t["infeasible_qtypes"],
-                        "raw_response": raw_responses[k],
-                        "parsed_response": responses[k],
-                        "literal_plan_response": t.get(
-                            "literal_plan_response", ""
-                        ),
-                        "literal_plan_status": plan_status,
-                        "literal_plan": plan,
-                        "literal_composition_preflight": dict(
-                            t.get("literal_composition_preflight") or {}
-                        ),
-                        "generation_architecture": t.get(
-                            "generation_architecture"
-                        ),
-                        "stream_id": t["stream_id"],
-                        "window_id": t["window_id"],
-                        "composition_mode": t.get("composition_mode"),
-                        "evidence_bundle_id": t.get("evidence_bundle_id"),
-                        "evidence_bundle_metadata": dict(
-                            t.get("evidence_bundle_metadata", {})
-                        ),
-                        "required_evidence_ids": [],
-                        "selected_evidence_ids": [],
-                        "source_spans": [],
-                        "candidate_evidence_pool": [
-                            dict(span) for span in t["spans"]
-                        ],
-                        "retrieved_memory_ids": [],
-                        "retrieved_memory_candidate_count": t[
-                            "retrieved_memory_candidate_count"
-                        ],
-                        "retrieved_memory_global_limit": t[
-                            "retrieved_memory_global_limit"
-                        ],
-                        "retrieved_memory_global_ids": [],
-                        "retrieved_memory_global_candidate_count": int(
-                            t.get("retrieved_memory_global_candidate_count", 0)
-                        ),
-                    }
-                    return k, None, {
-                        "valid": False,
-                        "q": None,
-                        "a": None,
-                        "qtype": t["qtype"],
-                        "reject_stage": None,
-                        "selection_stage": (
-                            "abstained_no_valid_question"
-                            if plan_status == "abstained"
-                            else "literal_plan_contract"
-                        ),
-                        "quality_rejected": False,
-                        "relabeled": False,
-                        "gates": {},
-                        **base,
-                    }
-                format_status, q, a, evidence_ids = (
-                    parse_planned_multihop_candidate(
-                        responses[k], plan, generation_architecture
-                    )
-                )
-                t["literal_formatter_status"] = format_status
-            else:
-                q, a, evidence_ids = parse_candidate_details(
-                    responses[k],
-                    qtype=t["qtype"],
-                    allowed_evidence_ids=set(span_by_id),
-                    evidence_label_map=labels,
-                    require_evidence=cites,
-                )
             selected_spans = (
                 [span_by_id[span_id] for span_id in evidence_ids]
                 if cites and q else t["spans"]

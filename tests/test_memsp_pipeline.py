@@ -17,7 +17,9 @@ from quarl.memsp.stage2_prompts import (
     WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_JSON_SCHEMA,
     WRITER_OPS_TEMPLATE,
     apply_ops_locally,
-    attach_provenance, canonicalize_relative_date, entry_to_add_seed_op,
+    attach_provenance, canonicalize_relative_date, drop_invalid_target_ops,
+    entry_to_add_seed_op,
+    merge_structured_entry,
     normalize_entry, parse_ops, retrieve_entries,
     solver_view, update_retention_score, validate_operation_targets,
     validate_update, writer_ops_messages, writer_output_contract_text,
@@ -42,10 +44,16 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     _parse_candidate_verdict,
     _parse_question_quality_verdict,
     fixed_validation_snapshots,
+    _bootstrap_candidate_rejection_reason,
+    evidence_session_number,
     grouped_stage4_question_sources,
+    load_hidden_writer_replay_bank,
+    prefix_challenger_passes_promotion_gate,
     qproposer_update_indices,
     role_update_order_for_step,
     select_prefix_candidate,
+    select_prefix_candidate_first_valid,
+    select_hidden_writer_replay,
     selfplay_dialog_indices,
     solver_search_messages,
     stable_int_seed,
@@ -1637,8 +1645,6 @@ def test_solver_verify_multihop_requires_every_cited_span():
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<answer>wrong</answer>",
-                "<scope_link>linked</scope_link>"
-                "<relation>state_progression</relation>",
                 "<answer>wrong</answer>",
                 "<answer>wrong</answer>",
             ]
@@ -1679,27 +1685,18 @@ def test_solver_verify_multihop_requires_every_cited_span():
     ]
     parsed = {0: {
         "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
-        "relation_kind": "state_progression",
         "spans": spans, "sessions": [], "stream_id": "stream",
         "rng": random.Random(0),
-        "base": {"literal_plan": {
-            "relation_kind": "state_progression",
-            "historical_support_quote": "The dog is Rex.",
-            "current_support_quote": "Rex won.",
-            "selected_spans": [
-                {"span_id": "s1:1", "source_kind": "historical"},
-                {"span_id": "s2:1", "source_kind": "current"},
-            ],
-        }},
+        "base": {},
     }}
 
     _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    # The hidden composition audit has no candidate-disclosed support pass;
-    # support rows cover A/B/C plus the two leave-one-out ablations.
+    # Support rows cover A/B/C plus the two leave-one-out ablations -- no
+    # relation_kind/composition audit any more (program.md 2026-09-03
+    # "DECISION: remove graph/relation multi-hop machinery").
     assert len(state["records"]) == 5
     assert mh[0]["passed"] is True
-    assert mh[0]["composition"]["passed"] is True
     assert mh[0]["all_ablation_answer_contracts_valid"] is True
     assert len(mh[0]["ablations"]) == 2
 
@@ -1719,8 +1716,6 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<answer>wrong</answer>",
-                "<scope_link>linked</scope_link>"
-                "<relation>state_progression</relation>",
                 "<think>never finished",
                 "<answer>wrong</answer>",
             ]
@@ -1760,278 +1755,15 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
     ]
     parsed = {0: {
         "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
-        "relation_kind": "state_progression",
         "spans": spans, "sessions": [], "stream_id": "stream",
         "rng": random.Random(0),
-        "base": {"literal_plan": {
-            "relation_kind": "state_progression",
-            "historical_support_quote": "The dog is Rex.",
-            "current_support_quote": "Rex won.",
-            "selected_spans": [
-                {"span_id": "s1:1", "source_kind": "historical"},
-                {"span_id": "s2:1", "source_kind": "current"},
-            ],
-        }},
+        "base": {},
     }}
 
     _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
 
     assert mh[0]["passed"] is False
     assert mh[0]["all_ablation_answer_contracts_valid"] is False
-
-
-def test_solver_verify_multihop_graph_requires_every_edge_composition():
-    # raw_session_graph_discovery candidates carry one relation_kind PER EDGE
-    # under literal_plan["edge_literal_plans"], not the single top-level
-    # relation_kind the older literal architecture's plans have. Gate MH must
-    # run its composition audit once per edge and require ALL of them to
-    # pass -- a naive port that just overwrote a single composition_checks[k]
-    # entry per solver-batch row would let a later passing edge silently
-    # erase an earlier failing edge's result. Order the failing edge FIRST
-    # and the passing edge SECOND so that exact overwrite bug (last-write-
-    # wins) would report `passed=True` here; the correct AND-across-edges
-    # aggregation must still report `passed=False`.
-    state = {}
-
-    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
-        phase = "support" if "direct_verification_candidates" in kwargs else "evidence"
-        state["phase"] = phase
-        # The support-verification pass re-invokes this same fake with a
-        # smaller (comp-record-excluded) batch; only the evidence-phase
-        # call reflects every add_record() this candidate produced.
-        if phase == "evidence":
-            state["records"] = mem_records
-        return object(), []
-
-    def fake_generate(batch, timing_raw, **kwargs):
-        if state["phase"] == "evidence":
-            responses = [
-                "<verdict>Valid</verdict><answer>Rex</answer>",  # a
-                "<verdict>Valid</verdict><answer>Rex</answer>",  # b
-                "<answer>wrong</answer>",  # c
-                "<scope_link>none</scope_link>"
-                "<relation>state_progression</relation>",  # comp edge0: fails
-                "<scope_link>linked</scope_link>"
-                "<relation>explicit_causal_chain</relation>",  # comp edge1: passes
-                "<answer>wrong</answer>",  # mh without s1
-                "<answer>wrong</answer>",  # mh without s2
-                "<answer>wrong</answer>",  # mh without s3
-                "<answer>wrong</answer>",  # mh without s4
-            ]
-        else:
-            responses = [
-                "<answer>Correct</answer>",  # a
-                "<answer>Correct</answer>",  # b
-                "<answer>Incorrect</answer>",  # c
-                "<answer>Incorrect</answer>",  # mh without s1
-                "<answer>Incorrect</answer>",  # mh without s2
-                "<answer>Incorrect</answer>",  # mh without s3
-                "<answer>Incorrect</answer>",  # mh without s4
-            ]
-        return SimpleNamespace(
-            batch={"responses": responses},
-            non_tensor_batch={"extra_info": [
-                {"writer_idx": i} for i in range(len(responses))
-            ]},
-        )
-
-    class FakeTokenizer:
-        def batch_decode(self, responses, skip_special_tokens=True):
-            return responses
-
-    trainer = SimpleNamespace(
-        run_namespace="run-a", global_steps=1, data_seed=1,
-        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
-        qprop_verification_distractors=0,
-        qprop_verification_f1_threshold=0.5,
-        tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
-        _generate_solver_trajectories=fake_generate,
-    )
-    trainer._solver_verify_gates_abc = (
-        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
-    )
-    spans = [
-        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
-        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
-        {"span_id": "s3:1", "text": "Rex is brown.", "session_id": "s3", "timestamp": "t3"},
-        {"span_id": "s4:1", "text": "Brown dogs are fast.", "session_id": "s4", "timestamp": "t4"},
-    ]
-    parsed = {0: {
-        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
-        "relation_kind": "state_progression,explicit_causal_chain",
-        "spans": spans, "sessions": [], "stream_id": "stream",
-        "rng": random.Random(0),
-        "base": {"literal_plan": {
-            "edge_literal_plans": [
-                {
-                    "relation_kind": "state_progression",
-                    "historical_support_quote": "The dog is Rex.",
-                    "current_support_quote": "Rex won.",
-                    "selected_spans": [
-                        {"span_id": "s1:1", "source_kind": "historical"},
-                        {"span_id": "s2:1", "source_kind": "current"},
-                    ],
-                },
-                {
-                    "relation_kind": "explicit_causal_chain",
-                    "historical_support_quote": "Rex is brown.",
-                    "current_support_quote": "Brown dogs are fast.",
-                    "selected_spans": [
-                        {"span_id": "s3:1", "source_kind": "historical"},
-                        {"span_id": "s4:1", "source_kind": "current"},
-                    ],
-                },
-            ],
-        }},
-    }}
-
-    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
-
-    # 3 (a/b/c) + 2 (one comp record per edge) + 4 (one ablation per cited
-    # span) -- proves both edges were actually audited, not just one.
-    assert len(state["records"]) == 9
-    assert mh[0]["composition"]["passed"] is False
-    assert mh[0]["passed"] is False
-
-
-def test_solver_verify_multihop_graph_passes_when_every_edge_composes():
-    state = {}
-
-    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
-        phase = "support" if "direct_verification_candidates" in kwargs else "evidence"
-        state["phase"] = phase
-        # The support-verification pass re-invokes this same fake with a
-        # smaller (comp-record-excluded) batch; only the evidence-phase
-        # call reflects every add_record() this candidate produced.
-        if phase == "evidence":
-            state["records"] = mem_records
-        return object(), []
-
-    def fake_generate(batch, timing_raw, **kwargs):
-        if state["phase"] == "evidence":
-            responses = [
-                "<verdict>Valid</verdict><answer>Rex</answer>",  # a
-                "<verdict>Valid</verdict><answer>Rex</answer>",  # b
-                "<answer>wrong</answer>",  # c
-                "<scope_link>linked</scope_link>"
-                "<relation>state_progression</relation>",  # comp edge0: passes
-                "<scope_link>linked</scope_link>"
-                "<relation>explicit_causal_chain</relation>",  # comp edge1: passes
-                "<answer>wrong</answer>",  # mh without s1
-                "<answer>wrong</answer>",  # mh without s2
-                "<answer>wrong</answer>",  # mh without s3
-                "<answer>wrong</answer>",  # mh without s4
-            ]
-        else:
-            responses = [
-                "<answer>Correct</answer>",  # a
-                "<answer>Correct</answer>",  # b
-                "<answer>Incorrect</answer>",  # c
-                "<answer>Incorrect</answer>",  # mh without s1
-                "<answer>Incorrect</answer>",  # mh without s2
-                "<answer>Incorrect</answer>",  # mh without s3
-                "<answer>Incorrect</answer>",  # mh without s4
-            ]
-        return SimpleNamespace(
-            batch={"responses": responses},
-            non_tensor_batch={"extra_info": [
-                {"writer_idx": i} for i in range(len(responses))
-            ]},
-        )
-
-    class FakeTokenizer:
-        def batch_decode(self, responses, skip_special_tokens=True):
-            return responses
-
-    trainer = SimpleNamespace(
-        run_namespace="run-a", global_steps=1, data_seed=1,
-        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
-        qprop_verification_distractors=0,
-        qprop_verification_f1_threshold=0.5,
-        tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
-        _generate_solver_trajectories=fake_generate,
-    )
-    trainer._solver_verify_gates_abc = (
-        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
-    )
-    spans = [
-        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
-        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
-        {"span_id": "s3:1", "text": "Rex is brown.", "session_id": "s3", "timestamp": "t3"},
-        {"span_id": "s4:1", "text": "Brown dogs are fast.", "session_id": "s4", "timestamp": "t4"},
-    ]
-    parsed = {0: {
-        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
-        "relation_kind": "state_progression,explicit_causal_chain",
-        "spans": spans, "sessions": [], "stream_id": "stream",
-        "rng": random.Random(0),
-        "base": {"literal_plan": {
-            "edge_literal_plans": [
-                {
-                    "relation_kind": "state_progression",
-                    "historical_support_quote": "The dog is Rex.",
-                    "current_support_quote": "Rex won.",
-                    "selected_spans": [
-                        {"span_id": "s1:1", "source_kind": "historical"},
-                        {"span_id": "s2:1", "source_kind": "current"},
-                    ],
-                },
-                {
-                    "relation_kind": "explicit_causal_chain",
-                    "historical_support_quote": "Rex is brown.",
-                    "current_support_quote": "Brown dogs are fast.",
-                    "selected_spans": [
-                        {"span_id": "s3:1", "source_kind": "historical"},
-                        {"span_id": "s4:1", "source_kind": "current"},
-                    ],
-                },
-            ],
-        }},
-    }}
-
-    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
-
-    assert mh[0]["composition"]["passed"] is True
-    assert mh[0]["passed"] is True
-
-
-def test_solver_verify_multihop_graph_rejects_invalid_edge_relation_kind():
-    # An edge whose relation_kind isn't in the immutable whitelist must hard-
-    # reject the whole candidate, the same contract the old single-edge
-    # literal architecture enforced -- just applied per-edge now.
-    trainer = SimpleNamespace(
-        run_namespace="run-a", global_steps=1, data_seed=1,
-        qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
-    )
-    trainer._solver_verify_gates_abc = (
-        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
-    )
-    spans = [
-        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
-        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
-    ]
-    parsed = {0: {
-        "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
-        "relation_kind": "not_a_real_relation",
-        "spans": spans, "sessions": [], "stream_id": "stream",
-        "rng": random.Random(0),
-        "base": {"literal_plan": {
-            "edge_literal_plans": [
-                {
-                    "relation_kind": "not_a_real_relation",
-                    "historical_support_quote": "The dog is Rex.",
-                    "current_support_quote": "Rex won.",
-                    "selected_spans": [
-                        {"span_id": "s1:1", "source_kind": "historical"},
-                        {"span_id": "s2:1", "source_kind": "current"},
-                    ],
-                },
-            ],
-        }},
-    }}
-
-    with pytest.raises(RuntimeError, match="no valid immutable relation_kind"):
-        trainer._solver_verify_gates_abc(parsed, {})
 
 
 def test_solver_verify_gate_a_preserves_cited_provenance_when_passed():
@@ -2227,6 +1959,50 @@ def test_grouped_stage4_degrades_to_full_noop_when_entire_batch_has_zero_valid_q
     extras = [{"questions": json.dumps([])} for _ in range(2)]
     sources = grouped_stage4_question_sources(extras, [[]], writer_n=2)
     assert sources == [[], []]
+
+
+def test_hidden_writer_replay_is_writer_independent_and_temporally_eligible():
+    extras = [
+        {"stream_id": "conv", "k": 4, "j": 1},
+        {"stream_id": "conv", "k": 4, "j": 1},
+    ]
+    bank = {"conv": [
+        {"q": "old?", "a": "yes", "qtype": "retention", "evidence_ids": ["s2:1"]},
+        {"q": "future?", "a": "no", "qtype": "retention", "evidence_ids": ["s6:1"]},
+        {"q": "uncited?", "a": "no", "qtype": "single_hop", "evidence_ids": []},
+    ]}
+    selected = select_hidden_writer_replay(
+        bank, extras, writer_n=2, max_per_dialog=4, seed=7,
+    )
+    assert selected == [[{
+        "q": "old?", "a": "yes", "qtype": "retention",
+        "evidence_ids": ["s2:1"], "kind": "hidden_replay_reward",
+    }]]
+    assert evidence_session_number("s12:9") == 12
+    assert evidence_session_number("bad") is None
+
+
+def test_hidden_writer_replay_rejects_candidate_dependent_group_metadata():
+    with pytest.raises(ValueError, match="disagree"):
+        select_hidden_writer_replay(
+            {},
+            [
+                {"stream_id": "a", "k": 1, "j": 1},
+                {"stream_id": "b", "k": 1, "j": 1},
+            ],
+            writer_n=2, max_per_dialog=1, seed=0,
+        )
+
+
+def test_hidden_writer_replay_bank_loader_groups_valid_jsonl(tmp_path):
+    path = tmp_path / "bank.jsonl"
+    path.write_text(json.dumps({
+        "stream_id": "conv", "q": "q", "a": "a",
+        "qtype": "retention", "evidence_ids": ["s1:1"],
+    }) + "\n", encoding="utf-8")
+    bank = load_hidden_writer_replay_bank(str(path))
+    assert list(bank) == ["conv"]
+    assert bank["conv"][0]["q"] == "q"
 
 
 def test_selfplay_dialog_selection_never_depends_on_legacy_question_pool():
@@ -2433,7 +2209,13 @@ def test_local_ops_reject_duplicate_or_noncanonical_initial_ids():
         )
 
 
-def test_local_ops_reject_complete_transaction_targeting_its_own_add():
+def test_local_ops_drops_only_the_self_referential_ops_not_the_sibling_add():
+    """An id an ADD would allocate in THIS SAME response must not become a
+    valid UPDATE/DELETE target (an id is only addressable if it existed in
+    the pre-write bank) -- but per the 2026-09-02 fix, only the two
+    self-referential ops are dropped; the unrelated valid ADD still applies.
+    Previously this was an all-or-nothing rejection of the whole response;
+    see drop_invalid_target_ops's docstring for why that changed."""
     entries, next_id, stats = apply_ops_locally(
         [],
         [
@@ -2444,11 +2226,80 @@ def test_local_ops_reject_complete_transaction_targeting_its_own_add():
         budget_tokens=100,
         next_id_start=0,
     )
-    assert next_id == 0
-    assert entries == []
-    assert stats["applied"] == 0
+    assert next_id == 1
+    assert [entry["fact"] for entry in entries] == ["Alice moved to Munich."]
+    assert stats["applied"] == 1
+    assert stats["skipped_unknown_id"] == 2
+    assert stats["transaction_rejected"] == 0
+
+
+def test_drop_invalid_target_ops_matches_validate_operation_targets_when_clean():
+    ops = [
+        {"op": "add", "text": "x"},
+        {"op": "update", "id": "m1", "text": "y"},
+        {"op": "delete", "id": "m2"},
+    ]
+    kept, dropped = drop_invalid_target_ops(ops, {"m1", "m2"})
+    assert kept == ops
+    assert dropped == []
+    assert validate_operation_targets(ops, {"m1", "m2"}) is None
+
+
+def test_drop_invalid_target_ops_drops_unknown_id_keeps_siblings():
+    ops = [
+        {"op": "add", "text": "x"},
+        {"op": "update", "id": "m99", "text": "y"},
+        {"op": "delete", "id": "m1"},
+    ]
+    kept, dropped = drop_invalid_target_ops(ops, {"m1"})
+    assert kept == [ops[0], ops[2]]
+    assert dropped == [ops[1]]
+
+
+def test_drop_invalid_target_ops_drops_second_conflicting_target_keeps_first():
+    ops = [
+        {"op": "update", "id": "m1", "text": "first edit"},
+        {"op": "update", "id": "m1", "text": "second edit, same id again"},
+    ]
+    kept, dropped = drop_invalid_target_ops(ops, {"m1"})
+    assert kept == [ops[0]]
+    assert dropped == [ops[1]]
+
+
+def test_drop_invalid_target_ops_drops_delete_with_bad_absorbed_into():
+    ops = [
+        {"op": "add", "text": "keep me"},
+        {"op": "delete", "id": "m1", "absorbed_into": "m99"},
+    ]
+    kept, dropped = drop_invalid_target_ops(ops, {"m1"})
+    assert kept == [ops[0]]
+    assert dropped == [ops[1]]
+
+
+def test_local_ops_applies_valid_update_and_add_when_a_different_op_has_a_bad_id():
+    """Real shape of the round-6 finding: a response mixing several safe
+    ADDs with one risky UPDATE/DELETE must not lose the ADDs' credit just
+    because a different op in the same response names a bad id. The UPDATE
+    here differs only in a number so it merges in place (validate_update's
+    default, non-trust-mode contract) rather than being preserved as a
+    fresh ADD, keeping the scenario about the target-id fix specifically."""
+    old = [{"id": "m1", "text": "Alice has 2 cats."}]
+    entries, next_id, stats = apply_ops_locally(
+        old,
+        [
+            {"op": "add", "text": "Bob lives in Paris."},
+            {"op": "update", "id": "m1", "text": "Alice has 3 cats.",
+             "update_kind": "correction"},
+            {"op": "delete", "id": "m404"},
+        ],
+        budget_tokens=100,
+        next_id_start=1,
+    )
+    facts = sorted(entry["fact"] for entry in entries)
+    assert facts == ["Alice has 3 cats.", "Bob lives in Paris."]
+    assert stats["applied"] == 2
     assert stats["skipped_unknown_id"] == 1
-    assert stats["transaction_rejected"] == 1
+    assert stats["transaction_rejected"] == 0
 
 
 def test_local_ops_check_final_budget_after_delete_and_add_atomically():
@@ -2571,6 +2422,28 @@ def test_trust_content_update_applies_genuine_enrichment_directly():
     rendered = solver_view(applied[0])
     assert "Emily likes to play cricket" in rendered
     assert "CURRENT: Emily loves to play cricket with friends" in rendered
+
+
+def test_merge_structured_entry_bounds_history_to_most_recent_prior_state():
+    entry = {"id": "m1", "fact": "Alice lives in Boston", "source_sessions": [],
+              "source_span_ids": [], "history": []}
+    entry = merge_structured_entry(entry, {
+        "op": "update", "id": "m1", "update_kind": "progression",
+        "fact": "Alice lives in Denver", "source_sessions": [], "source_span_ids": [],
+    })
+    assert len(entry["history"]) == 1
+    entry = merge_structured_entry(entry, {
+        "op": "update", "id": "m1", "update_kind": "progression",
+        "fact": "Alice lives in Seattle", "source_sessions": [], "source_span_ids": [],
+    })
+    # A second UPDATE must not grow the charged/rendered size further --
+    # only the immediately-preceding state stays, the Boston state is gone.
+    assert len(entry["history"]) == 1
+    assert entry["history"][0]["fact"] == "Alice lives in Denver"
+    rendered = solver_view(entry)
+    assert "Boston" not in rendered
+    assert "SUPERSEDED: Alice lives in Denver" in rendered
+    assert "CURRENT: Alice lives in Seattle" in rendered
 
 
 def test_trust_content_update_still_rejects_empty_content():
@@ -2713,6 +2586,28 @@ def test_writer_working_set_dense_retriever_empty_query_falls_back_to_recent():
     hits = retrieve_entries(entries, "", topk=1, dense_retriever=fake)
     assert hits == [entries[-1]]
     assert fake.calls == []  # never invoked for an empty query
+
+
+def test_writer_working_set_dense_retriever_no_score_clears_floor_returns_empty():
+    # Changed 2026-09-02: this used to fall back to the newest topk entries
+    # even when nothing scored above min_score, contradicting rank()'s own
+    # contract ("an entry whose best similarity is still weak is dropped
+    # rather than returned anyway") -- an unrelated-but-recent entry shown
+    # to the writer is exactly the condition that can prompt a wrong-target
+    # UPDATE/DELETE. This is a genuinely different case from an EMPTY QUERY
+    # (tested above, unchanged): here the query is real but rank() itself
+    # found nothing eligible.
+    entries = [
+        {"id": "m1", "text": "Alice adopted a dog named Max."},
+        {"id": "m2", "text": "Bob moved to Munich."},
+        {"id": "m3", "text": "Caroline started pottery classes."},
+    ]
+    fake = _FakeDenseRetriever(order=[])  # nothing cleared min_score
+    hits = retrieve_entries(
+        entries, "a genuinely unrelated query", topk=1, dense_retriever=fake,
+    )
+    assert hits == []
+    assert fake.calls == ["a genuinely unrelated query"]
 
 
 def test_writer_ops_parser_rejects_unprompted_line_format_atomically():
@@ -2861,17 +2756,124 @@ def test_solver_aggregation_does_not_union_incidental_topical_events():
 
 def test_prefix_candidate_floor_is_enforced_not_observational():
     assert select_prefix_candidate(
-        [(0, 0.69, 0, 1000), (1, 0.5, 0, 2000)], 0.7
+        [(0, 0.69, 0, 1000, 5), (1, 0.5, 0, 2000, 5)], 0.7
     ) is None
     assert select_prefix_candidate(
-        [(0, 0.8, 0, 1000), (1, 0.7, 0, 2000)], 0.7
+        [(0, 0.8, 0, 1000, 5), (1, 0.7, 0, 2000, 5)], 0.7
     ) == 1
 
 
 def test_prefix_candidate_prefers_no_atomic_rejections_before_token_volume():
     assert select_prefix_candidate(
-        [(0, 0.9, 1, 3000), (1, 0.8, 0, 1800)], 0.7
+        [(0, 0.9, 1, 3000, 5), (1, 0.8, 0, 1800, 5)], 0.7
     ) == 1
+
+
+def test_bootstrap_selector_picks_first_valid_never_by_token_count():
+    # Candidate 1 has more tokens and clears the floor, but candidate 0 is
+    # first in generation order and also clears the floor -- bootstrap must
+    # pick 0, unlike select_prefix_candidate which would rank by tokens.
+    assert select_prefix_candidate_first_valid(
+        [(0, 0.75, 0, 500, 5), (1, 0.9, 0, 5000, 5)], 0.7
+    ) == 0
+
+
+def test_bootstrap_selector_skips_invalid_attempts_in_order():
+    assert select_prefix_candidate_first_valid(
+        [(0, 0.5, 0, 1000, 5), (1, 0.4, 0, 900, 5), (2, 0.8, 0, 200, 5)], 0.7
+    ) == 2
+
+
+def test_bootstrap_selector_returns_none_when_every_attempt_misses_floor():
+    assert select_prefix_candidate_first_valid(
+        [(0, 0.69, 0, 1000, 5), (1, 0.5, 0, 2000, 5)], 0.7
+    ) is None
+
+
+def test_bootstrap_selector_skips_a_contract_valid_but_empty_candidate():
+    # Candidate 0 clears the contract-validity floor but produced zero final
+    # entries -- structurally valid JSON is not enough on its own during
+    # bootstrap, since there's no incumbent to fall back to if this gets
+    # installed. Candidate 1 is genuinely healthy; bootstrap must skip 0.
+    assert select_prefix_candidate_first_valid(
+        [(0, 0.9, 0, 0, 0), (1, 0.75, 0, 800, 12)], 0.7
+    ) == 1
+
+
+def test_bootstrap_selector_skips_a_contract_valid_but_rejected_candidate():
+    # Candidate 0 clears the floor but had an atomically rejected session
+    # transaction; candidate 1 is clean. Bootstrap must skip 0.
+    assert select_prefix_candidate_first_valid(
+        [(0, 0.9, 1, 900, 8), (1, 0.75, 0, 800, 12)], 0.7
+    ) == 1
+
+
+def test_bootstrap_fails_when_every_candidate_is_valid_json_but_empty():
+    assert select_prefix_candidate_first_valid(
+        [(0, 1.0, 0, 0, 0), (1, 1.0, 0, 0, 0), (2, 1.0, 0, 0, 0)], 0.7
+    ) is None
+
+
+def test_bootstrap_rejection_reason_classifies_each_failure_mode():
+    assert _bootstrap_candidate_rejection_reason(0.5, 0, 10, 0.7) == "below_contract_floor"
+    assert _bootstrap_candidate_rejection_reason(0.9, 1, 10, 0.7) == "transaction_rejected"
+    assert _bootstrap_candidate_rejection_reason(0.9, 0, 0, 0.7) == "empty_memory"
+    assert _bootstrap_candidate_rejection_reason(0.9, 0, 10, 0.7) is None
+
+
+def test_promotion_gate_rejects_coverage_regression_beyond_tolerance():
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {
+            "transaction_rejections": 0, "final_entries": 10,
+            "emitted_source_span_coverage": 0.60,
+        },
+        incumbent_coverage=0.70,
+        tolerance=0.03,
+    )
+    assert passes is False
+    assert reason == "coverage_regression"
+
+
+def test_promotion_gate_allows_coverage_drop_within_tolerance():
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.68},
+        incumbent_coverage=0.70,
+        tolerance=0.03,
+    )
+    assert passes is True
+    assert reason == "promoted"
+
+
+def test_promotion_gate_rejects_any_transaction_rejection_regardless_of_coverage():
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 1, "final_entries": 10, "emitted_source_span_coverage": 0.95},
+        incumbent_coverage=0.10,
+        tolerance=0.03,
+    )
+    assert passes is False
+    assert reason == "transaction_rejected"
+
+
+def test_promotion_gate_rejects_empty_memory():
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 0, "final_entries": 0, "emitted_source_span_coverage": 1.0},
+        incumbent_coverage=0.10,
+        tolerance=0.03,
+    )
+    assert passes is False
+    assert reason == "empty_memory"
+
+
+def test_promotion_gate_passes_open_when_incumbent_coverage_unknown():
+    # No recorded incumbent coverage (e.g. a bookkeeping gap) must not block
+    # promotion on its own -- the structural checks still apply.
+    passes, reason = prefix_challenger_passes_promotion_gate(
+        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.01},
+        incumbent_coverage=None,
+        tolerance=0.03,
+    )
+    assert passes is True
+    assert reason == "promoted"
 
 
 def test_role_update_order_can_rotate_without_dropping_a_role():

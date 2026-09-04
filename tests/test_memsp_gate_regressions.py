@@ -498,7 +498,16 @@ def test_format_gate_rejects_prompt_local_excerpt_but_not_real_e3_entity():
     ) == "forbidden_evidence_label_reference"
 
 
-def test_multihop_prompt_does_not_teach_generic_change_wrappers():
+def test_multihop_prompt_requires_real_connection_not_shared_topic_alone():
+    """2026-09-03: multi_hop now goes through the same free-form
+    SESSION_PROMPT/QTYPE_GENERATION_RULES path as every other qtype (see
+    program.md 2026-09-03 "DECISION: remove graph/relation multi-hop
+    machinery") -- no separate MULTIHOP_PROMPT, no relation_kind taxonomy,
+    no phrasing bans on specific words like "changed"/"shifted". The
+    guardrail against a lazy "same topic mentioned twice" question is now
+    carried by asking for a genuinely worth-asking-about connection and
+    letting the model abstain, not by banning specific wrapper words.
+    """
     spans = [
         {
             "span_id": "s2:1", "session_id": "s2", "source_kind": "current",
@@ -514,10 +523,10 @@ def test_multihop_prompt_does_not_teach_generic_change_wrappers():
         composition_mode="evidence_driven",
     )["prompt"][1]["content"]
 
-    assert 'wording such as "earlier ... and later ..."' not in prompt
-    assert 'Do NOT use "changed", "shifted", "transitioned"' in prompt
-    assert "Two different projects, trips, events, activities, or people" in prompt
-    assert "Shared vocabulary alone is not coreference" in prompt
+    assert "The connection must be real, not just a shared topic" in prompt
+    assert "abstain" in prompt.lower()
+    assert "relation_kind" not in prompt
+    assert "relation label" not in prompt.lower()
 
 
 def test_gate_a_general_contract_covers_identity_coreference_and_completeness():

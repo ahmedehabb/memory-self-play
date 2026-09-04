@@ -479,6 +479,7 @@ def write(req: WriteRequest):
         # one accidental restatement. Every other op in the same transaction
         # still applies normally.
         skipped_near_duplicates = []
+        skipped_bad_target_ids = []
         # absorbed_into must name a survivor, not another id also being
         # deleted in this same transaction (order-independent: computed once
         # up front, not as edited_ids accumulates during the loop below).
@@ -551,10 +552,25 @@ def write(req: WriteRequest):
             elif op == "update":
                 if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
                     return reject({"ok": False, "error": f"update: invalid id {e.id!r}"})
+                # 2026-09-02: an unknown/conflicting target id used to reject
+                # the WHOLE transaction -- see drop_invalid_target_ops's
+                # docstring in stage2_prompts.py for the measured impact
+                # (round 6: writer op-kind share 98-100% ADD / ~0% DELETE /
+                # 0-2% UPDATE at every step of every arm, including the
+                # untrained step-0 base checkpoint). This now follows the
+                # same individual-skip precedent already used for a
+                # near-duplicate ADD a few lines above: drop only this one
+                # op, apply every other op in the transaction normally.
                 if e.id not in addressable_ids:
-                    return reject({"ok": False, "error": f"update: unknown id {e.id!r}"})
+                    skipped_bad_target_ids.append({
+                        "op": "update", "id": e.id, "reason": "unknown_id",
+                    })
+                    continue
                 if e.id in edited_ids:
-                    return reject({"ok": False, "error": f"conflicting target id {e.id!r}"})
+                    skipped_bad_target_ids.append({
+                        "op": "update", "id": e.id, "reason": "conflicting_target_id",
+                    })
+                    continue
                 fact = str(e.fact).strip() if e.fact is not None else ""
                 text = str(e.text).strip() if e.text is not None else ""
                 if not (fact or text):
@@ -606,10 +622,21 @@ def write(req: WriteRequest):
             elif op == "delete":
                 if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
                     return reject({"ok": False, "error": f"delete: invalid id {e.id!r}"})
+                # 2026-09-02: see the matching comment in the update branch
+                # above and drop_invalid_target_ops's docstring in
+                # stage2_prompts.py -- an unknown/conflicting target id (the
+                # delete's own id, or a bad absorbed_into reference) now
+                # drops only this one delete, never the whole transaction.
                 if e.id not in addressable_ids:
-                    return reject({"ok": False, "error": f"delete: unknown id {e.id!r}"})
+                    skipped_bad_target_ids.append({
+                        "op": "delete", "id": e.id, "reason": "unknown_id",
+                    })
+                    continue
                 if e.id in edited_ids:
-                    return reject({"ok": False, "error": f"conflicting target id {e.id!r}"})
+                    skipped_bad_target_ids.append({
+                        "op": "delete", "id": e.id, "reason": "conflicting_target_id",
+                    })
+                    continue
                 if (
                     e.fact or e.text or e.source_sessions or e.source_span_ids
                     or e.history or e.storage_kind
@@ -629,16 +656,24 @@ def write(req: WriteRequest):
                             "ok": False,
                             "error": f"delete: absorbed_into cannot equal id {e.id!r}",
                         })
+                    # A bad absorbed_into reference cannot be silently
+                    # dropped in favor of a bare delete -- that would lose
+                    # this entry's content instead of merging it, the exact
+                    # outcome absorbed_into exists to prevent. Skip the
+                    # whole delete op instead, same as an unknown/
+                    # conflicting id above.
                     if e.absorbed_into not in addressable_ids:
-                        return reject({
-                            "ok": False,
-                            "error": f"delete: unknown absorbed_into id {e.absorbed_into!r}",
+                        skipped_bad_target_ids.append({
+                            "op": "delete", "id": e.id,
+                            "reason": "unknown_absorbed_into_id",
                         })
+                        continue
                     if e.absorbed_into in delete_ids_in_transaction:
-                        return reject({
-                            "ok": False,
-                            "error": f"delete: absorbed_into {e.absorbed_into!r} is also being deleted",
+                        skipped_bad_target_ids.append({
+                            "op": "delete", "id": e.id,
+                            "reason": "conflicting_absorbed_into_id",
                         })
+                        continue
                     # Manual UPDATE+DELETE consolidation: this entry's content
                     # is judged fully redundant with (or just folded into, by
                     # a sibling UPDATE) the survivor. Capture it into the
@@ -708,6 +743,7 @@ def write(req: WriteRequest):
             "results": results,
             "total_tokens": total,
             "near_duplicates_skipped": skipped_near_duplicates,
+            "bad_target_ids_skipped": skipped_bad_target_ids,
             **_store_metadata(store),
         }
 

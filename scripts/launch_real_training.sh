@@ -159,16 +159,26 @@ export OUTPUT_ROOT=$CANONICAL_REPO/outputs
 export ACTOR_PATH
 export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
-# Fixed small train/val split (2026-08-30): the full 8-train/2-val split
-# used almost the entire 10-conversation corpus for training, leaving no
-# genuinely held-out conversations for a final, never-model-selected-on
-# test set. train=conv-30,43 (48 rows) / val=conv-26,49 (44 rows, same val
-# streams as every historical baseline in this repo) / test=the other 6
-# conversations (conv-41,42,44,47,48,50; stage4_small_writer_test.parquet)
-# held out entirely -- not read by any training launcher, only by a
-# separate final-evaluation pass. Every arm must use the same train/val
-# files for results to be comparable; do not override per-arm.
-export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_train.parquet}
+# Train/val split (2026-08-30, expanded 2026-09-01): the full 8-train/2-val
+# split used almost the entire 10-conversation corpus for training, leaving
+# no genuinely held-out conversations for a final, never-model-selected-on
+# test set -- val=conv-26,49 (44 rows, same val streams as every historical
+# baseline in this repo, kept fixed here on purpose so every result stays
+# comparable against B2 and everything since) was fixed then, and train
+# shrunk all the way down to conv-30,43 (48 rows) rather than partially.
+# 2026-09-01: only 2 training conversations turned out to be a real cause
+# of overfitting (B2's own diagnosis: val F1 flat across 20 steps because
+# training saw only conv-30/43 recombined). Expanded train to 5
+# conversations (conv-30,41,43,44,50 -- 138 rows, locomo_5train_conv30_
+# 41_43_44_50_full.parquet, the "_full" variant because it's the one that
+# actually covers every session-start window with no gaps, satisfying this
+# trainer's own hard check) while deliberately still keeping conv-42,47,48
+# genuinely locked and untouched (stage4_small_writer_test.parquet /
+# locomo_3test_conv42_47_48_locked.parquet) for a real, never-trained-on
+# final evaluation -- do not fold those three in too, that's exactly the
+# problem the original 8-train/2-val split had. Every arm must use the same
+# train/val files for results to be comparable; do not override per-arm.
+export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/locomo_5train_conv30_41_43_44_50_full.parquet}
 export VAL_FILE=${VAL_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_val.parquet}
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST
@@ -201,7 +211,23 @@ export WRITER_N=${WRITER_N:-4}
 export ROLLOUT_N=${ROLLOUT_N:-4}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
 export MAX_SEARCH_CALLS=3
-export PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-3}
+# 2026-09-02: was PREFIX_REFRESH_N_CANDIDATES=3 (best-of-3 by final token
+# count, for both bootstrap and every later refresh alike). Split into
+# separate bootstrap/challenger controls in train_s4_scratch.sh -- its own
+# defaults (bootstrap_max_attempts=3, matching this override's old
+# generation count so bootstrap reliability is unchanged; challenger_
+# attempts=1) are exactly the desired baseline here, so this real-training
+# launcher no longer needs to override either one. See that script's own
+# comment and program.md 2026-09-02 for the full rationale: with writer
+# behavior already ~98-100% ADD / ~0% DELETE / 0-2% UPDATE, ranking
+# refresh challengers by final token count structurally rewarded whichever
+# rollout hoarded the most text, not the most correct memory -- measured
+# consequence was LoCoMo source-span coverage falling 6-16 percentage
+# points from step 0 to step 20 across every completed round-6 arm.
+# Steady-state refresh now uses prefix_challenger_passes_promotion_gate
+# (memsp_ray_trainer.py) instead of ranking. Still open: prefix refresh
+# still decodes at temperature=0.0 when challenger_attempts==1, vs the
+# trainable writer's sampled rollouts.
 export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
 export SOLVER_REASON_ONLY_AFTER_SEARCH=1
 # train_s4_scratch.sh's own default is console,tensorboard,wandb -- unlike

@@ -78,6 +78,29 @@ python3 "$CODE_ROOT/examples/memsp/check_train_val_stream_overlap.py" \
 RUN_NAME=${RUN_NAME:-train_s4_scratch_control}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-${RUN_NAME#train_}}
 RESUME_MODE=${RESUME_MODE:-disable}
+# 2026-09-02: a disk-quota crash mid-checkpoint-save can truncate the (much
+# larger) optimizer shard while leaving the model shard intact and the
+# truncated file's on-disk SIZE unchanged from what a complete write would
+# have produced -- `torch.load` fails on it with "failed finding central
+# directory" only at actual load time, not from any size/existence check.
+# Exposed as an escape hatch for exactly that recovery: default preserves
+# normal resume behavior (load everything), override to e.g. "[model,extra]"
+# to skip a known-corrupted optimizer shard and let the optimizer
+# reinitialize from scratch rather than losing the run's model weights too.
+CHECKPOINT_LOAD_CONTENTS=${CHECKPOINT_LOAD_CONTENTS:-'[model,optimizer,extra]'}
+# Unbounded by upstream default (verl's max_actor_ckpt_to_keep=null) -- every
+# save_freq interval keeps a full ~92GB checkpoint (model+optimizer+extra x4
+# ranks) forever. 2026-09-02: this filled the shared /mnt/vast filesystem to
+# 0 bytes free mid-session, silently killing/hanging multiple concurrent
+# training runs (some crashed outright, others hung indefinitely in
+# futex_wait on a write that never completed -- no traceback, just a dead
+# training loop that still showed as a live process). verl's checkpoint
+# manager already rotates old local checkpoints via shutil.rmtree once a
+# save exceeds this count (verl/utils/checkpoint/fsdp_checkpoint_manager.py)
+# -- it was just never wired to a launcher default. Keep 2 (not 1) so a
+# resume always has a fallback if the very latest save is somehow bad.
+MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-2}
+MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-2}
 case "$RESUME_MODE" in
     disable) RESUME_FROM_PATH= ;;
     resume_path)
@@ -450,11 +473,15 @@ TRAIN_PROPOSER_UPDATES=${TRAIN_PROPOSER_UPDATES:-true}
 PREFIX_MAX_AGE_STEPS=${PREFIX_MAX_AGE_STEPS:-5}
 PPO_EPOCHS=${PPO_EPOCHS:-1}
 PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
-# Best-of-N refresh (2026-07-20): default 1 reproduces prior exact behavior
-# (temperature forced to 0.0 for a single candidate). Set >1 to draw multiple
-# independent full rollouts and keep the richest one that stays contract-valid,
-# guarding against one unlucky greedy sample being cached for a whole window.
-PREFIX_REFRESH_N_CANDIDATES=${PREFIX_REFRESH_N_CANDIDATES:-1}
+# 2026-09-02: replaced the single PREFIX_REFRESH_N_CANDIDATES (best-of-N by
+# final token count, for both bootstrap and every later refresh alike) with
+# two separate knobs -- see memsp_ray_trainer.py's __init__ comment for the
+# full rationale. Bootstrap (no incumbent cache exists yet) needs retries,
+# not ranking; steady-state refresh (an incumbent exists) needs a promotion
+# gate, not more candidates.
+PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS:-3}
+PREFIX_REFRESH_CHALLENGER_ATTEMPTS=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS:-1}
+PREFIX_REFRESH_COVERAGE_TOLERANCE=${PREFIX_REFRESH_COVERAGE_TOLERANCE:-0.03}
 PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
 PREFIX_REFRESH_JSON_SCHEMA=${PREFIX_REFRESH_JSON_SCHEMA:-true}
@@ -501,7 +528,14 @@ WRITER_RETRIEVAL_EMBEDDING_DEVICE=${WRITER_RETRIEVAL_EMBEDDING_DEVICE:-cpu}
 # attempts precede the trainable answer-hiding formatter. Keeping them as
 # explicit environment axes lets inference audits measure acceptance/cost before
 # committing a future H200 training recipe.
-MULTIHOP_GENERATION_ARCHITECTURE=${MULTIHOP_GENERATION_ARCHITECTURE:-raw_session_graph_discovery}
+# 2026-09-03: raw_session_free_synthesis is the only supported value now --
+# the plan/graph/relation-taxonomy architectures are disabled completely
+# (program.md 2026-09-03 "DECISION: remove graph/relation multi-hop
+# machinery"). This knob is effectively vestigial (multi_hop tasks are
+# hardcoded to raw_session_free_synthesis regardless of this value) but is
+# left wired so an explicit override doesn't silently do nothing without
+# explanation -- see memsp_ray_trainer.py's __init__ validation.
+MULTIHOP_GENERATION_ARCHITECTURE=${MULTIHOP_GENERATION_ARCHITECTURE:-raw_session_free_synthesis}
 MULTIHOP_SEARCHES_PER_WINDOW=${MULTIHOP_SEARCHES_PER_WINDOW:-3}
 MULTIHOP_HITS_PER_SEARCH=${MULTIHOP_HITS_PER_SEARCH:-6}
 MULTIHOP_SEARCH_SERIALIZATION_RETRIES=${MULTIHOP_SEARCH_SERIALIZATION_RETRIES:-1}
@@ -515,6 +549,20 @@ MULTIHOP_GRAPH_NODE_MAX_TOKENS=${MULTIHOP_GRAPH_NODE_MAX_TOKENS:-8192}
 MULTIHOP_GRAPH_EDGE_MAX_TOKENS=${MULTIHOP_GRAPH_EDGE_MAX_TOKENS:-6144}
 QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}  # ANTIPATTERNS.md #4
 QPROP_TEMPERATURE=${QPROP_TEMPERATURE:-0.8}
+# 2026-09-03: QPROP_TEMPERATURE above only reaches self_play.proposer.temperature,
+# which is NOT the sampling temperature the real single_hop/temporal/retention/
+# multi_hop-formatter generation call actually uses -- that call
+# (memsp_ray_trainer.py:9131, `_generate_role_trajectories(..., temperature=
+# self.qprop_temperature)`) reads `self.qprop_temperature = memsp.m7.get(
+# "temperature", 0.9)`, which had NO launcher exposure at all before this line
+# -- every run silently used the hardcoded 0.9 default with no way to test a
+# different value. Found while diagnosing why temporal/single_hop independent
+# generation attempts repeat the same literal question: their evidence pool is
+# byte-identical on every attempt (no per-attempt rng-driven variation, unlike
+# retention/multi_hop), so ALL diversity has to come from sampling noise at
+# this temperature -- see program.md 2026-09-03 entries. Default kept at 0.9
+# to preserve existing behavior; only takes effect when explicitly overridden.
+M7_TEMPERATURE=${M7_TEMPERATURE:-0.9}
 SOLVER_TEMPERATURE=${SOLVER_TEMPERATURE:-1.0}
 # Requested share of each self-play question type. Empty keeps rl_config.yaml's
 # own default; set it to a Hydra dict literal to make the curriculum an explicit
@@ -556,10 +604,18 @@ RAY_NUM_CPUS=${RAY_NUM_CPUS:-null}
 # prefix at 0.85 built a prompt 3 tokens over the old 8192 cap (data.
 # truncation=error is deliberately strict, no silent truncation). The
 # memory bank only grows with more sessions ingested, so this risk gets
-# MORE likely later in training, not less. 9216 gives real headroom;
-# bundled with the budget_ratio default bump since 0.85 without this fix
-# reproduces that exact crash by default.
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-9216}
+# MORE likely later in training, not less. 9216 gave real headroom for
+# that -- but TRAIN_FILE's default is now the expanded 5-conversation set
+# (also 2026-09-01, see launch_real_training.sh), and round-6's R3 arm
+# (writer_retrieval_topk=40) hit a SECOND real overflow at 9216 --
+# sequence_length=9295 -- during its very first writer-rebuild pass, and
+# round-6's R2 (topk=24, unmodified) independently measured
+# prompt/max_length_utilization=93.3% (8603/9216) by just step 2. The
+# larger training corpus alone, independent of any topk change, is
+# pushing every arm meaningfully closer to the old ceiling than the
+# 2-conversation corpus this value was originally sized against.
+# 12288 gives real headroom again for the expanded-data default.
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-12288}
 # Qwen3 native thinking shares this pooled budget with the final JSON/tool
 # output. Live w8 still truncated most writer JSON at 4096, so the engine
 # reserves 6144 while per-role caps below keep solver/proposer at 4096.
@@ -573,6 +629,14 @@ WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 # they must never be selected by a launcher's default.
 WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
 WRITER_TRUST_UPDATE_CONTENT=${WRITER_TRUST_UPDATE_CONTENT:-false}
+# 2026-09-01: was a static rl_config.yaml-only value with no launcher
+# override at all -- adding wiring to test whether a wider working set
+# (beyond the current 24) lets the writer actually see both halves of a
+# redundant/inductive pair at once, the structural constraint flagged
+# during the comprehensive fix pass (a bounded 24-entry retrieval window
+# can't reliably surface global-bank redundancy no matter how good the
+# retrieval scoring is).
+WRITER_RETRIEVAL_TOPK=${WRITER_RETRIEVAL_TOPK:-24}
 PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
@@ -626,7 +690,11 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # to disable for a specific run without editing this script.
 LOGGER=${LOGGER:-console,tensorboard,wandb}
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
-WRITER_DELTA_F1=${WRITER_DELTA_F1:-true}
+# The shared pre-write baseline cancels inside writer GRPO groups and doubles
+# reward-evaluation inference. Keep it as an explicit diagnostic opt-in only.
+WRITER_DELTA_F1=${WRITER_DELTA_F1:-false}
+WRITER_HIDDEN_REPLAY_PATH=${WRITER_HIDDEN_REPLAY_PATH:-null}
+WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG:-0}
 MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
 WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
 WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--1.0}
@@ -644,10 +712,27 @@ EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
 # while the large solver batch silently takes 4--6 times as many steps.
 ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-4}
 ROLE_OPTIMIZER_STEPS_WRITER=${ROLE_OPTIMIZER_STEPS_WRITER:-$ROLE_OPTIMIZER_STEPS}
-ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-$ROLE_OPTIMIZER_STEPS}
+# Solver is the downstream task and recent runs show no stable fixed-validation
+# improvement. Give it twice the default update budget; an explicit environment
+# override still permits equal-step controls.
+ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-8}
 ROLE_OPTIMIZER_STEPS_QPROPOSER=${ROLE_OPTIMIZER_STEPS_QPROPOSER:-$ROLE_OPTIMIZER_STEPS}
-ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,solver,qproposer]'}
+# All three roles update one shared policy. Keep solver last so the following
+# rollout/validation sees the solver objective after the other role updates.
+ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,qproposer,solver]'}
 ROTATE_ROLE_UPDATE_ORDER=${ROTATE_ROLE_UPDATE_ORDER:-false}
+# Policy-loss knobs, exposed for algorithm-axis experiments (e.g. GSPO, a true
+# symmetric-clip GRPO control). Defaults reproduce the exact fixed values this
+# script has always launched with -- vanilla token-level ratios with the
+# already-asymmetric clip_ratio_high=0.285. GSPO's own recipe
+# (verl/recipe/gspo/test_gspo_3b_math.sh) needs all four changed together:
+# loss_mode=gspo uses a per-sequence geometric-mean ratio, which needs a much
+# tighter epsilon than the token-level 0.2/0.285 -- reusing the token-level
+# clip range with loss_mode=gspo would almost never clip.
+LOSS_MODE=${LOSS_MODE:-vanilla}
+CLIP_RATIO_LOW=${CLIP_RATIO_LOW:-0.2}
+CLIP_RATIO_HIGH=${CLIP_RATIO_HIGH:-0.285}
+LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
 GRADIENT_ALIGNMENT_PROBE=${GRADIENT_ALIGNMENT_PROBE:-false}
 GRADIENT_ALIGNMENT_SAMPLES=${GRADIENT_ALIGNMENT_SAMPLES:-8192}
 VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
@@ -732,6 +817,7 @@ python3 -m quarl.main_rl \
     $( [ -n "${GRAD_NORM_SKIP_THRESHOLD}" ] && echo "actor_rollout_ref.actor.grad_norm_skip_threshold=${GRAD_NORM_SKIP_THRESHOLD}" ) \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
+    actor_rollout_ref.actor.checkpoint.load_contents=${CHECKPOINT_LOAD_CONTENTS} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
     actor_rollout_ref.actor.ppo_epochs=${PPO_EPOCHS} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
@@ -746,7 +832,10 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.offload_policy=${ACTOR_FSDP_OFFLOAD_POLICY} \
     +actor_rollout_ref.actor.fsdp_config.model_dtype=${FSDP_MODEL_DTYPE} \
-    actor_rollout_ref.actor.clip_ratio_high=0.285 \
+    actor_rollout_ref.actor.policy_loss.loss_mode=${LOSS_MODE} \
+    actor_rollout_ref.actor.clip_ratio_low=${CLIP_RATIO_LOW} \
+    actor_rollout_ref.actor.clip_ratio_high=${CLIP_RATIO_HIGH} \
+    actor_rollout_ref.actor.loss_agg_mode=${LOSS_AGG_MODE} \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
     actor_rollout_ref.rollout.name=sglang \
     actor_rollout_ref.rollout.enforce_eager=${ROLLOUT_ENFORCE_EAGER} \
@@ -797,6 +886,8 @@ python3 -m quarl.main_rl \
     trainer.val_only=${VAL_ONLY:-False} \
     trainer.n_gpus_per_node=${N_GPUS_PER_NODE} \
     trainer.nnodes=1 \
+    trainer.max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP} \
+    trainer.max_critic_ckpt_to_keep=${MAX_CRITIC_CKPT_TO_KEEP} \
     trainer.save_freq=${SAVE_FREQ} \
     trainer.test_freq=${TEST_FREQ} \
     trainer.default_local_dir=${SAVE_CHECKPOINT_DIR} \
@@ -849,6 +940,8 @@ python3 -m quarl.main_rl \
     memsp.inference_only=${INFERENCE_ONLY} \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
     memsp.writer_delta_f1=${WRITER_DELTA_F1} \
+    memsp.writer_hidden_replay_path=${WRITER_HIDDEN_REPLAY_PATH} \
+    memsp.writer_hidden_replay_max_per_dialog=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
     memsp.writer_transaction_rejected_penalty=${WRITER_TRANSACTION_REJECTED_PENALTY} \
@@ -857,6 +950,7 @@ python3 -m quarl.main_rl \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
     memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
     memsp.writer_trust_update_content=${WRITER_TRUST_UPDATE_CONTENT} \
+    memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.writer_review_passes=${WRITER_REVIEW_PASSES} \
     memsp.writer_review_temperature=${WRITER_REVIEW_TEMPERATURE} \
@@ -876,7 +970,9 @@ python3 -m quarl.main_rl \
     memsp.validation_post_retrieval_synthesis=${VALIDATION_POST_RETRIEVAL_SYNTHESIS} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
-    memsp.prefix_refresh.n_candidates=${PREFIX_REFRESH_N_CANDIDATES} \
+    memsp.prefix_refresh.bootstrap_max_attempts=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS} \
+    memsp.prefix_refresh.challenger_attempts=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS} \
+    memsp.prefix_refresh.coverage_tolerance=${PREFIX_REFRESH_COVERAGE_TOLERANCE} \
     memsp.prefix_refresh.temperature=${PREFIX_REFRESH_TEMPERATURE} \
     memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
     memsp.prefix_refresh.json_schema_constraint=${PREFIX_REFRESH_JSON_SCHEMA} \
@@ -900,6 +996,7 @@ python3 -m quarl.main_rl \
     memsp.m7.multi_hop.graph_node_max_tokens=${MULTIHOP_GRAPH_NODE_MAX_TOKENS} \
     memsp.m7.multi_hop.graph_edge_max_tokens=${MULTIHOP_GRAPH_EDGE_MAX_TOKENS} \
     memsp.m7.enable=${LIVE_PROPOSER} \
+    memsp.m7.temperature=${M7_TEMPERATURE} \
     memsp.m7.train_updates=${TRAIN_PROPOSER_UPDATES} \
     memsp.m7.adv_estimator=${QPROP_ADV_ESTIMATOR} \
     memsp.m7.reward_type=${QPROP_REWARD} \

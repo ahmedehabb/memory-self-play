@@ -378,6 +378,18 @@ def temporal_answer_mechanically_supported(answer: str, spans: list) -> bool:
 # The excerpt-era instructions say "the excerpt"; under a whole-session view
 # that wording would point at nothing. Same task, restated for the new view.
 WHOLE_SESSION_INSTRUCTIONS = {
+    "multi_hop": (
+        "Write ONE genuine multi-hop question that a memory system could plausibly be asked, whose "
+        "answer requires combining a fact from the CURRENT conversation below with a fact from an "
+        "EARLIER session also shown below (found by searching this person's history). Only write the "
+        "question if the two facts have a real, natural connection worth asking about together -- a "
+        "shared subject with two distinct things about them, a genuine before/after or cause/effect "
+        "relationship, or a real comparison. Do not force two unrelated facts into an artificial "
+        "'what are the two things' template just because they mention the same topic. If nothing "
+        "among the evidence below has a real connection worth asking about, return empty question and "
+        "answer strings and an empty evidence_ids list -- abstaining is correct and expected here more "
+        "often than for single-session questions."
+    ),
     "single_hop": (
         "Write ONE factual question about one explicit durable fact in the conversation below. "
         "The answer must be exactly determined by the turns you cite and must be the shortest "
@@ -406,6 +418,27 @@ WHOLE_SESSION_INSTRUCTIONS = {
 }
 
 QTYPE_GENERATION_RULES = {
+    "multi_hop": (
+        "TYPE-SPECIFIC CHECKS:\n"
+        "- Cite at least one CURRENT turn and at least one turn from an EARLIER session -- a question "
+        "answerable from only one of the two conversations is not multi-hop; write a single_hop or "
+        "retention question instead by returning empty question/answer/evidence_ids here.\n"
+        "- The connection must be real, not just a shared topic. 'X mentioned cars in session 1 and "
+        "session 5' is not enough on its own -- there must be something genuinely worth asking about "
+        "the relationship between the two facts (what changed, what led to what, how they compare).\n"
+        "- Do not manufacture a 'list the N things' question just to justify citing multiple turns. If "
+        "the two facts don't naturally combine into one coherent question a person would actually ask, "
+        "abstain instead.\n"
+        "- The answer must be the shortest complete evidence-grounded phrase, not a semicolon-joined "
+        "restatement of both source turns. If a natural single answer doesn't emerge, abstain.\n"
+        "- Do not append a clause explaining how the two facts relate (for example 'the 5K charity "
+        "run, which continued her earlier charity work' -- the 'which continued...' half is not part "
+        "of the answer). The difficulty of a multi-hop question comes from FINDING the two facts, not "
+        "from describing their relationship in the answer. Answer with only the single requested "
+        "value, exactly as short as a single-hop answer would be for the same value.\n"
+        "- Never write the answer by pasting the speaker's own first-person wording verbatim ('I did "
+        "X'); state the fact about them directly, the same way single-hop/temporal answers do."
+    ),
     "single_hop": (
         "TYPE-SPECIFIC CHECKS:\n"
         "- Use one explicit declarative fact. A question, greeting, acknowledgement, or vague reaction "
@@ -511,6 +544,8 @@ context only: read them freely, but the answer must not depend on them.
 
 {derived_hints}
 
+{prior_attempts}
+
 Rules:
 - The ONLY valid citation labels are the E-number labels printed in the CONVERSATION below. Never
   cite a memory id such as m12, a session id, a turn number, or [--].
@@ -545,7 +580,9 @@ Rules:
   itself is what the question asks for.
 - Never write a broad summary question such as "What did they discuss?".
 - Never mention turns, labels, excerpts, or the evidence format in the question. Ask naturally about
-  the people, events, and time periods.
+  the people, events, and time periods. This includes an E-number itself: never write a question
+  like "What event was the trophy from that turn linked to?" -- the reader has no idea what label
+  you mean. Name the thing directly ("the trophy Jon received") instead of pointing at its label.
 - If no such question exists, return empty question and answer strings and an empty evidence_ids list.
 
 CONVERSATION:
@@ -556,116 +593,6 @@ VALID CITATION LABELS FOR THIS CANDIDATE: {valid_labels}
 Respond with exactly one JSON object and no other fields. This structural example uses labels that
 actually exist above; replace the question and answer text, and choose only the labels you truly use:
 {response_example}"""
-
-MULTIHOP_PROMPT = """Construct ONE natural cross-time multi-hop memory question from the evidence bundle below.
-
-CURRENT EVIDENCE BUNDLE contains a small local group of exact current-session turns. RETRIEVED
-HISTORICAL EVIDENCE contains ONE exact earlier raw turn returned by searching the immutable earlier
-sessions from a current anchor. No writer-produced memory entry or summary participates in question
-formation. Each candidate gets one search hit rather than a menu of unrelated hits. Retrieval only
-selected a potentially related pair; the raw turns below, not a retrieval score, are the evidence.
-
-Every evidence unit carries a short label in square brackets, such as [E7]. Cite evidence only by
-these labels, copied exactly as printed. The ONLY valid citation labels are E-number labels; never
-cite a memory id such as m12, a session id, or a turn number. A current turn printed with [--] is
-local context for resolving names or pronouns, not citable answer evidence.
-
-COMPOSITION MODE FOR THIS CANDIDATE:
-{composition_requirement}
-
-{coverage_requirement}
-
-Requirements:
-- Select at least two distinct evidence labels: at least one from CURRENT EVIDENCE BUNDLE and at
-  least one from RETRIEVED HISTORICAL EVIDENCE. A current-only question is not this qtype; it belongs
-  to a within-session task and must not use the expensive historical retrieval path.
-- Before wording the question, identify one short literal fact contributed only by the historical
-  evidence and one short literal fact contributed only by the current evidence. If either side adds
-  no requested information, this is not a multi-hop opportunity and you must return the empty JSON.
-- Put both source-specific information needs into one natural cross-time question. Use neutral time
-  location such as "earlier ... and later ..." or a complete shared-category question when that is
-  all the evidence establishes. The answer must require every selected label: removing a selected
-  label must remove at least one requested answer component.
-- Do NOT use "changed", "shifted", "transitioned", "evolved", "inspired", "influenced", or
-  "connected" as a generic wrapper for two facts. Change wording is supported only when both sides
-  describe the same named person/entity AND the same concrete activity, object, event, or attribute
-  in distinguishable states. Two different projects, trips, events, activities, or people do not
-  become one change merely because they share a broad noun or occur at different dates.
-- Use a precise shared event, activity, object, place, role, entity relation, or semantic answer
-  category. The category need not repeat the same words: football and basketball can instantiate
-  sports played, and distinct reported feelings can instantiate emotional states. The question must
-  request those bounded values without inventing a shared event, change, or cause.
-- Let the raw facts determine that shared scope; do not emit or predict a relation label.
-- Prefer a literal comparison/change or complete shared-category aggregation. Use a causal or
-  relational question only when the cited wording itself explicitly states that relation; never ask
-  the reader to infer what "connected", "inspired", "influenced", or "led to" something.
-- Every selected label must state an answer-bearing fact. A question, greeting, acknowledgement, or
-  generic encouragement is not evidence for the missing fact.
-- Treat unresolved references literally. A later phrase such as "that event", "your project", or
-  "it" refers to the historical item only when the shown local context identifies the same item.
-  Shared vocabulary alone is not coreference. If the identity cannot be resolved from the shown raw
-  turns, abstain instead of borrowing the historical noun.
-- A `[shared photo: ...]` caption describes visible image content. It does not establish that the
-  speaker performed an activity at that place, knows the people shown, or changed from one pictured
-  object/location to another. Use a caption only for the object visibly described, never as a bridge.
-- Ask naturally without mentioning evidence, labels, turns, retrieval, or conversations.
-- Use an explicit person/entity and enough concrete anchors for memory search.
-- The answer must directly and completely answer every clause in the question. For example, if a
-  question asks "which activity and why," an answer naming only the activity is INVALID; include
-  both the activity and the reason, or ask a one-part question instead.
-- Before emitting JSON, read the question followed by the proposed answer as a sentence. If the
-  answer does not naturally fill every requested slot, rewrite it or abstain. Do not answer an
-  event question with photo descriptions, a cause question with two objects, or a singular question
-  with an unrelated list.
-- Prefer answer components that are short literal fact values in the cited text. Do not replace them
-  with an interpretive summary containing "led to," "reinforced," "highlighted," or "inspired" when
-  the evidence does not state that relation.
-- Keep the complete answer to the shortest evidence-grounded value or values requested. There is no
-  fixed character or word cap: do not truncate a necessary modifier, quantity, recipient, purpose,
-  determiner, or answer slot merely to make it shorter. Preserve `a`, `an`, or `the` when it is part
-  of a proper name/title, expresses quantity/type, or is required by the answer's grammar; do not
-  remove articles mechanically. Never copy irrelevant neighboring propositions, and
-  never include a bracketed label, recording timestamp, or leading speaker prefix in the answer.
-  The answer must be a JSON string, never an array, object, number, or null. The answer must not
-  appear in the question.
-- If no genuine composition exists, return empty question and answer strings and an empty
-  evidence_ids list.
-
-CURRENT EVIDENCE BUNDLE:
-{current}
-
-RETRIEVED HISTORICAL EVIDENCE:
-{historical}
-
-VALID CITATION LABELS FOR THIS CANDIDATE: {valid_labels}
-
-Respond with exactly one JSON object and no other fields. This structural example uses one current
-and one historical label that actually exist above; replace the question and answer text, and cite
-only the labels your complete answer needs:
-{response_example}"""
-
-MEMORY_CONTEXT_TEMPLATE = (
-    "Your current memory of the conversation so far (facts you may reference; questions should be "
-    "answerable using this memory plus the recent conversation):\n{memory}\n\n"
-)
-
-MULTIHOP_COMPOSITION_REQUIREMENTS = {
-    "evidence_driven": (
-        "EVIDENCE-DRIVEN: choose a coherent cross-time comparison/change, explicit bridge, or complete "
-        "aggregation according to what the raw evidence actually supports. Prefer a neutral complete "
-        "aggregation over claiming change; use change only for the same concrete thing in two directly "
-        "supported states. Do not manufacture one mode merely because it was pre-assigned."
-    ),
-    "bridge": (
-        "BRIDGE/COMPARISON: connect the cited facts into one answer. The connection, comparison, "
-        "or conclusion must genuinely require every cited turn."
-    ),
-    "aggregation": (
-        "COMPLETE AGGREGATION: ask for a complete short list, set, or count assembled from the "
-        "cited turns. Every cited turn must contribute at least one answer item; deduplicate "
-        "equivalent items and put the complete canonical result in answer."
-    ),
-}
 
 
 def multihop_evidence_order(spans: list) -> list:
@@ -854,15 +781,6 @@ def temporal_generation_hints(spans: list, labels: Dict[str, str]) -> str:
     )
 
 
-def render_labeled_spans(spans: list, labels: Dict[str, str]) -> str:
-    """Render evidence with its dense label instead of its raw span ID."""
-    label_by_span = {span_id: label for label, span_id in labels.items()}
-    return "\n".join(
-        f"[{label_by_span[sp['span_id']]} | timestamp={sp['timestamp']}] {sp['text']}"
-        for sp in spans
-    )
-
-
 def render_evidence_pool(context_spans: list, labels: Dict[str, str]) -> str:
     """Render the full shown context, labelling only the citable turns.
 
@@ -871,12 +789,27 @@ def render_evidence_pool(context_spans: list, labels: Dict[str, str]) -> str:
     is, what "it" refers to), but must not anchor the answer outside the turns
     the gates will check. Keeping them in one numbered stream also preserves
     reading order, so a label always points at the turn printed beside it.
+
+    2026-09-03: a span whose ``source_kind`` is ``"historical"`` (retention's
+    earlier-session spans, multi_hop's search-retrieved spans) gets an
+    explicit "from an earlier session" marker. Without it the model has no
+    way to tell which E-labels came from search versus the ongoing
+    conversation except by guessing from dates/content -- live multi_hop
+    output showed the model's own stated "this is the current turn"
+    reasoning landing on a label that actually resolved to a historical
+    span, and every candidate in that step failed the cross-session
+    citation contract as a result (program.md 2026-09-03 "v12 live
+    verification, bug #3"). This states an existing fact about the span's
+    origin, not a relation between facts, so it does not reintroduce any
+    relation-kind taxonomy.
     """
     label_by_span = {span_id: label for label, span_id in labels.items()}
-    return "\n".join(
-        f"[{label_by_span.get(sp['span_id'], '--')} | timestamp={sp['timestamp']}] {sp['text']}"
-        for sp in context_spans
-    )
+    lines = []
+    for sp in context_spans:
+        label = label_by_span.get(sp["span_id"], "--")
+        origin = " | from an earlier session" if sp.get("source_kind") == "historical" else ""
+        lines.append(f"[{label} | timestamp={sp['timestamp']}{origin}] {sp['text']}")
+    return "\n".join(lines)
 
 
 def provenance_turn_ids(memory_entries: list) -> set:
@@ -1668,6 +1601,7 @@ def build_proposer_row(
     memory_text: Optional[str] = None, context_spans: Optional[list] = None,
     composition_mode: str = "evidence_driven",
     required_evidence_ids: Optional[list[str]] = None,
+    prior_attempt_questions: Optional[list[str]] = None,
 ) -> dict:
     """RLHFDataset-compatible row for one proposer generation prompt.
 
@@ -1683,6 +1617,18 @@ def build_proposer_row(
     context_spans: the full set of turns to SHOW, of which ``spans`` is the
     citable subset -- required for every WHOLE_SESSION_QTYPES type. Multi-hop
     builds its own small two-part query-linked view.
+
+    ``prior_attempt_questions``: 2026-09-03, used only for a same-round
+    diversity retry (see the caller in memsp_ray_trainer.py). Independent
+    temperature-sampled attempts against the SAME unchanged evidence pool
+    (temporal/single_hop have no per-attempt input variation, unlike
+    retention/multi_hop which draw a different bundle each time -- see
+    program.md 2026-09-03 entries) were found to converge on the literal
+    same question far more often than genuinely distinct ones. This lists
+    what THIS round already proposed and asks for something different --
+    negative feedback from the model's own prior output, never a suggested
+    topic/turn/answer. Deliberately not a restriction: the model chooses
+    what to ask next entirely on its own judgment.
     """
     required_evidence_ids = list(required_evidence_ids or [])
     available_span_ids = {str(span["span_id"]) for span in spans}
@@ -1691,28 +1637,7 @@ def build_proposer_row(
             "required coverage evidence is outside the citable pool: "
             f"{sorted(set(required_evidence_ids) - available_span_ids)}"
         )
-    if qtype == "multi_hop":
-        if composition_mode not in MULTIHOP_COMPOSITION_REQUIREMENTS:
-            raise ValueError(f"unknown multi-hop composition mode {composition_mode!r}")
-        labels = evidence_label_map(spans)
-        current = [span for span in spans if span.get("source_kind") == "current"]
-        historical = [span for span in spans if span.get("source_kind") != "current"]
-        current_view = list(context_spans) if context_spans is not None else current
-        if not {span["span_id"] for span in current} <= {
-            span["span_id"] for span in current_view
-        }:
-            raise ValueError(
-                "multi-hop current context must contain every citable current span"
-            )
-        prompt = MULTIHOP_PROMPT.format(
-            composition_requirement=MULTIHOP_COMPOSITION_REQUIREMENTS[composition_mode],
-            coverage_requirement=_coverage_requirement(required_evidence_ids, labels),
-            current=render_evidence_pool(current_view, labels) or "(empty)",
-            historical=render_labeled_spans(historical, labels) or "(empty)",
-            valid_labels=", ".join(f"[{label}]" for label in labels),
-            response_example=_response_example(labels, qtype, spans),
-        )
-    elif context_spans is None:
+    if context_spans is None:
         raise ValueError(
             f"qtype {qtype!r} needs context_spans: every non-multi-hop proposer "
             "prompt shows the whole session and has the proposer cite its own "
@@ -1728,6 +1653,14 @@ def build_proposer_row(
                 temporal_generation_hints(spans, labels)
                 if qtype == "temporal"
                 else "DERIVED HINTS: none; select only facts stated in the citable turns."
+            ),
+            prior_attempts=(
+                "QUESTIONS ALREADY PROPOSED THIS ROUND (from independent earlier attempts "
+                "against this same conversation): every turn above is still fully citable and "
+                "you may reuse any of it, but choose a genuinely different question from the "
+                "ones below -- ask about a different fact, time, or relation, in your own words:\n"
+                + "\n".join(f"- {q}" for q in prior_attempt_questions)
+                if prior_attempt_questions else ""
             ),
             pool=render_evidence_pool(context_spans, labels) or "(empty)",
             valid_labels=", ".join(f"[{label}]" for label in labels),

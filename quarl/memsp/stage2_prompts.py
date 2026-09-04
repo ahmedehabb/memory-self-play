@@ -325,6 +325,12 @@ Rules:
   turn disposable: preserve any durable event, relationship, preference, reason, belief, support,
   intention, or state that it introduces, presupposes, confirms, or clarifies. A question may carry
   a durable premise even when its surface form asks rather than states.
+- PHOTO CAPTIONS ARE NOT IDENTITY EVIDENCE: a `[shared photo: ...]` caption describes only the
+  visible image content (an automated description of pixels, nothing more). It does NOT establish
+  that the speaker performed the pictured activity, is the person shown, owns/took the photo, or was
+  even present. Extract only what the caption visibly describes (for example, "a photo depicting a
+  person doing a squat on gym equipment was shared"); never rewrite it as a fact about the speaker
+  ("Evan did a squat at the gym") unless the surrounding dialogue text itself states that.
 - RESOLVE SHORT FOLLOW-UPS: audit adjacent turns together. Replies such as "They were awestruck and
   humbled", "last week", "the Pacific Northwest", or "charades and a scavenger hunt" are often the
   exact answer-bearing detail. Rewrite them as self-contained facts with the speaker/entity/event
@@ -860,6 +866,18 @@ def merge_entry_lineage(old_text: str, new_text: str) -> str:
     return " ".join(pieces)
 
 
+MAX_ENTRY_HISTORY = 1
+# 2026-09-01: history used to append unboundedly -- every UPDATE on the same
+# entry added another version, so an entry updated N times carried N+1
+# renderable states. charged_text == solver_view(entry) (both need full
+# history for correctness on "what was true before" questions), so this
+# directly charged the writer's own budget MORE for UPDATE than the ADD it
+# was meant to replace grew, removing UPDATE's whole incentive to exist.
+# Capping to the single most recent prior state keeps genuine "before the
+# most recent change" answerability (the common case for a temporal/
+# retention question) while making UPDATE's charged cost bounded instead of
+# growing with the entry's own update count -- a real, not just nominal,
+# token saving over repeated ADDs.
 def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     kind = str(new_op.get("update_kind", "progression")).lower()
@@ -873,6 +891,7 @@ def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
     history = list(old.get("history", []))
     if not history or history[-1] != old_version:
         history.append(old_version)
+    history = history[-MAX_ENTRY_HISTORY:]
     return {"id": old["id"], "fact": new["fact"],
             "source_sessions": new["source_sessions"],
             "source_span_ids": new["source_span_ids"], "history": history}
@@ -995,12 +1014,34 @@ class WriterMemoryDenseRetriever:
 
     QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
-    def __init__(self, model_path: str, device: str = "cpu"):
+    # 2026-09-01: BM25 (the previous default) returns nothing when the query
+    # shares zero tokens with any entry -- "no eligible match" is a real,
+    # informative signal that keeps the writer from being handed unrelated
+    # entries it might then wrongly UPDATE/DELETE against. Dense cosine
+    # similarity has no such floor by construction: it always has *a* best
+    # match, even when every candidate is unrelated. Without a minimum score
+    # this is a real regression versus BM25's "empty is safer" property, not
+    # just a missing nice-to-have. 0.30 is a conservative floor for
+    # normalized BGE-small-en-v1.5 embeddings. Empirically calibrated against
+    # this exact model (2026-09-01): unrelated short-factual-sentence pairs
+    # on this model land in a 0.24-0.41 baseline-similarity band (BGE's
+    # generic sentence structure/vocabulary alone gives nonzero cosine
+    # similarity even for unrelated content -- an initial 0.30 guess still
+    # let a "quantum physics" query match a support-group entry at 0.339),
+    # while genuinely related short facts scored 0.50-0.82 in the same test.
+    # 0.42 sits cleanly above the observed unrelated ceiling with margin
+    # below the observed related floor -- configurable per instance since
+    # the right floor is embedding-model-dependent; recalibrate if the
+    # embedding model changes.
+    DEFAULT_MIN_SCORE = 0.42
+
+    def __init__(self, model_path: str, device: str = "cpu", min_score: float = DEFAULT_MIN_SCORE):
         from quarl.tool.memory_server import DenseEncoder
         if not str(model_path or "").strip():
             raise ValueError("writer dense retrieval needs an embedding model")
         self.model_path = str(model_path)
         self.device = str(device)
+        self.min_score = float(min_score)
         self.encoder = DenseEncoder(self.model_path, self.device)
         self._cache: dict[str, list] = {}
         self._lock = threading.Lock()
@@ -1027,7 +1068,13 @@ class WriterMemoryDenseRetriever:
         return [self._cache[text] for text in texts]
 
     def rank(self, entries: List[dict], query: str) -> List[int]:
-        """Return every entry index in the working set, best match first."""
+        """Return entry indices scoring at or above ``min_score``, best match first.
+
+        Unlike a plain top-k sort, an entry whose best similarity is still
+        weak is dropped rather than returned anyway -- matching BM25's
+        "no lexical overlap -> not eligible" property instead of always
+        forcing out *some* answer.
+        """
         if not entries:
             return []
         texts = [solver_view(e) for e in entries]
@@ -1038,7 +1085,8 @@ class WriterMemoryDenseRetriever:
             sum(left * right for left, right in zip(query_vector, doc_vector))
             for doc_vector in doc_vectors
         ]
-        return sorted(range(len(entries)), key=lambda i: scores[i], reverse=True)
+        eligible = [i for i in range(len(entries)) if scores[i] >= self.min_score]
+        return sorted(eligible, key=lambda i: scores[i], reverse=True)
 
 
 _WRITER_DENSE_RETRIEVER: WriterMemoryDenseRetriever | None = None
@@ -1083,6 +1131,23 @@ def retrieve_entries(
         if not query.strip():
             return [dict(e) for e in entries[-topk:]]
         ranked = dense_retriever.rank(entries, query)[:topk]
+        if not ranked:
+            # 2026-09-02: this used to fall back to the newest topk entries,
+            # which directly contradicted rank()'s own contract ("an entry
+            # whose best similarity is still weak is dropped rather than
+            # returned anyway") and the comment that used to sit here --
+            # it argued for "empty is safer than an unrelated forced
+            # match" and then returned a forced match anyway. An
+            # unrelated-but-recent entry shown to the writer for a query
+            # that matched nothing is exactly the condition that can prompt
+            # a wrong-target UPDATE/DELETE (see drop_invalid_target_ops's
+            # docstring for the round-6 measurement of how costly that used
+            # to be). This is also called per new-session-turn query and
+            # interleaved across turns (retrieve_entries_multiquery), so an
+            # empty result for one turn's query does not mean the writer
+            # sees nothing overall -- other turns whose queries DO clear
+            # the floor still populate the working set.
+            return []
         return [dict(entries[i]) for i in ranked]
     from rank_bm25 import BM25Okapi
 
@@ -1319,6 +1384,72 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     return (parsed, diagnostics["partial"]) if return_status else parsed
 
 
+def drop_invalid_target_ops(
+    ops: List[dict], addressable_ids,
+) -> Tuple[List[dict], List[dict]]:
+    """Remove only the UPDATE/DELETE operations with a bad target id, keeping
+    every other operation -- including sibling ADDs -- intact.
+
+    2026-09-02 root cause: this codebase used to gate the WHOLE response's
+    fate on `validate_operation_targets` finding zero bad ids anywhere in it
+    -- one wrong UPDATE/DELETE id (a plausible RL-policy mistake: correctly
+    recalling an existing memory id, not a formatting failure) discarded
+    every sibling ADD too, and downstream reward applied
+    `writer_invalid_penalty` (-1.0, by far the largest-magnitude term in the
+    writer reward) to the ENTIRE transaction. Round 6 (R1-R4) measured
+    writer op-kind share at 98-100% ADD / ~0% DELETE / 0-2% UPDATE at every
+    single validation step of every arm, including step 0 -- the untrained
+    base checkpoint -- proving this was a structural incentive asymmetry the
+    policy avoided from the start, not something RL training caused or
+    could self-correct: ADD cannot trigger this failure mode at all, so a
+    transaction that mixes several safe ADDs with one risky UPDATE/DELETE
+    put its ENTIRE reward at risk on the single riskiest op, and there was
+    no offsetting reward for a successful one. The writer's own review pass
+    (`WRITER_REVIEW_TEMPLATE`) already shows the model this exact diagnostic
+    and explicitly sanctions "fix or remove" -- so the model was never
+    uninformed, it was rationally avoiding a catastrophic, uncapped
+    downside with no matching upside.
+
+    This mirrors a precedent already established elsewhere in this same
+    file: a near-duplicate ADD is already skipped individually ("partial
+    credit, not a contract failure ... this is a content-quality signal on
+    the specific skipped facts, not a format violation", see the write-path
+    callers) rather than voiding the whole response. Bad target ids get the
+    identical treatment here for the same reason. Malformed JSON/schema
+    failures are UNCHANGED and still void the whole response via
+    `parse_ops` -- there is no way to partially salvage a response that
+    does not even parse, which is a different failure class from a single
+    wrong id inside an otherwise well-formed transaction.
+
+    Returns (kept_ops, dropped_ops). `dropped_ops` is empty exactly when
+    `validate_operation_targets(ops, addressable_ids)` would have returned
+    None; every op class/order and the conflicting/absorbed-target rules
+    match that function exactly, so behavior is identical for a fully valid
+    transaction and it stays the single source of truth for what makes one
+    target id valid.
+    """
+    addressable = {str(value) for value in addressable_ids}
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    targeted: set = set()
+    deleted_ids = {str(op["id"]) for op in ops if op.get("op") == "delete"}
+    for op in ops:
+        if op.get("op") not in ("update", "delete"):
+            kept.append(op)
+            continue
+        target = str(op.get("id", ""))
+        bad = target not in addressable or target in targeted
+        if not bad and op.get("op") == "delete" and op.get("absorbed_into"):
+            absorbed_into = str(op["absorbed_into"])
+            bad = absorbed_into not in addressable or absorbed_into in deleted_ids
+        if bad:
+            dropped.append(op)
+            continue
+        targeted.add(target)
+        kept.append(op)
+    return kept, dropped
+
+
 def validate_operation_targets(ops: List[dict], addressable_ids) -> str | None:
     """Validate edit targets against the bank shown before this transaction.
 
@@ -1358,8 +1489,12 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
                       ) -> Tuple[List[dict], int, Dict[str, int]]:
     """Apply ops to a python-side store with the same semantics as memory_server.
 
-    Returns (new_entries, next_id, stats). The complete response is one
-    transaction: invalid targets or a final-state budget violation apply none.
+    Returns (new_entries, next_id, stats). A final-state budget violation
+    still rejects the complete transaction. A per-op bad UPDATE/DELETE
+    target id no longer does (2026-09-02, see drop_invalid_target_ops's
+    docstring): only that one op is dropped, tracked in
+    stats["skipped_unknown_id"]/["skipped_conflicting_id"], and every other
+    op in the response -- including sibling ADDs -- still applies.
     """
     if not isinstance(next_id_start, int) or next_id_start < 0:
         raise ValueError("next_id_start must be a nonnegative integer")
@@ -1384,12 +1519,18 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     def total_tokens(d):
         return sum(count_tokens(charged_text(e)) for e in d.values())
 
-    target_error = validate_operation_targets(ops, addressable_ids)
-    if target_error:
-        key = "skipped_conflicting_id" if target_error.startswith("conflicting") else "skipped_unknown_id"
-        stats[key] = 1
-        stats["transaction_rejected"] = 1
-        return [dict(v, id=k) for k, v in store.items()], next_id, stats
+    # 2026-09-02: was a single all-or-nothing check that discarded every op
+    # in the response -- including unrelated valid ADDs -- for one bad
+    # UPDATE/DELETE target id. See drop_invalid_target_ops's own docstring
+    # for the measured impact (round 6: ADD 98-100%, DELETE ~0%, UPDATE
+    # 0-2% at every step of every arm, including the untrained step-0 base
+    # checkpoint) and why only the offending op is dropped now, matching
+    # this same function's existing near-duplicate-skip precedent.
+    ops, dropped_target_ops = drop_invalid_target_ops(ops, addressable_ids)
+    for op in dropped_target_ops:
+        target = str(op.get("id", ""))
+        key = "skipped_conflicting_id" if target in addressable_ids else "skipped_unknown_id"
+        stats[key] += 1
 
     staged = dict(store)
     staged_next_id = next_id
