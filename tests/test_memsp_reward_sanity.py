@@ -837,6 +837,25 @@ def test_solver_prompt_exposes_only_interface_not_reward_formula():
     assert "never repaired, canonicalized, or replaced" in proposer
 
 
+def test_proposer_prompt_reflects_writer_gap_credit_when_enabled():
+    """2026-09-04 bug fix: the contract text used to branch only on
+    qprop_coverage_gap_enable, so under writer-gap credit's actual config
+    (coverage_gap_enable=False, writer_gap_credit_enable=True) the model
+    was shown the OLD "excluded, cannot earn reward" text -- false whenever
+    writer-gap credit is paying a real reward in exactly that case."""
+    stub = _trainer_stub(reward_type="intermediate_difficulty")
+    stub.qprop_writer_gap_credit_enable = False
+    stub.qprop_writer_gap_lambda = 0.5
+    off_text = MemSPRayTrainer._qproposer_reward_contract(stub)
+    assert "excluded from proposer learning" in off_text
+
+    stub.qprop_writer_gap_credit_enable = True
+    on_text = MemSPRayTrainer._qproposer_reward_contract(stub)
+    assert "excluded from proposer learning" not in on_text
+    assert "still earns a" in on_text
+    assert "0.5" in on_text
+
+
 def test_qprop_never_slotted_valid_candidate_filled_to_scored_mean_not_penalized():
     """A valid candidate that never got a live solver slot (capacity, not its
     fault) must not be pushed below the REINFORCE++ baseline like an actual

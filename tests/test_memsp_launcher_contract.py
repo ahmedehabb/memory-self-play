@@ -120,6 +120,34 @@ def test_writer_temperature_is_independent_from_proposer_temperature():
     assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}" in ladder
 
 
+def test_prefix_refresh_review_passes_is_independently_overridable():
+    """2026-09-05: writer review was removed from the main writer training
+    path entirely; the surviving writer_review_passes/_temperature now
+    control ONLY prefix refresh (never PPO-trained). This pair must be
+    independently settable (defaulting to WRITER_REVIEW_PASSES so existing
+    launches are unaffected) so a no-review writer arm's validation can
+    ALSO use no-review prefix rebuild -- otherwise validation would still
+    measure a reviewed memory even for a one-pass writer."""
+    train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert (
+        "PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-"
+        "$WRITER_REVIEW_PASSES}" in train_launcher
+    )
+    assert (
+        "PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-"
+        "$WRITER_REVIEW_TEMPERATURE}" in train_launcher
+    )
+    assert (
+        "memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES}"
+        in train_launcher
+    )
+    assert (
+        "memsp.prefix_refresh_review_temperature="
+        "${PREFIX_REFRESH_REVIEW_TEMPERATURE}" in train_launcher
+    )
+
+
 def test_fresh_writer_runs_keep_native_thinking_explicitly_enabled():
     train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
     config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
@@ -268,9 +296,13 @@ def test_actor_lr_warmup_is_launch_controlled():
 def test_h100_actor_offload_is_launch_controlled():
     launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
 
-    assert "ACTOR_PARAM_OFFLOAD=${ACTOR_PARAM_OFFLOAD:-true}" in launcher
-    assert "ACTOR_OPTIMIZER_OFFLOAD=${ACTOR_OPTIMIZER_OFFLOAD:-true}" in launcher
-    assert "ACTOR_FSDP_OFFLOAD_POLICY=${ACTOR_FSDP_OFFLOAD_POLICY:-true}" in launcher
+    # false is the proven default (2026-09-04): v4/v5 real training only
+    # succeeded on shared 256G-cgroup nodes with offload off (params/Adam
+    # state resident on GPU); offload=true silently OOM'd the writer update
+    # via the host-memory cgroup, confirmed live the same day.
+    assert "ACTOR_PARAM_OFFLOAD=${ACTOR_PARAM_OFFLOAD:-false}" in launcher
+    assert "ACTOR_OPTIMIZER_OFFLOAD=${ACTOR_OPTIMIZER_OFFLOAD:-false}" in launcher
+    assert "ACTOR_FSDP_OFFLOAD_POLICY=${ACTOR_FSDP_OFFLOAD_POLICY:-false}" in launcher
     assert (
         "actor_rollout_ref.actor.fsdp_config.param_offload=${ACTOR_PARAM_OFFLOAD}"
         in launcher

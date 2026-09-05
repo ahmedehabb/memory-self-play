@@ -1813,7 +1813,7 @@ def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
         }]},
     })()
 
-    generated, tasks = trainer._propose_questions(batch, {})
+    generated, tasks, _search_plan_credit_info = trainer._propose_questions(batch, {})
 
     # Only search-plan generation, then the same combined "qproposer" call
     # every qtype shares -- no plan/refine/composition-preflight/formatter

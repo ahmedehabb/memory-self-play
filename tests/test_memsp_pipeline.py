@@ -230,11 +230,130 @@ def test_zero_length_response_aborts_without_mask_fabrication():
     import torch
 
     original = torch.zeros((1, 4), dtype=torch.long)
-    batch = SimpleNamespace(batch={"response_mask": original.clone()})
+    batch = SimpleNamespace(
+        batch={"response_mask": original.clone()}, meta_info={},
+    )
     trainer = SimpleNamespace()
     with pytest.raises(RuntimeError, match="refusing to fabricate"):
-        MemSPRayTrainer._capture_role_log_prob(trainer, batch, "writer")
+        MemSPRayTrainer._capture_role_log_prob(
+            trainer, batch, "writer", temperature=0.8
+        )
     assert torch.equal(batch.batch["response_mask"], original)
+
+
+def test_capture_role_log_prob_requires_explicit_temperature():
+    """2026-09-05: verl's compute_log_prob/compute_ref_log_prob were
+    patched to preserve a caller-supplied meta_info["temperature"] instead
+    of unconditionally overwriting it with the global rollout default --
+    a real, confirmed behavior-policy mismatch (writer draft sampled at
+    0.8, log-prob recomputed as if at the global 1.0). temperature is a
+    required keyword-only argument here (no default) so a future call
+    site cannot silently reintroduce the mismatch by omission, and an
+    explicit None is rejected rather than silently passed through (the
+    patched worker treats a present-but-None key as "already set" and
+    would not fall back to the global default either)."""
+    import torch
+
+    batch = SimpleNamespace(
+        batch={"response_mask": torch.ones((1, 4), dtype=torch.long)},
+        meta_info={},
+    )
+    trainer = SimpleNamespace()
+    with pytest.raises(TypeError):
+        MemSPRayTrainer._capture_role_log_prob(trainer, batch, "writer")
+    with pytest.raises(ValueError, match="requires the actual"):
+        MemSPRayTrainer._capture_role_log_prob(
+            trainer, batch, "writer", temperature=None
+        )
+
+
+def test_capture_role_log_prob_sets_meta_info_temperature_for_the_worker():
+    """The whole point of the fix: the actual per-call generation
+    temperature must land on gen_batch.meta_info["temperature"] BEFORE
+    compute_log_prob is dispatched, so the patched worker's
+    `setdefault(...)` picks it up instead of falling back to the global
+    default."""
+    import torch
+
+    captured = {}
+
+    class _FakeActorWG:
+        @staticmethod
+        def compute_log_prob(data):
+            captured["temperature"] = data.meta_info.get("temperature")
+            return SimpleNamespace(union=lambda other: other)
+
+    batch = SimpleNamespace(
+        batch={"response_mask": torch.ones((1, 4), dtype=torch.long)},
+        meta_info={},
+        union=lambda other: "unioned",
+    )
+    trainer = SimpleNamespace(actor_rollout_wg=_FakeActorWG())
+
+    MemSPRayTrainer._capture_role_log_prob(
+        trainer, batch, "qproposer", temperature=0.9
+    )
+
+    assert batch.meta_info["temperature"] == 0.9
+    assert captured["temperature"] == 0.9
+
+
+def test_capture_role_log_prob_survives_real_dataproto_union_at_non_global_temperature():
+    """2026-09-05 (second review, caught the previous test's blind spot):
+    the fake compute_log_prob() above returns a plain object with a
+    hand-rolled `union` that can't reject anything -- it can't catch a
+    real crash. The actual worker's compute_log_prob echoed the RAW
+    global rollout temperature back in its OUTPUT's meta_info regardless
+    of what the caller's input carried, so `gen_batch.union(old_log_prob)`
+    hit DataProto.union()'s real hard assertion
+    ("temperature in meta_dict1 and meta_dict2 are not the same object")
+    the moment a role's actual temperature (e.g. qproposer's 0.9) differed
+    from the global default (1.0) -- a live crash on the very first
+    non-default-temperature role, before ever reaching the writer. This
+    test exercises the REAL verl DataProto.union(), not a stand-in, so it
+    would have failed against the old buggy worker behavior and passes
+    only because compute_log_prob now echoes back the EFFECTIVE
+    (caller's) temperature instead of the raw global one."""
+    import torch
+    from tensordict import TensorDict
+    from verl.protocol import DataProto
+
+    n, resp_len = 1, 4
+    gen_batch = DataProto(
+        batch=TensorDict(
+            {
+                "responses": torch.zeros((n, resp_len), dtype=torch.long),
+                "response_mask": torch.ones((n, resp_len), dtype=torch.long),
+            },
+            batch_size=[n],
+        ),
+        meta_info={},
+    )
+
+    class _FakeActorWG:
+        """Mimics the FIXED worker: echoes back the effective temperature
+        it actually received on the input, not the raw global default."""
+
+        @staticmethod
+        def compute_log_prob(data):
+            effective_temperature = data.meta_info["temperature"]
+            return DataProto(
+                batch=TensorDict(
+                    {"old_log_probs": torch.zeros((n, resp_len))},
+                    batch_size=[n],
+                ),
+                meta_info={"temperature": effective_temperature},
+            )
+
+    trainer = SimpleNamespace(actor_rollout_wg=_FakeActorWG())
+
+    result = MemSPRayTrainer._capture_role_log_prob(
+        trainer, gen_batch, "qproposer", temperature=0.9
+    )
+
+    # the real union() succeeded (no AssertionError) and the temperature
+    # that survives is qproposer's actual 0.9, not the global default.
+    assert result.meta_info["temperature"] == 0.9
 
 
 def test_full_role_batch_uses_one_minibatch_without_discarding_rows():

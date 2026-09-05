@@ -141,15 +141,24 @@ memsp:
   # launchers can lower only the writer temperature when exact JSON is the
   # bottleneck without collapsing proposer diversity.
   writer_temperature: null
-  # Inference architecture: draft once, then audit the draft against the same
-  # raw session spans and bounded edit working set. The final review is the only
-  # transaction parsed/applied/rewarded. It sees no questions or gold answers,
-  # so it improves literal coverage/contract reliability without leaking the
-  # evaluation target. Zero restores the historical one-shot writer.
+  # 2026-09-05: this pair now controls ONLY the prefix-refresh candidate
+  # rebuild (prefix_refresh_review_passes/_temperature below default to
+  # these, so existing launches keep the same effective review behavior
+  # there unless explicitly overridden). The main per-step writer training
+  # path no longer calls review at all -- it discarded the sampled draft's
+  # own tokens/log-probs and trained PPO only on a greedy reviewed
+  # rewrite, associated (in a live 4-arm comparison, not yet a causal
+  # proof -- all 4 arms used review) with writer policy entropy
+  # collapsing. Kept here only for prefix refresh, which is never
+  # PPO-trained so has no gradient-mismatch consequence.
   writer_review_passes: 1
-  # Deterministic review reduces JSON variance while writer_n first-pass drafts
-  # still provide alternative content plans for the same dialog.
   writer_review_temperature: 0.0
+  # Independent from the pair above (see its comment). null falls back to
+  # writer_review_passes/_temperature (existing launches unaffected). Set
+  # this specifically to 0 for a no-review writer arm's validation to
+  # actually measure a one-pass-built memory rather than a reviewed one.
+  prefix_refresh_review_passes: null
+  prefix_refresh_review_temperature: null
   # parse_ops() is atomic and fail-closed: malformed JSON, obsolete XML
   # wrappers, a wrong top-level schema, or one malformed child operation
   # invalidates the complete response and executes zero operations. No sibling
@@ -466,6 +475,16 @@ memsp:
     reject_closeness_scale: 0.0   # bounded reward for near-miss gate-A/B rejects
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
                                   # memory supports an otherwise valid, slotted question
+    writer_gap_credit_enable: false  # 2026-09-04: additive bounded writer-gap
+                                  # credit (R = d + lambda*(1-z)*(1-d)), an
+                                  # alternate arm to coverage_gap_enable for
+                                  # the same 0-support case
+    writer_gap_lambda: 0.5        # max bonus/floor when no valid writer supports the question
+    search_plan_credit_enable: false  # 2026-09-04: credit the original (non-
+                                  # retry) search-plan generation with the
+                                  # mean reward of its dialog's eligible
+                                  # multi-hop candidates
+    search_plan_temperature: 0.7  # sampling temperature for the credited search-plan generation
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
     enable_gate_q: false           # LLM-taste audit (atomic/unambiguous/lexical-
                                   # anchors), not a sufficiency/correctness check.

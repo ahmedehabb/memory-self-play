@@ -699,6 +699,16 @@ WRITER_QUALITY_PENALTY_CAP=${WRITER_QUALITY_PENALTY_CAP:-0.1}
 WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
 WRITER_REVIEW_PASSES=${WRITER_REVIEW_PASSES:-1}
 WRITER_REVIEW_TEMPERATURE=${WRITER_REVIEW_TEMPERATURE:-0.0}
+# 2026-09-05: independent from the pair above. WRITER_REVIEW_PASSES no
+# longer controls the main per-step writer training path at all (review
+# was removed from it entirely); these now control ONLY prefix-refresh's
+# candidate rebuild (training-time refresh + validation's memory rebuild,
+# neither PPO-trained). Default falls back to WRITER_REVIEW_PASSES so
+# existing launches are unaffected unless explicitly overridden -- set
+# this independently to 0 for a no-review writer arm's validation to
+# actually measure a one-pass-built memory, not a reviewed one.
+PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-$WRITER_REVIEW_PASSES}
+PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-$WRITER_REVIEW_TEMPERATURE}
 WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
 SOLVER_SEARCH_EFFICIENCY_PENALTY=${SOLVER_SEARCH_EFFICIENCY_PENALTY:-0.0}   # ANTIPATTERNS.md #3
@@ -746,6 +756,17 @@ fi
 readonly VERIFICATION_ROLLOUT_N VERIFICATION_TEMPERATURE
 COVERAGE_GAP_ENABLE=${COVERAGE_GAP_ENABLE:-false}
 COVERAGE_GAP_REWARD=${COVERAGE_GAP_REWARD:-0.5}
+# 2026-09-04: additive, bounded writer-gap credit (R = d + lambda*(1-z)*
+# (1-d)) -- an alternate arm to COVERAGE_GAP_ENABLE for the same "question
+# no writer supported" case. See _compute_qproposer_rewards' own comments.
+QPROP_WRITER_GAP_CREDIT=${QPROP_WRITER_GAP_CREDIT:-false}
+QPROP_WRITER_GAP_LAMBDA=${QPROP_WRITER_GAP_LAMBDA:-0.5}
+# 2026-09-04: credits the ORIGINAL (non-retry) search-plan generation with
+# the mean reward of its dialog's eligible multi-hop candidates, as a
+# separate micro-update on the qproposer policy. See _propose_questions'
+# own comments for why it's a separate update, not a merged batch.
+QPROP_SEARCH_PLAN_CREDIT=${QPROP_SEARCH_PLAN_CREDIT:-false}
+QPROP_SEARCH_PLAN_TEMPERATURE=${QPROP_SEARCH_PLAN_TEMPERATURE:-0.7}
 # 2026-07-27: no offline pool anymore (user directive -- self-play only), so
 # both values are caps on unique LIVE questions and there is no longer a second
 # source to reserve slots for. Keep the default proposal supply equal to the 16
@@ -771,12 +792,15 @@ unset PYTORCH_CUDA_ALLOC_CONF
 FSDP_TYPE=${FSDP_TYPE:-fsdp}
 # CPU offload was originally unconditional. On four H100s, Gate 020/021 were
 # killed by the host-memory cgroup at the first writer optimizer update while
-# each GPU still had 33--37 GiB free. Keep historical defaults reproducible,
-# but expose the three residency choices so a no-offload H100 smoke can move
-# actor parameters/Adam state onto the GPUs instead of repeating that host OOM.
-ACTOR_PARAM_OFFLOAD=${ACTOR_PARAM_OFFLOAD:-true}
-ACTOR_OPTIMIZER_OFFLOAD=${ACTOR_OPTIMIZER_OFFLOAD:-true}
-ACTOR_FSDP_OFFLOAD_POLICY=${ACTOR_FSDP_OFFLOAD_POLICY:-true}
+# each GPU still had 33--37 GiB free. no-offload (params/Adam state resident
+# on GPU) is now the default -- proven across v4/v5 (2026-09-02, real
+# training, 10-13 steps each, shared 256G-cgroup nodes) and re-confirmed
+# 2026-09-04 (smoke_20260904_real_training_check OOM'd purely from silently
+# falling back to the old offload=true default). Override to true only for a
+# deliberately memory-constrained-GPU / plentiful-host-RAM scenario.
+ACTOR_PARAM_OFFLOAD=${ACTOR_PARAM_OFFLOAD:-false}
+ACTOR_OPTIMIZER_OFFLOAD=${ACTOR_OPTIMIZER_OFFLOAD:-false}
+ACTOR_FSDP_OFFLOAD_POLICY=${ACTOR_FSDP_OFFLOAD_POLICY:-false}
 REF_PARAM_OFFLOAD=${REF_PARAM_OFFLOAD:-true}
 USE_KL_LOSS=${USE_KL_LOSS:-true}
 # Keep the optimizer-safe upstream FP32 actor default for training, but allow
@@ -950,6 +974,8 @@ python3 -m quarl.main_rl \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.writer_review_passes=${WRITER_REVIEW_PASSES} \
     memsp.writer_review_temperature=${WRITER_REVIEW_TEMPERATURE} \
+    memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES} \
+    memsp.prefix_refresh_review_temperature=${PREFIX_REFRESH_REVIEW_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
     memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
     memsp.solver_search_efficiency_penalty=${SOLVER_SEARCH_EFFICIENCY_PENALTY} \
@@ -998,6 +1024,10 @@ python3 -m quarl.main_rl \
     memsp.m7.reward_type=${QPROP_REWARD} \
     memsp.m7.coverage_gap_enable=${COVERAGE_GAP_ENABLE} \
     memsp.m7.coverage_gap_reward=${COVERAGE_GAP_REWARD} \
+    memsp.m7.writer_gap_credit_enable=${QPROP_WRITER_GAP_CREDIT} \
+    memsp.m7.writer_gap_lambda=${QPROP_WRITER_GAP_LAMBDA} \
+    memsp.m7.search_plan_credit_enable=${QPROP_SEARCH_PLAN_CREDIT} \
+    memsp.m7.search_plan_temperature=${QPROP_SEARCH_PLAN_TEMPERATURE} \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.verification_batch_size=${QPROP_VERIFICATION_BATCH_SIZE} \
     memsp.m7.verification_rollout_n=${VERIFICATION_ROLLOUT_N} \

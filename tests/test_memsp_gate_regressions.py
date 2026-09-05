@@ -746,8 +746,8 @@ def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
         writer_native_thinking=True,
-        writer_review_passes=1,
-        writer_review_temperature=0.0,
+        prefix_refresh_review_passes=1,
+        prefix_refresh_review_temperature=0.0,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
@@ -780,6 +780,70 @@ def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
         "first_pass_contract_fallback"
     )
     assert records[0]["review_parse_diagnostics"]["contract_valid"] is False
+    assert records[0]["apply_stats"]["transaction_rejected"] == 0
+
+
+def test_prefix_refresh_review_passes_zero_never_calls_review():
+    """2026-09-05: prefix_refresh_review_passes is independent from the
+    (now-removed) main writer review. With it set to 0, prefix refresh
+    (and by extension validation, which shares this builder) must never
+    call _review_writer_trajectories, must commit the direct generation's
+    own content, and must label it accordingly rather than as "review"."""
+    class FakeTokenizer:
+        @staticmethod
+        def encode(text, add_special_tokens=False):
+            return str(text).split()
+
+        @staticmethod
+        def batch_decode(responses, skip_special_tokens=True):
+            return responses
+
+    draft = json.dumps({
+        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
+        "update": [], "delete": [],
+    })
+
+    def fail_if_review_called(*_args, **_kwargs):
+        raise AssertionError(
+            "_review_writer_trajectories must never be called when "
+            "prefix_refresh_review_passes == 0"
+        )
+
+    trainer = SimpleNamespace(
+        disable_near_duplicate_gate=True,
+        stream_sessions={"stream": [{
+            "session_id": "s1",
+            "turns": [{"speaker": "Alice", "text": "I like tea"}],
+        }]},
+        actor_rollout_wg=SimpleNamespace(world_size=1),
+        tokenizer=FakeTokenizer(),
+        writer_retrieval_topk=10,
+        _writer_dense_retriever=None,
+        writer_native_thinking=True,
+        prefix_refresh_review_passes=0,
+        prefix_refresh_review_temperature=0.0,
+        dense_entry_max_tokens=1000,
+        global_steps=0,
+        _prefix_budget=lambda _session, _stream: 100,
+        _writer_reward_contract=lambda: "",
+        writer_trust_update_content=False,
+        _dense_entry_token_count=lambda text: len(text.split()),
+        _prepare_solving_batch_from_data=lambda rows: rows,
+        _generate_role_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
+            batch={"responses": [draft]}
+        ),
+        _review_writer_trajectories=fail_if_review_called,
+    )
+    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
+
+    snapshots, _totals, records, _stats = run(0.0, 1)[0]
+
+    # the draft's own content is what gets committed -- no review took a
+    # second pass at it, but it is still applied as the writer's action.
+    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
+        "Alice likes tea"
+    ]
+    assert records[0]["selected_response_source"] == "first_pass_no_review"
     assert records[0]["apply_stats"]["transaction_rejected"] == 0
 
 
@@ -819,8 +883,8 @@ def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
         writer_native_thinking=True,
-        writer_review_passes=1,
-        writer_review_temperature=0.0,
+        prefix_refresh_review_passes=1,
+        prefix_refresh_review_temperature=0.0,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
@@ -907,8 +971,8 @@ def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
         writer_native_thinking=False,
-        writer_review_passes=1,
-        writer_review_temperature=0.0,
+        prefix_refresh_review_passes=1,
+        prefix_refresh_review_temperature=0.0,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 50,
