@@ -135,8 +135,12 @@ class _StubTokenizer:
 def _trainer_stub(
     mu=0.05, invalid_penalty=-1.0, reward_type="intermediate_difficulty",
     grounded_credit=0.3,
+    grounding_gated_f1=False,
     coverage_gap_enable=False, coverage_gap_reward=0.5,
     search_efficiency_penalty=0.0, answer_reward_metric="token_f1",
+    exact_duplicate_penalty=0.0, quality_penalty_cap=0.1,
+    bad_reference_penalty=0.0,
+    consolidation_credit=0.0, consolidation_credit_cap=0.1,
 ):
     """A bare object carrying only the attributes the two reward functions
     actually read from `self` -- bypasses MemSPRayTrainer.__init__ (Ray/FSDP)
@@ -147,7 +151,13 @@ def _trainer_stub(
         writer_invalid_penalty=invalid_penalty,
         writer_transaction_rejected_penalty=invalid_penalty,
         writer_grounded_credit=grounded_credit,
+        writer_grounding_gated_f1=grounding_gated_f1,
         writer_type_balanced_reward=True,
+        writer_exact_duplicate_penalty=exact_duplicate_penalty,
+        writer_quality_penalty_cap=quality_penalty_cap,
+        writer_bad_reference_penalty=bad_reference_penalty,
+        writer_consolidation_credit=consolidation_credit,
+        writer_consolidation_credit_cap=consolidation_credit_cap,
         solver_search_efficiency_penalty=search_efficiency_penalty,
         answer_reward_metric=answer_reward_metric,
         dense_entry_max_tokens=512,
@@ -174,24 +184,28 @@ def _trainer_stub(
 def _writer_reward(
     mem_records, solver_answers, gold_answers, budget=None, n_tokens=None,
     judge_passes=None, grounded_credit=0.3,
+    grounding_gated_f1=False,
     answer_reward_metric="token_f1",
-    exact_duplicate_penalty=0.0, near_duplicate_attempt_penalty=0.0,
-    near_duplicate_attempt_penalty_cap=0.1,
+    exact_duplicate_penalty=0.0,
     quality_penalty_cap=0.1,
     semantic_warning_penalty=0.0,
+    bad_reference_penalty=0.0,
+    consolidation_credit=0.0, consolidation_credit_cap=0.1,
 ):
     """One writer (i=0) with len(solver_answers) questions, each answered by
     exactly one solver rollout. Returns the writer's scalar reward.
     """
     stub = _trainer_stub(
         grounded_credit=grounded_credit,
+        grounding_gated_f1=grounding_gated_f1,
         answer_reward_metric=answer_reward_metric,
     )
     stub.writer_exact_duplicate_penalty = exact_duplicate_penalty
-    stub.writer_near_duplicate_attempt_penalty = near_duplicate_attempt_penalty
-    stub.writer_near_duplicate_attempt_penalty_cap = near_duplicate_attempt_penalty_cap
     stub.writer_quality_penalty_cap = quality_penalty_cap
     stub.writer_semantic_warning_penalty = semantic_warning_penalty
+    stub.writer_bad_reference_penalty = bad_reference_penalty
+    stub.writer_consolidation_credit = consolidation_credit
+    stub.writer_consolidation_credit_cap = consolidation_credit_cap
     n_q = len(solver_answers)
     solver_batch = _dp(
         (n_q, 4),
@@ -332,6 +346,43 @@ def test_writer_gets_partial_grounding_credit_on_solver_read_failure():
     assert metrics["memsp/writer_reward_grounded_component_mean"] == 1.0
 
 
+def test_grounding_gated_f1_preserves_supported_reward_exactly():
+    common = dict(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "Paris"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>capital</search><answer>Paris France</answer>"],
+        gold_answers=["Paris"],
+        judge_passes=[1],
+        grounded_credit=0.3,
+    )
+    legacy, _ = _writer_reward(**common, grounding_gated_f1=False)
+    gated, _ = _writer_reward(**common, grounding_gated_f1=True)
+    assert gated == pytest.approx(legacy)
+
+
+def test_grounding_gated_f1_removes_unsupported_exact_guess_credit():
+    common = dict(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "unsupported distractor"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>capital</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        judge_passes=[0],
+        grounded_credit=0.3,
+    )
+    legacy, _ = _writer_reward(**common, grounding_gated_f1=False)
+    gated, _ = _writer_reward(**common, grounding_gated_f1=True)
+    assert legacy == pytest.approx(0.7)
+    assert gated == pytest.approx(0.0)
+
+
 def test_invalid_writer_cannot_inherit_perfect_solver_credit_from_cached_memory():
     reward, metrics = _writer_reward(
         mem_records=[{
@@ -396,40 +447,20 @@ def test_writer_reward_penalizes_duplicate_growth_and_failed_redundant_updates()
             "budget": 512,
             "entries": [{"fact": "Paris"}, {"fact": "Paris"}],
             "overflow": False,
-            "near_duplicate_skips": [{"id": "m1"}, {"id": "m2"}],
             "semantic_update_warnings": [{"id": "m3"}],
         }],
         solver_answers=["<search>q</search><answer>Paris</answer>"],
         gold_answers=["Paris"],
         grounded_credit=0.0,
         exact_duplicate_penalty=0.1,
-        near_duplicate_attempt_penalty=0.05,
         semantic_warning_penalty=0.05,
     )
-    # The three handcrafted terms total 0.25 before capping, but one response
+    # The two handcrafted terms total 0.15 before capping, but one response
     # can never lose more than 0.1 to these mechanical quality heuristics.
     assert reward == pytest.approx(0.9)
     assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.1)
-    assert metrics["memsp/writer_quality_penalty_uncapped_mean"] == pytest.approx(0.25)
+    assert metrics["memsp/writer_quality_penalty_uncapped_mean"] == pytest.approx(0.15)
     assert metrics["memsp/writer_quality_penalty_cap_hit_rate"] == pytest.approx(1.0)
-
-
-def test_writer_near_duplicate_attempt_penalty_is_response_capped():
-    reward, _ = _writer_reward(
-        mem_records=[{
-            "n_tokens": 0,
-            "budget": 512,
-            "entries": [{"fact": "Paris"}],
-            "overflow": False,
-            "near_duplicate_skips": [{"id": f"m{i}"} for i in range(90)],
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        grounded_credit=0.0,
-        near_duplicate_attempt_penalty=0.05,
-        near_duplicate_attempt_penalty_cap=0.1,
-    )
-    assert reward == pytest.approx(0.9)
 
 
 def test_writer_exact_duplicate_penalty_is_response_capped():
@@ -447,6 +478,31 @@ def test_writer_exact_duplicate_penalty_is_response_capped():
         quality_penalty_cap=0.1,
     )
     assert reward == pytest.approx(0.9)
+
+
+def test_writer_bad_reference_penalty_charges_a_salvaged_op():
+    """drop_invalid_provenance_ops/drop_invalid_target_ops (stage2_prompts.py)
+    salvage the transaction instead of zeroing it for one invented citation
+    or wrong-target id -- but a salvaged op must still cost the writer
+    something, or it is reward-indistinguishable from never having attempted
+    it at all (see writer_bad_reference_penalty's comment at init)."""
+    reward, metrics = _writer_reward(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "Paris"}],
+            "overflow": False,
+            "op_failures": {"bad_provenance": 1, "bad_target_id": 1},
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        bad_reference_penalty=0.05,
+        quality_penalty_cap=0.5,
+    )
+    # 2 dropped ops (1 provenance + 1 target) * 0.05, well under the cap.
+    assert reward == pytest.approx(0.9)
+    assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.1)
 
 
 def test_writer_resource_charges_are_action_relative():
@@ -472,6 +528,55 @@ def test_writer_resource_charges_are_action_relative():
     # Content stays raw post-write F1 (=1), while the independent resource
     # terms charge only +50/500 tokens and +1 duplicate caused by this action.
     assert reward == pytest.approx(1.0 - 0.05 * (50 / 500) - 0.1)
+
+
+def test_writer_consolidation_credit_rewards_duplicate_reduction():
+    """A DELETE/UPDATE that removes duplicates the writer did not create this
+    step must pay off, not merely avoid a charge -- the exact symmetric
+    counterpart to test_writer_resource_charges_are_action_relative's +1
+    duplicate penalty case."""
+    reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 400,
+            "pre_memory_n_tokens": 400,
+            "pre_memory_exact_duplicate_count": 3,
+            "budget": 500,
+            # post-write: only "Paris" duplicated once (1), down from 3 pre-write.
+            "entries": [{"fact": "Paris"}, {"fact": "Paris"}, {"fact": "Rome"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        consolidation_credit=0.1,
+        consolidation_credit_cap=0.5,
+    )
+    # duplicate_change = 1 - 3 = -2 -> credit = 0.1 * 2 = 0.2, no token
+    # charge (n_tokens == pre_memory_n_tokens), F1 = 1.
+    assert reward == pytest.approx(1.0 + 0.2)
+
+
+def test_writer_consolidation_credit_is_response_capped_and_not_zeroed_by_quality_scale():
+    reward, _ = _writer_reward(
+        mem_records=[{
+            "n_tokens": 0,
+            "pre_memory_exact_duplicate_count": 20,
+            "budget": 512,
+            # post-write: zero duplicates left -> duplicate_change = -20.
+            "entries": [{"fact": "Paris"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>q</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        grounded_credit=0.0,
+        consolidation_credit=0.1,
+        consolidation_credit_cap=0.3,
+        # No growth-side penalties fire here (duplicate_change < 0), so
+        # quality_penalty_uncapped == 0 and quality_scale == 0 -- the credit
+        # must still apply in full up to its OWN cap, not be swept into that
+        # scale and zeroed out.
+    )
+    assert reward == pytest.approx(1.0 + 0.3)
 
 
 def test_writer_reward_no_longer_weights_retention_over_new():

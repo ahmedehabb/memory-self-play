@@ -28,7 +28,6 @@ def test_post_gate_selection_balances_qtypes_and_evidence_before_refill():
     selected = select_diverse_questions(
         questions, limit=4,
         qtype_order=["single_hop", "multi_hop", "temporal", "retention"],
-        similarity_threshold=1.0,
     )
     # First cycle takes one survivor from every available type; only then can
     # the dominant single-hop bucket receive another slot.
@@ -45,9 +44,11 @@ def test_temporal_evidence_reuse_exempt_from_first_pass_rejection():
     starving temporal to ~16% of the live batch against its configured
     20% quota share (program.md 2026-09-03 retention-vs-temporal entry).
     Genuinely distinct temporal questions sharing one evidence turn must
-    all survive the first pass now; a same-evidence+same-answer duplicate
-    and a near-identical paraphrase must still be rejected -- this is not
-    a blanket removal of dedup, only of the qtype-blind evidence check.
+    all survive the first pass; the evidence-reuse exemption is unrelated
+    to text dedup (see 2026-09-08: fuzzy dedup itself is gone, only exact
+    text identity is checked now), so a same-evidence-but-differently-
+    worded pair also survives -- there is no longer a "too similar" gate
+    on any of these, by design.
     """
     questions = [
         {"q": "What did they do right after the trip?", "a": "went to the beach",
@@ -57,18 +58,14 @@ def test_temporal_evidence_reuse_exempt_from_first_pass_rejection():
         {"q": "Did the trip happen before or after the festival?", "a": "after",
          "qtype": "temporal", "evidence_ids": ["s1:5"]},
         {"q": "What activity followed the trip?", "a": "went to the beach",
-         "qtype": "temporal", "evidence_ids": ["s1:5"]},  # same evidence+answer -> reject
+         "qtype": "temporal", "evidence_ids": ["s1:5"]},
         {"q": "What did they do right after the trip started?", "a": "went to the beach area",
-         "qtype": "temporal", "evidence_ids": ["s1:5"]},  # near-identical text -> reject
+         "qtype": "temporal", "evidence_ids": ["s1:5"]},
     ]
     selected = select_diverse_questions(
         questions, limit=16, qtype_order=["single_hop", "multi_hop", "temporal", "retention"],
     )
-    assert [q["q"] for q in selected] == [
-        "What did they do right after the trip?",
-        "How long before the trip did they plan it?",
-        "Did the trip happen before or after the festival?",
-    ]
+    assert [q["q"] for q in selected] == [q["q"] for q in questions]
 
 
 def test_single_hop_evidence_reuse_still_rejected_in_first_pass():
@@ -182,12 +179,18 @@ def test_unique_question_selection_never_cycle_pads_or_rewrites():
     assert select_unique_questions(questions, limit=0) == []
 
 
-def test_unique_question_selection_drops_same_batch_paraphrases():
-    """Gate D defers same-batch redundancy to slot selection; it must act on it.
-
-    Real accepted set from ``w2_qprop32``: four variants of one question all
-    reached the solver because only exact strings were compared (86.6% of
-    dialog-steps carried at least one such pair).
+def test_unique_question_selection_no_longer_drops_paraphrases():
+    """2026-09-08: the fuzzy (Jaccard/answer-content) dedup that used to fire
+    here is removed entirely -- see batching.py's module comment. It had a
+    measured false-positive rate on real memory-bank data (subject-blind:
+    same predicate, different person, flagged as duplicate) and there is no
+    accuracy threshold that makes a heuristic like that trustworthy enough
+    to permanently deny a valid, gate-passed candidate a solver slot. A
+    same-question paraphrase reaching the solver batch is redundant signal,
+    never a wrong one (see align_question_groups's docstring: an
+    independent duplicate GRPO group on the same content is exactly as safe
+    as one group with more rollouts). Only whitespace-normalized exact
+    identity is still deduplicated.
     """
     questions = [
         {"q": "When did Maria donate her old car to the homeless shelter?", "_prop_k": 0},
@@ -196,40 +199,18 @@ def test_unique_question_selection_drops_same_batch_paraphrases():
         {"q": "What is Maria's job?", "_prop_k": 3},
     ]
     selected = select_unique_questions(questions, limit=8)
-    assert [q["_prop_k"] for q in selected] == [0, 3]
-    # first-seen wins, so selection stays independent of rollout order effects
-    assert selected[0] is questions[0]
+    assert [q["_prop_k"] for q in selected] == [0, 1, 2, 3]
 
 
-def test_unique_question_selection_keeps_genuinely_distinct_questions():
+def test_unique_question_selection_still_drops_exact_text_duplicates():
     questions = [
         {"q": "Where does Alice live?", "_prop_k": 0},
-        {"q": "What is Alice's job?", "_prop_k": 1},
-        {"q": "Which dog breed did Bob adopt?", "_prop_k": 2},
-    ]
-    assert len(select_unique_questions(questions, limit=8)) == 3
-    # threshold of 1.0 restores exact-match-only behaviour
-    near = [
-        {"q": "When did Maria donate her car?", "_prop_k": 0},
-        {"q": "When did Maria donate her old car?", "_prop_k": 1},
-    ]
-    assert len(select_unique_questions(near, limit=8, similarity_threshold=1.0)) == 2
-    with pytest.raises(ValueError):
-        select_unique_questions(near, limit=8, similarity_threshold=0.0)
-
-
-def test_unique_question_selection_catches_same_evidence_paraphrase_jaccard_misses():
-    """Real pair from round-6 generated data: text Jaccard is only 0.5 (below
-    the 0.7 default), so the plain text check alone would let both through --
-    same evidence span, same answer, genuinely the same fact reworded."""
-    questions = [
-        {"q": "When did Andrew and Toby play board games?", "a": "10 October 2023",
-         "evidence_ids": ["s23:1"], "_prop_k": 0},
-        {"q": "When did Andrew and Toby have their board game night?", "a": "10 October 2023",
-         "evidence_ids": ["s23:1"], "_prop_k": 1},
+        {"q": "Where   does Alice live?", "_prop_k": 1},  # whitespace-normalizes to the same key
+        {"q": "What is Alice's job?", "_prop_k": 2},
+        {"q": "Which dog breed did Bob adopt?", "_prop_k": 3},
     ]
     selected = select_unique_questions(questions, limit=8)
-    assert [q["_prop_k"] for q in selected] == [0]
+    assert [q["_prop_k"] for q in selected] == [0, 2, 3]
 
 
 def test_unique_question_selection_keeps_distinct_questions_sharing_one_evidence_span():
@@ -246,66 +227,11 @@ def test_unique_question_selection_keeps_distinct_questions_sharing_one_evidence
     assert [q["_prop_k"] for q in selected] == [0, 1]
 
 
-def test_diverse_question_selection_also_catches_answer_evidence_duplicates():
-    questions = [
-        {"q": "When did Andrew and Toby play board games?", "a": "10 October 2023",
-         "qtype": "temporal", "evidence_ids": ["s23:1"]},
-        {"q": "When did Andrew and Toby have their board game night?", "a": "10 October 2023",
-         "qtype": "temporal", "evidence_ids": ["s23:1"]},
-    ]
-    selected = select_diverse_questions(questions, limit=8, qtype_order=["temporal"])
-    assert len(selected) == 1
-
-
-def test_unique_question_selection_catches_cross_anchor_multihop_duplicate():
-    """Real triple from a 2026-09-02 open-category multi-hop probe (400 real
-    LoCoMo candidate sets): three DIFFERENT candidate sets in one
-    conversation -- different current-turn anchors, so different
-    evidence_ids -- each independently composed the identical question with
-    the identical answer set. `_is_answer_evidence_duplicate` cannot catch
-    this (evidence never matches); this is exactly the gap
-    `_is_pure_answer_content_duplicate` closes."""
-    questions = [
-        {"q": "What are the four things Caroline has reported about the recent event attendance?",
-         "a": "Last week I went to an LGBTQ+ pride parade; I went to a LGBTQ support group "
-              "yesterday; I'm going to a transgender conference this month; I went to an "
-              "LGBTQ conference two days ago",
-         "qtype": "multi_hop",
-         "evidence_ids": ["s1:3", "s2:5", "s3:1", "s4:2", "s7:9"], "_prop_k": 0},
-        {"q": "What are the four things Caroline reported about the recent event attendance?",
-         "a": "Last week I went to an LGBTQ+ pride parade; I went to a LGBTQ support group "
-              "yesterday; I'm going to a transgender conference this month; I went to an "
-              "LGBTQ conference two days ago",
-         "qtype": "multi_hop",
-         "evidence_ids": ["s1:3", "s2:5", "s3:1", "s4:2", "s9:4"], "_prop_k": 1},
-    ]
-    selected = select_unique_questions(questions, limit=8)
-    assert [q["_prop_k"] for q in selected] == [0]
-
-
-def test_unique_question_selection_answer_only_dedup_is_scoped_to_multihop():
-    """The pure-answer-content check must never fire for single_hop/temporal/
-    retention: their answers are often one short span (a name, a date,
-    "yes") where two genuinely UNRELATED questions can share full token
-    overlap with nothing distinguishing them semantically -- e.g. two
-    different people who both happen to live in Paris. It was only
-    validated against multi-hop's own semicolon-joined multi-value answers
-    (see _is_pure_answer_content_duplicate's docstring)."""
-    questions = [
-        {"q": "Where is Alice originally from?", "a": "Paris", "qtype": "single_hop",
-         "evidence_ids": ["s1:1"], "_prop_k": 0},
-        {"q": "Where did Maria go on her honeymoon?", "a": "Paris", "qtype": "single_hop",
-         "evidence_ids": ["s9:4"], "_prop_k": 1},
-    ]
-    selected = select_unique_questions(questions, limit=8)
-    assert [q["_prop_k"] for q in selected] == [0, 1]
-
-
 def test_unique_question_selection_keeps_distinct_cross_anchor_multihop_questions():
-    """Real pair from the same probe run: different current-turn anchors,
-    genuinely different underlying facts (career goal vs favorite song) --
-    must not be merged just because both are Caroline multi-hop aggregations
-    with no evidence overlap at all."""
+    """Real pair from a 2026-09-02 open-category multi-hop probe: different
+    current-turn anchors, genuinely different underlying facts (career goal
+    vs favorite song) -- must not be merged just because both are Caroline
+    multi-hop aggregations with no evidence overlap at all."""
     questions = [
         {"q": "What are the two things Caroline has reported about her favorite song?",
          "a": '"Becoming Nicole" by Amy Ellis Nutt; "Brave" by Sara Bareilles',

@@ -6,6 +6,7 @@ mode that already cost this project an entire experiment generation.
 """
 
 import copy
+import json
 
 import numpy as np
 import pytest
@@ -15,10 +16,16 @@ from quarl.memsp.scoring import (
     best_exact_match,
     best_token_f1,
     best_token_f1_canonical,
+    extract_multihop_candidate_json,
     token_bleu,
     token_f1,
     token_f1_lenient,
     strict_text_equal,
+)
+from quarl.memsp.multihop_search_proposer import (
+    MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH,
+    MULTIHOP_COMPOSE_FINAL,
+    build_multihop_search_row,
 )
 from quarl.memsp.batching import resolve_role_optimizer_steps
 from quarl.memsp.stage2_prompts import resolve_relative_dates_in_fact
@@ -376,3 +383,89 @@ def test_frontier_band_is_configurable():
     acc = {(0, 0): [1.0, 1.0]}
     # A band that includes 1.0 must keep the saturated group.
     assert _FilterHarness("frontier", lo=0.0, hi=1.0).select(extra, acc) == [0, 1]
+
+
+# --------------------------------------------------------------------------
+# #N multi_hop COMPOSE-message injection breaking JSON extraction
+# --------------------------------------------------------------------------
+#
+# 2026-09-11: v24a/v24b's `MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH` contained a
+# literal JSON example (`{"question":"...", ...}`) that was injected as a
+# fresh user turn between the tool's `</information>` and the model's real
+# final answer. `extract_multihop_candidate_json` isolates everything after
+# the last `</information>` and takes the FIRST `{` in that remainder --
+# so it grabbed the injected instructional example instead of the model's
+# own JSON, driving `qprop/valid_rate_multi_hop` toward 0 on real runs. No
+# test exercised the injected-message/parser interaction, which is why an
+# external review caught it before a test did. These two tests pin both
+# halves of the fix: the constants must never regain a literal brace, and
+# the extractor must still behave correctly if one ever sneaks back in.
+
+def test_multihop_compose_messages_have_no_literal_json_braces():
+    assert "{" not in MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH
+    assert "{" not in MULTIHOP_COMPOSE_FINAL
+
+
+def test_multihop_live_task_self_selects_current_fact_and_requires_minimal_pair():
+    # 2026-09-12: real v30a+v30b data (n=240) showed 28/38 (11.7% of all
+    # candidates) cross_time_source_contract failures cited ZERO current-
+    # session ids under this free-choice design. A harness-assigned-anchor
+    # fix was tried and explicitly rejected by the user for reintroducing
+    # an unnecessary hard rule ("thats not the root cause its not using
+    # current session"). The real root cause, confirmed by reading real
+    # raw_response bytes, is that MULTIHOP_SEARCH_ACTION_REGEX gave the
+    # model no room for a <think> block before its forced first <search>
+    # call -- whatever current fact it silently chose was never written
+    # down anywhere it could recall later. Fixed at that root instead (see
+    # test_multihop_search_action_regex_allows_a_capped_think_before_
+    # search in test_memsp_pipeline.py) -- free choice itself is kept.
+    # See program.md 2026-09-12.
+    row = build_multihop_search_row(
+        "window", "stream", 0,
+        "[c1 | timestamp=t] Dana: camped by a lake\n"
+        "[c2 | timestamp=t] Lee: good luck!",
+        "episode",
+    )
+    live_task = row["prompt"][-1]["content"]
+    assert "no id is pre-assigned" in live_task
+    assert "choose exactly ONE concrete, answer-bearing fact" in live_task
+    assert "assigned fact is" not in live_task
+    assert "name the exact current id you are using" in live_task
+    assert "removing any single one of them must make" in MULTIHOP_COMPOSE_FINAL
+
+
+def test_multihop_compose_final_allows_more_than_two_citations():
+    # 2026-09-12: citation count relaxed from a hardcoded "exactly one
+    # current id + exactly one historical id" pair to "at least one
+    # historical id, no fixed maximum" per explicit user direction ("i
+    # dont want Citation count!! ... what if we need 4,5 evidence for one
+    # question!!"). Independent of the separate 2-search cap
+    # (MULTIHOP_SEARCH_ACTION_REGEX, unchanged) -- a single search can
+    # already return several genuinely distinct instances at once. The
+    # property that must survive this change: the claim stays "what my
+    # searches actually found," never "the complete set that exists" --
+    # that is what keeps Gate A's evidence-scoped solver-reproduction
+    # check valid at N>2 exactly as it was at N=2. See program.md
+    # 2026-09-12.
+    assert "fixed maximum" in MULTIHOP_COMPOSE_FINAL.lower()
+    assert "exactly two" not in MULTIHOP_COMPOSE_FINAL.lower()
+    assert "never a claim that no further instance exists" in MULTIHOP_COMPOSE_FINAL
+
+
+def test_multihop_extractor_survives_a_brace_in_injected_compose_text():
+    real_json = '{"question":"Where has Dana gone camping?","answer":"lake, forest","evidence_ids":["s1:2","s3:4"]}'
+    injected_with_stray_brace = (
+        'user\nLook only at what the search returned. Example shape: '
+        '{"question":"...", "answer":"...", "evidence_ids":["..."]}\n'
+        "assistant\n<think>\n</think>\n\n"
+    )
+    trajectory = (
+        "<search>Dana camping</search><information>[]</information>"
+        + injected_with_stray_brace
+        + real_json
+    )
+    extracted = extract_multihop_candidate_json(trajectory)
+    assert extracted is not None
+    parsed = json.loads(extracted)
+    assert parsed["question"] == "Where has Dana gone camping?"
+    assert parsed["evidence_ids"] == ["s1:2", "s3:4"]

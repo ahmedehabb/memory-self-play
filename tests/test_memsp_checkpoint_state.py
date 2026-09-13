@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 from omegaconf import OmegaConf
@@ -63,16 +64,12 @@ def test_gate_d_novelty_history_survives_checkpoint_resume(tmp_path):
     assert resumed.factory.dedup_buffers == original.factory.dedup_buffers
 
 
-def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_3(tmp_path):
-    """2026-09-04, version 2->3: online_prefix_coverage, prefix_refresh_step,
-    and prefix_refresh_requested were still never persisted after the
-    version-2 fix added the reservoir and online_prefixes themselves --
-    a resumed trainer's first post-resume refresh had no incumbent coverage
-    to compare a challenger against. Also verifies the integer session-
-    index keys inside online_prefixes[sid] round-trip back to real ints,
-    not JSON-stringified ones (_latest_snapshot_entries's own
-    `snapshot[max(snapshot)]` needs a numeric max: max(["9","10"])=="9" as
-    strings, wrong for any stream with >=10 sessions)."""
+def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_5(tmp_path):
+    """Version 5 persists per-stream promotion age plus the version-4 state.
+
+    It also verifies that session-index keys inside online_prefixes[sid]
+    round-trip as integers, not JSON strings (`max(["9", "10"]) == "9"`).
+    """
     original = _checkpoint_trainer(tmp_path, resume_mode="disable")
     original._proposer_reservoir = {
         "stream-a": [{"q": "what?", "a": "this", "qtype": "single_hop",
@@ -83,6 +80,7 @@ def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_3(tmp_path
                      10: [{"text": "latest fact"}]},
     }
     original._online_prefix_coverage = {"stream-a": 0.83}
+    original._online_prefix_last_promoted_step = {"stream-a": 2}
     original._prefix_refresh_step = 5
     original._prefix_refresh_requested = True
     original._save_checkpoint()
@@ -99,5 +97,64 @@ def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_3(tmp_path
     # not the lexicographic string max "9"
     assert max(resumed._online_prefixes["stream-a"]) == 10
     assert resumed._online_prefix_coverage == {"stream-a": 0.83}
+    assert resumed._online_prefix_last_promoted_step == {"stream-a": 2}
     assert resumed._prefix_refresh_step == 5
     assert resumed._prefix_refresh_requested is True
+
+
+def test_version_3_emitted_coverage_is_migrated_from_final_snapshot(tmp_path):
+    original = _checkpoint_trainer(tmp_path, resume_mode="disable")
+    original._proposer_reservoir = {}
+    original._online_prefixes = {
+        "stream-a": {0: [{"text": "kept", "source_span_ids": ["s1:2"]}]},
+    }
+    original._online_prefix_coverage = {"stream-a": 0.99}
+    original._prefix_refresh_step = 5
+    original._prefix_refresh_requested = False
+    original._save_checkpoint()
+
+    state_path = original._memsp_checkpoint_state_path()
+    payload = json.loads(open(state_path, encoding="utf-8").read())
+    payload["version"] = 3
+    payload["online_prefix_coverage"] = payload.pop(
+        "online_prefix_retained_coverage"
+    )
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+
+    resumed = _checkpoint_trainer(tmp_path, resume_mode="auto")
+    resumed.stream_sessions = {
+        "stream-a": [{"session_id": "s1", "turns": [{}, {}]}],
+    }
+    resumed._load_checkpoint()
+
+    # Ignore the persisted 0.99 emitted-operation value. Only one of the two
+    # raw turns survives in the installed final snapshot.
+    assert resumed._online_prefix_coverage == {"stream-a": 0.5}
+    # Old checkpoints only know the latest refresh attempt, so use that as
+    # the conservative migration bound for every restored stream.
+    assert resumed._online_prefix_last_promoted_step == {"stream-a": 5}
+
+
+def test_version_4_prefix_age_migrates_from_refresh_attempt(tmp_path):
+    original = _checkpoint_trainer(tmp_path, resume_mode="disable")
+    original._proposer_reservoir = {}
+    original._online_prefixes = {
+        "stream-a": {0: [{"text": "kept", "source_span_ids": ["s1:1"]}]},
+    }
+    original._online_prefix_coverage = {"stream-a": 1.0}
+    original._online_prefix_last_promoted_step = {"stream-a": 2}
+    original._prefix_refresh_step = 5
+    original._prefix_refresh_requested = False
+    original._save_checkpoint()
+
+    state_path = original._memsp_checkpoint_state_path()
+    payload = json.loads(open(state_path, encoding="utf-8").read())
+    payload["version"] = 4
+    payload.pop("online_prefix_last_promoted_step")
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+
+    resumed = _checkpoint_trainer(tmp_path, resume_mode="auto")
+    resumed._load_checkpoint()
+    assert resumed._online_prefix_last_promoted_step == {"stream-a": 5}

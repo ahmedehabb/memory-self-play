@@ -14,6 +14,7 @@ silently patching the wrong question.
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any, MutableMapping, Sequence
 
 
@@ -85,6 +86,20 @@ _QA_REPAIRS = (
     ("conv-50", ("When did Dave buy a vintage camera?",), "evidence",
      ["D30:05"], ["D30:5"]),
 )
+
+
+def canonical_locomo_evidence_id(value: object) -> str:
+    """Map an official LoCoMo turn id (``D3:05``) to SSP provenance (``s3:5``).
+
+    Keep this conversion strict.  The repair overlay is responsible for fixing
+    known malformed upstream annotations; silently accepting any remaining
+    malformed id would make evidence-ladder results look valid while testing
+    the wrong turn.
+    """
+    match = re.fullmatch(r"[DS](\d+):(\d+)", str(value).strip(), re.IGNORECASE)
+    if match is None:
+        raise ValueError(f"invalid LoCoMo evidence id: {value!r}")
+    return f"s{int(match.group(1))}:{int(match.group(2))}"
 
 
 def apply_locomo_qa_repairs(

@@ -25,11 +25,12 @@ questions from a growing reservoir, filtered to current pre-write
 answerability -- see memsp_ray_trainer.py.
 """
 
+import hashlib
 import json
 import random
 import re
 from datetime import timedelta
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 from dateutil import parser as date_parser
 
@@ -423,18 +424,23 @@ WHOLE_SESSION_INSTRUCTIONS = {
     ),
 }
 
-QTYPE_GENERATION_RULES = {
-    "multi_hop": (
-        "TYPE-SPECIFIC CHECKS:\n"
-        "- Cite at least one CURRENT turn and at least one turn from an EARLIER session -- a question "
-        "answerable from only one of the two conversations is not multi-hop; write a single_hop "
-        "question instead by returning empty question/answer/evidence_ids here.\n"
-        "- Before finalizing evidence_ids, check each cited label against the pool below: does it carry "
-        "the '| from an earlier session' marker? Two facts both marked as earlier-session (even from two "
-        "DIFFERENT earlier sessions) is not multi-hop, no matter how compelling the connection between "
-        "them feels -- for example, citing a tattoo's meaning from one earlier session and a dance "
-        "piece's name from another earlier session is not multi-hop even if they share a theme; that "
-        "pairing needs a genuine current-session turn to qualify, or must be abstained on entirely.\n"
+# 2026-09-09: the first two bullets below are written for the OLD whole-
+# session pool (build_proposer_row/SESSION_PROMPT, still exercised by
+# tests/test_multi_hop_generalized.py), where every citable span -- current
+# AND historical -- is shown upfront in one flat pool and each historical
+# one is literally printed with a "| from an earlier session" marker
+# (evidence_label_map, live_proposer.py's origin= logic). The live multi-
+# turn multi-hop prompt (multihop_search_proposer.py) has no such marker
+# and no such upfront pool: the CURRENT SESSION block shown to the model
+# contains ONLY current turns, and a historical fact only ever appears
+# later, inside a real <information> result the model's own search call
+# returned. Splicing this text verbatim into that prompt told the model to
+# "check... the marker" on a pool that structurally cannot carry it, and to
+# "write a single_hop question... by returning empty..." -- a garbled
+# instruction (returning empty is abstaining, not writing a different
+# question). _MULTIHOP_TYPE_RULES_TAIL below (the connection/answer-shape
+# bullets) is genuinely architecture-agnostic and shared by both variants.
+_MULTIHOP_TYPE_RULES_TAIL = (
         "- The connection must be real, not just a shared topic. 'X mentioned cars in session 1 and "
         "session 5' is not enough on its own -- there must be something genuinely worth asking about "
         "the relationship between the two facts (what changed, what led to what, how they compare).\n"
@@ -448,9 +454,33 @@ QTYPE_GENERATION_RULES = {
         "of the answer). The difficulty of a multi-hop question comes from FINDING the two facts, not "
         "from describing their relationship in the answer. Answer with only the single requested "
         "value, exactly as short as a single-hop answer would be for the same value.\n"
+        "- The same rule applies to the QUESTION, not only the answer: do not phrase it as one "
+        "answerable clause plus a relative clause that only describes or references the second fact "
+        "(for example 'What team did John join, which he later referenced as a symbol of his "
+        "teammates' support?' -- 'What team did John join?' alone is already a complete, single-span "
+        "question; the 'which he later referenced...' clause adds no separate requested value, so "
+        "this is not genuine multi-hop). Test it yourself: if deleting everything after the first "
+        "clause still leaves a fully answerable question, the second fact is not load-bearing -- "
+        "abstain, or find a question where BOTH facts are independently necessary to determine the "
+        "SAME single requested value.\n"
         "- Never write the answer by pasting the speaker's own first-person wording verbatim ('I did "
         "X'); state the fact about them directly, the same way single-hop/temporal answers do."
-    ),
+)
+
+
+QTYPE_GENERATION_RULES = {
+    "multi_hop": (
+        "TYPE-SPECIFIC CHECKS:\n"
+        "- Cite at least one CURRENT turn and at least one turn from an EARLIER session -- a question "
+        "answerable from only one of the two conversations is not multi-hop; abstain instead by "
+        "returning empty question/answer/evidence_ids.\n"
+        "- Before finalizing evidence_ids, check each cited label against the pool below: does it carry "
+        "the '| from an earlier session' marker? Two facts both marked as earlier-session (even from two "
+        "DIFFERENT earlier sessions) is not multi-hop, no matter how compelling the connection between "
+        "them feels -- for example, citing a tattoo's meaning from one earlier session and a dance "
+        "piece's name from another earlier session is not multi-hop even if they share a theme; that "
+        "pairing needs a genuine current-session turn to qualify, or must be abstained on entirely.\n"
+    ) + _MULTIHOP_TYPE_RULES_TAIL,
     "single_hop": (
         "TYPE-SPECIFIC CHECKS:\n"
         "- Use one explicit declarative fact. A question, greeting, acknowledgement, or vague reaction "
@@ -480,7 +510,14 @@ QTYPE_GENERATION_RULES = {
     "temporal": (
         "TYPE-SPECIFIC CHECKS:\n"
         "- The event time must be stated or mechanically determined. The recording timestamp alone "
-        "does not date an otherwise undated event.\n"
+        "does not date an otherwise undated event. A present-tense or ongoing statement with no time "
+        "word at all -- 'I'm prepping for my dance studio more than ever!' -- has NO event date, even "
+        "though the turn itself carries a recording timestamp; do not answer such a question with that "
+        "timestamp, and do not write a 'when' question from a turn like this at all -- abstain instead. "
+        "This cuts both ways: when the cited turn DOES place the event on the same day it was said -- "
+        "'I went there today', 'just got back' -- the recording date genuinely is the answer; the rule "
+        "above forbids using it as a silent default when nothing establishes same-day timing, not using "
+        "it when something does.\n"
         "- Resolve precise relative time against the cited timestamp: a turn recorded on 17 December "
         "2022 that says 'returned yesterday' yields "
         "{\"evidence_ids\":[\"E1\"],\"question\":\"When did Nia return?\","
@@ -506,45 +543,108 @@ QTYPE_GENERATION_RULES = {
     ),
 }
 
+# For multihop_search_proposer.py's live multi-turn prompt only. The
+# citation-source and load-bearing-anchor checks that used to open this
+# block (2026-09-09/2026-09-10) are now stated once, plainly, in
+# MULTIHOP_SEARCH_TEMPLATE itself -- repeating them here as a second,
+# denser rule list only bloated the rendered prompt and read like the same
+# point made twice in two registers.
+#
+# 2026-09-11: this used to close with _MULTIHOP_TYPE_RULES_TAIL verbatim
+# (the shared tail below, written entirely for the single-current-fact-
+# resolved-by-one-historical-fact BRIDGE shape). That tail includes "Do
+# not manufacture a 'list the N things' question just to justify citing
+# multiple turns" -- a real, live, rendered-into-every-prompt instruction
+# that directly contradicts the AGGREGATE-primary redesign (the whole
+# point of which is to manufacture exactly that kind of question, when a
+# genuine recurring category actually supports it). This was found via a
+# detailed external review, verified against the actual injection site
+# (multihop_search_proposer.py:760, qtype_rules=MULTIHOP_LIVE_SEARCH_TYPE_
+# RULES) before treating it as a real bug, not a theoretical one -- unlike
+# the SOLVER_QUESTION_QUALITY_TEMPLATE composition language found the same
+# day, which turned out not to be actually cited in any real rejection.
+# This one is structurally guaranteed to be read on every single
+# generation, so it was fixed here rather than left as a lower-priority
+# cleanup, rewritten as its own independent constant (no longer derived
+# from _MULTIHOP_TYPE_RULES_TAIL). At the time of that fix,
+# MULTIHOP_SEARCH_TEMPLATE still supported both AGGREGATE and BRIDGE
+# shapes side by side (PHASE 1/PHASE 2 branching per shape), so this
+# constant briefly had an explicit branch for each. Superseded again,
+# same day: real data showed the shape-decision branching itself was a
+# meaningful share of what made the whole rollout too much for the model
+# to track (see multihop_search_proposer.py's module docstring for the
+# full trace) -- the prompt is now AGGREGATE-only, and this constant is
+# AGGREGATE-only to match, with no BRIDGE branch left to maintain. See
+# program.md 2026-09-11 (both entries, chronological).
+MULTIHOP_LIVE_SEARCH_TYPE_RULES = (
+    "TYPE-SPECIFIC CHECKS:\n"
+    "- Sharing the same specific category IS the connection here -- that is the point, not "
+    "something to avoid manufacturing. But each item you count must be a DIFFERENT, "
+    "EXPLICITLY STATED instance (a different named place, activity, event, or person), never "
+    "the same instance restated, never a vague category mention with no specific instance "
+    "named, and never a plausible-sounding detail you inferred rather than found stated.\n"
+    "- Cite exactly one current-session cN id plus every historical mN id actually returned by "
+    "search that supplies its own genuinely distinct instance -- at least one historical id, "
+    "with NO fixed maximum: cite as many as your searches actually found real, distinct "
+    "instances for, never extra supporting or redundant ids for an instance already covered.\n"
+    "- Ask specifically for the instances you are citing. Format the answer as one short, "
+    "comma-separated string containing exactly those items, not a numbered restatement of the "
+    "evidence and not a sentence describing the relationship between items. Do not merge two "
+    "different categories into one list just because both came up in the same span -- if the "
+    "question asks for activities, every item must actually be an activity, not a place, a "
+    "person, or an unrelated aside.\n"
+    "- Never write the answer by pasting the speaker's own first-person wording verbatim ('I did "
+    "X'); state the fact about them directly, the same way single-hop/temporal answers do."
+)
+
 
 def min_evidence_ids(qtype: str) -> int:
     """Fewest labels a candidate of this qtype must cite."""
     return 2 if qtype == "multi_hop" else 1
 
 
-SESSION_PROMPT = """{instruction}
+# 2026-09-08: factored out of SESSION_PROMPT so the new multi-turn
+# multi-hop search prompt (quarl/memsp/multihop_search_proposer.py) can
+# share the exact same output contract instead of forking a copy that can
+# drift. Behavior for every existing qtype is unchanged -- SESSION_PROMPT
+# below still renders byte-identical text, just via this constant.
+# 2026-09-09: the citation-format bullet is the one piece of this block that
+# is NOT architecture-agnostic -- SESSION_PROMPT's whole-session pool uses
+# bracket labels (e.g. [E1]) and explicitly forbids "a memory id such as
+# m12", while the live multi-turn multi-hop prompt (multihop_search_proposer.
+# py) uses exactly the opposite convention: mN IS the correct, and only,
+# citation id there (both the CURRENT SESSION pool and every live <information>
+# result are labeled mN). Splicing this bullet verbatim into that prompt told
+# the model, in the same breath, "cite m7" (the template's own instructions)
+# and "never cite a memory id such as m12" (this block) -- a direct, provable
+# self-contradiction found by reading the fully-rendered prompt end to end
+# after valid_rate stayed flat across three rounds of other fixes. Split so
+# each prompt gets a citation rule that actually matches what it shows the
+# model; everything else below is genuinely shared and unchanged.
+_PROPOSER_BRACKET_CITATION_RULE = """- The ONLY valid citation labels are the bracket labels printed in the CONVERSATION below (copy them
+  exactly, without the brackets, into evidence_ids). Never cite a memory id such as m12, a session id,
+  a turn number, or [--].
+- Cite by label, copied exactly as printed, every turn the answer depends on."""
 
-The conversation below is shown IN FULL as exact turns. Choose for yourself which turn or turns to
-ask about; you are not restricted to any one part of it.
+_PROPOSER_LIVE_SEARCH_CITATION_RULE = """- Current-session turns use "cN" ids and historical search results use "mN" ids. Copy ids exactly as
+  printed (for example "c3" and "m7"). Never use a session id, turn number, or an id that was not
+  shown in the CURRENT SESSION or returned inside a real <information> result for this task.
+- Cite by id, copied exactly as printed, every turn the answer depends on."""
 
-Citable turns carry a short label in square brackets, such as [E7]. Turns printed with [--] are
-context only: read them freely, but the answer must not depend on them.
-
-{coverage_requirement}
-
-{qtype_rules}
-
-{derived_hints}
-
-{prior_attempts}
-
-Rules:
-- The ONLY valid citation labels are the E-number labels printed in the CONVERSATION below. Never
-  cite a memory id such as m12, a session id, a turn number, or [--].
-- Cite by label, copied exactly as printed, every turn the answer depends on.
-- The question must be self-contained: name the people explicitly (no "he/she/they").
+_PROPOSER_OUTPUT_RULES_COMMON = """- The question must be self-contained: name the people explicitly (no "he/she/they").
 - The question must have a single, unambiguous answer determined by the turns you cite.
 - Assume the long-term bank contains many photos, trips, pets, cars, events, and projects belonging
   to the same person. A person's name plus a generic noun (for example, "Jon's photo" or "Dave's
   car") is not a unique referent. Add a distinctive literal event, state, purpose, location, or
-  outcome from an E-labelled cited turn (for example, "the car he later sold to a collector"). If
+  outcome from the cited turn's content (for example, "the car he later sold to a collector"). If
   the citable evidence supplies no retrieval-specific anchor, choose a different fact. Never use the
   recording timestamp as that anchor unless the raw text states it is the event time.
 - The distinctive anchor above always comes from a cited turn's CONTENT, never from citing the
-  turn's own E-label. A photo with nothing distinctive to say about it besides its own content
+  turn's own bracket label. A photo with nothing distinctive to say about it besides its own content
   (describing that would leak the answer) is not a fixable referent by citing its label either --
-  choose a different fact, or abstain. "The photo shared in [E4]" and "the photo shared in E4" are
-  the exact same forbidden pattern: the reader has no E-labels to resolve it by, brackets or not.
+  choose a different fact, or abstain. "The photo shared in [that turn's label]" and the same label
+  written without brackets are the exact same forbidden pattern: the reader has no labels to resolve
+  it by, brackets or not.
 - Do NOT include the answer in the question.
 - Answer with the shortest COMPLETE evidence-grounded phrase or list, not a sentence. Preserve every
   item, cause, consequence, and identifying qualifier requested; do not shorten a specific answer
@@ -571,14 +671,41 @@ Rules:
   itself is what the question asks for.
 - Never write a broad summary question such as "What did they discuss?".
 - Never mention turns, labels, excerpts, or the evidence format in the question. Ask naturally about
-  the people, events, and time periods. This includes an E-number itself: never write a question
-  like "What event was the trophy from that turn linked to?" -- the reader has no idea what label
-  you mean. Name the thing directly ("the trophy Jon received") instead of pointing at its label.
-  A bare E-number after an ordinary word is the same violation: "...mentioned in E4" or "...the
-  store concept in E1" leaks the label exactly as much as writing "[E4]" would -- there is no
-  bracket requirement, any appearance of the label text itself is forbidden. Name the fact directly
-  ("Gina's store concept") instead of pointing at where it came from.
-- If no such question exists, return empty question and answer strings and an empty evidence_ids list.
+  the people, events, and time periods. This includes a bracket label's own text itself: never write
+  a question like "What event was the trophy from that turn linked to?" -- the reader has no idea
+  what label you mean. Name the thing directly ("the trophy Jon received") instead of pointing at its
+  label. Writing a label's exact text after an ordinary word is the same violation as bracketing it
+  -- there is no bracket requirement, any appearance of the label text itself is forbidden. Name the
+  fact directly ("Gina's store concept") instead of pointing at where it came from.
+- If no such question exists, return empty question and answer strings and an empty evidence_ids list."""
+
+PROPOSER_OUTPUT_RULES = (
+    "Rules:\n" + _PROPOSER_BRACKET_CITATION_RULE + "\n" + _PROPOSER_OUTPUT_RULES_COMMON
+)
+# For multihop_search_proposer.py's live multi-turn prompt only -- see the
+# 2026-09-09 comment above _PROPOSER_BRACKET_CITATION_RULE.
+PROPOSER_OUTPUT_RULES_LIVE_SEARCH = (
+    "Rules:\n" + _PROPOSER_LIVE_SEARCH_CITATION_RULE + "\n" + _PROPOSER_OUTPUT_RULES_COMMON
+)
+
+
+SESSION_PROMPT = """{instruction}
+
+The conversation below is shown IN FULL as exact turns. Choose for yourself which turn or turns to
+ask about; you are not restricted to any one part of it.
+
+Citable turns carry a short label in square brackets. Turns printed with [--] are context only: read
+them freely, but the answer must not depend on them.
+
+{coverage_requirement}
+
+{qtype_rules}
+
+{derived_hints}
+
+{prior_attempts}
+
+""" + PROPOSER_OUTPUT_RULES + """
 
 CONVERSATION:
 {pool}
@@ -604,7 +731,7 @@ def multihop_evidence_order(spans: list) -> list:
 
 
 def evidence_label_map(spans: list) -> Dict[str, str]:
-    """Map short dense evidence labels (``E1``..``En``) to exact span IDs.
+    """Map short dense evidence labels to exact span IDs.
 
     2026-08-02. The proposer used to cite raw ``session:turn`` IDs directly.
     Those are sparse and non-contiguous -- the retrieved historical turns land
@@ -620,10 +747,29 @@ def evidence_label_map(spans: list) -> Dict[str, str]:
     composition is then judged on its merits by gate MH rather than being
     thrown away. ``span_id`` remains the internal identity for every gate,
     artifact, and provenance path -- this is a presentation layer only.
+
+    2026-09-06 (Consolidated Diagnosis section 6). Plain ``E1``..``En`` reads
+    as ordinary English ("mentioned in E1", "the store concept in E1") and the
+    format checker's regex had to be kept deliberately narrow so a real
+    entity named e.g. "E3" (a road, a product) was not rejected -- which left
+    the bare-word leak pattern above completely unguarded, and any tighter
+    regex would only be a bigger enumerated blacklist, not a fix. The label
+    alphabet is salted per evidence pool from a hash of its own span IDs
+    (deterministic, so parse time recomputes the identical map from the same
+    ``spans`` without any extra persisted state) so it reads as an opaque
+    handle no natural sentence produces by chance, while keeping the same
+    short, dense, sequential-per-pool shape that fixed the transcription-error
+    problem above. Never treat the salt as secret or reseed it per attempt:
+    a fixed prompt->label mapping within one pool is what lets a slipped
+    label still land on another valid, judgeable candidate.
     """
+    ordered = multihop_evidence_order(spans)
+    salt = hashlib.sha256(
+        "|".join(str(span["span_id"]) for span in ordered).encode("utf-8")
+    ).hexdigest()[:4]
     return {
-        f"E{index}": span["span_id"]
-        for index, span in enumerate(multihop_evidence_order(spans), 1)
+        f"C{salt}_{index}": span["span_id"]
+        for index, span in enumerate(ordered, 1)
     }
 
 
@@ -788,7 +934,7 @@ def render_evidence_pool(context_spans: list, labels: Dict[str, str]) -> str:
     2026-09-03: a span whose ``source_kind`` is ``"historical"`` (retention's
     earlier-session spans, multi_hop's search-retrieved spans) gets an
     explicit "from an earlier session" marker. Without it the model has no
-    way to tell which E-labels came from search versus the ongoing
+    way to tell which labels came from search versus the ongoing
     conversation except by guessing from dates/content -- live multi_hop
     output showed the model's own stated "this is the current turn"
     reasoning landing on a label that actually resolved to a historical
@@ -1631,30 +1777,48 @@ def candidate_is_explicit_abstention(text: str) -> bool:
     )
 
 
-def proposer_format_contract_violation(question: str, answer: str) -> Optional[str]:
+def proposer_format_contract_violation(
+    question: str, answer: str, candidate_labels: Optional[Iterable[str]] = None,
+) -> Optional[str]:
     """Return only literal leaks of prompt-local protocol identifiers.
 
     Semantic wording such as references to conversations or speech acts is not
     rejected here. Historical generations contain legitimate and illegitimate
     instances of both, so deciding from a regex would introduce an unaudited
     lexical gate rather than verify the candidate against its evidence.
+
+    ``candidate_labels``: the exact label alphabet assigned to THIS
+    candidate's evidence pool (``evidence_label_map(spans).keys()``), checked
+    as literal substrings -- bracketed or bare -- with no surrounding-word
+    heuristic. Consolidated Diagnosis section 6: the previous fixed-word
+    heuristic (``evidence E1``, ``label E1``, ...) had to stay narrow so a
+    real entity coincidentally named e.g. "E3" was not rejected, and that
+    narrowness is exactly what let a bare "mentioned in E1" escape uncaught.
+    Exact-substring matching against this call's real labels is safe only
+    because `evidence_label_map` salts the alphabet per pool (see its
+    docstring) -- a real entity name essentially never collides with an
+    opaque salted handle. Passing the plain sequential "E1"-style alphabet
+    here would reject genuine entity mentions instead; omit this argument
+    only where no pool exists (isolated unit tests of the other checks
+    below).
     """
-    # Reject an actual prompt-local citation reference, not every occurrence
-    # of a token such as E3 (which can be a road, product, or entity name).
-    if re.search(
-        r"\[(?:A|C|E|N)\d+\]|"
-        r"\b(?:answer|evidence|excerpt|label|node|turn)\s+(?:A|C|E|N)\d+\b",
-        f"{question}\n{answer}",
-        re.I,
-    ):
+    combined = f"{question}\n{answer}"
+    for label in candidate_labels or ():
+        if re.search(rf"(?<!\w){re.escape(str(label))}(?!\w)", combined):
+            return "forbidden_evidence_label_reference"
+    # A bracketed pseudo-code such as "[A1]" is never legal citation syntax in
+    # any pool -- real labels are copied bare into evidence_ids, never
+    # reproduced with brackets inside the question/answer text -- so this
+    # catches a stray copy of the bracket notation itself, independent of
+    # whichever per-pool alphabet is checked above.
+    if re.search(r"\[[A-Za-z]{1,4}\d+\]", combined):
         return "forbidden_evidence_label_reference"
     # These phrases refer to the temporary numbered evidence view, not to the
-    # underlying conversation.  Keep this narrow so real entities such as the
-    # E3 road remain legal and semantic wording stays with the model gates.
+    # underlying conversation.
     if re.search(
         r"\b(?:first|second|third|last|both|provided|preceding|following)\s+"
         r"(?:evidence\s+)?(?:excerpt|passage|snippet)s?\b",
-        f"{question}\n{answer}",
+        combined,
         re.I,
     ):
         return "forbidden_excerpt_reference"
@@ -1765,7 +1929,9 @@ def gate_candidate(
         "gates": {},
     }
 
-    format_violation = proposer_format_contract_violation(q, a)
+    format_violation = proposer_format_contract_violation(
+        q, a, candidate_labels=evidence_label_map(spans).keys(),
+    )
     if format_violation is not None:
         rec["gates"]["format"] = {
             "passed": False, "reason": format_violation,

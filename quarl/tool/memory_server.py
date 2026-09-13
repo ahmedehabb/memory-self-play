@@ -61,27 +61,6 @@ def _bm25_document_tokens(text: str, has_timestamp: bool = False) -> List[str]:
     return tokens
 
 
-# Offline audit of step40 val memory banks (w3_reference/w3_no_gate_q, 2026-08-03)
-# found 288-356 entry pairs per run at token-Jaccard >=0.35 -- e.g. "Sam thanked
-# Evan for his support and mentioned it means a lot to him" (m38) restated near-
-# verbatim three steps later as a separate entry (m56, Jaccard 0.93) -- despite
-# the writer prompt already instructing ADD-only-if-truly-new. A prompt
-# instruction alone was not sufficient; this is a hard gate at the same layer
-# as the existing budget/dense-entry-limit checks. Threshold 0.7 is deliberately
-# above the observed 0.35-0.95 near-duplicate band's low end (many genuinely
-# distinct-but-topically-related facts, e.g. two different photos of "a lake
-# with a mountain in the background", sit at 0.6-0.69) to avoid rejecting
-# legitimately new information that merely shares vocabulary.
-NEAR_DUPLICATE_JACCARD_THRESHOLD = 0.7
-
-
-def _jaccard(a: set, b: set) -> float:
-    if not a or not b:
-        return 0.0
-    union = a | b
-    return len(a & b) / len(union) if union else 0.0
-
-
 class EpisodeStore:
     def __init__(self, budget_tokens: int):
         self.budget_tokens = budget_tokens
@@ -164,24 +143,31 @@ class WriteRequest(BaseModel):
     store_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     entries: List[Union[str, WriteEntry]]
     budget_tokens: Optional[int] = Field(default=None, gt=0)
-    # The near-duplicate ADD gate shapes a LIVE writer's behavior (discourage it from
-    # creating new restatements); it must not apply when bulk-reseeding an episode with
-    # a memory state that was already legitimately built and accepted elsewhere (e.g.
-    # streaming validation reconstructing a trained writer's final memory bank in one
-    # transaction) -- that reseed is replaying accepted history, not generating content
-    # that needs behavioral shaping, and a false-positive rejection there is a hard
-    # crash, not a learning signal anyone benefits from.
-    skip_near_duplicate_check: bool = False
-    # Distinct from skip_near_duplicate_check above: that flag exists for bulk
-    # reconstruction of already-accepted state (see its docstring) and must
-    # never apply to a live writer commit. This flag is the opposite case --
-    # an explicit, arm-scoped experimental control letting a specific training
-    # run's LIVE writer commits skip the gate on purpose, to isolate the
-    # gate's own causal contribution from the other reward/config changes
-    # bundled with it (2026-08-04 gate-vs-antipattern-4-fix disentangling).
-    # Defaults to False (gate active) for every arm that doesn't explicitly
-    # opt out.
-    near_duplicate_gate_disabled: bool = False
+    # 2026-09-08: was `skip_near_duplicate_check`, doing double duty as both
+    # "disable the near-duplicate (Jaccard>=0.7 paraphrase) ADD gate" and
+    # "permit reconstruction-only fields (explicit id, history)". The near-
+    # duplicate gate itself (and its sibling near_duplicate_gate_disabled
+    # experimental-control flag) is removed: it silently converted some ADD
+    # ops into no-ops within a transaction whose writer reward is computed as
+    # a whole, with no signal back to the writer about which op vanished or
+    # why. NOTE: this reopens a real, previously-measured gap -- the offline
+    # w3_reference/w3_no_gate_q audit (2026-08-03) found 288-356 near-
+    # duplicate entry pairs per run at Jaccard>=0.35 that the writer prompt
+    # alone did not prevent, which is why this gate existed. Only EXACT
+    # duplicates are charged post-write today (writer_exact_duplicate_penalty
+    # / writer_consolidation_credit in memsp_ray_trainer.py); a Jaccard-band
+    # paraphrase restatement currently has no reward consequence at all. A
+    # non-blocking post-write near-duplicate counter (same idea as the exact
+    # one, computed client-side from the dumped entries) is the natural
+    # follow-up if this gap matters in practice -- not added here since a
+    # full pairwise Jaccard census over a 1500+-entry bank on every writer
+    # branch is materially more expensive than the O(n) exact-match count and
+    # deserves its own sign-off. What remains here is a real, unrelated
+    # integrity boundary: only a bulk reconstruction (reseeding an episode
+    # with a memory state already legitimately built and accepted elsewhere,
+    # e.g. streaming validation replaying a trained writer's final bank) may
+    # set an explicit id or history -- a live writer commit never should.
+    reconstruction_write: bool = False
     # Default (False): only an exact no-op or a pure numeric-slot change is
     # trusted to apply an UPDATE destructively; anything else is preserved as
     # a disconnected fresh ADD (see validate_update's docstring for the full
@@ -470,15 +456,6 @@ def write(req: WriteRequest):
         results = []
         touched_ids = []
         edited_ids = set()
-        # Near-duplicate ADDs are skipped individually, not treated as a
-        # whole-transaction failure (changed 2026-08-04): the near-dup check
-        # is a content-quality signal about ONE proposed entry, not a format
-        # contract violation like a malformed op or an unknown id -- an
-        # otherwise-good 10-op batch should not lose all 10 ops (and get
-        # scored as a full contract failure, see memsp_ray_trainer.py) over
-        # one accidental restatement. Every other op in the same transaction
-        # still applies normally.
-        skipped_near_duplicates = []
         skipped_bad_target_ids = []
         # absorbed_into must name a survivor, not another id also being
         # deleted in this same transaction (order-independent: computed once
@@ -506,7 +483,7 @@ def write(req: WriteRequest):
                             "ok": False,
                             "error": f"add: non-canonical id {e.id!r}",
                         })
-                    if not req.skip_near_duplicate_check:
+                    if not req.reconstruction_write:
                         return reject({
                             "ok": False,
                             "error": "explicit add ids are reconstruction-only",
@@ -516,26 +493,11 @@ def write(req: WriteRequest):
                             "ok": False,
                             "error": "explicit add ids require an empty reconstruction store",
                         })
-                if e.history and not (req.skip_near_duplicate_check and e.id):
+                if e.history and not (req.reconstruction_write and e.id):
                     return reject({
                         "ok": False,
                         "error": "history is server-owned outside explicit reconstruction",
                     })
-                if not req.skip_near_duplicate_check and not req.near_duplicate_gate_disabled:
-                    candidate_tokens = set(_bm25_tokenize(fact or text))
-                    duplicate_of, best_similarity = None, 0.0
-                    for existing_id, existing_entry in staged.items():
-                        existing_fact = existing_entry.get("fact") or ""
-                        similarity = _jaccard(candidate_tokens, set(_bm25_tokenize(existing_fact)))
-                        if similarity >= NEAR_DUPLICATE_JACCARD_THRESHOLD and similarity > best_similarity:
-                            duplicate_of, best_similarity = existing_id, similarity
-                    if duplicate_of is not None:
-                        skipped_near_duplicates.append({
-                            "duplicate_of": duplicate_of,
-                            "similarity": best_similarity,
-                            "fact": e.fact or e.text,
-                        })
-                        continue
                 if e.id:
                     eid = e.id
                     if eid in staged:
@@ -742,7 +704,6 @@ def write(req: WriteRequest):
             "ok": True,
             "results": results,
             "total_tokens": total,
-            "near_duplicates_skipped": skipped_near_duplicates,
             "bad_target_ids_skipped": skipped_bad_target_ids,
             **_store_metadata(store),
         }

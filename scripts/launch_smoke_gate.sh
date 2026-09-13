@@ -37,6 +37,12 @@ NODE_HOST=$(hostname -s)
 SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_smoke_memory_server.log
 
 export PYTHONPATH="$SSP_VERL_ROOT:$STAGED_REPO"
+# 2026-09-07: matches launch_real_training.sh's own fix for the same issue --
+# the pinned protobuf build's C++ extension rejects tensorboard's older
+# precompiled _pb2 descriptors ("Descriptors cannot be created directly").
+# Force the pure-Python protobuf implementation so tensorboard logging
+# doesn't crash trainer.fit() before any training step runs.
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 export HF_HOME=$SSP_HF_HOME
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -119,8 +125,9 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
+    memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
+    memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \
     memsp.gates.enable_gate_d="${ENABLE_GATE_D:-false}" \
-    memsp.disable_near_duplicate_gate=true \
     memsp.validation_max_batches=4
 status=$?
 set -e

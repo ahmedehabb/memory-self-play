@@ -235,7 +235,7 @@ def test_rejected_batch_does_not_consume_add_ids(client):
 def test_reseeded_explicit_ids_advance_allocator_without_overwriting(client):
     seeded = client.post("/write", json={
         "episode_id": "restored-ids",
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
         "entries": [
             {"op": "add", "id": "m1", "text": "Alice moved to Berlin"},
             {"op": "add", "id": "m2", "text": "Alice works at TUM"},
@@ -246,7 +246,6 @@ def test_reseeded_explicit_ids_advance_allocator_without_overwriting(client):
     added = client.post("/write", json={
         "episode_id": "restored-ids",
         "entries": [{"op": "add", "text": "Alice adopted a dog"}],
-        "near_duplicate_gate_disabled": True,
     }).json()
     assert added["ok"] is True
     assert added["results"][0]["id"] == "m3"
@@ -262,7 +261,7 @@ def test_reseeded_explicit_ids_advance_allocator_without_overwriting(client):
 def test_reseeded_gapped_ids_advance_allocator_to_maximum(client):
     seeded = client.post("/write", json={
         "episode_id": "restored-gapped-ids",
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
         "entries": [
             {"op": "add", "id": "m2", "text": "early fact"},
             {"op": "add", "id": "m7", "text": "later fact"},
@@ -273,7 +272,6 @@ def test_reseeded_gapped_ids_advance_allocator_to_maximum(client):
     added = client.post("/write", json={
         "episode_id": "restored-gapped-ids",
         "entries": [{"op": "add", "text": "new fact"}],
-        "near_duplicate_gate_disabled": True,
     }).json()
     assert added["ok"] is True
     assert added["results"][0]["id"] == "m8"
@@ -282,7 +280,7 @@ def test_reseeded_gapped_ids_advance_allocator_to_maximum(client):
 def test_reseeded_add_does_not_redirect_sibling_update(client):
     assert client.post("/write", json={
         "episode_id": "restored-add-update",
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
         "entries": [
             {"op": "add", "id": "m1", "text": "Alice lives in Berlin"},
             {"op": "add", "id": "m2", "text": "Bob lives in Paris"},
@@ -291,7 +289,6 @@ def test_reseeded_add_does_not_redirect_sibling_update(client):
 
     result = client.post("/write", json={
         "episode_id": "restored-add-update",
-        "near_duplicate_gate_disabled": True,
         "entries": [
             {"op": "add", "text": "Caroline lives in Rome"},
             {"op": "update", "id": "m1", "text": "Alice moved to Munich"},
@@ -320,7 +317,7 @@ def test_duplicate_explicit_add_id_rejects_transaction_without_overwrite(client)
             {"op": "add", "id": "m1", "text": "replacement fact"},
             {"op": "add", "id": "m9", "text": "sibling fact"},
         ],
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
     }).json()
     assert rejected["ok"] is False
     assert "duplicate id" in rejected["error"]
@@ -344,7 +341,7 @@ def test_explicit_add_ids_are_reconstruction_only_and_require_empty_store(client
     incremental_restore = client.post("/write", json={
         "episode_id": "explicit-id-guard",
         "entries": [{"op": "add", "id": "m9", "text": "late seed"}],
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
     }).json()
     assert incremental_restore["ok"] is False
     assert "empty reconstruction store" in incremental_restore["error"]
@@ -357,7 +354,7 @@ def test_noncanonical_explicit_memory_ids_are_rejected(client, entry_id):
     response = client.post("/write", json={
         "episode_id": f"invalid-id-{entry_id}",
         "entries": [{"op": "add", "id": entry_id, "text": "fact"}],
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
     })
     assert response.status_code == 200
     assert response.json()["ok"] is False
@@ -386,11 +383,15 @@ def test_unknown_edit_target_is_skipped_not_the_whole_transaction(client):
     assert [e["fact"] for e in dump["entries"]] == ["must survive"]
 
 
-def test_write_skips_near_duplicate_add_without_failing_the_transaction(client):
-    # Changed 2026-08-04: a near-duplicate ADD is skipped individually, not
-    # treated as a whole-transaction failure -- it's a content-quality signal
-    # on the one offending entry, not a format contract violation, and must
-    # not cost the writer every other (good) op submitted alongside it.
+def test_write_never_silently_drops_a_near_duplicate_add(client):
+    # 2026-09-08: the near-duplicate (Jaccard>=0.7) ADD gate is removed. It
+    # used to convert a matching op into a silent no-op within a transaction
+    # whose writer reward is computed as a whole, with no signal to the
+    # writer about which op vanished or why -- every op the writer emits is
+    # now applied exactly as written, live or reconstructed alike; duplicate
+    # content is charged (or, for a reduction, credited) through
+    # writer_exact_duplicate_penalty/writer_consolidation_credit in
+    # memsp_ray_trainer.py instead of being pre-empted here.
     first = client.post("/write", json={
         "episode_id": "dup1",
         "entries": [{"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"}],
@@ -404,44 +405,12 @@ def test_write_skips_near_duplicate_add_without_failing_the_transaction(client):
         ],
     }).json()
     assert result["ok"] is True
-    assert len(result["near_duplicates_skipped"]) == 1
-    assert result["near_duplicates_skipped"][0]["duplicate_of"] == "m1"
-    # the near-dup was skipped, but the genuinely different sibling op still applied
+    assert "near_duplicates_skipped" not in result
     dump = client.post("/dump", json={"episode_id": "dup1"}).json()
-    assert len(dump["entries"]) == 2
+    assert len(dump["entries"]) == 3
     facts = {e["fact"] for e in dump["entries"]}
+    assert "Sam thanked Evan for support and mentioned it means a lot to him" in facts
     assert "Evan suggested going hiking together next weekend" in facts
-
-
-def test_write_skip_near_duplicate_check_allows_reconstructing_prior_state(client):
-    # Bulk-reseeding an episode with a memory state that was already legitimately
-    # built elsewhere (streaming validation, prefix-cache/baseline reconstruction)
-    # must not be blocked by the live-writer near-duplicate gate at all, even
-    # when that prior state itself contains near-duplicate entries (real writer
-    # memory banks do, per the step40 audit that motivated the gate in the
-    # first place) -- unlike the default per-op skip above, this path must
-    # faithfully replay every entry, including ones near-dup of each other.
-    partial = client.post("/write", json={
-        "episode_id": "reseed1",
-        "entries": [
-            {"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"},
-            {"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"},
-        ],
-    }).json()
-    assert partial["ok"] is True
-    assert len(partial["near_duplicates_skipped"]) == 1
-
-    accepted = client.post("/write", json={
-        "episode_id": "reseed2",
-        "skip_near_duplicate_check": True,
-        "entries": [
-            {"op": "add", "text": "Sam thanked Evan for his support and mentioned it means a lot to him"},
-            {"op": "add", "text": "Sam thanked Evan for support and mentioned it means a lot to him"},
-        ],
-    }).json()
-    assert accepted["ok"] is True
-    dump = client.post("/dump", json={"episode_id": "reseed2"}).json()
-    assert len(dump["entries"]) == 2
 
 
 def test_write_accepts_update_of_near_duplicate_content(client):
@@ -498,7 +467,7 @@ def test_search_is_episode_scoped(client):
 def test_search_ranks_source_ledger_in_an_independent_quota(client):
     written = client.post("/write", json={
         "episode_id": "tiered-ledger",
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
         "entries": [
             {"op": "add", "id": "m1", "text": "Alice adopted a cat"},
             {"op": "add", "id": "m2", "text": "Alice likes tea"},
@@ -560,7 +529,7 @@ def test_store_identity_and_revision_are_visible_and_stable_after_commit(client)
 def test_status_detects_allocator_cursor_behind_stored_ids(client):
     assert client.post("/write", json={
         "episode_id": "allocator-invariant",
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
         "entries": [{"op": "add", "id": "m7", "text": "restored fact"}],
     }).json()["ok"]
     # Simulate the exact historical defect: restored IDs exist but the
@@ -870,7 +839,6 @@ def test_server_and_local_replay_keep_identical_ids_and_state(client):
             "episode_id": "server-local-parity",
             "entries": ops,
             "budget_tokens": 200,
-            "near_duplicate_gate_disabled": True,
         }).json()
         assert written["ok"] is True
         local_entries, next_id, stats = apply_ops_locally(
@@ -1245,7 +1213,7 @@ def test_write_add_then_delete_same_id_in_one_transaction_does_not_crash(client,
             {"op": "delete", "id": "m1"},
         ],
         "budget_tokens": 4096,
-        "skip_near_duplicate_check": True,
+        "reconstruction_write": True,
     })
     assert r.status_code == 200
     body = r.json()

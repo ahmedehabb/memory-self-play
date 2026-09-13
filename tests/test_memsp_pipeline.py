@@ -50,6 +50,9 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     load_hidden_writer_replay_bank,
     prefix_challenger_passes_promotion_gate,
     prefix_challenger_qa_pass_rate,
+    prefix_question_provenance_pass_rate,
+    prefix_retained_source_span_counts,
+    prefix_retained_source_span_coverage,
     _latest_snapshot_entries,
     qproposer_update_indices,
     role_update_order_for_step,
@@ -60,12 +63,19 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     solver_search_messages,
     stable_int_seed,
     strip_leading_think,
+    validation_gold_session_spans,
+    validation_raw_memory_entries,
+    validation_raw_turn_spans,
+    validation_writer_oracle_spans,
     writer_grounding_hint,
     writer_update_indices,
 )
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
 from quarl.worker.rollout.sglang_rollout import (
+    MULTIHOP_FINAL_JSON_SCHEMA,
+    MULTIHOP_SEARCH_ACTION_REGEX,
     QuarkSGLangRollout,
+    multihop_state_sampling_params,
     restore_confirmed_matched_stop,
     unpad_prompt_tensors,
 )
@@ -85,6 +95,48 @@ class _CharacterTokenizer:
     def encode(self, text, add_special_tokens=False):
         assert add_special_tokens is False
         return [ord(character) for character in text]
+
+
+def test_validation_evidence_ladder_preserves_raw_and_writer_boundaries():
+    sessions = [{
+        "session_id": "s1",
+        "timestamp": "2 pm",
+        "turns": [
+            {"speaker": "A", "text": "keeps a blue bicycle"},
+            {"speaker": "B", "text": "visited Rome"},
+        ],
+    }]
+    spans = validation_raw_turn_spans(sessions)
+    assert [span["span_id"] for span in spans] == ["s1:1", "s1:2"]
+
+    full = validation_raw_memory_entries(sessions)
+    gold_union = validation_raw_memory_entries(sessions, {"s1:2"})
+    assert [entry["source_span_ids"] for entry in full] == [["s1:1"], ["s1:2"]]
+    assert [entry["source_span_ids"] for entry in gold_union] == [["s1:2"]]
+    assert gold_union[0]["id"] == "m1"
+    assert [
+        span["span_id"]
+        for span in validation_gold_session_spans(sessions, ["s1:2"])
+    ] == ["s1:1", "s1:2"]
+    assert validation_gold_session_spans(sessions, ["s2:1"]) == []
+
+    written = [{
+        "id": "m7",
+        "fact": "A owns a bicycle.",
+        "source_sessions": [{"session_id": "s1", "timestamp": "2 pm"}],
+        "source_span_ids": ["s1:1"],
+        "history": [{
+            "fact": "A first discussed transport.",
+            "source_sessions": [],
+            "source_span_ids": ["s1:2"],
+            "status": "superseded",
+        }],
+    }]
+    selected = validation_writer_oracle_spans(written, ["s1:2"])
+    assert len(selected) == 1
+    assert selected[0]["span_id"] == "s1:2"
+    assert "A owns a bicycle" in selected[0]["text"]
+    assert validation_writer_oracle_spans(written, ["s2:1"]) == []
 
 
 def test_locomo_conv41_maria_beach_provenance_points_to_her_statement():
@@ -1088,6 +1140,202 @@ def test_solver_sufficiency_check_treats_empty_memory_as_insufficient_without_ge
     assert generate_calls == []
 
 
+def test_solver_sufficiency_check_privileged_containment_marks_terse_answer_sufficient():
+    # Diagnosis doc Step 16.82/16.83: writer_semantic_preservation_check
+    # compares the memory-hint answer against K privileged (raw-evidence,
+    # candidate-hidden) samples via containment, not symmetric F1 against
+    # the proposer's own answer -- this is the terse-vs-verbose true-
+    # agreement case that motivated containment over token-F1.
+    state = {"assemble_calls": [], "generate_calls": []}
+
+    def fake_mem(endpoint, payload):
+        return {"ok": True}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, force_in_context=False):
+        state["assemble_calls"].append(len(mem_records))
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        call_index = len(state["generate_calls"])
+        state["generate_calls"].append(kwargs)
+        n = state["assemble_calls"][call_index]
+        if call_index == 0:
+            # memory-hint pass: terse but correct answer
+            responses = ["<answer>kayak</answer>"] * n
+        else:
+            # privileged raw-evidence pass: verbose but agreeing restatement
+            responses = [
+                "<answer>evan shared photo of kayak taken on camping trip</answer>"
+            ] * n
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_verification_f1_threshold=0.3,
+        writer_semantic_preservation_check=True,
+        writer_semantic_preservation_k=4,
+        writer_semantic_preservation_temperature=0.8,
+        writer_semantic_preservation_threshold=0.5,
+        tokenizer=FakeTokenizer(),
+        _mem=fake_mem,
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_sufficiency_check = (
+        MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    )
+    records = [{
+        "memory_text": "Evan shared a kayak photo.",
+        "entries": [{
+            "id": "m1", "fact": "Evan shared a kayak photo.",
+            "source_span_ids": ["s1:1"], "history": [],
+        }],
+    }]
+    questions = [[{
+        "q": "What did Evan share a photo of?",
+        "a": "a completely different wrong answer",  # proposer's own answer -- must NOT decide the verdict
+        "evidence_ids": ["s1:1"],
+        "source_spans": [{"span_id": "s1:1", "timestamp": "1 Jan 2023", "text": "Evan: check out my kayak!"}],
+    }]]
+
+    verdicts = trainer._solver_sufficiency_check(records, questions, {}, store_rationale=False)
+
+    assert len(state["assemble_calls"]) == 2  # memory-hint pass, then privileged pass
+    assert state["generate_calls"][1]["rollout_n"] == 4
+    assert state["generate_calls"][1]["do_sample"] is True
+    assert state["generate_calls"][1]["temperature"] == 0.8
+    # Containment against the privileged samples marks it sufficient despite
+    # both being far from the proposer's own (wrong) answer field.
+    assert verdicts == [[1]]
+
+
+def test_solver_sufficiency_check_falls_back_when_no_source_spans():
+    # A question with no raw evidence spans attached (e.g. hidden-replay/
+    # reservoir questions) must use the original proposer-answer-vs-F1 path
+    # even when writer_semantic_preservation_check is enabled -- exactly one
+    # generation pass, not two.
+    state = {"n": None, "assemble_calls": 0}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, force_in_context=False):
+        state["assemble_calls"] += 1
+        state["n"] = len(mem_records)
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        n = state["n"]
+        return SimpleNamespace(
+            batch={"responses": ["<answer>Rex</answer>"] * n},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_verification_f1_threshold=0.3,
+        writer_semantic_preservation_check=True,
+        writer_semantic_preservation_k=4,
+        writer_semantic_preservation_temperature=0.8,
+        writer_semantic_preservation_threshold=0.5,
+        tokenizer=FakeTokenizer(),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_sufficiency_check = (
+        MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    )
+    records = [{
+        "memory_text": "Rex is her dog.",
+        "entries": [{
+            "id": "m1", "fact": "Rex is her dog.",
+            "source_span_ids": ["s1:1"], "history": [],
+        }],
+    }]
+    questions = [[{
+        "q": "What is her dog's name?", "a": "Rex", "evidence_ids": ["s1:1"],
+        # no "source_spans" key at all
+    }]]
+
+    verdicts = trainer._solver_sufficiency_check(records, questions, {}, store_rationale=False)
+
+    assert state["assemble_calls"] == 1  # only the memory-hint pass ran
+    assert verdicts == [[1]]  # falls back to F1("Rex", "Rex") >= threshold
+
+
+def test_solver_sufficiency_check_privileged_rejects_mutual_abstention():
+    # Both the memory-hint answer and every privileged sample independently
+    # say "Unknown" -- correlated failure, must NOT count as sufficient.
+    state = {"assemble_calls": []}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, force_in_context=False):
+        state["assemble_calls"].append(len(mem_records))
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        call_index = len(state.setdefault("generate_calls", []))
+        state["generate_calls"].append(kwargs)
+        n = state["assemble_calls"][call_index]
+        responses = ["<answer>Unknown</answer>"] * n
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    trainer = SimpleNamespace(
+        run_namespace="test",
+        global_steps=1,
+        data_seed=1,
+        qprop_verification_f1_threshold=0.3,
+        writer_semantic_preservation_check=True,
+        writer_semantic_preservation_k=2,
+        writer_semantic_preservation_temperature=0.8,
+        writer_semantic_preservation_threshold=0.5,
+        tokenizer=FakeTokenizer(),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_sufficiency_check = (
+        MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    )
+    records = [{
+        "memory_text": "some unrelated content",
+        "entries": [{
+            "id": "m1", "fact": "some unrelated content",
+            "source_span_ids": ["s1:1"], "history": [],
+        }],
+    }]
+    questions = [[{
+        "q": "What type of painting classes did Evan start taking in 2023?",
+        "a": "watercolor",
+        "evidence_ids": ["s1:1"],
+        "source_spans": [{"span_id": "s1:1", "timestamp": "1 Jan 2023", "text": "unrelated evidence text"}],
+    }]]
+
+    verdicts = trainer._solver_sufficiency_check(records, questions, {}, store_rationale=False)
+
+    assert len(state["assemble_calls"]) == 2
+    assert verdicts == [[0]]  # mutual "unknown" must not be counted as agreement
+
+
 def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
     # 2026-08-07: gates A/B/C used to be three separate sequential
     # _generate_solver_trajectories calls; merged into _solver_verify_gates_abc
@@ -1822,6 +2070,97 @@ def test_solver_verify_multihop_requires_every_cited_span():
     assert len(mh[0]["ablations"]) == 2
 
 
+def test_gate_mh_union_support_off_by_default_but_can_veto_ungrounded_necessity():
+    """2026-09-06 (Consolidated Diagnosis Steps 16.68/16.69): neither span
+    alone answering the question (necessity) is not proof the two spans
+    TOGETHER support the proposed answer. `gate_mh_require_union_support`
+    reuses Gate A's already-computed candidate_verdict (gold-direct, i.e. the
+    union of every cited span) to additionally require that. Both ablations
+    stay genuinely non-answering (necessity holds); only Gate A's own verdict
+    for the identical candidate changes between the two trainers below."""
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        return object(), []
+
+    def make_fake_generate(gate_a_answer, gate_a_support):
+        def fake_generate(batch, timing_raw, **kwargs):
+            responses = (
+                [
+                    f"<verdict>Valid</verdict><answer>{gate_a_answer}</answer>",
+                    "<verdict>Valid</verdict><answer>Rex</answer>",
+                    "<answer>wrong</answer>", "<answer>wrong</answer>", "<answer>wrong</answer>",
+                ]
+                if state["phase"] == "evidence" else
+                [
+                    f"<answer>{gate_a_support}</answer>", "<answer>Correct</answer>",
+                    "<answer>Incorrect</answer>", "<answer>Incorrect</answer>", "<answer>Incorrect</answer>",
+                ]
+            )
+            return SimpleNamespace(
+                batch={"responses": responses},
+                non_tensor_batch={"extra_info": [
+                    {"writer_idx": i} for i in range(len(responses))
+                ]},
+            )
+        return fake_generate
+
+    class FakeTokenizer:
+        def batch_decode(self, responses, skip_special_tokens=True):
+            return responses
+
+    spans = [
+        {"span_id": "s1:1", "text": "The dog is Rex.", "session_id": "s1", "timestamp": "t"},
+        {"span_id": "s2:1", "text": "Rex won.", "session_id": "s2", "timestamp": "t2"},
+    ]
+
+    def run(require_union_support, gate_a_answer, gate_a_support):
+        trainer = SimpleNamespace(
+            run_namespace="run-a", global_steps=1, data_seed=1,
+            qprop_enable_solver_verification=True, qprop_enable_gate_mh=True,
+            qprop_gate_mh_require_union_support=require_union_support,
+            qprop_verification_distractors=0, qprop_verification_f1_threshold=0.5,
+            tokenizer=FakeTokenizer(), _assemble_solver_branches=fake_assemble,
+            _generate_solver_trajectories=make_fake_generate(gate_a_answer, gate_a_support),
+        )
+        trainer._solver_verify_gates_abc = (
+            MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+        )
+        parsed = {0: {
+            "q": "Which dog won?", "a": "Rex", "qtype": "multi_hop",
+            "spans": spans, "sessions": [], "stream_id": "stream",
+            "rng": random.Random(0), "base": {},
+        }}
+        _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+        return _a[0]["candidate_verdict"], mh[0]
+
+    # Gate A agrees with the proposed answer ("Rex", "Correct"): the union is
+    # genuinely supported. The flag must not veto a well-grounded candidate.
+    verdict, mh0 = run(True, "Rex", "Correct")
+    assert verdict == "correct"
+    assert mh0["passed"] is True
+    assert mh0["union_support_required"] is True
+    assert mh0["union_candidate_verdict"] == "correct"
+
+    # Gate A disagrees ("WrongDog", "Incorrect"): necessity alone (both
+    # ablations still say "wrong") is not enough once union support is
+    # required.
+    verdict, mh0 = run(True, "WrongDog", "Incorrect")
+    assert verdict == "incorrect"
+    assert mh0["passed"] is False
+    assert mh0["union_candidate_verdict"] == "incorrect"
+
+    # Same ungrounded Gate-A verdict, but the flag defaults off: existing
+    # necessity-only behavior is unchanged.
+    verdict, mh0 = run(False, "WrongDog", "Incorrect")
+    assert verdict == "incorrect"
+    assert mh0["passed"] is True
+    assert mh0["union_support_required"] is False
+
+
 def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity():
     state = {}
 
@@ -2097,7 +2436,8 @@ def test_hidden_writer_replay_is_writer_independent_and_temporally_eligible():
     )
     assert selected == [[{
         "q": "old?", "a": "yes", "qtype": "retention",
-        "evidence_ids": ["s2:1"], "kind": "hidden_replay_reward",
+        "evidence_ids": ["s2:1"], "distance": 3,
+        "kind": "hidden_replay_reward",
     }]]
     assert evidence_session_number("s12:9") == 12
     assert evidence_session_number("bad") is None
@@ -2946,7 +3286,7 @@ def test_promotion_gate_rejects_coverage_regression_beyond_tolerance():
     passes, reason = prefix_challenger_passes_promotion_gate(
         {
             "transaction_rejections": 0, "final_entries": 10,
-            "emitted_source_span_coverage": 0.60,
+            "retained_source_span_coverage": 0.60,
         },
         incumbent_coverage=0.70,
         tolerance=0.03,
@@ -2955,9 +3295,23 @@ def test_promotion_gate_rejects_coverage_regression_beyond_tolerance():
     assert reason == "coverage_regression"
 
 
+def test_retained_coverage_measures_final_memory_not_historical_emission():
+    sessions = [
+        {"session_id": "s1", "turns": [{}, {}]},
+        {"session_id": "s2", "turns": [{}]},
+    ]
+    entries = [
+        {"id": "m1", "source_span_ids": ["s1:1", "s2:1", "outside:9"]},
+    ]
+    assert prefix_retained_source_span_counts(entries, sessions) == (2, 3)
+    assert prefix_retained_source_span_coverage(entries, sessions) == pytest.approx(2 / 3)
+    assert prefix_retained_source_span_counts([], []) == (0, 0)
+    assert prefix_retained_source_span_coverage([], []) == 1.0
+
+
 def test_promotion_gate_allows_coverage_drop_within_tolerance():
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.68},
+        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.68},
         incumbent_coverage=0.70,
         tolerance=0.03,
     )
@@ -2967,7 +3321,7 @@ def test_promotion_gate_allows_coverage_drop_within_tolerance():
 
 def test_promotion_gate_rejects_any_transaction_rejection_regardless_of_coverage():
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 1, "final_entries": 10, "emitted_source_span_coverage": 0.95},
+        {"transaction_rejections": 1, "final_entries": 10, "retained_source_span_coverage": 0.95},
         incumbent_coverage=0.10,
         tolerance=0.03,
     )
@@ -2977,7 +3331,7 @@ def test_promotion_gate_rejects_any_transaction_rejection_regardless_of_coverage
 
 def test_promotion_gate_rejects_empty_memory():
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 0, "emitted_source_span_coverage": 1.0},
+        {"transaction_rejections": 0, "final_entries": 0, "retained_source_span_coverage": 1.0},
         incumbent_coverage=0.10,
         tolerance=0.03,
     )
@@ -2989,7 +3343,7 @@ def test_promotion_gate_passes_open_when_incumbent_coverage_unknown():
     # No recorded incumbent coverage (e.g. a bookkeeping gap) must not block
     # promotion on its own -- the structural checks still apply.
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.01},
+        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.01},
         incumbent_coverage=None,
         tolerance=0.03,
     )
@@ -3016,6 +3370,7 @@ def test_qa_pass_rate_scores_structural_evidence_coverage():
         {"evidence_ids": ["s2:5"]},   # covered by m2
         {"evidence_ids": ["s3:9"]},   # not covered by anything
     ]
+    assert prefix_question_provenance_pass_rate(entries, probes) == pytest.approx(2 / 3)
     assert prefix_challenger_qa_pass_rate(entries, probes) == pytest.approx(2 / 3)
 
 
@@ -3024,7 +3379,7 @@ def test_promotion_gate_rejects_qa_regression_even_with_fine_coverage():
     entries_lost = [{"id": "m1", "source_span_ids": ["s9:9"]}]
     probes = [{"evidence_ids": ["s1:1"]}]
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.99},
+        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.99},
         incumbent_coverage=0.10,  # raw coverage looks fine, even improved
         tolerance=0.03,
         incumbent_entries=entries_ok,
@@ -3043,7 +3398,7 @@ def test_promotion_gate_allows_qa_drop_within_tolerance():
         {"evidence_ids": ["s3:3"]}, {"evidence_ids": ["s4:4"]},
     ]
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.99},
+        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.99},
         incumbent_coverage=0.10,
         tolerance=0.30,  # 1/4 = 0.25 drop, inside tolerance
         incumbent_entries=entries_ok,
@@ -3057,7 +3412,7 @@ def test_promotion_gate_allows_qa_drop_within_tolerance():
 def test_promotion_gate_qa_check_is_a_noop_without_reservoir_probes():
     # Purely additive: omitting the new params must reproduce old behavior.
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "emitted_source_span_coverage": 0.68},
+        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.68},
         incumbent_coverage=0.70,
         tolerance=0.03,
     )
@@ -3638,6 +3993,62 @@ def test_live_rollout_parser_ignores_search_mentions_inside_native_thinking():
     assert result.normal_text == text[: text.rfind("<search>")]
     assert result.calls == []
     assert parsed_calls[0]["arguments"]["query_list"] == ["John school photo"]
+
+
+def test_multihop_state_sampling_forces_two_searches_then_final_json():
+    base = {
+        "temperature": 0.8,
+        "max_new_tokens": 4096,
+        "json_schema": "unrelated-shared-schema",
+    }
+
+    first = multihop_state_sampling_params(base, 0)
+    second = multihop_state_sampling_params(base, 1)
+    final = multihop_state_sampling_params(base, 2)
+
+    assert first["regex"] == MULTIHOP_SEARCH_ACTION_REGEX
+    assert second["regex"] == MULTIHOP_SEARCH_ACTION_REGEX
+    assert first["max_new_tokens"] == second["max_new_tokens"] == 768
+    assert "json_schema" not in first and "json_schema" not in second
+    assert final["json_schema"] == MULTIHOP_FINAL_JSON_SCHEMA
+    assert final["max_new_tokens"] == 1024
+    assert "regex" not in final
+    # Request-local state constraints must not leak into solver/other rows.
+    assert base == {
+        "temperature": 0.8,
+        "max_new_tokens": 4096,
+        "json_schema": "unrelated-shared-schema",
+    }
+
+
+def test_multihop_search_action_regex_requires_a_capped_think_before_search():
+    # 2026-09-12: real v30a+v30b data showed 28/38 cross_time_source_
+    # contract failures (11.7% of all candidates) cited zero current-
+    # session ids -- the bare-tag-only regex gave the model nowhere to
+    # write down which current fact it was searching from, so the choice
+    # was invisible and easy to lose track of by COMPOSE time. A <think>
+    # block is now mandatory (not optional) before the search tag so the
+    # model's current-fact commitment is a real, recorded token sequence.
+    # See program.md 2026-09-12.
+    pattern = re.compile(MULTIHOP_SEARCH_ACTION_REGEX)
+    assert pattern.fullmatch(
+        "<think>Using c1, Dana's lake trip.</think>"
+        "<search>Dana camping location</search>"
+    )
+    assert not pattern.fullmatch("<search>Dana camping location</search>")
+    assert not pattern.fullmatch("<think></think><search>Dana camping</search>")
+    assert not pattern.fullmatch(
+        "<think>" + "x" * 601 + "</think><search>Dana camping</search>"
+    )
+
+
+def test_multihop_state_sampling_respects_tighter_existing_token_cap():
+    assert multihop_state_sampling_params(
+        {"max_new_tokens": 96}, 0
+    )["max_new_tokens"] == 96
+    assert multihop_state_sampling_params(
+        {"max_new_tokens": 512}, 2
+    )["max_new_tokens"] == 512
 
 
 def test_is_valid_search_query_rejects_stray_brackets_and_implausible_length():

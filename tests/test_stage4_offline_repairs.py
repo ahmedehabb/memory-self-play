@@ -370,10 +370,14 @@ def test_schema_example_never_teaches_a_label_missing_from_compact_bundle():
         context_spans=[historical],
     )["prompt"][1]["content"]
 
-    assert '"evidence_ids":["E1","E2"]' in multi
-    assert "E9" not in multi
-    assert '"evidence_ids":["E1"]' in single
-    assert "E3" not in single
+    # the multi-hop example cites one label per side; the single-hop example
+    # (a different, one-span bundle) cites its own single label -- neither
+    # schema example may teach a label absent from its own compact bundle
+    multi_labels = list(evidence_label_map([current, historical]))
+    single_labels = list(evidence_label_map([historical]))
+    assert ('"evidence_ids":["' + '","'.join(multi_labels) + '"]') in multi
+    assert ('"evidence_ids":["' + single_labels[0] + '"]') in single
+    assert single_labels[0] not in multi
 
 
 def test_explicit_proposer_abstention_is_distinct_from_malformed_output():
@@ -415,7 +419,8 @@ def test_gate_a_uses_a_compact_general_falsification_contract():
     assert "Assertion fidelity" in prompt
     assert "construct a second different slot assignment" in prompt
     assert "Each citation must contribute a necessary nonredundant value" in prompt
-    assert "Chronology, repetition, parallel instances" in prompt
+    assert "Chronology, repetition, and independent answerable facts" in prompt
+    assert "semantic_category_aggregation, a real graph edge, not a defect" in prompt
     assert "record/photo is not by itself a changed state" in prompt
     assert "explicit reference back to it" in prompt
     assert "Sampled examples do not prove completeness" in prompt
@@ -1676,18 +1681,20 @@ def test_multihop_acceptance_probe_never_defaults_to_a_template_fallback():
     assert "enable_thinking=not serialization_only" in probe
 
 
-def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
+def test_live_proposer_runs_multihop_as_one_multiturn_search_trajectory(
     monkeypatch,
 ):
-    """2026-09-03: replaces the old plan/formatter integration test -- the
-    relation_kind/literal-plan/formatter pipeline it validated end to end is
-    disabled completely per explicit user decision (program.md 2026-09-03
-    "DECISION: remove graph/relation multi-hop machinery"). Multi-hop now
-    runs the same search-then-free-synthesis flow this test checks: exactly
-    two generation phases (search-plan, then the ordinary combined
-    "qproposer" call every qtype already shares), no plan/refine/
-    composition-preflight/formatter phases, no relation_kind anywhere in
-    the final prompt or task record.
+    """2026-09-08: replaces the old search-plan-then-free-synthesis
+    integration test -- that 2-phase pipeline (a deterministic search-plan
+    JSON call, then a separate composition call) is removed completely per
+    explicit user decision: multi-hop is now trained as ONE multi-turn
+    trajectory, exactly like the solver's own search-then-answer rollout.
+    This exercises `_propose_questions` end to end: it must (1) seed a
+    raw-history memory_server episode via `self._mem` (reset/write/commit,
+    reconstruction_write=True, fact= not text=) instead of running any
+    dense-retrieval search-plan prepass, and (2) route every multi_hop row
+    through the SAME single "qproposer" generation call every other qtype
+    already shares -- no separate "qproposer_search" phase at all.
     """
     import quarl.trainer.ppo.memsp_ray_trainer as trainer_module
 
@@ -1725,10 +1732,6 @@ def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
     ]}
     trainer.multi_hop_cfg = {
         "generation_architecture": "raw_session_free_synthesis",
-        "searches_per_window": 1,
-        "hits_per_search": 1,
-        "refinements_per_window": 1,
-        "formatter_retries": 2,
         "global_retrieval_topk": 24,
         "raw_session_embedding_model": "unused-in-mocked-test",
         "raw_session_embedding_device": "cpu",
@@ -1742,20 +1745,23 @@ def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
     trainer.qprop_invalid_penalty = 0.0
     trainer.data_seed = 7
     trainer.global_steps = 3
+    trainer.run_namespace = "unit_test"
     trainer.tokenizer = type("Tokenizer", (), {
         "batch_decode": staticmethod(lambda responses, **_kwargs: list(responses)),
     })()
     phases = []
     phase_temperatures = {}
+    mem_calls = []
     trainer._prepare_solving_batch_from_data = lambda rows: rows
 
-    search_json = json.dumps({
-        "searches": [{
-            "current_evidence_ids": ["C1"],
-            "current_fact": "I finally started aerial yoga.",
-            "query": "Maria yoga documentary",
-        }]
-    })
+    def fake_mem(endpoint, payload=None):
+        mem_calls.append((endpoint, dict(payload or {})))
+        if endpoint == "write":
+            return {"ok": True}
+        return {"ok": True}
+
+    trainer._mem = fake_mem
+
     final_question_jsons = [
         json.dumps({
             "question": (
@@ -1763,7 +1769,7 @@ def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
                 "outcome did she report later?"
             ),
             "answer": "hoped to start aerial yoga; finally started aerial yoga",
-            "evidence_ids": ["E1", "E2"],
+            "evidence_ids": ["m1", "m2"],
         }),
         json.dumps({
             "question": (
@@ -1771,30 +1777,14 @@ def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
                 "aerial yoga?"
             ),
             "answer": "a yoga documentary",
-            "evidence_ids": ["E1", "E2"],
+            "evidence_ids": ["m1", "m3"],
         }),
     ]
-    final_question_json = final_question_jsons[0]
-
-    import quarl.memsp.multihop_literal as literal_module
-
-    monkeypatch.setattr(
-        literal_module, "configure_raw_session_dense_retriever",
-        lambda *_args, **_kwargs: None,
-    )
-
-    def raw_search(historical, queries, **_kwargs):
-        hit = next(span for span in historical if span["session_id"] == "s1")
-        return [dict(hit)], [[dict(hit)]]
-
-    monkeypatch.setattr(literal_module, "search_raw_turns", raw_search)
 
     def generate(rows, _timing, phase, n, temperature):
         phases.append(phase)
         phase_temperatures[phase] = temperature
         assert n == 1
-        if phase == "qproposer_search":
-            return FakeGeneration([search_json for _ in rows])
         if phase == "qproposer":
             return FakeGeneration([
                 final_question_jsons[index % len(final_question_jsons)]
@@ -1813,26 +1803,38 @@ def test_live_proposer_runs_raw_search_then_free_synthesis_no_relation_taxonomy(
         }]},
     })()
 
-    generated, tasks, _search_plan_credit_info = trainer._propose_questions(batch, {})
+    generated, tasks = trainer._propose_questions(batch, {})
 
-    # Only search-plan generation, then the same combined "qproposer" call
-    # every qtype shares -- no plan/refine/composition-preflight/formatter
-    # phases at all.
-    assert phases == ["qproposer_search", "qproposer"]
-    assert phase_temperatures == {
-        "qproposer_search": 0.0,
-        "qproposer": 0.7,
-    }
+    # One combined "qproposer" generation call, same as every other qtype --
+    # no separate search-plan phase at all.
+    assert phases == ["qproposer"]
+    assert phase_temperatures == {"qproposer": 0.7}
     assert generated.batch["responses"] == final_question_jsons
+
+    # Raw historical turns were seeded into a dialog-scoped, read-only
+    # episode via reset/write(reconstruction_write=True)/commit -- the same
+    # lifecycle writer prefix-restoration already uses -- and released again
+    # once every slot (including any diversity retry) had consumed it.
+    endpoints = [call[0] for call in mem_calls]
+    assert endpoints.count("reset") == 2  # seed-time + final cleanup
+    assert endpoints.count("write") == 1
+    assert endpoints.count("commit") == 1
+    write_payload = next(payload for endpoint, payload in mem_calls if endpoint == "write")
+    assert write_payload["reconstruction_write"] is True
+    assert all("fact" in entry and "text" not in entry for entry in write_payload["entries"])
+
     assert all(
-        task["generation_architecture"] == "raw_session_free_synthesis"
+        task["generation_architecture"] == "raw_session_multiturn_search"
         for task in tasks
     )
-    # No relation_kind/taxonomy vocabulary anywhere in the task records or
-    # the prompt this test's mocked "qproposer" phase would have received.
+    # No relation_kind/taxonomy vocabulary, and the new mN->span_id label
+    # map used to translate the model's own live citations is present.
     for task in tasks:
-        assert "literal_plan" not in task or not task["literal_plan"]
-        assert task.get("literal_plan_status") in (None, "")
+        assert "literal_plan" not in task
+        assert task["multihop_label_map"]
+        labels = set(task["multihop_label_map"])
+        assert any(label.startswith("c") for label in labels)
+        assert any(label.startswith("m") for label in labels)
 
 
 def test_dual_store_coverage_attributes_historical_and_current_omissions():

@@ -125,8 +125,8 @@ def test_temporal_prompt_prints_the_whole_session_as_semantically_citable():
     prompt = row["prompt"][1]["content"]
     for turn in new[0]["turns"]:
         assert turn["text"] in prompt
-    for label in range(1, 6):
-        assert f"[E{label} |" in prompt
+    for label in evidence_label_map(citable):
+        assert f"[{label} |" in prompt
     assert "[-- |" not in prompt
     assert '"evidence_ids"' in prompt
 
@@ -185,9 +185,11 @@ def test_prior_attempt_questions_shown_without_restricting_citability():
     # every turn shown in the baseline prompt is still shown, unrestricted
     for turn in new[0]["turns"]:
         assert turn["text"] in retry_prompt
-    for label in range(1, 6):
-        assert f"[E{label} |" in retry_prompt
-    assert baseline_prompt.count("[E") == retry_prompt.count("[E")
+    labels = evidence_label_map(citable)
+    for label in labels:
+        assert f"[{label} |" in retry_prompt
+    label_prefix = f"[{next(iter(labels))[0]}"
+    assert baseline_prompt.count(label_prefix) == retry_prompt.count(label_prefix)
 
 
 def test_session_prompt_forbids_unsupported_premises_and_photo_wrappers():
@@ -242,8 +244,9 @@ def test_whole_session_candidates_are_judged_on_the_turns_they_cite():
         prefix, new, "single_hop", random.Random(0), memory_entries=memory
     )
     labels = evidence_label_map(citable)
+    label_for_s2_5 = next(label for label, span_id in labels.items() if span_id == "s2:5")
     raw = json.dumps({
-        "evidence_ids": ["E5"],
+        "evidence_ids": [label_for_s2_5],
         "question": "What colour was the bicycle Mel bought?",
         "answer": "red",
     })

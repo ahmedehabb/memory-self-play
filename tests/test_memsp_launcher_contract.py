@@ -42,6 +42,13 @@ def test_default_proposer_supply_has_no_implicit_oversampling():
     assert "QPROP_N=${QPROP_N:-24}" not in launcher
 
 
+def test_training_seed_is_explicit_and_overridable():
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "DATA_SEED=${DATA_SEED:-1}" in launcher
+    assert "+data.seed=${DATA_SEED}" in launcher
+
+
 def test_verification_does_not_inherit_solver_grpo_rollout_count():
     launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
 
@@ -73,14 +80,11 @@ def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
     )
 
     assert "ENABLE_GATE_D=${ENABLE_GATE_D:-false}" in launcher
-    assert "DISABLE_NEAR_DUPLICATE_GATE=${DISABLE_NEAR_DUPLICATE_GATE:-true}" in launcher
     assert "memsp.gates.enable_gate_d=${ENABLE_GATE_D}" in launcher
-    assert "memsp.disable_near_duplicate_gate=${DISABLE_NEAR_DUPLICATE_GATE}" in launcher
     assert "memsp.m7.enable_solver_verification=true" in launcher
     assert "ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}" in launcher
     assert "memsp.m7.enable_gate_mh=${ENABLE_GATE_MH}" in launcher
     assert "enable_gate_d: false" in config
-    assert "disable_near_duplicate_gate: true" in config
 
 
 def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
@@ -122,21 +126,23 @@ def test_writer_temperature_is_independent_from_proposer_temperature():
 
 def test_prefix_refresh_review_passes_is_independently_overridable():
     """2026-09-05: writer review was removed from the main writer training
-    path entirely; the surviving writer_review_passes/_temperature now
-    control ONLY prefix refresh (never PPO-trained). This pair must be
-    independently settable (defaulting to WRITER_REVIEW_PASSES so existing
-    launches are unaffected) so a no-review writer arm's validation can
-    ALSO use no-review prefix rebuild -- otherwise validation would still
-    measure a reviewed memory even for a one-pass writer."""
+    path entirely (not defaulted off), so there is no writer-side review
+    knob left to configure -- prefix_refresh_review_passes/_temperature
+    is the only review knob, controlling prefix refresh only (never
+    PPO-trained). It defaults to 0 so validation measures a one-pass-built
+    memory rather than silently replacing the optimized writer's action; a
+    prior version of this pair inherited from a now-removed
+    writer_review_passes/_temperature, which was a confusing vestige once
+    the writer itself stopped reviewing."""
     train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
 
     assert (
-        "PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-"
-        "$WRITER_REVIEW_PASSES}" in train_launcher
+        "PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-0}"
+        in train_launcher
     )
     assert (
-        "PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-"
-        "$WRITER_REVIEW_TEMPERATURE}" in train_launcher
+        "PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-0.0}"
+        in train_launcher
     )
     assert (
         "memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES}"
@@ -146,6 +152,8 @@ def test_prefix_refresh_review_passes_is_independently_overridable():
         "memsp.prefix_refresh_review_temperature="
         "${PREFIX_REFRESH_REVIEW_TEMPERATURE}" in train_launcher
     )
+    assert "WRITER_REVIEW_PASSES" not in train_launcher
+    assert "WRITER_REVIEW_TEMPERATURE" not in train_launcher
 
 
 def test_fresh_writer_runs_keep_native_thinking_explicitly_enabled():
@@ -334,3 +342,31 @@ def test_v34_fails_fast_if_corrected_staged_runtime_is_missing():
     ):
         assert f"require_source_contract {config_contract}" in launcher
     assert 'bash -n "$STAGED_REPO/examples/memsp/train_s4_scratch.sh"' in launcher
+
+
+def test_real_training_launcher_defaults_gate_mh_on_like_the_config():
+    """2026-09-05: launch_real_training.sh hardcoded
+    memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" -- silently
+    overriding rl_config.yaml's own `enable_gate_mh: true` default for
+    every real-training run launched through this script (distinct from
+    launch_smoke_gate.sh, which intentionally defaults gate_mh off for
+    smoke speed/determinism -- see
+    test_inference_audit_restores_writer_length_and_runs_multihop_gate).
+    No real-training run had ever exercised gate_mh's leave-one-out
+    multi-hop necessity check as a result. Fixed to default true,
+    matching the config and the overfit-ladder/inference launchers."""
+    launcher = REAL_TRAINING_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-true}"' in launcher
+    assert "enable_gate_mh: true" in config
+
+
+def test_real_training_launcher_exposes_validation_evidence_ladder_only_by_opt_in():
+    launcher = REAL_TRAINING_LAUNCHER.read_text(encoding="utf-8")
+    assert (
+        'memsp.validation_evidence_mode="${VALIDATION_EVIDENCE_MODE:-writer_search}"'
+        in launcher
+    )

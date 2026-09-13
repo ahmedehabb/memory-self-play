@@ -445,6 +445,56 @@ def provenance_prefix(sessions: List[dict]) -> str:
     return f"[source_sessions: {', '.join(refs)}]"
 
 
+def drop_invalid_provenance_ops(
+    ops: List[dict], sessions: List[dict],
+) -> Tuple[List[dict], List[dict]]:
+    """Remove only the ADD/UPDATE operations citing a missing or invented
+    source_span_id, keeping every other operation -- including sibling
+    ADDs/UPDATEs with valid citations and every DELETE -- intact.
+
+    2026-09-08: mirrors drop_invalid_target_ops exactly (same root cause,
+    same fix, same precedent -- see that function's docstring for the full
+    round-6 measurement). Before this, a caller wrapped
+    `[attach_provenance(op, sessions) for op in ops]` in a bare
+    try/except that set `ops = []` on the FIRST invalid citation, discarding
+    every sibling op regardless of how many were fine. One inspected writer8
+    case: 16 of 17 ADDs correctly cited real spans; the 17th invented a fact
+    ("Tim mentioned exploring more Harry Potter-related places in the
+    future") and a matching nonexistent span id -- a genuine model
+    hallucination, not a rendering bug (a sibling branch on the identical two
+    sessions produced all 16 real facts with zero errors). That one bad op
+    zeroed the whole transaction's memory and scored reward -1.0, identical
+    to a completely empty response. This does not fix the hallucination
+    itself -- that is a policy behavior, not a parsing bug -- it only stops
+    16 good facts from being punished as hard as 0 good facts.
+
+    Call this BEFORE attach_provenance so the mutation-and-raise inside it
+    never has to run on an op this function would have dropped anyway;
+    attach_provenance's own raise stays as a defensive fallback for any
+    caller that skips this step.
+    """
+    valid_spans = {
+        f"{session['session_id']}:{turn_idx}"
+        for session in sessions
+        for turn_idx, _turn in enumerate(session.get("turns", []), 1)
+    }
+    kept: List[dict] = []
+    dropped: List[dict] = []
+    for op in ops:
+        if op.get("op") not in ("add", "update") or not op.get("text"):
+            kept.append(op)
+            continue
+        requested = op.get("source_span_ids", [])
+        if not isinstance(requested, list) or not requested:
+            dropped.append(op)
+            continue
+        if any(str(value).strip() not in valid_spans for value in requested):
+            dropped.append(op)
+            continue
+        kept.append(op)
+    return kept, dropped
+
+
 def attach_provenance(op: dict, sessions: List[dict]) -> dict:
     """Attach trusted ingestion provenance mechanically.
 

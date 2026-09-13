@@ -1,5 +1,6 @@
 """Answer extraction and dense token-F1 rewards for MemSP."""
 
+import json
 import math
 import re
 import string
@@ -88,6 +89,41 @@ def token_f1(prediction: str, truth: str) -> float:
     precision = len(common) / len(pred_tokens)
     recall = len(common) / len(truth_tokens)
     return 2.0 * precision * recall / (precision + recall)
+
+
+def containment_score(prediction: str, reference: str) -> float:
+    """Asymmetric token-overlap ratio, robust to length/verbosity mismatch.
+
+    Symmetric token-F1 penalizes a correct, terse answer scored against a
+    correct-but-verbose paraphrase (or vice versa) purely for length, even
+    when the shorter answer's content is fully present in the longer one --
+    e.g. writer answer "kayak" vs privileged-sample "evan shared photo of
+    kayak taken on camping trip" scores 0.20 under symmetric F1 despite full
+    agreement. Measured on a 215-question judge-free correctness-discrimination
+    test against real LoCoMo gold (writer-oracle rung, diagnosis doc Step
+    16.80/16.82): symmetric token-F1 scored known-wrong writer answers as MORE
+    similar to independently resampled privileged answers than known-correct
+    ones (an inverted -20.6 point gap); this containment form corrects the
+    sign to a correctly-directed +27.7 points.
+    """
+    pred_tokens = set(normalize_tokens(prediction))
+    ref_tokens = set(normalize_tokens(reference))
+    if not pred_tokens or not ref_tokens:
+        return float(pred_tokens == ref_tokens)
+    overlap = len(pred_tokens & ref_tokens)
+    return overlap / min(len(pred_tokens), len(ref_tokens))
+
+
+def mutual_abstention(prediction: str, reference: str) -> bool:
+    """True when both sides independently answer "unknown".
+
+    Two independently-sampled abstentions agree on the answer's absence, not
+    on its content -- counting this as agreement rewards correlated failure
+    rather than confirming correctness (diagnosis doc Step 16.80's known-bad
+    writer cases were dominated by exactly this pattern). A plain
+    post-normalization string check, not an enumerated exception list.
+    """
+    return normalize_text(prediction) == "unknown" and normalize_text(reference) == "unknown"
 
 
 def token_f1_lenient(prediction: str, truth: str) -> float:
@@ -368,3 +404,119 @@ def extract_answer(response: str) -> Optional[str]:
     if "<" in answer or ">" in answer:
         return None
     return answer or None
+
+
+def extract_multihop_candidate_json(response: str) -> Optional[str]:
+    """Isolate the final JSON object from a multi-turn multi-hop proposer trajectory.
+
+    Same sub-problem ``extract_answer`` already solves for the solver's
+    ``<search>...<information>...<answer>`` pattern, applied to the proposer's
+    ``<search>...<information>...{"question":...}`` pattern: only the segment
+    after the last completed tool observation can contain the final protocol
+    JSON, and a native ``<think>`` block left unmatched after masking means
+    the trajectory is malformed and must fail closed rather than have its
+    reasoning text mistaken for the answer. Returns the trimmed candidate
+    text (still requires ``json.loads`` downstream, e.g. via
+    ``parse_candidate_details``) or ``None``.
+    """
+    response = str(response or "")
+    information_closes = list(re.finditer(
+        r"</information>", response, re.IGNORECASE
+    ))
+    if information_closes:
+        response = response[information_closes[-1].end():]
+    response = mask_native_thinking(response)
+    think_matches = list(_THINK_TAG_RE.finditer(response))
+    if think_matches:
+        # 2026-09-09: an unmatched <think> is not always the model's
+        # reasoning leaking into the answer -- real data showed the
+        # dominant real case is an effectively EMPTY think the model
+        # forgot to close ("<think>\n{json}", nothing but whitespace
+        # between the tag and an otherwise complete, well-formed JSON
+        # object). Only fail closed when real non-tag content sits
+        # between the last stray tag and the JSON that follows -- genuine
+        # reasoning bleeding toward the answer, which is the actual
+        # failure this guard exists to catch; an empty forgotten tag is a
+        # formatting slip, not a malformed trajectory.
+        after_tag = response[think_matches[-1].end():]
+        brace = after_tag.find("{")
+        if brace == -1 or after_tag[:brace].strip():
+            return None
+        tail = after_tag[brace:].strip()
+        return tail or None
+    # A live tool round-trip re-enters generation on a fresh assistant turn;
+    # SGLang's own chat-template role marker (a literal "assistant\n" plus
+    # framing) lands in the decoded text immediately after the tool
+    # observation, before the model's own continuation -- confirmed via real
+    # 2026-09-09 wave3 trajectories, where every one of these silently failed
+    # `json.loads` even though the model's own JSON was well-formed (masked
+    # native thinking around it is blank, but "assistant" itself is not
+    # whitespace, so a bare `.strip()` never removes it).
+    #
+    # 2026-09-11: taking the FIRST opening brace here was safe only as long
+    # as nothing between the last real tool result and the model's own
+    # answer ever contained a "{" -- real v24a/v24b data showed exactly this
+    # break when a COMPOSE-state message injected as a fresh user turn
+    # (`MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH`) happened to contain a literal
+    # JSON example: the FIRST brace after `</information>` was the
+    # controller's own instructional example, not the model's real answer,
+    # so every trajectory that searched then failed parsing. The compose
+    # messages no longer contain a literal brace (see
+    # `MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH`/`MULTIHOP_COMPOSE_FINAL`,
+    # enforced by a regression test), but nothing else in this module
+    # structurally prevents that class of bug from recurring on some future
+    # edit. Generation always stops right after the model's own JSON object
+    # -- nothing model-generated ever follows it -- and that object is flat
+    # (three string/list fields, no nested braces), so its own opening brace
+    # is always the LAST "{" in the whole remainder, regardless of how many
+    # earlier braces sit in injected controller text before it. Anchoring on
+    # the last brace instead of the first makes this immune to that whole
+    # bug class rather than merely safe under the current message text. See
+    # program.md 2026-09-11.
+    brace = response.rfind("{")
+    if brace == -1:
+        return None
+    tail = response[brace:].strip()
+    if not tail:
+        return None
+    return tail
+
+
+def extract_returned_information_ids(response: str) -> set:
+    """Every entry id actually returned inside a real ``<information>`` block.
+
+    2026-09-09: found via real data that a multi-hop citation's validity
+    check (``allowed_evidence_ids`` in ``parse_candidate_details``) only
+    verifies an ``mN`` id exists SOMEWHERE in the dialog's full historical
+    universe -- not that this trajectory's own search calls actually
+    returned it. Since ids are plain sequential integers with no semantic
+    content, a model can guess a plausible-looking id without ever
+    searching and have the citation pass format validation; 35 real
+    zero-search candidates did exactly this in one batch (all still caught
+    downstream by gate_A/gate_MH, since the guessed content doesn't match
+    reality, but at the cost of a wasted rollout). This function recovers
+    the ids a trajectory ACTUALLY saw returned, so the trainer can check a
+    historical citation against real search provenance instead of the
+    full universe.
+
+    Multiple ``<information>`` blocks (one per search round) are all
+    scanned. Each block's JSON is either a bare list of entry dicts (the
+    normal case) or a ``{"result": [...]}`` wrapper; a "no results"/
+    "no new results" string body yields no ids, not an error.
+    """
+    ids = set()
+    for match in re.finditer(
+        r"<information>(.*?)</information>", str(response or ""), re.DOTALL
+    ):
+        try:
+            obj = json.loads(match.group(1))
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            obj = obj.get("result")
+        if not isinstance(obj, list):
+            continue
+        for entry in obj:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                ids.add(entry["id"])
+    return ids

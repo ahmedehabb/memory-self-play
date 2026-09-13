@@ -72,13 +72,26 @@ def stage4_window_schedule(n_sessions, rng):
     which session starts exist in the training distribution.  Keeping one row
     for every ``k`` also makes the last session trainable; the old ``range(n-1)``
     silently omitted it for every conversation.
+
+    2026-09-09: ``j`` is now always exactly 1 -- was ``rng.choice([1, 2])``
+    for every non-final session, bundling two real sessions (two different
+    calendar dates) into one "new" window on roughly half of all rows. A
+    live multi_hop trajectory exploited this: with two real dates sitting
+    in the same undifferentiated "current session" block, the model could
+    treat the earlier-dated one as if it were a genuine historical
+    citation without ever needing to search for it, and the writer's own
+    reward became causally ambiguous between the two bundled sessions. The
+    live trainer independently forces this too (both in case an
+    already-built dataset file still carries old j=2 rows, and so the
+    invariant holds even if this schedule regresses) -- see
+    `_replace_with_online_prefixes` and `_propose_questions` in
+    memsp_ray_trainer.py, and program.md's 2026-09-09 entries. ``rng`` is
+    kept as a parameter for call-site compatibility even though it is no
+    longer used to draw anything random here.
     """
     if n_sessions < 0:
         raise ValueError("n_sessions must be nonnegative")
-    return [
-        (k, rng.choice([1, 2]) if k < n_sessions - 1 else 1)
-        for k in range(n_sessions)
-    ]
+    return [(k, 1) for k in range(n_sessions)]
 
 
 def main():

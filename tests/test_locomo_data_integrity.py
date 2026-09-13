@@ -6,7 +6,12 @@ import json
 import re
 from pathlib import Path
 
-from quarl.memsp.locomo import apply_locomo_qa_repairs
+import pytest
+
+from quarl.memsp.locomo import (
+    apply_locomo_qa_repairs,
+    canonical_locomo_evidence_id,
+)
 
 
 LOCOMO_PATH = Path(__file__).resolve().parents[1] / "data/raw/locomo10.json"
@@ -27,6 +32,15 @@ def test_locomo_repair_overlay_is_idempotent():
     once = apply_locomo_qa_repairs(samples)
     twice = apply_locomo_qa_repairs(once)
     assert twice is once
+
+
+def test_official_evidence_ids_have_one_canonical_ssp_provenance_form():
+    assert canonical_locomo_evidence_id("D3:05") == "s3:5"
+    assert canonical_locomo_evidence_id("s12:9") == "s12:9"
+
+    for malformed in ("D:3", "D3", "D3:4 D3:5", "", None):
+        with pytest.raises(ValueError, match="invalid LoCoMo evidence id"):
+            canonical_locomo_evidence_id(malformed)
 
 
 def _question(sample: dict, text: str) -> dict:

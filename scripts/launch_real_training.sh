@@ -245,10 +245,13 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_b_hard_reject=false \
     memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \
-    memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
+    memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-true}" \
+    memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
+    memsp.writer_grounding_gated_f1="${WRITER_GROUNDING_GATED_F1:-true}" \
+    memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \
     memsp.gates.enable_gate_d="${ENABLE_GATE_D:-false}" \
-    memsp.disable_near_duplicate_gate=true \
-    memsp.validation_max_batches="${VALIDATION_MAX_BATCHES:-999}"
+    memsp.validation_max_batches="${VALIDATION_MAX_BATCHES:-999}" \
+    memsp.validation_evidence_mode="${VALIDATION_EVIDENCE_MODE:-writer_search}"
 status=$?
 set -e
 echo "REAL_TRAINING_RESULT status=$status run=$RUN_NAME staged_repo=$STAGED_REPO"

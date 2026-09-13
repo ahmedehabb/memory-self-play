@@ -399,7 +399,7 @@ def generation_schema(qtype, n_facts=2):
 
 
 class Factory:
-    """Gate_D (token-Jaccard dedup) is plain Python and needs no LLM at all.
+    """Gate_D (exact-text novelty dedup) is plain Python and needs no LLM at all.
 
     Gates A/B/C used to route through this class's judge-calling methods
     (`gate_a_details`/`gate_b_details`/`gate_c_details` etc.) below; as of
@@ -858,13 +858,20 @@ Please respond only with "Correct" or "Wrong". Do not provide any additional exp
         return self.gate_c_details(q, a)["passed"]
 
     def gate_d(self, stream_id, q):
-        toks = set(re.findall(r"\w+", q.lower()))
+        # 2026-09-09: was token-Jaccard fuzzy matching against
+        # dedup_threshold -- removed project-wide per explicit user
+        # direction ("I dont want any jaccard in the project ?? bec it has
+        # a lot of false positives"). A question that merely shares several
+        # words with a prior one (a common, legitimate outcome when several
+        # questions are drawn from the same conversation) is not the same
+        # question; exact normalized-text match is the only comparison that
+        # cannot misfire on a genuinely different, independently valid
+        # question.
+        normalized = " ".join(re.findall(r"\w+", q.lower()))
         buf = self.dedup_buffers.setdefault(stream_id, [])
-        for prev in buf:
-            j = len(toks & prev) / max(1, len(toks | prev))
-            if j >= self.dedup_threshold:
-                return False
-        buf.append(toks)
+        if normalized in buf:
+            return False
+        buf.append(normalized)
         return True
 
     # -------------------------------------------------- per-window pipeline

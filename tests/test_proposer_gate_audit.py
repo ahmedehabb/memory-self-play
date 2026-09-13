@@ -2,7 +2,7 @@ import random
 
 import pytest
 
-from quarl.memsp.live_proposer import gate_candidate
+from quarl.memsp.live_proposer import evidence_label_map, gate_candidate
 from quarl.memsp.question_factory import (
     Factory, rank_memory_lines_by_overlap, support_ids_are_covered,
 )
@@ -291,21 +291,27 @@ class _PassingAuditFactory(Factory):
 
 
 @pytest.mark.parametrize(
-    ("question", "answer"),
+    "template",
     [
-        ("What caused John's focus, according to evidence E7?", "childhood experience"),
-        ("What caused John's focus?", "childhood experience, as described in excerpt E10"),
+        "What caused John's focus, according to {label}?",
+        "What caused John's focus? (see {label})",
     ],
 )
-def test_gate_format_rejects_prompt_local_evidence_labels(question, answer):
+def test_gate_format_rejects_prompt_local_evidence_labels(template):
+    """Consolidated Diagnosis section 6: the label alphabet is salted per
+    pool precisely so this check can be an exact match against the real
+    assigned label -- with no enumerated keyword/prefix list -- instead of
+    the old fixed-word regex that a bare 'mentioned in E1' could evade."""
     spans = [{
         "span_id": "s1:1",
         "text": "John's childhood experience shaped his focus.",
         "timestamp": "2023-01-01",
     }]
+    label = next(iter(evidence_label_map(spans)))
+    question = template.format(label=label)
     rec = gate_candidate(
         _PassingAuditFactory(), sessions=[], stream_id="stream",
-        q=question, a=answer, spans=spans, qtype="single_hop",
+        q=question, a="childhood experience", spans=spans, qtype="single_hop",
         rng=random.Random(1), skip_dedup=True,
     )
     assert rec["valid"] is False

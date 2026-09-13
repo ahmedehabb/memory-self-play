@@ -536,12 +536,6 @@ WRITER_RETRIEVAL_EMBEDDING_DEVICE=${WRITER_RETRIEVAL_EMBEDDING_DEVICE:-cpu}
 # left wired so an explicit override doesn't silently do nothing without
 # explanation -- see memsp_ray_trainer.py's __init__ validation.
 MULTIHOP_GENERATION_ARCHITECTURE=${MULTIHOP_GENERATION_ARCHITECTURE:-raw_session_free_synthesis}
-MULTIHOP_SEARCHES_PER_WINDOW=${MULTIHOP_SEARCHES_PER_WINDOW:-3}
-MULTIHOP_HITS_PER_SEARCH=${MULTIHOP_HITS_PER_SEARCH:-6}
-MULTIHOP_SEARCH_SERIALIZATION_RETRIES=${MULTIHOP_SEARCH_SERIALIZATION_RETRIES:-1}
-MULTIHOP_REFINEMENTS_PER_WINDOW=${MULTIHOP_REFINEMENTS_PER_WINDOW:-1}
-MULTIHOP_PLAN_RETRIES=${MULTIHOP_PLAN_RETRIES:-2}
-MULTIHOP_FORMATTER_RETRIES=${MULTIHOP_FORMATTER_RETRIES:-2}
 MULTIHOP_GRAPH_NODE_RETRIES=${MULTIHOP_GRAPH_NODE_RETRIES:-1}
 MULTIHOP_GRAPH_EDGE_RETRIES=${MULTIHOP_GRAPH_EDGE_RETRIES:-1}
 MULTIHOP_GRAPH_REQUIRE_RELATION_KIND_COMPATIBILITY=${MULTIHOP_GRAPH_REQUIRE_RELATION_KIND_COMPATIBILITY:-false}
@@ -615,7 +609,14 @@ RAY_NUM_CPUS=${RAY_NUM_CPUS:-null}
 # pushing every arm meaningfully closer to the old ceiling than the
 # 2-conversation corpus this value was originally sized against.
 # 12288 gives real headroom again for the expanded-data default.
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-12288}
+# 2026-09-08: raised again to 14336 alongside writer_retrieval_topk going
+# 24->32 (rl_config.yaml). The 93.3% utilization figure above was measured
+# at step 2, before the bank had grown -- late-training prompts are larger
+# than that measurement suggests, and topk=40 (a smaller jump than this)
+# already overflowed once at the previous ceiling. This is a conservative
+# margin, not a re-verified safe value; watch prompt/max_length_utilization
+# on the next real run before pushing topk any further.
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-14336}
 # Qwen3 native thinking shares this pooled budget with the final JSON/tool
 # output. Live w8 still truncated most writer JSON at 4096, so the engine
 # reserves 6144 while per-role caps below keep solver/proposer at 4096.
@@ -636,10 +637,14 @@ WRITER_TRUST_UPDATE_CONTENT=${WRITER_TRUST_UPDATE_CONTENT:-false}
 # during the comprehensive fix pass (a bounded 24-entry retrieval window
 # can't reliably surface global-bank redundancy no matter how good the
 # retrieval scoring is).
-WRITER_RETRIEVAL_TOPK=${WRITER_RETRIEVAL_TOPK:-24}
+# 2026-09-08: promoted to 32 as the new default -- see rl_config.yaml's
+# matching comment for the real bank-size measurement and the topk=40
+# crash history that's why this is a conservative step, not 40 itself.
+WRITER_RETRIEVAL_TOPK=${WRITER_RETRIEVAL_TOPK:-32}
 PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
+SGLANG_MAX_RUNNING_REQUESTS=${SGLANG_MAX_RUNNING_REQUESTS:-null}
 # Solver GRPO group size. The "four writer alternatives already give eight
 # outcomes" argument that justified 2 was wrong: advantage is computed WITHIN a
 # (writer, question) group, so the group size is exactly ROLLOUT_N, and outcomes
@@ -693,23 +698,23 @@ WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
 WRITER_HIDDEN_REPLAY_PATH=${WRITER_HIDDEN_REPLAY_PATH:-null}
 WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG:-0}
 MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
-WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--1.0}
-WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--1.0}
+# 2026-09-08: was -1.0, drifted from the proven -0.5 (see writer_invalid_penalty
+# in quarl/config/rl_config.yaml for the measured GRPO-group-contamination fix).
+WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--0.5}
+WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--0.5}
 WRITER_QUALITY_PENALTY_CAP=${WRITER_QUALITY_PENALTY_CAP:-0.1}
 WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
-WRITER_REVIEW_PASSES=${WRITER_REVIEW_PASSES:-1}
-WRITER_REVIEW_TEMPERATURE=${WRITER_REVIEW_TEMPERATURE:-0.0}
-# 2026-09-05: independent from the pair above. WRITER_REVIEW_PASSES no
-# longer controls the main per-step writer training path at all (review
-# was removed from it entirely); these now control ONLY prefix-refresh's
-# candidate rebuild (training-time refresh + validation's memory rebuild,
-# neither PPO-trained). Default falls back to WRITER_REVIEW_PASSES so
-# existing launches are unaffected unless explicitly overridden -- set
-# this independently to 0 for a no-review writer arm's validation to
-# actually measure a one-pass-built memory, not a reviewed one.
-PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-$WRITER_REVIEW_PASSES}
-PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-$WRITER_REVIEW_TEMPERATURE}
+# 2026-09-05: controls ONLY prefix-refresh's candidate rebuild (training-
+# time refresh + validation's memory rebuild, neither PPO-trained). The
+# main per-step writer training path no longer calls review at all --
+# that call was removed entirely, not defaulted off, so there is no
+# separate writer-side review knob left to set here. One-pass is the default
+# so prefix construction, validation, and the optimized writer policy stay
+# aligned. Set >0 only for an explicit historical-reproduction/review arm.
+PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-0}
+PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-0.0}
 WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
+WRITER_GROUNDING_GATED_F1=${WRITER_GROUNDING_GATED_F1:-true}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
 SOLVER_SEARCH_EFFICIENCY_PENALTY=${SOLVER_SEARCH_EFFICIENCY_PENALTY:-0.0}   # ANTIPATTERNS.md #3
 EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
@@ -743,10 +748,18 @@ LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
 GRADIENT_ALIGNMENT_PROBE=${GRADIENT_ALIGNMENT_PROBE:-false}
 GRADIENT_ALIGNMENT_SAMPLES=${GRADIENT_ALIGNMENT_SAMPLES:-8192}
 VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
+# Explicit experiment seed for the dataloader and MemSP's stable per-example
+# sampling.  Historically this was absent from Hydra's data schema, so every
+# nominal "seed" launcher silently fell back to 1 inside main_rl/trainer.
+DATA_SEED=${DATA_SEED:-1}
 QPROP_N=${QPROP_N:-16}
 QPROP_VERIFICATION_BATCH_SIZE=${QPROP_VERIFICATION_BATCH_SIZE:-64}
 VERIFICATION_ROLLOUT_N=${VERIFICATION_ROLLOUT_N:-1}
 VERIFICATION_TEMPERATURE=${VERIFICATION_TEMPERATURE:-0.0}
+WRITER_SEMANTIC_PRESERVATION_CHECK=${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}
+WRITER_SEMANTIC_PRESERVATION_K=${WRITER_SEMANTIC_PRESERVATION_K:-8}
+WRITER_SEMANTIC_PRESERVATION_TEMPERATURE=${WRITER_SEMANTIC_PRESERVATION_TEMPERATURE:-0.8}
+WRITER_SEMANTIC_PRESERVATION_THRESHOLD=${WRITER_SEMANTIC_PRESERVATION_THRESHOLD:-0.5}
 if ! [[ $VERIFICATION_ROLLOUT_N =~ ^[1-9][0-9]*$ ]]; then
     echo "FATAL: VERIFICATION_ROLLOUT_N must be a positive integer; got '$VERIFICATION_ROLLOUT_N'" >&2
     exit 2
@@ -761,12 +774,6 @@ COVERAGE_GAP_REWARD=${COVERAGE_GAP_REWARD:-0.5}
 # no writer supported" case. See _compute_qproposer_rewards' own comments.
 QPROP_WRITER_GAP_CREDIT=${QPROP_WRITER_GAP_CREDIT:-false}
 QPROP_WRITER_GAP_LAMBDA=${QPROP_WRITER_GAP_LAMBDA:-0.5}
-# 2026-09-04: credits the ORIGINAL (non-retry) search-plan generation with
-# the mean reward of its dialog's eligible multi-hop candidates, as a
-# separate micro-update on the qproposer policy. See _propose_questions'
-# own comments for why it's a separate update, not a merged batch.
-QPROP_SEARCH_PLAN_CREDIT=${QPROP_SEARCH_PLAN_CREDIT:-false}
-QPROP_SEARCH_PLAN_TEMPERATURE=${QPROP_SEARCH_PLAN_TEMPERATURE:-0.7}
 # 2026-07-27: no offline pool anymore (user directive -- self-play only), so
 # both values are caps on unique LIVE questions and there is no longer a second
 # source to reserve slots for. Keep the default proposal supply equal to the 16
@@ -777,7 +784,6 @@ QPROP_SEARCH_PLAN_TEMPERATURE=${QPROP_SEARCH_PLAN_TEMPERATURE:-0.7}
 # cutting solver generation time. A dialog with fewer accepted questions stays
 # shorter; the trainer never repeats questions to fill the cap.
 QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-16}
-LIVE_QUESTIONS_MAX=${LIVE_QUESTIONS_MAX:-$QUESTIONS_PER_DIALOG}
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
 # SGLang's torch_memory_saver sleep/wake path intermittently faults while
 # restoring static state on H200 (CUDA illegal memory access).  The 7B policy
@@ -820,6 +826,7 @@ python3 -m quarl.main_rl \
     ray_init.num_cpus=${RAY_NUM_CPUS} \
     quark.task_type=quark_deep_search \
     algorithm.adv_estimator=grpo \
+    +data.seed=${DATA_SEED} \
     data.train_files=${TRAIN_FILES_STR} \
     data.val_files=${TEST_FILES_STR} \
     data.train_batch_size=${BATCH_SIZE} \
@@ -872,6 +879,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL:-0.6} \
     actor_rollout_ref.rollout.n=${ROLLOUT_N} \
     actor_rollout_ref.rollout.engine_kwargs.sglang.reasoning_parser=${SGLANG_REASONING_PARSER} \
+    actor_rollout_ref.rollout.engine_kwargs.sglang.max_running_requests=${SGLANG_MAX_RUNNING_REQUESTS} \
     actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
     actor_rollout_ref.ref.strategy=${FSDP_TYPE} \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
@@ -972,11 +980,10 @@ python3 -m quarl.main_rl \
     memsp.writer_trust_update_content=${WRITER_TRUST_UPDATE_CONTENT} \
     memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
-    memsp.writer_review_passes=${WRITER_REVIEW_PASSES} \
-    memsp.writer_review_temperature=${WRITER_REVIEW_TEMPERATURE} \
     memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES} \
     memsp.prefix_refresh_review_temperature=${PREFIX_REFRESH_REVIEW_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
+    memsp.writer_grounding_gated_f1=${WRITER_GROUNDING_GATED_F1} \
     memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
     memsp.solver_search_efficiency_penalty=${SOLVER_SEARCH_EFFICIENCY_PENALTY} \
     memsp.equal_role_optimizer_steps=${EQUAL_ROLE_UPDATES} \
@@ -1006,12 +1013,6 @@ python3 -m quarl.main_rl \
     memsp.writer_retrieval_embedding_model=${WRITER_RETRIEVAL_EMBEDDING_MODEL} \
     memsp.writer_retrieval_embedding_device=${WRITER_RETRIEVAL_EMBEDDING_DEVICE} \
     memsp.m7.multi_hop.generation_architecture=${MULTIHOP_GENERATION_ARCHITECTURE} \
-    memsp.m7.multi_hop.searches_per_window=${MULTIHOP_SEARCHES_PER_WINDOW} \
-    memsp.m7.multi_hop.hits_per_search=${MULTIHOP_HITS_PER_SEARCH} \
-    memsp.m7.multi_hop.search_serialization_retries=${MULTIHOP_SEARCH_SERIALIZATION_RETRIES} \
-    memsp.m7.multi_hop.refinements_per_window=${MULTIHOP_REFINEMENTS_PER_WINDOW} \
-    memsp.m7.multi_hop.plan_retries=${MULTIHOP_PLAN_RETRIES} \
-    memsp.m7.multi_hop.formatter_retries=${MULTIHOP_FORMATTER_RETRIES} \
     memsp.m7.multi_hop.graph_node_retries=${MULTIHOP_GRAPH_NODE_RETRIES} \
     memsp.m7.multi_hop.graph_edge_retries=${MULTIHOP_GRAPH_EDGE_RETRIES} \
     memsp.m7.multi_hop.graph_require_relation_kind_compatibility=${MULTIHOP_GRAPH_REQUIRE_RELATION_KIND_COMPATIBILITY} \
@@ -1026,13 +1027,14 @@ python3 -m quarl.main_rl \
     memsp.m7.coverage_gap_reward=${COVERAGE_GAP_REWARD} \
     memsp.m7.writer_gap_credit_enable=${QPROP_WRITER_GAP_CREDIT} \
     memsp.m7.writer_gap_lambda=${QPROP_WRITER_GAP_LAMBDA} \
-    memsp.m7.search_plan_credit_enable=${QPROP_SEARCH_PLAN_CREDIT} \
-    memsp.m7.search_plan_temperature=${QPROP_SEARCH_PLAN_TEMPERATURE} \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.verification_batch_size=${QPROP_VERIFICATION_BATCH_SIZE} \
     memsp.m7.verification_rollout_n=${VERIFICATION_ROLLOUT_N} \
     memsp.m7.verification_temperature=${VERIFICATION_TEMPERATURE} \
-    memsp.m7.live_questions_max=${LIVE_QUESTIONS_MAX} \
+    memsp.m7.writer_semantic_preservation_check=${WRITER_SEMANTIC_PRESERVATION_CHECK} \
+    memsp.m7.writer_semantic_preservation_k=${WRITER_SEMANTIC_PRESERVATION_K} \
+    memsp.m7.writer_semantic_preservation_temperature=${WRITER_SEMANTIC_PRESERVATION_TEMPERATURE} \
+    memsp.m7.writer_semantic_preservation_threshold=${WRITER_SEMANTIC_PRESERVATION_THRESHOLD} \
     memsp.judge.n_votes=${JUDGE_VOTES} \
     memsp.judge.workers=${JUDGE_WORKERS} \
     memsp.validation_max_batches=${VALIDATION_MAX_BATCHES} \

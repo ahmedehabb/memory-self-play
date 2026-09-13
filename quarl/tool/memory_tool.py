@@ -218,14 +218,12 @@ class MemoryWriteTool(_MemoryToolBase):
             result = await asyncio.to_thread(self._post, "write", payload)
             if result.get("ok"):
                 self._bind_lifecycle(state, result, write=True)
-                skipped = list(result.get("near_duplicates_skipped") or [])
                 text = json.dumps({
-                    "result": "written" if not skipped else "written with near-duplicate adds skipped",
+                    "result": "written",
                     "n_entries": result["n_entries"],
                     "total_tokens": result["total_tokens"],
                     "budget_tokens": result["budget_tokens"],
                     "operations_applied": len(result.get("results") or []),
-                    "near_duplicates_skipped": skipped,
                 })
             else:
                 text = json.dumps({"result": f"write rejected: {result.get('error')}", **{
@@ -234,7 +232,6 @@ class MemoryWriteTool(_MemoryToolBase):
                 "ok": bool(result.get("ok")),
                 "total_tokens": result.get("total_tokens", 0),
                 "operations_applied": len(result.get("results") or []),
-                "near_duplicates_skipped": len(result.get("near_duplicates_skipped") or []),
             }
             return ToolResponse(text=text), 0.0, metrics
         except Exception as e:
@@ -270,9 +267,6 @@ class MemorySearchTool(_MemoryToolBase):
             config.get("include_bound_question_query", False)
         )
         self.max_search_calls = int(config.get("max_search_calls", 3))
-        self.near_duplicate_threshold = float(
-            config.get("near_duplicate_threshold", 0.6)
-        )
         if self.topk < 1:
             raise ValueError("topk must be at least 1")
         if self.source_ledger_topk < 0:
@@ -293,8 +287,6 @@ class MemorySearchTool(_MemoryToolBase):
             raise ValueError("dense_weight must be in [0, 1]")
         if self.max_search_calls < 1:
             raise ValueError("max_search_calls must be at least 1")
-        if not 0.0 <= self.near_duplicate_threshold <= 1.0:
-            raise ValueError("near_duplicate_threshold must be in [0, 1]")
         # BM25 has no length ceiling, so only a dense/hybrid backend needs a
         # query-length guard at all. Word/character counts are approximations
         # of what the encoder's own tokenizer would produce and can be wrong
@@ -345,23 +337,6 @@ class MemorySearchTool(_MemoryToolBase):
         """Normalize only surface form; never semantically rewrite a query."""
         return " ".join(re.findall(r"\w+", query.casefold()))
 
-    def _query_terms(self, query: str) -> set[str]:
-        """Content terms used only to reject redundant follow-up searches.
-
-        A light plural fold catches real repetitions such as ``pet names`` vs
-        ``pets names`` without pretending to be a semantic rewriter. The
-        threshold is deliberately the same token-Jaccard family used by the
-        self-play novelty diagnostics.
-        """
-        terms = set()
-        for token in re.findall(r"\w+", query.casefold()):
-            if token in self._stopwords:
-                continue
-            if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
-                token = token[:-1]
-            terms.add(token)
-        return terms
-
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> Tuple[ToolResponse, float, dict]:
         state = self._instance_dict.get(instance_id)
         if state is None:
@@ -387,7 +362,6 @@ class MemorySearchTool(_MemoryToolBase):
                 "valid_queries": 0,
                 "invalid_queries": 0,
                 "duplicate_queries": 0,
-                "near_duplicate_queries": 0,
                 "total_results": 0,
                 "new_results": 0,
                 "search_budget_exhausted": 1,
@@ -402,15 +376,13 @@ class MemorySearchTool(_MemoryToolBase):
                 "search_calls_remaining": max(0, self.max_search_calls - call_number),
             })), 0.0, {
                 "query_count": 0, "valid_queries": 0, "invalid_queries": 1,
-                "duplicate_queries": 0, "near_duplicate_queries": 0,
+                "duplicate_queries": 0,
                 "total_results": 0, "new_results": 0,
                 "search_budget_exhausted": int(call_number >= self.max_search_calls),
             }
 
         cleaned, normalized_this_call = [], set()
-        accepted_term_sets = []
-        prior_term_sets = state.setdefault("query_term_sets", [])
-        invalid, duplicates, near_duplicates, too_long = 0, 0, 0, 0
+        invalid, duplicates, too_long = 0, 0, 0
         for query in query_list:
             query = str(query).strip()
             normalized = self._normalize_query(query)
@@ -442,19 +414,9 @@ class MemorySearchTool(_MemoryToolBase):
             ):
                 duplicates += 1
                 continue
-            terms = self._query_terms(query)
-            if any(
-                terms and previous
-                and len(terms & previous) / len(terms | previous)
-                >= getattr(self, "near_duplicate_threshold", 0.6)
-                for previous in prior_term_sets + accepted_term_sets
-            ):
-                near_duplicates += 1
-                continue
             normalized_this_call.add(normalized)
             state["normalized_queries"].add(normalized)
             state.setdefault("query_history", []).append(query)
-            accepted_term_sets.append(terms)
             cleaned.append(query)
         bound_question_added = False
         bound_question = str(state.get("bound_question") or "").strip()
@@ -492,7 +454,6 @@ class MemorySearchTool(_MemoryToolBase):
                 # suppression for queries the model itself chose.
                 cleaned.append(bound_question)
                 bound_question_added = True
-        prior_term_sets.extend(accepted_term_sets)
         if not cleaned:
             remaining = max(0, self.max_search_calls - call_number)
             if too_long:
@@ -506,15 +467,6 @@ class MemorySearchTool(_MemoryToolBase):
                     "that normalized query was already searched; "
                     + (
                         "use a genuinely different query."
-                        if remaining
-                        else "search budget exhausted; answer now using the information already returned."
-                    )
-                )
-            elif near_duplicates:
-                result = (
-                    "that query is a near-duplicate of one already searched; "
-                    + (
-                        "search a different entity/event or answer from existing evidence."
                         if remaining
                         else "search budget exhausted; answer now using the information already returned."
                     )
@@ -537,7 +489,6 @@ class MemorySearchTool(_MemoryToolBase):
             return ToolResponse(text=text), -0.1, {
                 "query_count": len(query_list), "valid_queries": 0,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
-                "near_duplicate_queries": near_duplicates,
                 "too_long_queries": too_long,
                 "total_results": 0, "new_results": 0,
                 "search_budget_exhausted": int(remaining == 0),
@@ -629,13 +580,6 @@ class MemorySearchTool(_MemoryToolBase):
                 "queries_executed": cleaned,
                 "bound_question_query_added": bound_question_added,
                 **({
-                    "required_next_action": (
-                        "multi_hop retrieval is not complete after one search: "
-                        "issue one genuinely distinct search for the missing "
-                        "person, event, time period, or list facet before answering"
-                    )
-                } if bound_qtype == "multi_hop" and call_number == 1 and remaining else {}),
-                **({
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
                 **({
@@ -649,7 +593,6 @@ class MemorySearchTool(_MemoryToolBase):
                 "retrieval_topk": retrieval_topk,
                 "source_ledger_topk": source_ledger_topk,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
-                "near_duplicate_queries": near_duplicates,
                 "total_results": sum(len(d) for d in hits),
                 "new_results": len(returned),
                 "previously_returned_results_omitted": len(omitted_seen_ids),

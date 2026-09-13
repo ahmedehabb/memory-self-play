@@ -17,6 +17,10 @@ actor_rollout_ref:
         # Set to qwen3 by the Qwen3 launcher. Keep the model-agnostic base null:
         # selecting a parser for a non-Qwen model would be a hidden behavior.
         reasoning_parser: null
+        # Null preserves SGLang's scheduler default. Set to 1 only for the
+        # deterministic-evaluation diagnostic; serial request execution is
+        # too expensive to make a training default without evidence.
+        max_running_requests: null
     multi_turn:
       max_assistant_turns: 10 # maximum assistant turns
       format: quark # quark or vllm
@@ -122,11 +126,28 @@ memsp:
   # General compactness objective: one complete budget of net growth costs
   # 0.1 reward, a meaningful scale beside solver/grounded delta-F1.
   mu_size_penalty: 0.1
-  writer_invalid_penalty: -1.0   # invalid writer contracts cannot inherit reward from cached old memory
+  # 2026-09-08: was -1.0, contradicting this file's own applied fix for the
+  # identical antipattern on the proposer (ANTIPATTERNS.md #3/#4: a small
+  # consistent penalty/reward mismatch dominates a large noisy one after GRPO
+  # group centering) -- see writer_invalid_penalty's init comment in
+  # memsp_ray_trainer.py, which already derives -0.5 from a real measurement
+  # (R1) and ships it as the CODE default; this yaml override had drifted
+  # back to the pre-fix value the code comment explicitly argues against.
+  # Confirmed empirically on real writer8 trajectories: 48.1% of writer GRPO
+  # groups (writer_n=8) contain at least one invalid-contract member: with
+  # -1.0 those groups' mean std is 0.337 vs 0.242 at -0.5 -- a ~28% inflation
+  # of the normalization denominator from this one mismatched value alone,
+  # on top of the same silent-signal-swamping mechanism ANTIPATTERNS.md #3
+  # already measured for solver_search_efficiency_penalty. -0.5 is still
+  # unambiguously worse than any plausible valid outcome (worst valid ~=
+  # -0.15, since writer_quality_penalty_cap=0.1) without being a multiple
+  # large enough to swamp the content signal within a group.
+  writer_invalid_penalty: -0.5   # invalid writer contracts cannot inherit reward from cached old memory
   # A valid-looking transaction can still be atomically rejected by the exact
   # budget/entry limits shown in the prompt. It applies zero operations and must
-  # not look like a neutral deliberate no-op to PPO.
-  writer_transaction_rejected_penalty: -1.0
+  # not look like a neutral deliberate no-op to PPO. Same -0.5 fix as
+  # writer_invalid_penalty just above, same reason.
+  writer_transaction_rejected_penalty: -0.5
   # Standard SGLang per-request cap for trainable roles. Zero inherits the
   # rollout engine's response_length. This can keep the historical training
   # distribution fixed while giving inference-only prefix writes more room.
@@ -141,24 +162,23 @@ memsp:
   # launchers can lower only the writer temperature when exact JSON is the
   # bottleneck without collapsing proposer diversity.
   writer_temperature: null
-  # 2026-09-05: this pair now controls ONLY the prefix-refresh candidate
-  # rebuild (prefix_refresh_review_passes/_temperature below default to
-  # these, so existing launches keep the same effective review behavior
-  # there unless explicitly overridden). The main per-step writer training
-  # path no longer calls review at all -- it discarded the sampled draft's
-  # own tokens/log-probs and trained PPO only on a greedy reviewed
-  # rewrite, associated (in a live 4-arm comparison, not yet a causal
-  # proof -- all 4 arms used review) with writer policy entropy
-  # collapsing. Kept here only for prefix refresh, which is never
-  # PPO-trained so has no gradient-mismatch consequence.
-  writer_review_passes: 1
-  writer_review_temperature: 0.0
-  # Independent from the pair above (see its comment). null falls back to
-  # writer_review_passes/_temperature (existing launches unaffected). Set
-  # this specifically to 0 for a no-review writer arm's validation to
-  # actually measure a one-pass-built memory rather than a reviewed one.
-  prefix_refresh_review_passes: null
-  prefix_refresh_review_temperature: null
+  # 2026-09-05: controls ONLY the prefix-refresh candidate rebuild (used
+  # for both online prefix refresh during training and validation's
+  # memory rebuild -- neither PPO-trained). The main per-step writer training
+  # path no longer calls review at all -- it used to discard the sampled
+  # draft's own tokens/log-probs and train PPO only on a greedy reviewed
+  # rewrite, associated (in a live 4-arm comparison, not a causal proof --
+  # all 4 arms used review) with writer policy entropy collapsing; that
+  # call was removed entirely, not defaulted off, so there is no separate
+  # writer-side review knob left to configure. Set to 0 for a genuinely
+  # one-pass pipeline end-to-end (validation then measures exactly what
+  # the trainable one-pass writer would produce, not a reviewed rewrite
+  # it never has to earn). This is now the default: the reviewed historical
+  # prefix replaced 94-96% of first-pass actions while the trainable writer
+  # is one-pass. Set >0 only for an explicit historical-reproduction or
+  # review ablation.
+  prefix_refresh_review_passes: 0
+  prefix_refresh_review_temperature: 0.0
   # parse_ops() is atomic and fail-closed: malformed JSON, obsolete XML
   # wrappers, a wrong top-level schema, or one malformed child operation
   # invalidates the complete response and executes zero operations. No sibling
@@ -171,30 +191,50 @@ memsp:
   writer_hidden_replay_path: null
   writer_hidden_replay_max_per_dialog: 0
   writer_adv_estimator: grpo
-  # Writer reward = (1-w)*delta solver token-F1 + w*delta grounded-memory
-  # sufficiency, averaged uniformly across represented question types.
+  # Legacy writer reward = (1-w)*post-write solver token-F1 + w*post-write
+  # grounded-memory sufficiency, averaged uniformly across represented types.
   writer_grounded_credit: 0.3
+  # Measured correction: when true, grounded sufficiency gates the full
+  # answer utility, c * [w + (1-w)*F1]. This leaves every c=1 reward
+  # unchanged but stops c=0 guesses/unsupported facts earning F1 credit.
+  # 2026-09-07: promoted to the candidate baseline after 3/3 independent
+  # stochastic live A/B replicas on the full 308-question V0 validation set
+  # favored true by difference-in-differences (+0.0041/+0.0195/+0.0191).
+  # These launchers all inherited data.seed=1 and did not pair all generation
+  # randomness, so they were not three explicitly controlled training seeds;
+  # the per-conversation effect also changed sign in two replicas. The setting
+  # is therefore the best current baseline, not a globally proven reward.
+  # Memory-token usage was consistently lower, while grounding pass rate and
+  # duplication did not replicate (diagnosis doc Steps 16.83/16.85). Set false
+  # to reproduce pre-2026-09-07 behavior or as the control in confirmation runs.
+  writer_grounding_gated_f1: true
   # Explicitly charge redundant or semantically unsafe valid transactions.
   # These terms are small relative to answer quality and never rescue an
   # invalid transaction; they close the positive-reward duplicate-growth path.
   writer_exact_duplicate_penalty: 0.1
-  writer_near_duplicate_attempt_penalty: 0.05
-  # Bound the entire response-level near-duplicate charge. Without this cap a
-  # repetitive transaction produced a -4.5 term (90 * 0.05), dwarfing the
-  # downstream task reward. Set to 0 to disable this charge entirely.
-  writer_near_duplicate_attempt_penalty_cap: 0.1
   # Hard upper bound on ALL handcrafted writer-quality charges in one
-  # response (exact duplicates + capped near-duplicate attempts + semantic
-  # update warnings). The budget itself remains a hard total-state constraint;
-  # this only prevents a long operation list from producing a multi-point
-  # reward penalty.
+  # response (exact duplicates + semantic update warnings + bad references).
+  # The budget itself remains a hard total-state constraint; this only
+  # prevents a long operation list from producing a multi-point reward
+  # penalty.
   writer_quality_penalty_cap: 0.1
   writer_semantic_warning_penalty: 0.05
-  # Disable the server's semantic near-duplicate ADD rejection. Validation
-  # replays locally without the dense encoder, so true is the parity-safe
-  # default. A future gate-on ablation must first implement identical local
-  # replay semantics; the trainer currently fails fast otherwise.
-  disable_near_duplicate_gate: true
+  # 2026-09-08: charges an op that drop_invalid_provenance_ops/
+  # drop_invalid_target_ops salvaged out of the transaction (an invented
+  # source_span_id or a wrong-target UPDATE/DELETE id) instead of letting
+  # the whole response fail. Without this, a salvaged op is invisible to the
+  # reward -- identical to one never attempted -- so the writer has no
+  # gradient against hallucinating a reference, only protection from the old
+  # catastrophic all-or-nothing penalty for doing it.
+  writer_bad_reference_penalty: 0.05
+  # 2026-09-08: symmetric counterpart to writer_exact_duplicate_penalty. A
+  # DELETE/UPDATE that reduces the writer's own exact-duplicate count earns
+  # this credit per duplicate removed, capped separately from (and never
+  # netted against) the penalty cap above -- so a real consolidation always
+  # pays off instead of only ever avoiding a charge. Set to 0 to reproduce
+  # the pre-2026-09-08 penalty-only behavior.
+  writer_consolidation_credit: 0.1
+  writer_consolidation_credit_cap: 0.1
   writer_type_balanced_reward: true
   # Every session in a configured training conversation must have a row whose
   # window starts there. Stage-4 creates questions live, so an obsolete offline
@@ -328,6 +368,10 @@ memsp:
   # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
   # writer->retriever->solver validation.
   validation_fixed_memory_path: null
+  # Evidence diagnostic ladder; writer_search is the deployable/default
+  # path. Other modes isolate answerability, retrieval, and writer retention
+  # during val-only inference and never alter a training trajectory.
+  validation_evidence_mode: writer_search  # writer_search|writer_oracle|gold_direct|gold_session_direct|gold_memory_search|full_raw_search
   validation_post_retrieval_synthesis: false  # optional deterministic tool-less answer pass over evidence already retrieved
   # Optional second frozen bank; its artifacts are isolated under val_fixedmem.
   validation_secondary_fixed_memory_path: null
@@ -403,7 +447,18 @@ memsp:
     # and used as the reward's size-penalty denominator. No separate
     # capacity/slack -- a gap between what's shown/enforced/rewarded is a
     # hidden relationship the policy can't condition on.
-  writer_retrieval_topk: 24        # bounded edit working set; full bank stays external
+  # 2026-09-08: was 24. Real writer8 bank sizes late in training (328-500
+  # entries per conversation) mean the writer's edit working set showed only
+  # 4.8-7.3% of its own bank per write -- it cannot UPDATE/DELETE a fact it
+  # never retrieved, and duplicate-avoidance depends on actually seeing the
+  # existing entry. Raised to 32 as a conservative step (~33% more visibility),
+  # not to the 40 a prior real attempt (round-6 R3) crashed at
+  # (sequence_length=9295 > the then-max_length=9216) -- see
+  # train_s4_scratch.sh's MAX_PROMPT_LENGTH comment for the incident. That
+  # ceiling is now 14336 (raised alongside this change) to keep real margin
+  # as the memory bank grows over a run, not just at the early step that
+  # crash was measured against.
+  writer_retrieval_topk: 32        # bounded edit working set; full bank stays external
   proposer_retrieval_topk: 24
   judge_retrieval_topk: 32         # high-recall writer oracle; solver search is evaluated separately
   # 2026-09-01: writer working-set retrieval was BM25 (lexical) only, unlike
@@ -480,11 +535,6 @@ memsp:
                                   # alternate arm to coverage_gap_enable for
                                   # the same 0-support case
     writer_gap_lambda: 0.5        # max bonus/floor when no valid writer supports the question
-    search_plan_credit_enable: false  # 2026-09-04: credit the original (non-
-                                  # retry) search-plan generation with the
-                                  # mean reward of its dialog's eligible
-                                  # multi-hop candidates
-    search_plan_temperature: 0.7  # sampling temperature for the credited search-plan generation
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
     enable_gate_q: false           # LLM-taste audit (atomic/unambiguous/lexical-
                                   # anchors), not a sufficiency/correctness check.
@@ -500,6 +550,21 @@ memsp:
                                   # multi-hop. The literal semantic planner now handles
                                   # coherence; MH supplies the complementary requirement
                                   # that every cited side changes answerability.
+    gate_mh_require_union_support: false  # 2026-09-06: necessity alone (neither span
+                                  # alone answers it) is not proof the two spans TOGETHER
+                                  # support the proposed answer -- Consolidated Diagnosis
+                                  # Steps 16.68/16.69 hand-audited and then corpus-verified
+                                  # this: of candidates passing plain necessity, most also
+                                  # fail this union check (privileged Gate-A evidence,
+                                  # which already covers every cited span for the same
+                                  # candidate, most often returns "Unknown", not a wrong-
+                                  # but-plausible answer). When true, MH additionally
+                                  # requires Gate A's own already-computed candidate_verdict
+                                  # to be "correct" before crediting necessity. No new
+                                  # judge/model call: reuses Gate A's existing verification.
+                                  # Default false until measured on a live arm -- this
+                                  # flips the pass rate from ~61% to ~27% in the offline
+                                  # replay and needs a live A/B, not a silent default swap.
     enable_solver_verification: true  # Empirical alternative to gates A/B/C's
                                   # LLM-judge calls: have the current solver
                                   # policy actually attempt each candidate
@@ -525,6 +590,24 @@ memsp:
                                   # samples per episode; solver training remains n=4
     verification_temperature: 0.0  # deterministic current-policy verification
     verification_f1_threshold: 0.5  # min mean narrow answer-equivalence score.
+    # 2026-09-07: judge-free writer semantic-preservation check (diagnosis
+    # doc Steps 16.82/16.83). Compares the writer-memory-based answer against
+    # K independent, candidate-hidden, privileged-evidence (raw cited spans,
+    # not memory, not shown a candidate) samples from the SAME policy, scored
+    # by containment rather than symmetric token-F1 and excluding
+    # mutual-"unknown" abstention pairs -- fixes two measured failure modes
+    # of naive resampling (length-asymmetry false-disagreement, correlated-
+    # abstention false-agreement). Offline-validated (+27.7pt correct-
+    # direction discrimination gap on real LoCoMo gold, writer-oracle rung;
+    # +3.9pt on the noisier Gate-B-derived proposer label) but not yet
+    # live-tested -- default false until a matched live arm confirms it,
+    # same discipline as writer_grounding_gated_f1 before Step 16.83. Falls
+    # back to the existing proposer-answer-vs-F1 check for any question
+    # whose evidence carries no raw source spans.
+    writer_semantic_preservation_check: false
+    writer_semantic_preservation_k: 8  # privileged-evidence samples per question
+    writer_semantic_preservation_temperature: 0.8  # must be >0 for real dispersion
+    writer_semantic_preservation_threshold: 0.5  # min containment to count as preserved
     gate_a_hard_reject: true  # 2026-09-04: flipped to the proven default -- live
                               # multi-hop review found real circular/ungrounded
                               # answers (near-zero empirical F1 against an
@@ -577,52 +660,21 @@ memsp:
                                   # quota tweak; deliberately deferred rather than rushed).
                                   # Retune freely -- fully config-driven, weights need not sum to 1.
     multi_hop:
-      # raw_session_graph_discovery (2026-08-29): variable-arity extract-
-      # then-independently-link graph architecture (quarl/memsp/
-      # multihop_graph.py) -- node extraction -> edge discovery/challenge/
-      # necessity -> connected_graph_plans -> answer-hiding formatter.
-      # Reuses this same search stage's raw_session_candidate_sets output as
-      # its candidate input. Offline-probe-measured approval rate on the
-      # base checkpoint: 24.2% baseline -> ~35-39% after two fixes (see
-      # program.md 2026-08-29 entries), vs. the older fixed 2-hop
-      # raw_session_literal_plan_then_format below. Set back to
-      # raw_session_literal_plan_then_format to revert to the old
-      # architecture; both are exercised by tests/test_multihop_graph.py
-      # (graph) and the existing literal-pipeline test coverage.
-      #
-      # Previous doc (literal architecture): three-stage raw-session
-      # architecture: focused search plan -> literal semantic plan ->
-      # answer-hiding formatter. Exact prefix turns, not writer-produced
-      # summaries, select the question evidence. The learned memory is
-      # consulted only afterward to attribute a missing answer to writer
-      # coverage. Multi-stage proposer trajectories are generation-only
-      # until causal credit across planner+formatter exists.
-      generation_architecture: raw_session_graph_discovery
+      # generation_architecture is effectively fixed to
+      # raw_session_free_synthesis. 2026-09-03 DECISION (program.md): the
+      # graph/relation-taxonomy multi-hop machinery (raw_session_
+      # graph_discovery, quarl/memsp/multihop_graph.py's node/edge/
+      # connected_graph_plans pipeline) was removed completely. The
+      # trainer (memsp_ray_trainer.py, ~line 2031) hardcodes multi-hop
+      # generation to raw_session_free_synthesis regardless of this
+      # value -- the older architecture names below are still accepted
+      # here only so a stale launch script's config value doesn't
+      # hard-crash startup; setting any of them has NO effect on what
+      # actually runs. Do not resurrect the graph path by pointing this
+      # at raw_session_graph_discovery expecting different behavior.
+      generation_architecture: raw_session_free_synthesis
       raw_session_embedding_model: BAAI/bge-small-en-v1.5
       raw_session_embedding_device: cpu
-      searches_per_window: 3
-      hits_per_search: 6 # 2026-08-29: raised from 3 (below even the offline
-                         # probe's own default of 4, which measured the
-                         # 24.2%->~37% baseline). Edge discovery no longer
-                         # costs O(n^2) LLM calls per window's node count
-                         # (list-output discovery replaced candidate_edge_
-                         # tasks's pairwise enumeration -- one call per
-                         # window regardless of node count), so the retrieval
-                         # width that was previously bottlenecked by that
-                         # per-pair cost can be widened. 6 is a first,
-                         # moderate step past the probe's own prior default,
-                         # not yet re-measured -- retune once real acceptance-
-                         # rate numbers come back from live training.
-      search_serialization_retries: 1 # One same-session contract recovery for
-                                      # malformed JSON, inexact anchors, or a
-                                      # query that drifted to another clause.
-      refinements_per_window: 1 # One adaptive raw-session re-search after a
-                                # concrete semantic-plan failure; same anchor,
-                                # specific missing operator endpoint only.
-      plan_retries: 2           # One validator error can mask another; repair
-                                # both against the same immutable evidence.
-      formatter_retries: 2       # Contract-specific wording retries only; immutable
-                                  # evidence, citations, and answer plan cannot change.
       graph_node_retries: 1      # raw_session_graph_discovery node-extraction stage
                                   # contract-recovery retries.
       graph_edge_retries: 1      # raw_session_graph_discovery edge-discovery/challenge/
@@ -648,12 +700,10 @@ memsp:
       min_score: 0.0
       dense_query_prefix: ""
       dense_weight: 0.5
-    live_questions_max: 16        # cap on unique accepted live questions per dialog;
-                                  # shorter sets remain variable length. The production
-                                  # n_candidates default is also 16: no post-gate replacement
-                                  # or implicit oversampling. Pre-allocation semantic opportunity
-                                  # discovery is not a gate-rejected candidate. Selection
-                                  # still round-robins qtypes and evidence sets. Lower only
-                                  # to buy back solver generation time:
-                                  # each question costs writer_n*rollout_n post-write
-                                  # solver rollouts plus rollout_n baseline ones.
+    # 2026-09-08: was a `live_questions_max` cap (default questions_per_dialog).
+    # Removed -- see memsp_ray_trainer.py's matching 2026-09-08 comment:
+    # measured on writer8's real proposer_candidates, valid candidates per
+    # (dialog, window) unit never exceeded 16 across 160 real units, so the
+    # cap never actually bound on volume; the real exclusion source was the
+    # fuzzy dedup logic in select_diverse_questions, also removed. Every
+    # valid candidate now gets a solver slot unconditionally.

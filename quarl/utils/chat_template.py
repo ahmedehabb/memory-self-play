@@ -227,12 +227,38 @@ class QuarkChatTemplate:
                     )
                 try:
                     result = json.loads(content)
-                    payload = result.get("result", "") if isinstance(result, dict) else result
+                    if isinstance(result, dict):
+                        payload = result.get("result", "")
+                        # 2026-09-09: `required_next_action` (MemorySearchTool's
+                        # multi_hop "issue one more search" hint) and
+                        # `instruction` (its "budget exhausted, answer now"
+                        # nudge after a successful last search) were computed
+                        # in memory_tool.py's response dict but silently
+                        # dropped here -- only the bare "result" key ever
+                        # reached the model. Confirmed by direct code read this
+                        # made the bound_qtype="multi_hop" second-search
+                        # "force" a dead no-op: the model never saw the
+                        # instruction telling it to search again. Surface both
+                        # control fields, when present, appended after the
+                        # result payload so they stay inside this same tool
+                        # turn (extract_multihop_candidate_json/
+                        # mask_native_thinking key off </information>
+                        # boundaries, not internal content, so this is safe).
+                        extra_notes = [
+                            str(result[key])
+                            for key in ("required_next_action", "instruction")
+                            if result.get(key)
+                        ]
+                    else:
+                        payload = result
+                        extra_notes = []
                     # Memory search returns structured lists of hits. Preserve
                     # that structure as JSON text for the solver rather than
                     # attempting list + string concatenation.
                     result_text = (payload if isinstance(payload, str) else
                                    json.dumps(payload, ensure_ascii=False))
+                    if extra_notes:
+                        result_text += "\n" + "\n".join(extra_notes)
                 except (TypeError, ValueError):
                     result_text = str(content)
                 prompt += cls.search_result_prefix + result_text + cls.search_result_suffix

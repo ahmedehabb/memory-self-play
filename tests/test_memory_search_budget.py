@@ -172,10 +172,18 @@ def test_bound_question_does_not_block_distinct_model_facet_followup():
 
     assert calls[1][1]["queries"] == ["James favorite games"]
     assert [item["id"] for item in response["result"]] == ["m3"]
-    assert metrics["near_duplicate_queries"] == 0
 
 
-def test_first_multihop_observation_requires_a_distinct_followup():
+def test_first_multihop_observation_does_not_force_a_second_search():
+    # 2026-09-10: previously asserted an unconditional "required_next_action"
+    # nudge demanding a second search after the very first multi_hop call,
+    # regardless of whether the first result already connected -- this
+    # directly contradicted the live prompt's own "one good search is
+    # enough, you do not need a second search" instruction (confirmed via
+    # real data: the tool cannot judge relevance, so it was always wrong
+    # some of the time). Removed; the model's own judgment, not a blind
+    # tool nudge, now decides whether to search again. See program.md
+    # 2026-09-10.
     tool, _calls = _tool([[
         [{"id": "m1", "fact": "John likes strategy games."}],
     ]])
@@ -183,7 +191,7 @@ def test_first_multihop_observation_requires_a_distinct_followup():
 
     response, metrics = _execute(tool, ["John favorite games"])
 
-    assert "issue one genuinely distinct search" in response["required_next_action"]
+    assert "required_next_action" not in response
     assert response["search_calls_remaining"] == 1
     assert metrics["force_answer"] == 0
 
@@ -294,19 +302,14 @@ def test_repeated_normalized_query_consumes_budget_without_server_call():
     assert len(calls) == 1
 
 
-def test_near_duplicate_query_is_rejected_without_server_call():
-    tool, calls = _tool([
-        [[{"id": "m1", "fact": "Melanie has a dog and a cat."}]],
-    ])
-
-    _execute(tool, ["Melanie pets names"])
-    duplicate, metrics = _execute(tool, ["Melanie pet names"])
-
-    assert "near-duplicate" in duplicate["result"]
-    assert metrics["near_duplicate_queries"] == 1
-    assert metrics["search_budget_exhausted"] == 1
-    assert metrics["force_answer"] == 1
-    assert len(calls) == 1
+# 2026-09-09: the near-duplicate (token-Jaccard) query rejection this test
+# covered was removed project-wide per explicit user direction ("I dont want
+# any jaccard in the project ?? bec it has a lot of false positives") --
+# a genuinely different follow-up query sharing several words with a prior
+# one (exactly the kind of refined re-query PHASE 2 of the multi-hop prompt
+# asks the model to make) could trip the threshold and get rejected as if it
+# were the same query. Only exact-normalized-duplicate rejection remains
+# (see test_repeated_normalized_query_consumes_budget_without_server_call).
 
 
 def test_over_budget_search_returns_answer_now_observation():

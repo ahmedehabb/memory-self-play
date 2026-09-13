@@ -178,10 +178,13 @@ def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
     assert '"evidence_ids"' in prompt
     assert "Allowed relations" not in prompt
     assert "fact_from_excerpt" not in prompt
-    # Evidence is cited by dense E# labels; the raw sparse span IDs the
-    # proposer used to mistranscribe are no longer part of its alphabet.
+    # Evidence is cited by dense per-pool labels; the raw sparse span IDs the
+    # proposer used to mistranscribe are no longer part of its alphabet, and
+    # the label alphabet itself is salted per pool (Consolidated Diagnosis
+    # section 6) so it can never collide with plain English.
     labels = evidence_label_map(spans)
-    assert set(labels) == {f"E{i}" for i in range(1, len(spans) + 1)}
+    assert len(labels) == len(spans)
+    assert len(set(labels.values())) == len(spans)
     for label in labels:
         assert f"[{label} | timestamp=" in prompt
     for span_id in labels.values():
@@ -312,12 +315,21 @@ def test_multihop_labels_follow_prompt_reading_order():
     prompt = build_proposer_row(
         "w", "stream", "multi_hop", spans, 0, context_spans=spans,
     )["prompt"][1]["content"]
-    positions = [prompt.index(f"[{label} |") for label in sorted(labels, key=lambda x: int(x[1:]))]
+    # dict insertion order IS pool reading order (evidence_label_map builds it
+    # via one enumerate() over that same order); do not assume anything about
+    # the label string's own shape.
+    ordered_labels = list(labels)
+    positions = [prompt.index(f"[{label} |") for label in ordered_labels]
     assert positions == sorted(positions)
     current_ids = {s["span_id"] for s in spans if s.get("source_kind") == "current"}
+    current_positions = [
+        i for i, label in enumerate(ordered_labels) if labels[label] in current_ids
+    ]
+    historical_positions = [
+        i for i, label in enumerate(ordered_labels) if labels[label] not in current_ids
+    ]
     # every current-session span is labelled before any historical one
-    current_labels = {int(k[1:]) for k, v in labels.items() if v in current_ids}
-    assert max(current_labels) == len(current_labels)
+    assert max(current_positions) < min(historical_positions)
 
 
 def test_multihop_prompt_requires_minimal_complete_answers_without_length_cap():
@@ -403,7 +415,7 @@ def test_multihop_labels_resolve_to_span_ids_and_reject_unknown_labels():
     spans = exact_turn_spans(new, "current")
     spans += historical_spans_from_retrieved_ids(prefix, memory, ["m7"])
     labels = evidence_label_map(spans)
-    first, second = "E1", f"E{len(labels)}"
+    first, second = list(labels)[0], list(labels)[-1]
     raw = json.dumps({
         "evidence_ids": [first, second],
         "question": "What breed is the dog Mel moved with to Munich?",
@@ -417,7 +429,7 @@ def test_multihop_labels_resolve_to_span_ids_and_reject_unknown_labels():
     assert evidence_ids == [labels[first], labels[second]]
 
     beyond = json.dumps({
-        "evidence_ids": ["E1", f"E{len(labels) + 5}"],
+        "evidence_ids": [first, f"{second}_nonexistent"],
         "question": "q", "answer": "a",
     })
     assert parse_candidate_details(
@@ -426,7 +438,7 @@ def test_multihop_labels_resolve_to_span_ids_and_reject_unknown_labels():
 
     # a raw span ID is no longer a citation the proposer may use
     raw_span = json.dumps({
-        "evidence_ids": [labels["E1"], labels[second]],
+        "evidence_ids": [labels[first], labels[second]],
         "question": "q", "answer": "a",
     })
     assert parse_candidate_details(

@@ -1,126 +1,29 @@
 """Pure batching helpers for MemSP role construction."""
 
 import random
-import re
 from math import gcd
 from typing import Callable, Dict, List, Optional, Sequence
 
-# 2026-09-01: question-text Jaccard (below) only catches a duplicate when the
-# two paraphrases still share >=70% of their words -- it structurally misses
-# a same-fact pair phrased in different words ("When did Andrew and Toby
-# play board games?" vs "...have their board game night?", Jaccard 0.5,
-# both survived into a real solver batch). Empirically checked against real
-# generated candidates (16 files, ~2300 valid single_hop/temporal/retention
-# questions): matching on (same evidence_ids, answer token-Jaccard >= this
-# threshold) catches that pair and every other real near-duplicate found,
-# while correctly keeping genuinely distinct questions that happen to share
-# one evidence span (e.g. "who is the author" vs "what book is it", from the
-# same span, different answers) as two separate, valid questions -- verified
-# both directions on real data before adopting this, not just proposed.
-# This is an exact match against a provenance field the system already
-# tracks (evidence_ids) plus a lenient answer check, not a new hand-tuned
-# heuristic threshold on free-text question wording.
-ANSWER_DUPLICATE_JACCARD = 0.5
-
-# 2026-09-03: temporal's raw evidence pool is the current session's turns,
-# shown identically and in full on every independent sampling attempt (see
-# stage4_evidence_pool in live_proposer.py) -- unlike retention/multi_hop,
-# which each draw a different bundle per attempt. Real generated batches
-# showed 5-6 temporal candidates per dialog routinely citing the SAME one
-# turn (measured: 6 candidates, 1 distinct evidence-id set, in 3 of 4
-# sampled dialogs -- program.md 2026-09-03 retention-vs-temporal entry).
-# The blunt `evidence in seen_evidence` check below then rejected all but
-# ~1 of those per dialog as "duplicates" purely for evidence overlap, even
-# when they asked genuinely different, differently-answered questions
-# (e.g. "what happened right after X" vs "how long before Y was X") --
-# starving temporal to ~16% of the live batch against its configured 20%
-# quota share while retention (which never collides) absorbed the rest.
-# Real redundancy (same fact, reworded) is still caught unchanged by
-# `_is_answer_evidence_duplicate` just below, which requires evidence
-# match AND a similar answer -- this only removes the cruder, evidence-
-# overlap-alone rejection for qtypes where evidence reuse is structurally
-# expected and does not imply the question is redundant. Not extended to
-# single_hop/retention/multi_hop: unlike temporal, evidence overlap there
-# has not been shown to be structurally routine rather than a sign of an
-# actually-redundant candidate.
+# 2026-09-08: was ANSWER_DUPLICATE_JACCARD-gated exact-evidence and
+# pure-answer-content duplicate rejection, plus a question-text Jaccard
+# check in both selectors below. Removed entirely: none of these are
+# accuracy metrics with a knowable false-positive rate of zero, and this
+# project already established the standing alternative for exactly this
+# situation -- see align_question_groups's docstring below, where dropping
+# real gate-passed questions to satisfy a shape constraint was replaced by
+# duplicating them instead, because "two independent groups testing the
+# same pair are exactly as safe as one group with twice the rollout_n. No
+# masking/exclusion machinery needed." A same-question duplicate reaching
+# the solver batch is a wasted rollout on redundant signal, never a wrong
+# or corrupted one -- unlike the removed memory near-duplicate ADD gate,
+# which could silently and permanently drop a real, distinct fact (see
+# memory_server.py's history). Only whitespace-normalized exact-string
+# identity is still deduplicated below: that has no false-positive rate to
+# be wrong about.
 EVIDENCE_REUSE_EXEMPT_QTYPES = frozenset({"temporal"})
 
 
-def _answer_tokens(question: dict) -> set:
-    return set(re.findall(r"\w+", str(question.get("a", "")).lower()))
-
-
-def _is_answer_evidence_duplicate(
-    question: dict, seen: List[tuple], threshold: float = ANSWER_DUPLICATE_JACCARD,
-) -> bool:
-    """True when some earlier-selected question shares this one's evidence
-    AND a similar answer -- the same underlying fact, differently worded."""
-    evidence = tuple(sorted(map(str, question.get("evidence_ids") or [])))
-    if not evidence:
-        return False
-    tokens = _answer_tokens(question)
-    if not tokens:
-        return False
-    return any(
-        evidence == seen_evidence
-        and len(tokens & seen_tokens) / max(1, len(tokens | seen_tokens)) >= threshold
-        for seen_evidence, seen_tokens in seen
-    )
-
-
-def _is_pure_answer_content_duplicate(
-    question: dict, seen_answer_tokens: List[set], threshold: float = ANSWER_DUPLICATE_JACCARD,
-) -> bool:
-    """True when some earlier-selected MULTI-HOP question in this SAME
-    dialog's pool has near-identical answer content, with NO evidence-match
-    precondition.
-
-    2026-09-02: a live probe of the open-category multi-hop redesign
-    (multihop_open_category.py) found `_is_answer_evidence_duplicate` misses
-    a real, common case for multi-hop specifically: two DIFFERENT candidate
-    sets (different current-turn anchors) in one conversation independently
-    rediscover and compose a question about the same underlying facts, so
-    their `evidence_ids` sets differ (each cites its own current-anchor
-    turn) even though the content is redundant -- e.g. three separate
-    candidate sets in one real LoCoMo conversation each composing "What are
-    the four things Caroline has reported about the recent event
-    attendance?" with the identical answer set, none of which the
-    evidence-exact-match check could catch. Checked on 400 real generated
-    MULTI-HOP candidates: same-dialog answer-token Jaccard >= 0.5 caught 103
-    same-conversation pairs and only 1 cross-conversation pair reached that
-    threshold at all (0.40, below this function's own floor) -- so this is
-    safe WITHOUT an evidence or stream check, but only because every caller
-    (`select_unique_questions`, `select_diverse_questions`) is already
-    invoked on one dialog's own candidate pool
-    (`memsp_ray_trainer.py`'s per-dialog `live_per_dialog.append(...)` call
-    site) -- never apply this across dialogs.
-
-    Deliberately restricted to multi_hop: that 400-candidate validation was
-    entirely multi-hop, whose answers are semicolon-joined multi-value
-    strings with real lexical mass. single_hop/temporal/retention answers
-    are often one short span -- a name, a date, "yes" -- where two
-    genuinely UNRELATED questions ("Where is Alice from?" / "Where did
-    Maria move?", both answered "Paris") can trivially share full token
-    overlap with nothing distinguishing them semantically. Extending this
-    check to those qtypes was never validated and risks exactly that: a
-    real false-positive collision, not the redundancy this was built to
-    catch. `_is_answer_evidence_duplicate` (which still requires an exact
-    evidence match) remains active for every qtype, unchanged.
-    """
-    if str(question.get("qtype", "")) != "multi_hop":
-        return False
-    tokens = _answer_tokens(question)
-    if not tokens:
-        return False
-    return any(
-        len(tokens & seen_tokens) / max(1, len(tokens | seen_tokens)) >= threshold
-        for seen_tokens in seen_answer_tokens
-    )
-
-
-def select_unique_questions(
-    questions: List[dict], limit: int, similarity_threshold: float = 0.7
-) -> List[dict]:
+def select_unique_questions(questions: List[dict], limit: int) -> List[dict]:
     """Fill the solver slots with distinct questions, without semantic rewriting.
 
     Same-batch proposer siblings may remain valid for proposer credit, but they
@@ -129,58 +32,21 @@ def select_unique_questions(
     rollout order and corrupt GRPO credit -- and states that same-batch
     redundancy is instead "handled by live-slot selection", i.e. here.
 
-    2026-08-02: it was not being handled. This function only ever compared
-    whitespace-normalized *exact* strings, so paraphrases sailed through: in
-    ``w2_qprop32``, 86.6% of dialog-steps put at least one near-duplicate pair
-    into the solver batch, e.g. four accepted variants of "When did Maria donate
-    her old car to the homeless shelter?" (pairwise Jaccard 0.60-1.00). Repeated
-    prompt groups make the curriculum easier than it looks and drive solver GRPO
-    groups toward all-correct ties, which is the measured shape of the solver's
-    decaying nonzero-advantage fraction.
-
-    Selection now uses the same token-Jaccard rule and default threshold as gate
-    D's historical novelty check, keeping the first candidate seen, PLUS the
-    answer+evidence duplicate check above (catches a same-fact paraphrase the
-    question-text check alone misses -- see that check's own docstring) AND
-    the pure answer-content duplicate check (catches the same underlying
-    facts recomposed from a *different* evidence anchor within this dialog --
-    see `_is_pure_answer_content_duplicate`'s own docstring). This changes
-    only which questions occupy the limited solver slots -- never a
-    candidate's ``valid`` flag, and therefore never proposer credit or update
-    order.
+    Only whitespace-normalized exact-string identity is deduplicated -- see
+    the module-level 2026-09-08 comment above for why the earlier fuzzy
+    (Jaccard/answer-content) rejection was removed rather than tuned.
     """
     if limit < 0:
         raise ValueError("question limit must be nonnegative")
-    if not 0.0 < similarity_threshold <= 1.0:
-        raise ValueError("similarity_threshold must be in (0, 1]")
     if limit == 0:
         return []
     selected: List[dict] = []
-    seen_tokens: List[set] = []
     seen_exact = set()
-    seen_answer_evidence: List[tuple] = []
-    seen_answer_tokens: List[set] = []
     for question in questions:
         key = " ".join(str(question.get("q", "")).split())
         if not key or key in seen_exact:
             continue
-        tokens = set(re.findall(r"\w+", key.lower()))
-        if any(
-            len(tokens & prev) / max(1, len(tokens | prev)) >= similarity_threshold
-            for prev in seen_tokens
-        ):
-            continue
-        if _is_answer_evidence_duplicate(question, seen_answer_evidence):
-            continue
-        if _is_pure_answer_content_duplicate(question, seen_answer_tokens):
-            continue
         seen_exact.add(key)
-        seen_tokens.append(tokens)
-        seen_answer_evidence.append((
-            tuple(sorted(map(str, question.get("evidence_ids") or []))),
-            _answer_tokens(question),
-        ))
-        seen_answer_tokens.append(_answer_tokens(question))
         selected.append(question)
         if len(selected) >= limit:
             break
@@ -189,7 +55,6 @@ def select_unique_questions(
 
 def select_diverse_questions(
     questions: List[dict], limit: int, qtype_order: Sequence[str],
-    similarity_threshold: float = 0.7,
 ) -> List[dict]:
     """Select post-gate solver probes round-robin by type and evidence.
 
@@ -199,11 +64,12 @@ def select_diverse_questions(
     selector operates *after* all gates. Its first pass takes at most one copy
     of an exact evidence set while cycling over qtypes; a second pass may reuse
     evidence only when doing so is necessary to fill otherwise-empty slots.
-    Question-level exact/Jaccard dedup remains global in both passes, plus the
-    answer+evidence duplicate check (see its own docstring) -- catches a
-    same-fact paraphrase the text-Jaccard check alone misses, while still
-    correctly keeping two genuinely distinct questions that happen to share
-    one evidence span (different answers) as separate.
+    Only whitespace-normalized exact-string identity is deduplicated -- see
+    the module-level 2026-09-08 comment for why the earlier fuzzy
+    (Jaccard/answer-content) rejection was removed rather than tuned; it
+    still correctly keeps two genuinely distinct questions that happen to
+    share one evidence span (different answers) as separate, since exact
+    identity can never conflate them.
 
     More candidates are still needed to refill rejected slots; this function
     controls which survivors occupy them rather than pretending selection can
@@ -211,8 +77,6 @@ def select_diverse_questions(
     """
     if limit < 0:
         raise ValueError("question limit must be nonnegative")
-    if not 0.0 < similarity_threshold <= 1.0:
-        raise ValueError("similarity_threshold must be in (0, 1]")
     if limit == 0:
         return []
 
@@ -227,9 +91,7 @@ def select_diverse_questions(
     }
     selected: List[dict] = []
     selected_indices = set()
-    seen_exact, seen_tokens, seen_evidence = set(), [], set()
-    seen_answer_evidence: List[tuple] = []
-    seen_answer_tokens: List[set] = []
+    seen_exact, seen_evidence = set(), set()
 
     def evidence_key(question: dict) -> tuple:
         return tuple(sorted(map(str, question.get("evidence_ids") or [])))
@@ -237,17 +99,6 @@ def select_diverse_questions(
     def maybe_take(index: int, question: dict, *, allow_evidence_reuse: bool) -> bool:
         key = " ".join(str(question.get("q", "")).split())
         if not key or key in seen_exact:
-            return False
-        tokens = set(re.findall(r"\w+", key.lower()))
-        if any(
-            len(tokens & previous) / max(1, len(tokens | previous))
-            >= similarity_threshold
-            for previous in seen_tokens
-        ):
-            return False
-        if _is_answer_evidence_duplicate(question, seen_answer_evidence):
-            return False
-        if _is_pure_answer_content_duplicate(question, seen_answer_tokens):
             return False
         evidence = evidence_key(question)
         qtype_exempt = str(question.get("qtype", "")) in EVIDENCE_REUSE_EXEMPT_QTYPES
@@ -257,9 +108,6 @@ def select_diverse_questions(
             return False
         selected_indices.add(index)
         seen_exact.add(key)
-        seen_tokens.append(tokens)
-        seen_answer_evidence.append((evidence, _answer_tokens(question)))
-        seen_answer_tokens.append(_answer_tokens(question))
         if evidence:
             seen_evidence.add(evidence)
         selected.append(question)

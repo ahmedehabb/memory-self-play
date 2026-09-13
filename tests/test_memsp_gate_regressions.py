@@ -1,11 +1,13 @@
 import json
 import random
+import re
 from types import SimpleNamespace
 
 import pytest
 
 from quarl.memsp.live_proposer import (
     build_proposer_row,
+    evidence_label_map,
     gate_candidate,
     proposer_format_contract_violation,
     question_requests_time,
@@ -498,6 +500,42 @@ def test_format_gate_rejects_prompt_local_excerpt_but_not_real_e3_entity():
     ) == "forbidden_evidence_label_reference"
 
 
+def test_evidence_label_map_is_salted_deterministic_and_distinct_per_pool():
+    """Consolidated Diagnosis section 6: labels must be reserved/unguessable
+    rather than plain sequential E-numbers, and must be recomputable at parse
+    time from the same spans with no persisted extra state."""
+    spans_a = [{"span_id": "s1:1", "source_kind": "current", "timestamp": "t"}]
+    spans_b = [{"span_id": "s1:2", "source_kind": "current", "timestamp": "t"}]
+    labels_a = evidence_label_map(spans_a)
+    labels_a_again = evidence_label_map(spans_a)
+    labels_b = evidence_label_map(spans_b)
+    assert labels_a == labels_a_again
+    assert set(labels_a) != set(labels_b)
+    for label in labels_a:
+        assert re.fullmatch(r"[A-Za-z0-9_]+", label)  # still a plain copyable token
+        assert label != "E1"
+
+
+def test_format_gate_catches_a_bare_assigned_label_mentioned_in_prose():
+    """The bug this replaces: 'mentioned in E1' was not caught by the old
+    fixed-word regex (it only matched 'evidence E1', 'label E1', etc.).
+    Exact membership against the real per-candidate alphabet catches any
+    surrounding wording, and a real entity that is NOT one of this
+    candidate's labels is left alone."""
+    spans = [{"span_id": "s1:1", "source_kind": "current", "timestamp": "t"}]
+    labels = evidence_label_map(spans)
+    assigned = next(iter(labels))
+    assert proposer_format_contract_violation(
+        f"What was the store concept mentioned in {assigned}?", "a bakery",
+        candidate_labels=labels.keys(),
+    ) == "forbidden_evidence_label_reference"
+    # an unrelated real entity name is never flagged just because some other
+    # pool's alphabet happens to look similar
+    assert proposer_format_contract_violation(
+        "Which road did Dave take?", "E3", candidate_labels=labels.keys(),
+    ) is None
+
+
 def test_multihop_prompt_requires_real_connection_not_shared_topic_alone():
     """2026-09-03: multi_hop now goes through the same free-form
     SESSION_PROMPT/QTYPE_GENERATION_RULES path as every other qtype (see
@@ -536,7 +574,8 @@ def test_gate_a_general_contract_covers_identity_coreference_and_completeness():
     assert "modifiers may apply only to citations that state them" in template
     assert "does not identify the same event or object" in template
     assert "Each citation must contribute a necessary nonredundant value" in template
-    assert "Chronology, repetition, parallel instances" in template
+    assert "Chronology, repetition, and independent answerable facts" in template
+    assert "semantic_category_aggregation, a real graph edge, not a defect" in template
     assert "Sampled examples do not prove completeness" in template
 
 
@@ -618,17 +657,6 @@ def test_relative_temporal_gate_can_be_preserved_as_shadow_review():
     assert rec["gates"]["T_absolute_answer"]["reason"] == "relative_answer"
     assert rec["review_required"] is True
     assert rec["eligible_for_role_training"] is False
-
-
-def test_prefix_validation_refuses_near_duplicate_gate_without_parity():
-    trainer = SimpleNamespace(disable_near_duplicate_gate=False)
-    trainer._run_prefix_refresh_candidates = (
-        MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
-    )
-    run = MemSPRayTrainer._run_one_prefix_refresh_candidate.__get__(trainer)
-
-    with pytest.raises(RuntimeError, match="Refusing mismatched train/validation"):
-        run(0.0)
 
 
 def test_prefix_exact_operation_dedup_is_structural_and_provenance_safe():
@@ -736,7 +764,6 @@ def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
     })
 
     trainer = SimpleNamespace(
-        disable_near_duplicate_gate=True,
         stream_sessions={"stream": [{
             "session_id": "s1",
             "turns": [{"speaker": "Alice", "text": "I like tea"}],
@@ -810,7 +837,6 @@ def test_prefix_refresh_review_passes_zero_never_calls_review():
         )
 
     trainer = SimpleNamespace(
-        disable_near_duplicate_gate=True,
         stream_sessions={"stream": [{
             "session_id": "s1",
             "turns": [{"speaker": "Alice", "text": "I like tea"}],
@@ -873,7 +899,6 @@ def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
         return SimpleNamespace(batch={"responses": [invalid_draft]})
 
     trainer = SimpleNamespace(
-        disable_near_duplicate_gate=True,
         stream_sessions={"stream": [{
             "session_id": "s1",
             "turns": [{"speaker": "Alice", "text": "I like tea"}],
@@ -961,7 +986,6 @@ def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
         )
 
     trainer = SimpleNamespace(
-        disable_near_duplicate_gate=True,
         stream_sessions={"stream": [{
             "session_id": "s1",
             "turns": [{"speaker": "Alice", "text": "I like tea"}],
@@ -1031,7 +1055,6 @@ def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
         return SimpleNamespace(batch={"responses": responses})
 
     trainer = SimpleNamespace(
-        disable_near_duplicate_gate=True,
         stream_sessions={"stream": [
             {"session_id": "s1", "turns": [{"speaker": "A", "text": "Alice one"}]},
             {"session_id": "s2", "turns": [{"speaker": "A", "text": "Alice two"}]},

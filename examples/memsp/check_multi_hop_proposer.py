@@ -61,7 +61,7 @@ def retrieve_exact_evidence(
             "episode_id": episode_id,
             "entries": seeded,
             "budget_tokens": budget,
-            "skip_near_duplicate_check": True,
+            "reconstruction_write": True,
         })
         if not written.get("ok"):
             raise RuntimeError(written.get("error", "memory seed failed"))
@@ -91,7 +91,7 @@ def retrieve_exact_evidence_bundles(
             "episode_id": episode_id,
             "entries": seeded,
             "budget_tokens": budget,
-            "skip_near_duplicate_check": True,
+            "reconstruction_write": True,
         })
         if not written.get("ok"):
             raise RuntimeError(written.get("error", "memory seed failed"))
