@@ -484,7 +484,6 @@ PREFIX_REFRESH_CHALLENGER_ATTEMPTS=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS:-1}
 PREFIX_REFRESH_COVERAGE_TOLERANCE=${PREFIX_REFRESH_COVERAGE_TOLERANCE:-0.03}
 PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
-PREFIX_REFRESH_JSON_SCHEMA=${PREFIX_REFRESH_JSON_SCHEMA:-true}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 # Held-out conv42/47/48 replays showed that 0.45 atomically rejected 1/2/2
 # otherwise-valid session transactions. Exact-op dedup plus 0.60 removed every
@@ -629,7 +628,6 @@ WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 # Historical no-think arms may only be reproduced by an explicit override;
 # they must never be selected by a launcher's default.
 WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
-WRITER_TRUST_UPDATE_CONTENT=${WRITER_TRUST_UPDATE_CONTENT:-false}
 # 2026-09-01: was a static rl_config.yaml-only value with no launcher
 # override at all -- adding wiring to test whether a wider working set
 # (beyond the current 24) lets the writer actually see both halves of a
@@ -977,7 +975,6 @@ python3 -m quarl.main_rl \
     memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
     memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
-    memsp.writer_trust_update_content=${WRITER_TRUST_UPDATE_CONTENT} \
     memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES} \
@@ -1004,7 +1001,6 @@ python3 -m quarl.main_rl \
     memsp.prefix_refresh.coverage_tolerance=${PREFIX_REFRESH_COVERAGE_TOLERANCE} \
     memsp.prefix_refresh.temperature=${PREFIX_REFRESH_TEMPERATURE} \
     memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
-    memsp.prefix_refresh.json_schema_constraint=${PREFIX_REFRESH_JSON_SCHEMA} \
     memsp.prefix_refresh.max_new_tokens=${PREFIX_MAX_NEW_TOKENS} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \

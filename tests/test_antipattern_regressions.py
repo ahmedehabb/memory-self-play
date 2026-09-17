@@ -23,8 +23,7 @@ from quarl.memsp.scoring import (
     strict_text_equal,
 )
 from quarl.memsp.multihop_search_proposer import (
-    MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH,
-    MULTIHOP_COMPOSE_FINAL,
+    MULTIHOP_COMPOSE_AFTER_SEARCH,
     build_multihop_search_row,
 )
 from quarl.memsp.batching import resolve_role_optimizer_steps
@@ -402,8 +401,7 @@ def test_frontier_band_is_configurable():
 # the extractor must still behave correctly if one ever sneaks back in.
 
 def test_multihop_compose_messages_have_no_literal_json_braces():
-    assert "{" not in MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH
-    assert "{" not in MULTIHOP_COMPOSE_FINAL
+    assert "{" not in MULTIHOP_COMPOSE_AFTER_SEARCH
 
 
 def test_multihop_live_task_self_selects_current_fact_and_requires_minimal_pair():
@@ -416,22 +414,43 @@ def test_multihop_live_task_self_selects_current_fact_and_requires_minimal_pair(
     # raw_response bytes, is that MULTIHOP_SEARCH_ACTION_REGEX gave the
     # model no room for a <think> block before its forced first <search>
     # call -- whatever current fact it silently chose was never written
-    # down anywhere it could recall later. Fixed at that root instead (see
-    # test_multihop_search_action_regex_allows_a_capped_think_before_
-    # search in test_memsp_pipeline.py) -- free choice itself is kept.
-    # See program.md 2026-09-12.
+    # down anywhere it could recall later. Fixed at that root instead by
+    # allowing a capped native <think> block before the forced first
+    # <search> call -- free choice itself was kept. See program.md
+    # 2026-09-12.
+    #
+    # 2026-09-16: MULTIHOP_SEARCH_ACTION_REGEX itself (and all forced-
+    # search-turn grammar) is now removed entirely per explicit user
+    # direction ("i dont want any enforcing across the whole project!!");
+    # the model's native thinking is no longer length-capped or grammar-
+    # gated at all. See sglang_rollout.py's module-level comment.
     row = build_multihop_search_row(
         "window", "stream", 0,
         "[c1 | timestamp=t] Dana: camped by a lake\n"
         "[c2 | timestamp=t] Lee: good luck!",
         "episode",
     )
+    # 2026-09-16: "no id is pre-assigned" / silently choosing the current id
+    # are using" moved into the row's SYSTEM message (MULTIHOP_SEARCH_
+    # STATIC_RULES, constant every call) -- see that constant's comment in
+    # multihop_search_proposer.py. Check the combined system+live-task text.
     live_task = row["prompt"][-1]["content"]
-    assert "no id is pre-assigned" in live_task
-    assert "choose exactly ONE concrete, answer-bearing fact" in live_task
-    assert "assigned fact is" not in live_task
-    assert "name the exact current id you are using" in live_task
-    assert "removing any single one of them must make" in MULTIHOP_COMPOSE_FINAL
+    full = row["prompt"][0]["content"] + live_task
+    assert "no id is pre-assigned" in full
+    assert live_task.startswith("CURRENT SESSION:\n")
+    assert "Reminder:" not in live_task
+    assert "Reminder: your first action" in row["prompt"][0]["content"]
+    assert "choose exactly ONE concrete, answer-bearing fact" not in live_task
+    assert "Choose a turn that states a specific fact" in row["prompt"][0]["content"]
+    assert "assigned fact is" not in full
+    assert "Silently choose the exact current id" in full
+    assert row["prompt"][0]["content"].endswith("/no_think")
+    assert "<think>" not in row["prompt"][0]["content"]
+    assert row["prompt"][0]["content"].count(
+        "You now have a real search result"
+    ) == 1
+    assert "You now have a real search result" not in live_task
+    assert "removing any single one of them must make" in MULTIHOP_COMPOSE_AFTER_SEARCH
 
 
 def test_multihop_compose_final_allows_more_than_two_citations():
@@ -439,17 +458,15 @@ def test_multihop_compose_final_allows_more_than_two_citations():
     # current id + exactly one historical id" pair to "at least one
     # historical id, no fixed maximum" per explicit user direction ("i
     # dont want Citation count!! ... what if we need 4,5 evidence for one
-    # question!!"). Independent of the separate 2-search cap
-    # (MULTIHOP_SEARCH_ACTION_REGEX, unchanged) -- a single search can
-    # already return several genuinely distinct instances at once. The
-    # property that must survive this change: the claim stays "what my
-    # searches actually found," never "the complete set that exists" --
-    # that is what keeps Gate A's evidence-scoped solver-reproduction
-    # check valid at N>2 exactly as it was at N=2. See program.md
-    # 2026-09-12.
-    assert "fixed maximum" in MULTIHOP_COMPOSE_FINAL.lower()
-    assert "exactly two" not in MULTIHOP_COMPOSE_FINAL.lower()
-    assert "never a claim that no further instance exists" in MULTIHOP_COMPOSE_FINAL
+    # question!!"). A single search can already return several genuinely
+    # distinct instances at once. The property that must survive this
+    # change: the claim stays "what my searches actually found," never
+    # "the complete set that exists" -- that is what keeps Gate A's
+    # evidence-scoped solver-reproduction check valid at N>2 exactly as it
+    # was at N=2. See program.md 2026-09-12.
+    assert "fixed maximum" in MULTIHOP_COMPOSE_AFTER_SEARCH.lower()
+    assert "exactly two" not in MULTIHOP_COMPOSE_AFTER_SEARCH.lower()
+    assert "never a claim that no further instance exists" in MULTIHOP_COMPOSE_AFTER_SEARCH
 
 
 def test_multihop_extractor_survives_a_brace_in_injected_compose_text():

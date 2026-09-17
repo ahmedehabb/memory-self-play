@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 
 from omegaconf import OmegaConf
 
@@ -43,25 +42,42 @@ def _checkpoint_trainer(path, *, resume_mode):
     trainer.actor_rollout_wg = _ActorCheckpointStub()
     trainer.use_critic = False
     trainer.train_dataloader = _DataloaderCheckpointStub()
-    trainer._factory = SimpleNamespace(dedup_buffers={})
-    trainer.qprop_dedup_buffer = 64
     return trainer
 
 
-def test_gate_d_novelty_history_survives_checkpoint_resume(tmp_path):
+def test_checkpoint_save_no_longer_writes_gate_d_dedup_buffers(tmp_path):
+    # 2026-09-15: cross-step Gate D (and the dedup_buffers state it needed
+    # across resumes) was removed entirely per explicit user direction --
+    # same-step semantic dedup keeps no cross-step state to persist.
     original = _checkpoint_trainer(tmp_path, resume_mode="disable")
-    original.factory.dedup_buffers = {
-        "stream-a": [{"what", "is", "new"}, {"where", "did", "it", "happen"}],
-    }
     original._save_checkpoint()
+    with open(original._memsp_checkpoint_state_path(), encoding="utf-8") as handle:
+        payload = json.load(handle)
+    assert payload["version"] == 6
+    assert "gate_d_dedup_buffers" not in payload
+
+
+def test_checkpoint_resume_tolerates_old_gate_d_dedup_buffers_payload(tmp_path):
+    # Backward compatibility: a version-5 checkpoint saved before Gate D's
+    # removal still carries gate_d_dedup_buffers. Resuming from it must not
+    # error even though nothing reads that field anymore.
+    original = _checkpoint_trainer(tmp_path, resume_mode="disable")
+    original._save_checkpoint()
+    path = original._memsp_checkpoint_state_path()
+    with open(path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    payload["version"] = 5
+    payload["gate_d_dedup_buffers"] = {
+        "stream-a": [["what", "is", "new"]],
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
 
     resumed = _checkpoint_trainer(tmp_path, resume_mode="auto")
-    resumed.factory.dedup_buffers = {}
     resumed._load_checkpoint()
 
     assert resumed.global_steps == 3
     assert resumed.train_dataloader.loaded == {"cursor": 7}
-    assert resumed.factory.dedup_buffers == original.factory.dedup_buffers
 
 
 def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_5(tmp_path):

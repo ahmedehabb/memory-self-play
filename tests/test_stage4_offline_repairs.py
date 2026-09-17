@@ -74,18 +74,24 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def test_writer_update_gate_has_no_semantic_word_tables():
+    # 2026-09-16: validate_update's old restricted mode (a hand-written
+    # numeric-frame/stopword heuristic gating which content was trusted)
+    # was removed entirely, not just defaulted off -- content is always
+    # trusted now (see its docstring). No case below is ever rejected on
+    # semantic grounds any more; this pins that no semantic word table
+    # crept back in to gate any of them.
     assert validate_update(
         {"id": "m1", "fact": "Alice is 34"},
         {"op": "update", "id": "m1", "fact": "Alice is 35"},
-    ) == (True, "exact_numeric_slot_update")
+    ) == (True, "trusted_content_update")
     assert validate_update(
         {"id": "m1", "fact": "Dave opened his car maintenance shop"},
         {"op": "update", "id": "m1", "fact": "Dave opened his car maintenance shop last week"},
-    ) == (False, "semantic_update_requires_audit")
+    ) == (True, "trusted_content_update")
     assert validate_update(
         {"id": "m1", "fact": "Jolene shared a photo of dinner"},
         {"op": "update", "id": "m1", "fact": "Jolene shared a photo of a notepad"},
-    ) == (False, "semantic_update_requires_audit")
+    ) == (True, "trusted_content_update")
 
 
 def test_stage4_default_training_and_validation_conversations_are_disjoint():
@@ -235,8 +241,8 @@ def test_temporal_hints_anchor_future_periods_and_preserve_approximation():
     hints = temporal_generation_hints(spans, labels)
 
     assert "the week after 3 August 2023" in hints
-    assert "preserve that coarse anchored relation" in hints
-    assert "never invent an exact day" in hints
+    assert "exact event day is not determined" in hints
+    assert hints.startswith("DERIVED TIME FACTS:")
 
 
 def test_atomic_prompts_name_observed_premise_and_event_identity_failures():
@@ -352,7 +358,7 @@ def test_plan_to_outcome_component_keeps_the_literal_plan_predicate():
     assert "submitted_historical_answer_component" not in plan
 
 
-def test_schema_example_never_teaches_a_label_missing_from_compact_bundle():
+def test_schema_example_is_system_only_and_live_user_contains_only_labels():
     current = {
         "span_id": "s2:4", "session_id": "s2", "timestamp": "2 June 2023",
         "source_kind": "current", "text": "Ari: I joined the chess club.",
@@ -361,23 +367,28 @@ def test_schema_example_never_teaches_a_label_missing_from_compact_bundle():
         "span_id": "s1:9", "session_id": "s1", "timestamp": "1 May 2023",
         "source_kind": "historical", "text": "Ari: I used to play tennis.",
     }
-    multi = build_proposer_row(
+    multi_row = build_proposer_row(
         "w", "stream", "multi_hop", [current, historical], 0,
         context_spans=[current],
-    )["prompt"][1]["content"]
-    single = build_proposer_row(
+    )
+    single_row = build_proposer_row(
         "w", "stream", "single_hop", [historical], 0,
         context_spans=[historical],
-    )["prompt"][1]["content"]
+    )
+    multi = multi_row["prompt"][1]["content"]
+    single = single_row["prompt"][1]["content"]
 
-    # the multi-hop example cites one label per side; the single-hop example
-    # (a different, one-span bundle) cites its own single label -- neither
-    # schema example may teach a label absent from its own compact bundle
+    # Live messages expose their own valid label data but contain no output
+    # example or procedural instruction. Fictional demonstrations live only
+    # in the corresponding system message and use unmistakably dummy labels.
     multi_labels = list(evidence_label_map([current, historical]))
     single_labels = list(evidence_label_map([historical]))
-    assert ('"evidence_ids":["' + '","'.join(multi_labels) + '"]') in multi
-    assert ('"evidence_ids":["' + single_labels[0] + '"]') in single
-    assert single_labels[0] not in multi
+    assert all(f"[{label}]" in multi for label in multi_labels)
+    assert f"[{single_labels[0]}]" in single
+    assert '"evidence_ids"' not in multi
+    assert '"evidence_ids"' not in single
+    assert "FICTIONAL EXAMPLE — MULTI_HOP" in multi_row["prompt"][0]["content"]
+    assert "FICTIONAL EXAMPLE — SINGLE_HOP" in single_row["prompt"][0]["content"]
 
 
 def test_explicit_proposer_abstention_is_distinct_from_malformed_output():
@@ -397,8 +408,8 @@ def test_solver_distinguishes_singular_selection_from_real_aggregation():
     assert "shortest answer span" in MemSPRayTrainer.ANSWER_SPAN_RULE
     assert "explicitly labeled open_domain" in MemSPRayTrainer.INFERENCE_RULE
     assert "Boston maps to the United States" in MemSPRayTrainer.INFERENCE_RULE
-    assert "PHASE 1 -- RETRIEVE" in MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE
-    assert "demonstrated reactions" in MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE
+    assert "PHASE 1 -- RETRIEVE" in MemSPRayTrainer.SOLVER_SEARCH_RULES
+    assert "demonstrated reactions" in MemSPRayTrainer.SOLVER_SEARCH_RULES
 
 
 def test_gate_a_has_an_explicit_contract_for_every_generated_qtype():
@@ -645,7 +656,7 @@ def test_gate_c_prior_probe_is_not_the_forced_unknown_evidence_contract():
     assert "Use ONLY the information above" not in prompt
 
 
-def test_proposer_reward_prompt_names_only_the_gates_that_are_actually_hard():
+def test_proposer_reward_contract_is_never_model_visible():
     trainer = object.__new__(MemSPRayTrainer)
     trainer.qprop_reward_type = "one_minus_acc"
     trainer.qprop_invalid_penalty = 0.0
@@ -657,38 +668,27 @@ def test_proposer_reward_prompt_names_only_the_gates_that_are_actually_hard():
     trainer.qprop_gate_b_hard_reject = False
     trainer.qprop_gate_c_hard_reject = False
     trainer.qprop_gate_ab_joint_contradiction_hard_reject = False
-    trainer.qprop_enable_gate_d = False
+    trainer.qprop_same_step_semantic_dedup = False
 
     contract = trainer._qproposer_reward_contract()
 
-    assert "hard checks enabled in this run are only" in contract
-    assert "the JSON/schema contract" in contract
-    assert "A/direct-evidence grounding" in contract
-    assert "B/full-corpus consistency" in contract
-    assert "C/public-prior answerability" in contract
-    assert "Do not distort an otherwise faithful question" in contract
-    assert "the full-corpus consistency gate B" not in contract
+    assert contract == ""
 
 
 def test_writer_schema_forces_repetition_loops_to_close_with_safe_margins():
-    properties = WRITER_OPS_JSON_SCHEMA["properties"]
-    assert properties["add"]["maxItems"] == WRITER_MAX_ADD_OPS == 40
-    assert properties["update"]["maxItems"] == WRITER_MAX_UPDATE_OPS == 24
-    assert properties["delete"]["maxItems"] == WRITER_MAX_DELETE_OPS == 8
+    assert WRITER_MAX_ADD_OPS == 40
+    assert WRITER_MAX_UPDATE_OPS == 24
+    assert WRITER_MAX_DELETE_OPS == 8
     assert "ANTI-REPETITION CEILINGS" in WRITER_OPS_TEMPLATE
     assert "CONFIRMED QUESTION PREMISES" in WRITER_OPS_TEMPLATE
     assert "citing all three spans" in WRITER_OPS_TEMPLATE
     assert "allergic to most reptiles" in WRITER_OPS_TEMPLATE
     assert "contemplated or scheduled event" in WRITER_OPS_TEMPLATE
 
-    too_many_adds = {
-        "add": [
-            {"text": f"fact {index}", "source_span_ids": ["s1:1"]}
-            for index in range(WRITER_MAX_ADD_OPS + 1)
-        ],
-        "update": [],
-        "delete": [],
-    }
+    too_many_adds = {"operations": [
+        {"op": "add", "text": f"fact {index}", "source_span_ids": ["s1:1"]}
+        for index in range(WRITER_MAX_ADD_OPS + 1)
+    ]}
     operations, diagnostics = parse_ops(
         json.dumps(too_many_adds), return_diagnostics=True
     )

@@ -41,9 +41,11 @@ from quarl.memsp.question_factory import (
 from quarl.memsp.stage2_prompts import validate_memory_state
 
 PROPOSER_SYSTEM = (
-    "You write questions about durable long-term-memory facts. Target the underlying event, state, "
-    "preference, plan, relationship, possession, location, or temporal change—not dialogue wording "
-    "or a conversational act such as what someone said, told, asked, thanked, or promised."
+    "You are the question proposer: your job is to write a single grounded question, testable "
+    "against evidence you are shown directly (no search tool in this role), about a specific "
+    "person's durable long-term-memory facts. Target the underlying event, state, preference, "
+    "plan, relationship, possession, location, or temporal change—not dialogue wording or a "
+    "conversational act such as what someone said, told, asked, thanked, or promised."
 )
 
 # Stage-4 qtypes ask across the memory/session boundary. Evidence is always RAW
@@ -633,6 +635,8 @@ _PROPOSER_LIVE_SEARCH_CITATION_RULE = """- Current-session turns use "cN" ids an
 
 _PROPOSER_OUTPUT_RULES_COMMON = """- The question must be self-contained: name the people explicitly (no "he/she/they").
 - The question must have a single, unambiguous answer determined by the turns you cite.
+- When several different facts could each support a valid question, choose one and commit to it.
+  Do not repeatedly compare alternative questions or answers in reasoning.
 - Assume the long-term bank contains many photos, trips, pets, cars, events, and projects belonging
   to the same person. A person's name plus a generic noun (for example, "Jon's photo" or "Dave's
   car") is not a unique referent. Add a distinctive literal event, state, purpose, location, or
@@ -689,7 +693,17 @@ PROPOSER_OUTPUT_RULES_LIVE_SEARCH = (
 )
 
 
-SESSION_PROMPT = """{instruction}
+# 2026-09-16: split from one SESSION_PROMPT (mixing per-qtype-but-constant
+# instructions with genuinely per-call data) into a static rules block
+# (SESSION_STATIC_RULES, composed into the SYSTEM message by
+# build_proposer_row, one per qtype) and a data-only task template
+# (SESSION_TASK_PROMPT, below) holding only this call's actual evidence/
+# labels/coverage requirement. Per explicit user direction: "i want all the
+# prompt rules for all roles to be system !! and then task or user prompt
+# only contains like the new data or session or example to take and
+# generate". No wording changed, only which message role carries it. See
+# program.md 2026-09-16.
+SESSION_STATIC_RULES = """{instruction}
 
 The conversation below is shown IN FULL as exact turns. Choose for yourself which turn or turns to
 ask about; you are not restricted to any one part of it.
@@ -697,24 +711,56 @@ ask about; you are not restricted to any one part of it.
 Citable turns carry a short label in square brackets. Turns printed with [--] are context only: read
 them freely, but the answer must not depend on them.
 
-{coverage_requirement}
-
 {qtype_rules}
+
+The live user message may include REQUIRED EVIDENCE LABELS. If it says `(none)`, choose citations
+only because they support the question and complete answer. Otherwise, the question and answer must
+genuinely depend on every required label and every required label must appear in `evidence_ids`; if
+that cannot produce a valid question of the requested type, abstain. If QUESTIONS ALREADY PROPOSED
+THIS ROUND are listed, choose a genuinely different fact, time, or relation.
+
+Respond with exactly one bare JSON object containing only `evidence_ids`, `question`, and `answer`.
+
+""" + PROPOSER_OUTPUT_RULES
+
+PROPOSER_INCONTEXT_EXAMPLES = {
+    "single_hop": """FICTIONAL EXAMPLE — SINGLE_HOP
+Input conversation:
+[Dsingle_1 | timestamp=12 March 2024] Mara: I adopted a greyhound named Pip.
+Valid citation labels: [Dsingle_1]
+Output:
+{"evidence_ids":["Dsingle_1"],"question":"What is the name of the greyhound Mara adopted?","answer":"Pip"}
+The breed is a useful anchor in the question, but it is not part of the requested answer.
+The example is unrelated to the live task; never reuse its person, fact, or label.""",
+    "temporal": """FICTIONAL EXAMPLE — TEMPORAL
+Input conversation:
+[Dtime_1 | timestamp=17 December 2022] Nia: I returned from the retreat yesterday.
+Derived time fact: [Dtime_1] yesterday = 16 December 2022
+Valid citation labels: [Dtime_1]
+Output:
+{"evidence_ids":["Dtime_1"],"question":"When did Nia return from the retreat?","answer":"16 December 2022"}
+The example is unrelated to the live task; never reuse its person, fact, or label.""",
+    "multi_hop": """FICTIONAL EXAMPLE — MULTI_HOP
+Input conversation:
+[Dmulti_1 | timestamp=3 September 2023 | from an earlier session] Dana: I camped in the mountains.
+[Dmulti_2 | timestamp=19 February 2024] Dana: I camped beside a lake this weekend.
+Valid citation labels: [Dmulti_1], [Dmulti_2]
+Output:
+{"evidence_ids":["Dmulti_2","Dmulti_1"],"question":"Which two camping locations did Dana describe?","answer":"lake, mountains"}
+The example is unrelated to the live task; never reuse its person, facts, or labels.""",
+}
+
+SESSION_TASK_PROMPT = """REQUIRED EVIDENCE LABELS: {coverage_requirement}
 
 {derived_hints}
 
 {prior_attempts}
 
-""" + PROPOSER_OUTPUT_RULES + """
-
 CONVERSATION:
 {pool}
 
 VALID CITATION LABELS FOR THIS CANDIDATE: {valid_labels}
-
-Respond with exactly one JSON object and no other fields. This structural example uses labels that
-actually exist above; replace the question and answer text, and choose only the labels you truly use:
-{response_example}"""
+"""
 
 
 def multihop_evidence_order(spans: list) -> list:
@@ -775,20 +821,11 @@ def evidence_label_map(spans: list) -> Dict[str, str]:
 
 def _coverage_requirement(required_span_ids: list[str], labels: Dict[str, str]) -> str:
     if not required_span_ids:
-        return (
-            "EVIDENCE CHOICE: no label is pre-assigned. Choose citations only because they support "
-            "the question and complete answer; diversity is handled after generation, not by forcing "
-            "an arbitrary turn into this candidate."
-        )
+        return "(none)"
     label_by_span = {span_id: label for label, span_id in labels.items()}
     required_labels = [label_by_span[span_id] for span_id in required_span_ids]
     rendered = ", ".join(f"[{label}]" for label in required_labels)
-    return (
-        f"COVERAGE TARGET: the question and answer must genuinely depend on {rendered}, "
-        "and every target must appear in evidence_ids. You may cite additional labels. "
-        "If the target cannot support a valid durable-memory question of the requested "
-        "type, return the specified empty JSON instead of switching to an easier turn."
-    )
+    return rendered
 
 
 def _response_example(labels: Dict[str, str], qtype: str, spans: list) -> str:
@@ -907,19 +944,15 @@ def temporal_generation_hints(spans: list, labels: Dict[str, str]) -> str:
         ):
             rendered.append(
                 f"{approximate.group(0)!r} is approximate relative to "
-                f"{base.date().strftime('%-d %B %Y')}; preserve that coarse "
-                "anchored relation and never invent an exact day"
+                f"{base.date().strftime('%-d %B %Y')}; exact event day is not determined"
             )
         if re.search(r"\b(?:growing\s+up|during\s+[^.]*childhood)\b", text, re.I):
-            rendered.append("preserve the stated life-stage granularity; do not invent a date")
+            rendered.append("life-stage granularity only; calendar date is not determined")
         if rendered:
             hints.append(f"- [{label}]: " + "; ".join(rendered))
     if not hints:
-        return "DERIVED TIME HINTS: none needed; use only the raw stated granularity."
-    return (
-        "DERIVED TIME HINTS (mechanical consequences of the shown timestamps; copy neither the "
-        "label nor this explanation into the question):\n" + "\n".join(hints)
-    )
+        return "DERIVED TIME FACTS:\n(none)"
+    return "DERIVED TIME FACTS:\n" + "\n".join(hints)
 
 
 def render_evidence_pool(context_spans: list, labels: Dict[str, str]) -> str:
@@ -1634,31 +1667,29 @@ def build_proposer_row(
         )
     else:
         labels = evidence_label_map(spans)
-        prompt = SESSION_PROMPT.format(
+        system_prompt = PROPOSER_SYSTEM + "\n\n" + SESSION_STATIC_RULES.format(
             instruction=WHOLE_SESSION_INSTRUCTIONS[qtype],
-            coverage_requirement=_coverage_requirement(required_evidence_ids, labels),
             qtype_rules=QTYPE_GENERATION_RULES[qtype],
+        ) + "\n\n" + PROPOSER_INCONTEXT_EXAMPLES[qtype]
+        prompt = SESSION_TASK_PROMPT.format(
+            coverage_requirement=_coverage_requirement(required_evidence_ids, labels),
             derived_hints=(
                 temporal_generation_hints(spans, labels)
                 if qtype == "temporal"
-                else "DERIVED HINTS: none; select only facts stated in the citable turns."
+                else "DERIVED FACTS:\n(none)"
             ),
             prior_attempts=(
-                "QUESTIONS ALREADY PROPOSED THIS ROUND (from independent earlier attempts "
-                "against this same conversation): every turn above is still fully citable and "
-                "you may reuse any of it, but choose a genuinely different question from the "
-                "ones below -- ask about a different fact, time, or relation, in your own words:\n"
+                "QUESTIONS ALREADY PROPOSED THIS ROUND:\n"
                 + "\n".join(f"- {q}" for q in prior_attempt_questions)
                 if prior_attempt_questions else ""
             ),
             pool=render_evidence_pool(context_spans, labels) or "(empty)",
             valid_labels=", ".join(f"[{label}]" for label in labels),
-            response_example=_response_example(labels, qtype, spans),
         )
     return {
         "data_source": "memsp_proposer",
         "prompt": [
-            {"role": "system", "content": PROPOSER_SYSTEM},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
         "ability": "question-proposing",

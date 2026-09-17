@@ -185,7 +185,6 @@ case "$TOOL_BACKEND" in
         exit 2
         ;;
 esac
-export ENABLE_GATE_D=${ENABLE_GATE_D:-false}
 export ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}
 export GATE_A_HARD_REJECT=${GATE_A_HARD_REJECT:-true}
 export GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-false}
@@ -224,7 +223,6 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_c_hard_reject=${GATE_C_HARD_REJECT} \
     memsp.m7.gate_ab_joint_contradiction_hard_reject=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT} \
     memsp.m7.enable_gate_mh=${ENABLE_GATE_MH} \
-    memsp.gates.enable_gate_d=${ENABLE_GATE_D} \
     memsp.require_full_training_windows=false \
     "${RUN_SCOPE_ARGS[@]}"
 status=$?

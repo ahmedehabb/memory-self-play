@@ -32,14 +32,16 @@ import sys
 
 sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
-    WRITER_OPS_JSON_SCHEMA, WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally,
+    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE, apply_ops_locally,
     attach_provenance, charged_text, render_memory, render_sessions,
     render_writer_review_memory, retrieve_entries_multiquery, session_turn_queries,
-    writer_output_contract_text, writer_review_messages, writer_update_guidance_text,
+    writer_ops_messages, writer_output_contract_text, writer_review_messages,
+    writer_update_guidance_text,
 )
 from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
 from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
     MemSPRayTrainer,
+    SOLVER_FIXED_INCONTEXT_EXAMPLE,
     deduplicate_exact_writer_operations,
     parse_and_validate_writer_operations,
     solver_search_messages,
@@ -58,12 +60,7 @@ _LEADING_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.IGNORECASE | re.
 
 
 def strip_leading_think(text: str) -> str:
-    """Drop a native-thinking prefix so downstream parsing sees only the
-    structured output. Qwen3 reasons inside <think>...</think> by default;
-    this is deliberately kept ON (it measurably improves writer/solver
-    quality here) rather than disabled, so every parser that expects strict
-    structured output (ops JSON, <answer> tags) must strip this prefix first.
-    """
+    """Drop an optional native-thinking prefix before structured parsing."""
     return _LEADING_THINK_RE.sub("", str(text or "")).strip()
 
 
@@ -151,34 +148,18 @@ class Runner:
         # (see quarl/memsp/stage2_prompts.py) to A/B it against dense.
         self.writer_dense_retriever = writer_dense_retriever
 
-    def chat(self, system, user, temperature=0.0, max_tokens=700, json_schema=None):
-        # Thinking stays ON (validated to help quality here); callers that
-        # need strict structured output must run strip_leading_think() on
-        # the result before parsing, and must budget max_tokens generously
-        # enough for the <think> block plus the actual answer. For a JSON
-        # response, prefer passing json_schema (sglang grammar-constrained
-        # decoding applied after </think>) over hoping the model closes its
-        # own JSON cleanly -- an unconstrained writer reliably appended one
-        # stray trailing character after an otherwise-valid ops object.
+    def chat(self, system, user, temperature=0.0, max_tokens=700):
         return self.chat_messages(
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             temperature=temperature,
             max_tokens=max_tokens,
-            json_schema=json_schema,
         )
 
-    def chat_messages(self, messages, temperature=0.0, max_tokens=700, json_schema=None):
-        extra_body = {}
-        if json_schema is not None:
-            extra_body["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": "response", "schema": json_schema},
-            }
+    def chat_messages(self, messages, temperature=0.0, max_tokens=700):
         r = self.client.chat.completions.create(
             model=self.model,
             messages=messages,
             temperature=temperature, max_tokens=max_tokens,
-            extra_body=extra_body,
         )
         return r.choices[0].message.content.strip()
 
@@ -247,15 +228,24 @@ class Runner:
                 str(entry["id"])
                 for entry in working if entry.get("id") is not None
             ]
-            prompt = WRITER_OPS_TEMPLATE.format(
+            system_prompt = WRITER_OPS_SYSTEM + "\n\n" + WRITER_STATIC_RULES.format(
+                budget=budget,
+                output_contract=writer_output_contract_text(),
+                update_guidance=writer_update_guidance_text(),
+            )
+            prompt = WRITER_TASK_TEMPLATE.format(
                 budget=budget, bank_tokens=bank_tokens, bank_entries=len(entries),
                 shown_entries=len(working), memory=render_memory(working), sessions=session_text,
-                output_contract=writer_output_contract_text(),
-                update_guidance=writer_update_guidance_text(False))
+            )
             try:
-                draft_raw = self.chat(
-                    WRITER_OPS_SYSTEM, prompt, temperature=0.0, max_tokens=6144,
-                    json_schema=WRITER_OPS_JSON_SCHEMA,
+                draft_raw = self.chat_messages(
+                    writer_ops_messages(
+                        prompt,
+                        native_thinking=True,
+                        system_prompt=system_prompt,
+                    ),
+                    temperature=0.0,
+                    max_tokens=6144,
                 )
             except Exception:
                 audit["generation_failures"] += 1
@@ -298,7 +288,6 @@ class Runner:
             try:
                 review_raw = self.chat_messages(
                     review_messages, temperature=0.0, max_tokens=6144,
-                    json_schema=WRITER_OPS_JSON_SCHEMA,
                 )
             except Exception:
                 review_raw = ""
@@ -335,7 +324,7 @@ class Runner:
                         "review": review_diagnostics,
                     }, ensure_ascii=False, sort_keys=True),
                     unreferenced_spans=source_span_ids,
-                    native_thinking=False,
+                    native_thinking=True,
                     budget=budget,
                     bank_tokens=bank_tokens,
                     bank_entries=len(entries),
@@ -343,7 +332,6 @@ class Runner:
                 try:
                     recovery_raw = self.chat_messages(
                         recovery_messages, temperature=0.0, max_tokens=6144,
-                        json_schema=WRITER_OPS_JSON_SCHEMA,
                     )
                 except Exception:
                     recovery_raw = ""
@@ -466,8 +454,16 @@ class Runner:
 
     def solve(self, memory_text, question, qtype="single_hop"):
         typed_question = self.typed_question(question, qtype)
+        system = (
+            SOLVER_SYSTEM + "\n\n"
+            + MemSPRayTrainer._solver_qtype_system_rule(qtype) + "\n\n"
+            + MemSPRayTrainer.SOLVER_FIXED_MEMORY_RULES + "\n\n"
+            + SOLVER_FIXED_INCONTEXT_EXAMPLE
+        )
+        if qtype == "temporal":
+            system += "\n\n/no_think"
         try:
-            out = self.chat(SOLVER_SYSTEM, SOLVER_TEMPLATE.format(
+            out = self.chat(system, SOLVER_TEMPLATE.format(
                                 memory=memory_text, question=typed_question),
                             temperature=0.0, max_tokens=4096)
         except Exception:
@@ -492,8 +488,13 @@ class Runner:
         actually trains or runs with).
         """
         typed_question = self.typed_question(question, qtype)
+        system = (
+            SOLVER_SYSTEM + "\n\n"
+            + MemSPRayTrainer._solver_qtype_system_rule(qtype) + "\n\n"
+            + MemSPRayTrainer.SOLVER_SEARCH_RULES
+        )
         messages = solver_search_messages(
-            SOLVER_SYSTEM,
+            system,
             SOLVER_SEARCH_TEMPLATE.format(question=typed_question),
         )
         seen_entry_ids = set()

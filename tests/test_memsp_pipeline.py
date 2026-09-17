@@ -14,7 +14,7 @@ from quarl.memsp.live_proposer import (
     gate_candidate, parse_candidate, temporal_answer_is_bare_relative,
 )
 from quarl.memsp.stage2_prompts import (
-    WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_JSON_SCHEMA,
+    WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA,
     WRITER_OPS_TEMPLATE,
     apply_ops_locally,
     attach_provenance, canonicalize_relative_date, drop_invalid_target_ops,
@@ -72,10 +72,7 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
 )
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
 from quarl.worker.rollout.sglang_rollout import (
-    MULTIHOP_FINAL_JSON_SCHEMA,
-    MULTIHOP_SEARCH_ACTION_REGEX,
     QuarkSGLangRollout,
-    multihop_state_sampling_params,
     restore_confirmed_matched_stop,
     unpad_prompt_tensors,
 )
@@ -178,7 +175,7 @@ def test_locomo_conv41_early_questions_use_the_cited_sessions_year():
     assert sample["conversation"]["session_2_date_time"].endswith("2022")
 
 
-def test_quark_rollout_forwards_request_scoped_schema_and_token_cap(monkeypatch):
+def test_quark_rollout_forwards_token_cap_but_not_decoding_schema(monkeypatch):
     captured = {}
 
     def fake_generate(self, prompts, **kwargs):
@@ -192,10 +189,7 @@ def test_quark_rollout_forwards_request_scoped_schema_and_token_cap(monkeypatch)
         "max_new_tokens": 8192,
     })
     assert rollout.generate_sequences(prompts) == "generated"
-    assert captured == {
-        "json_schema": '{"type":"object"}',
-        "max_new_tokens": 8192,
-    }
+    assert captured == {"max_new_tokens": 8192}
 
 
 def test_only_explicit_engine_matched_stop_is_restored():
@@ -503,6 +497,13 @@ def test_parse_ops_rejects_json_string_serialization_layer():
 
 
 def test_parse_ops_rejects_single_trailing_quote_suffix():
+    """2026-09-17: real inference-only bootstrap data found this exact
+    shape (an otherwise-complete, correctly-shaped JSON object with one
+    stray trailing `"`) as the dominant untrained-base-checkpoint failure.
+    Per explicit user direction, the fix is a stricter, unambiguous output
+    contract (writer_output_contract_text: first char `{`, final char `}`,
+    nothing after), not parser tolerance -- this parser stays strict with
+    no leniency of any kind, so this exact shape is still rejected."""
     payload = json.dumps({
         "add": [{"text": "Rex is her dog", "source_span_ids": ["s1:2"]}],
         "update": [],
@@ -518,36 +519,22 @@ def test_parse_ops_rejects_single_trailing_quote_suffix():
 
 
 
-def test_parse_ops_accepts_delete_with_absorbed_into():
-    payload = json.dumps({
-        "add": [], "update": [], "delete": [{"id": "m40", "absorbed_into": "m9"}],
-    })
-    ops = parse_ops(payload)
-    assert ops == [{"op": "delete", "id": "m40", "absorbed_into": "m9"}]
-
-
-def test_parse_ops_delete_absorbed_into_still_optional():
-    payload = json.dumps({"add": [], "update": [], "delete": [{"id": "m40"}]})
+def test_parse_ops_delete_has_only_op_and_id():
+    """2026-09-17: DELETE's `absorbed_into` field is retired from the wire
+    contract entirely (measured at 0% real usage repeatedly across this
+    project's history) -- a delete operation now has exactly `op,id`, and
+    an extra field on it is a plain invalid_fields rejection like any other
+    operation, not a dedicated absorbed_into-specific error path."""
+    payload = json.dumps({"operations": [{"op": "delete", "id": "m40"}]})
     ops = parse_ops(payload)
     assert ops == [{"op": "delete", "id": "m40"}]
 
-
-def test_parse_ops_rejects_delete_absorbing_into_itself():
-    payload = json.dumps({
-        "add": [], "update": [], "delete": [{"id": "m40", "absorbed_into": "m40"}],
+    with_absorbed_into = json.dumps({
+        "operations": [{"op": "delete", "id": "m40", "absorbed_into": "m9"}],
     })
-    ops, diagnostics = parse_ops(payload, return_diagnostics=True)
-    assert ops == []
-    assert diagnostics["error"] == "operation_0_self_absorbed_into"
-
-
-def test_parse_ops_rejects_malformed_absorbed_into():
-    payload = json.dumps({
-        "add": [], "update": [], "delete": [{"id": "m40", "absorbed_into": "not-an-id"}],
-    })
-    ops, diagnostics = parse_ops(payload, return_diagnostics=True)
-    assert ops == []
-    assert diagnostics["error"] == "operation_0_invalid_absorbed_into"
+    ops2, diagnostics2 = parse_ops(with_absorbed_into, return_diagnostics=True)
+    assert ops2 == []
+    assert diagnostics2["error"] == "operation_0_invalid_fields"
 
 
 def test_validate_operation_targets_rejects_absorbed_into_unknown_or_co_deleted():
@@ -581,14 +568,13 @@ def test_local_ops_delete_absorbed_into_preserves_content_in_survivor_history():
         old,
         [
             {
-                "op": "update", "id": "m9", "update_kind": "refinement",
+                "op": "update", "id": "m9", "update_kind": "progression",
                 "text": "Ravi has been riding his new mountain bike to work most days",
             },
             {"op": "delete", "id": "m40", "absorbed_into": "m9"},
         ],
         budget_tokens=100,
         next_id_start=40,
-        trust_content_update=True,
     )
     assert stats["applied"] == 2
     assert stats["absorbed_via_delete"] == 1
@@ -671,11 +657,11 @@ def test_writer_review_diagnostic_surfaces_budget_violation():
             return responses
 
     draft = json.dumps({
-        "add": [{
+        "operations": [{
+            "op": "add",
             "text": "one two three four five six seven eight nine ten",
             "source_span_ids": ["s1:1"],
         }],
-        "update": [], "delete": [],
     })
 
     captured = {}
@@ -687,7 +673,6 @@ def test_writer_review_diagnostic_surfaces_budget_violation():
     trainer = SimpleNamespace(
         tokenizer=FakeTokenizer(),
         writer_native_thinking=True,
-        writer_trust_update_content=False,
         dense_entry_max_tokens=0,
         _prepare_solving_batch_from_data=lambda rows: rows,
         _generate_role_trajectories=fake_generate,
@@ -724,11 +709,11 @@ def test_writer_review_diagnostic_surfaces_entry_limit_violation():
             return responses
 
     draft = json.dumps({
-        "add": [{
+        "operations": [{
+            "op": "add",
             "text": "one two three four five six seven eight nine ten",
             "source_span_ids": ["s1:1"],
         }],
-        "update": [], "delete": [],
     })
 
     captured = {}
@@ -740,7 +725,6 @@ def test_writer_review_diagnostic_surfaces_entry_limit_violation():
     trainer = SimpleNamespace(
         tokenizer=FakeTokenizer(),
         writer_native_thinking=True,
-        writer_trust_update_content=False,
         dense_entry_max_tokens=3,
         _prepare_solving_batch_from_data=lambda rows: rows,
         _generate_role_trajectories=fake_generate,
@@ -1504,16 +1488,20 @@ def test_gate_direct_evidence_rows_are_toolless_and_do_not_require_search():
 
 
 def test_solver_search_demo_is_chat_history_not_injected_generation():
+    # 2026-09-16: the demo moved from 6 separate chat messages into plain
+    # text inside the system message (see SOLVER_SEARCH_INCONTEXT_EXAMPLE's
+    # comment) -- the live conversation is now just [system, user].
     messages = solver_search_messages("solver system", "ACTUAL SEARCH TASK")
 
-    assert [message["role"] for message in messages] == [
-        "system", "user", "assistant", "tool", "assistant", "tool",
-        "assistant", "user",
-    ]
+    assert [message["role"] for message in messages] == ["system", "user"]
     assert messages[-1]["role"] == "user"
-    assert messages[-1]["content"].endswith("ACTUAL SEARCH TASK")
-    assert "preceding demonstration is unrelated" in messages[-1]["content"]
-    assert "Never reuse its person names" in messages[-1]["content"]
+    assert messages[-1]["content"] == "ACTUAL SEARCH TASK"
+    system = messages[0]["content"]
+    assert "solver system" in system
+    assert "TEACHING EXAMPLE" in system
+    assert "not as something that already happened" in system
+    assert "LIVE-TASK BOUNDARY" in system
+    assert "Never reuse its person" in system
     assert json.loads(SOLVER_SEARCH_DEMO_TOOL)["result"][0]["id"] == "demo-m1"
     assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["id"] == "demo-m2"
     assert "<search>Nia instruments learned</search>" in (
@@ -1526,19 +1514,32 @@ def test_solver_search_demo_is_chat_history_not_injected_generation():
         "<answer>the Friday before 17 December 2022; piano and violin</answer>"
         in synthesis
     )
-    assert "ACTUAL SEARCH TASK" not in " ".join(
-        message["content"] for message in messages[:-1]
-    )
+    # The demo's own content lives in the system message now, not a
+    # trailing chat-history message before the live task.
+    assert "Evidence synthesis:" in system
+    assert "ACTUAL SEARCH TASK" not in system
 
 
-def test_solver_search_demo_matches_live_assistant_turn_after_tool():
+def test_live_tool_response_matches_assistant_turn_after_tool():
+    # 2026-09-16: renamed/decoupled from the solver demo (which no longer
+    # uses chat-message "tool" turns at all -- see the sibling test above).
+    # This directly tests the same underlying invariant the old test
+    # protected: QuarkChatTemplate must insert a real assistant marker
+    # immediately after a genuine tool-role message in a LIVE (non-demo)
+    # multi-turn trajectory, with no injected/prefilled reasoning.
     from quarl.utils.chat_template import QuarkChatTemplate
 
+    live_messages = [
+        {"role": "system", "content": "solver system"},
+        {"role": "user", "content": "ACTUAL SEARCH TASK"},
+        {"role": "assistant", "content": "<search>Nia instruments learned</search>"},
+        {"role": "tool", "content": SOLVER_SEARCH_DEMO_TOOL_2},
+    ]
     previous = QuarkChatTemplate.get_current_template()
     try:
         QuarkChatTemplate.set_template("qwen3_think")
         rendered = QuarkChatTemplate.apply_chat_template(
-            solver_search_messages("solver system", "ACTUAL SEARCH TASK")
+            live_messages, add_generation_prompt=True
         )
     finally:
         QuarkChatTemplate.set_template(previous)
@@ -1547,9 +1548,8 @@ def test_solver_search_demo_matches_live_assistant_turn_after_tool():
     continuation = rendered[first_result_end:]
     assistant_marker = QuarkChatTemplate.TEMPLATES["qwen3_think"]["assist_prefix"]
     assert continuation.lstrip().startswith(assistant_marker)
-    assert continuation.index(assistant_marker) < continuation.index("Evidence check:")
-    # The example encourages reasoning but must not prefill or inject it.
-    assert "<think>" not in continuation.split("<search>", 1)[0]
+    # No injected/prefilled reasoning after the real tool response.
+    assert continuation.strip() == assistant_marker.strip()
 
 
 def test_candidate_gate_rows_judge_meaning_without_search_or_injected_thinking():
@@ -1737,17 +1737,19 @@ def test_candidate_hidden_gate_prompt_never_exposes_proposer_answer():
 
 def test_search_solver_uses_prompted_post_evidence_reasoning_not_token_injection():
     prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(question="Where did Mira go?")
-    assert "fresh native assistant turn" in prompt
-    assert "reason only about which evidence must be retrieved" in prompt
-    assert "Do not predict hypothetical results" in prompt
-    assert "assess only the actual returned entries" in prompt
-    assert "synthesize all accumulated search results" in prompt
-    assert "not a required reasoning tag" in prompt
-    assert "runtime does not supply or enforce reasoning text" in prompt
-    assert "generate a new, concise <think>...</think> block" not in prompt
-    assert "<think>The retrieved fact directly states Mira's choice.</think>" not in prompt
-    assert "newly reopened <think>" not in prompt
-    assert "Your first action must be the search itself" not in prompt
+    rules = MemSPRayTrainer.SOLVER_SEARCH_RULES
+    assert prompt == "QUESTION:\nWhere did Mira go?"
+    assert "fresh native assistant turn" in rules
+    assert "reason only about which evidence must be retrieved" in rules
+    assert "Do not predict hypothetical results" in rules
+    assert "assess only the actual returned entries" in rules
+    assert "synthesize all accumulated search results" in rules
+    assert "not a required reasoning tag" in rules
+    assert "runtime does not supply or enforce reasoning text" in rules
+    assert "generate a new, concise <think>...</think> block" not in rules
+    assert "<think>The retrieved fact directly states Mira's choice.</think>" not in rules
+    assert "newly reopened <think>" not in rules
+    assert "Your first action must be the search itself" not in rules
 
 
 def test_solver_verify_gates_abc_microbatches_without_losing_global_indices():
@@ -2792,7 +2794,14 @@ def test_writer_target_validation_rejects_unknown_and_conflicting_edits():
     ) is None
 
 
-def test_unrelated_update_kind_cannot_bypass_non_destructive_preservation():
+def test_update_kind_never_gates_whether_content_is_applied_in_place():
+    # 2026-09-16: the old restricted mode (an "append_consolidation" style
+    # heuristic rejected this exact append-shaped update and preserved it
+    # as a disconnected fresh ADD) was removed entirely, not just defaulted
+    # off, per explicit user direction ("why trust content update is bool?
+    # we should never have the option of only like numbers update!! we
+    # need real update? so we dont need bool and its always on?"). Content
+    # is always trusted now; update_kind never gates whether it applies.
     old = [{
         "id": "m1", "fact": "Caroline visited an LGBTQ support group.",
         "source_sessions": [], "source_span_ids": [], "history": [],
@@ -2806,53 +2815,32 @@ def test_unrelated_update_kind_cannot_bypass_non_destructive_preservation():
         "fact": proposed_fact,
     }], budget_tokens=200, next_id_start=1)
     assert stats["applied"] == 1
-    assert stats["updates_preserved_as_adds"] == 1
-    assert stats[
-        "preserved_update::m1->m2::append_consolidation"
-    ] == 1
-    assert len(new) == 2
-    assert new[0]["fact"] == old[0]["fact"]
-    assert "adoption agencies" in new[1]["fact"]
+    assert stats["updates_preserved_as_adds"] == 0
+    assert len(new) == 1
+    assert new[0]["id"] == "m1"
+    assert new[0]["fact"] == proposed_fact
+    assert [h["fact"] for h in new[0]["history"]] == [old[0]["fact"]]
 
-    # The update_kind label is writer-controlled; relabeling the same operation
-    # must not alter whether an unrelated target is destructively replaced.
     valid, reason = validate_update(old[0], {
         "op": "update", "id": "m1", "update_kind": "progression",
         "fact": proposed_fact,
     })
-    assert valid is False
-    assert reason == "append_consolidation"
+    assert valid is True
+    assert reason == "trusted_content_update"
 
 
-def test_numeric_slot_correction_is_not_lost_to_short_token_filtering():
+def test_numeric_slot_correction_applies_in_place():
     old = {"id": "m1", "fact": "Alice is 34"}
     new = {
         "op": "update", "id": "m1", "update_kind": "correction",
         "fact": "Alice is 35",
     }
-    assert validate_update(old, new) == (True, "exact_numeric_slot_update")
+    assert validate_update(old, new) == (True, "trusted_content_update")
     applied, _, stats = apply_ops_locally(
         [old], [new], budget_tokens=100, next_id_start=1
     )
     assert stats["updates_preserved_as_adds"] == 0
     assert [entry["fact"] for entry in applied] == ["Alice is 35"]
-
-
-def test_trust_content_update_defaults_to_off():
-    # Without the flag, behavior is byte-for-byte the pre-existing default:
-    # a genuine (non-numeric) enrichment is still preserved as a fresh ADD.
-    old = {"id": "m1", "fact": "Emily likes to play cricket"}
-    new = {
-        "op": "update", "id": "m1", "update_kind": "refinement",
-        "fact": "Emily loves to play cricket with friends",
-    }
-    assert validate_update(old, new) == (False, "semantic_update_requires_audit")
-    applied, _, stats = apply_ops_locally(
-        [old], [new], budget_tokens=100, next_id_start=1
-    )
-    assert stats["updates_preserved_as_adds"] == 1
-    assert len(applied) == 2
-    assert applied[0]["fact"] == "Emily likes to play cricket"
 
 
 def test_trust_content_update_applies_genuine_enrichment_directly():
@@ -2862,15 +2850,14 @@ def test_trust_content_update_applies_genuine_enrichment_directly():
     # never silently discarded.
     old = {"id": "m1", "fact": "Emily likes to play cricket"}
     new = {
-        "op": "update", "id": "m1", "update_kind": "refinement",
+        "op": "update", "id": "m1", "update_kind": "progression",
         "fact": "Emily loves to play cricket with friends",
     }
-    assert validate_update(old, new, trust_content_update=True) == (
+    assert validate_update(old, new) == (
         True, "trusted_content_update",
     )
     applied, _, stats = apply_ops_locally(
         [old], [new], budget_tokens=100, next_id_start=1,
-        trust_content_update=True,
     )
     assert stats["updates_preserved_as_adds"] == 0
     assert len(applied) == 1
@@ -2910,7 +2897,7 @@ def test_merge_structured_entry_bounds_history_to_most_recent_prior_state():
 def test_trust_content_update_still_rejects_empty_content():
     old = {"id": "m1", "fact": "Emily likes to play cricket"}
     new = {"op": "update", "id": "m1", "update_kind": "correction", "fact": "  "}
-    assert validate_update(old, new, trust_content_update=True) == (
+    assert validate_update(old, new) == (
         False, "empty_update_content",
     )
 
@@ -2918,22 +2905,29 @@ def test_trust_content_update_still_rejects_empty_content():
 def test_trust_content_update_still_treats_exact_noop_as_noop():
     old = {"id": "m1", "fact": "Emily likes to play cricket"}
     new = {"op": "update", "id": "m1", "update_kind": "correction", "fact": "Emily likes to play cricket"}
-    assert validate_update(old, new, trust_content_update=True) == (
+    assert validate_update(old, new) == (
         True, "exact_noop",
     )
 
 
-def test_writer_update_guidance_text_matches_trust_mode():
-    default_text = writer_update_guidance_text(False)
-    assert "mechanically restricted" in default_text
-    assert "differ solely in a numeric value" in default_text
+def test_writer_update_guidance_text_always_trusts_content():
+    # 2026-09-16: the restricted-mode branch was removed entirely -- there
+    # is only one UPDATE guidance text now, and it never mentions a
+    # numeric-only restriction. See writer_update_guidance_text's docstring.
+    text = writer_update_guidance_text()
+    assert "enriches, refines, or corrects" in text
+    assert "differ solely in a numeric value" not in text
+    assert "mechanically restricted" not in text
 
-    trusted_text = writer_update_guidance_text(True)
-    assert "enriches, refines, or corrects" in trusted_text
-    assert "differ solely in a numeric value" not in trusted_text
 
-
-def test_correction_update_requires_same_relation_not_same_person_or_photo():
+def test_correction_update_no_longer_requires_same_relation():
+    # 2026-09-16: the mechanical same-relation/same-event structural check
+    # was removed entirely along with the restricted UPDATE mode -- content
+    # is always trusted now (see validate_update's docstring). Targeting
+    # the right id is left to the model's own judgment (writer_update_
+    # guidance_text's "never a different person's or a different event's
+    # entry" instruction) plus the always-on history preservation as the
+    # safety net (a wrong update never destroys the old fact).
     old = {
         "id": "m57",
         "fact": (
@@ -2946,7 +2940,7 @@ def test_correction_update_requires_same_relation_not_same_person_or_photo():
         "fact": "Jolene shared a photo of a notepad with notes on a counter",
     }
     assert validate_update(old, unrelated) == (
-        False, "semantic_update_requires_audit"
+        True, "trusted_content_update"
     )
 
     same_event = {
@@ -2956,7 +2950,7 @@ def test_correction_update_requires_same_relation_not_same_person_or_photo():
     assert validate_update(
         {"id": "m27", "fact": "Dave opened his own car maintenance shop"},
         same_event,
-    ) == (False, "semantic_update_requires_audit")
+    ) == (True, "trusted_content_update")
 
 
 def test_update_retention_score_full_retention_scores_one():
@@ -2966,9 +2960,15 @@ def test_update_retention_score_full_retention_scores_one():
     assert update_retention_score(old, new) == 1.0
 
 
-def test_semantic_update_is_preserved_until_relation_hidden_audit_exists():
-    # Real case traced from w3_nogrounded's step30->step50 crash (2026-08-04).
-    # Lexical overlap used to approve this unrelated destructive replacement.
+def test_semantic_update_applies_directly_diagnostic_still_flags_low_retention():
+    # Real case traced from w3_nogrounded's step30->step50 crash (2026-08-04),
+    # when lexical overlap used to wrongly approve this kind of unrelated
+    # destructive replacement. That mechanical rejection path is gone now
+    # (2026-09-16, see validate_update's docstring): this update applies
+    # directly, with the old fact preserved in history rather than
+    # discarded -- update_retention_score remains as a diagnostic-only
+    # signal (never gates validate_update) that still correctly flags this
+    # as a low-retention change for anyone auditing writer behavior.
     old = {
         "id": "m16",
         "fact": (
@@ -2981,11 +2981,11 @@ def test_semantic_update_is_preserved_until_relation_hidden_audit_exists():
            "fact": "Evan took his family on a road trip to Jasper last weekend."}
 
     valid, reason = validate_update(old, new)
-    assert valid is False
-    assert reason == "semantic_update_requires_audit"
+    assert valid is True
+    assert reason == "trusted_content_update"
 
     retention = update_retention_score(old, new)
-    assert retention < 0.3  # the new function does catch it
+    assert retention < 0.3  # diagnostic only; does not block the update
 
 
 def test_update_retention_score_unrelated_replacement_scores_near_zero():
@@ -3082,81 +3082,81 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     assert "</memory_ops>" not in WRITER_OPS_TEMPLATE
     assert "<think>" not in WRITER_OPS_TEMPLATE
     assert "span ledger in the native think block" not in WRITER_OPS_TEMPLATE
-    assert WRITER_OPS_JSON_SCHEMA["required"] == ["add", "update", "delete"]
-    update_id_pattern = WRITER_OPS_JSON_SCHEMA["properties"]["update"]["items"][
-        "properties"
-    ]["id"]["pattern"]
+    assert WRITER_OPS_JSON_SCHEMA["required"] == ["operations"]
+    update_variant = next(
+        variant for variant in WRITER_OPS_JSON_SCHEMA["properties"]["operations"]["items"]["oneOf"]
+        if variant["properties"]["op"]["const"] == "update"
+    )
+    update_id_pattern = update_variant["properties"]["id"]["pattern"]
     assert re.fullmatch(update_id_pattern, "m1")
     assert re.fullmatch(update_id_pattern, "m0") is None
     assert re.fullmatch(update_id_pattern, "m01") is None
 
-    # Validate the examples after Python formatting, exactly as the model sees
-    # them. A malformed in-context example would teach the failure mode while
-    # the standalone schema test above still passed.
+    # The output contract contains schema rules only. Realistic demonstrations
+    # are maintained once in the system-only example block.
     rendered = WRITER_OPS_TEMPLATE.format(
         bank_tokens=0, budget=100, bank_entries=0, shown_entries=0,
         memory="- (empty)", sessions="[span_id=s1:1] Alice: I moved.",
         output_contract=writer_output_contract_text(),
-        update_guidance=writer_update_guidance_text(False),
+        update_guidance=writer_update_guidance_text(),
     )
-    assert "bare JSON object" in rendered
-    examples = re.findall(r"^  (\{\"add\":.*\})$", rendered, re.MULTILINE)
-    assert len(examples) == 3
-    for example in examples:
-        payload = json.loads(example)
-        assert set(payload) == {"add", "update", "delete"}
-    assert r'escape it as `\"`' in rendered
+    assert "bare JSON object" not in rendered  # replaced by explicit boundary rules below
+    # 2026-09-17: per explicit user direction, the output contract states the
+    # exact boundary condition unambiguously instead of tolerating/wrapping
+    # the previously-observed stray-trailing-character failure -- see
+    # writer_output_contract_text's docstring.
+    assert "must be `{`" in rendered
+    assert "must be `}`" in rendered
+    assert "Do not wrap the entire JSON" in rendered
+    example_lines = re.findall(r'^(\{"operations":.*\})$', WRITER_OPS_INCONTEXT_EXAMPLES, re.MULTILINE)
+    # 2026-09-17: a 5th example demonstrates update_kind:"correction" with a
+    # real grounded scenario -- previously "correction" appeared nowhere in
+    # the prompt at all (only "progression" was ever demonstrated), per
+    # explicit user direction ("i dont want anything not grounded").
+    assert len(example_lines) == 5
+    for line in example_lines:
+        payload = json.loads(line)
+        assert set(payload) == {"operations"}
+        assert all(item["op"] in {"add", "update", "delete"} for item in payload["operations"])
+    update_kinds_shown = {
+        item["update_kind"]
+        for line in example_lines
+        for item in json.loads(line)["operations"]
+        if item["op"] == "update"
+    }
+    assert update_kinds_shown == {"progression", "correction"}
 
 
 def test_writer_output_contract_text():
     base = writer_output_contract_text()
-    assert "bare JSON object" in base
+    assert "must be `{`" in base
+    assert "must be `}`" in base
     assert "derive" not in base
     assert "consolidate" not in base
+    # 2026-09-17: absorbed_into retired from the contract entirely (0%
+    # real usage measured repeatedly across this project's history).
     assert "absorbed_into" not in base
-    examples = re.findall(r'^  (\{"add":.*\})$', base, re.MULTILINE)
-    assert len(examples) == 3
-    for example in examples:
-        payload = json.loads(example)
-        assert set(payload) == {"add", "update", "delete"}
-    # The third example demonstrates induction -- an ordinary ADD, no schema
-    # change, so it needs no flag and is always shown.
-    induction_example = json.loads(examples[2])
-    assert induction_example["add"]
-    assert induction_example["update"] == []
-    assert induction_example["delete"] == []
-
-
-def test_writer_output_contract_text_trust_update_shows_consolidation_example():
-    # Manual consolidation only actually lands as an in-place UPDATE (not a
-    # preserved-as-add) when trust_content_update is on -- showing it here
-    # otherwise would anchor a behavior the run can't honor.
-    trusted = writer_output_contract_text(trust_content_update=True)
-    assert "absorbed_into" in trusted
-    examples = re.findall(r'^  (\{"add":.*\})$', trusted, re.MULTILINE)
-    assert len(examples) == 4
-    consolidation_example = json.loads(examples[3])
-    assert consolidation_example["add"] == []
-    assert consolidation_example["update"][0]["id"] == "m9"
-    assert consolidation_example["delete"][0] == {
-        "id": "m40", "absorbed_into": "m9",
-    }
+    assert re.findall(r'^  (\{"add":.*\})$', base, re.MULTILINE) == []
 
 
 def test_writer_few_shot_teaches_boundary_without_repair_or_think_tags():
     messages = writer_ops_messages("ACTUAL WRITER TASK")
 
-    assert [message["role"] for message in messages] == [
-        "system", "user", "assistant", "user"
-    ]
+    assert [message["role"] for message in messages] == ["system", "user"]
     assert messages[-1]["content"] == "ACTUAL WRITER TASK"
-    assert messages[2]["content"] == WRITER_OPS_DEMO_ASSISTANT
+    system = messages[0]["content"]
+    assert "FICTIONAL WRITER EXAMPLES" in system
+    assert "EXAMPLE 1 — ADD" in system
+    assert "EXAMPLE 2 — UPDATE" in system
+    assert "EXAMPLE 3 — DELETE" in system
+    assert "EXAMPLE 4 — MIXED TRANSACTION" in system
+    assert "Final reminder: do not repeat" in system
+    assert "Final reminder: end your response immediately" in system
+    assert "Final reminder:" not in messages[-1]["content"]
     assert WRITER_OPS_DEMO_ASSISTANT.startswith("{")
     assert WRITER_OPS_DEMO_ASSISTANT.endswith("}")
     assert "<think>" not in WRITER_OPS_DEMO_ASSISTANT
-    assert set(json.loads(WRITER_OPS_DEMO_ASSISTANT)) == {
-        "add", "update", "delete"
-    }
+    assert set(json.loads(WRITER_OPS_DEMO_ASSISTANT)) == {"operations"}
     parsed, diagnostics = parse_ops(
         WRITER_OPS_DEMO_ASSISTANT, return_diagnostics=True
     )
@@ -3167,17 +3167,15 @@ def test_writer_few_shot_teaches_boundary_without_repair_or_think_tags():
 def test_writer_can_use_native_nothink_mode_without_injected_reasoning_tags():
     messages = writer_ops_messages("ACTUAL WRITER TASK", native_thinking=False)
 
-    assert messages[-1]["content"] == "ACTUAL WRITER TASK\n\n/no_think"
+    assert messages[-1]["content"] == "ACTUAL WRITER TASK"
     assert "<think>" not in messages[-1]["content"]
-    assert messages[2]["content"] == WRITER_OPS_DEMO_ASSISTANT
+    assert messages[0]["content"].endswith("/no_think")
 
 
 def test_solver_prompts_request_reasoning_without_forcing_think_tags():
     assert "inside <think>" not in MemSPRayTrainer.SOLVER_TEMPLATE
-    assert "does not require or insert reasoning tags" in MemSPRayTrainer.SOLVER_TEMPLATE
-    assert "runtime does not supply or enforce reasoning text" in (
-        MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE
-    )
+    assert "does not require or insert reasoning tags" in MemSPRayTrainer.SOLVER_FIXED_MEMORY_RULES
+    assert "runtime does not supply or enforce reasoning text" in MemSPRayTrainer.SOLVER_SEARCH_RULES
 
 
 def test_solver_answer_rule_requires_the_minimal_requested_span():
@@ -3197,13 +3195,14 @@ def test_solver_temporal_rule_rejects_impossible_dates():
     )
 
 
-def test_solver_question_type_adds_solve_plan_without_answer_evidence():
+def test_solver_question_type_keeps_solve_plan_in_system_without_answer_evidence():
     typed = MemSPRayTrainer._solver_typed_question({
         "q": "What events did Dana attend?", "qtype": "multi_hop"
     })
 
     assert "<question_type>multi_hop</question_type>" in typed
-    assert "facet ledger" in typed
+    assert "facet ledger" not in typed
+    assert "facet ledger" in MemSPRayTrainer._solver_qtype_system_rule("multi_hop")
     assert "What events did Dana attend?" in typed
     assert "gold" not in typed.lower()
 
@@ -3502,11 +3501,11 @@ def test_writer_ops_parser_rejects_truncated_json_atomically():
 
 
 def test_writer_ops_parser_rejects_one_bad_operation_atomically():
-    text = (
-        '{"add":[{"text":"Alice moved to Munich.","source_span_ids":["s1:1"]}],'
-        '"update":[{"id":"","update_kind":"progression","text":"Bob adopted a dog.","source_span_ids":["s1:2"]}],'
-        '"delete":[]}'
-    )
+    text = json.dumps({"operations": [
+        {"op": "add", "text": "Alice moved to Munich.", "source_span_ids": ["s1:1"]},
+        {"op": "update", "id": "", "update_kind": "progression",
+         "text": "Bob adopted a dog.", "source_span_ids": ["s1:2"]},
+    ]})
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
     assert ops == []
     assert diagnostics["contract_valid"] is False
@@ -3521,16 +3520,13 @@ def test_writer_ops_parser_rejects_one_bad_operation_atomically():
 
 @pytest.mark.parametrize("entry_id", ["m0", "m01", "M1", "m-1"])
 def test_writer_ops_parser_rejects_noncanonical_memory_ids(entry_id):
-    text = json.dumps({
-        "add": [],
-        "update": [{
-            "id": entry_id,
-            "update_kind": "progression",
-            "text": "Alice moved.",
-            "source_span_ids": ["s1:1"],
-        }],
-        "delete": [],
-    })
+    text = json.dumps({"operations": [{
+        "op": "update",
+        "id": entry_id,
+        "update_kind": "progression",
+        "text": "Alice moved.",
+        "source_span_ids": ["s1:1"],
+    }]})
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
     assert ops == []
     assert diagnostics["error"] == "operation_0_invalid_id"
@@ -3565,11 +3561,12 @@ def test_writer_ops_parser_marks_truncation_before_first_complete_object():
 
 
 def test_writer_ops_parser_accepts_all_memory_operations():
-    ops = parse_ops(
-        '{"add":[{"text":"Alice adopted Max.","source_span_ids":["s2:3"]}],'
-        '"update":[{"id":"m2","update_kind":"progression","text":"Bob moved to Munich.","source_span_ids":["s2:4"]}],'
-        '"delete":[{"id":"m3"}]}'
-    )
+    ops = parse_ops(json.dumps({"operations": [
+        {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"]},
+        {"op": "update", "id": "m2", "update_kind": "progression",
+         "text": "Bob moved to Munich.", "source_span_ids": ["s2:4"]},
+        {"op": "delete", "id": "m3"},
+    ]}))
     assert ops == [
         {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"],
         },
@@ -3580,10 +3577,9 @@ def test_writer_ops_parser_accepts_all_memory_operations():
 
 
 def test_writer_ops_parser_rejects_a_single_malformed_operation_atomically():
-    text = json.dumps({
-        "add": [{"text": "Alice adopted Max.", "source_span_ids": ["s2:3"], "id": "m2"}],
-        "update": [], "delete": [],
-    })
+    text = json.dumps({"operations": [
+        {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"], "id": "m2"},
+    ]})
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
     assert ops == []
     assert diagnostics["contract_valid"] is False
@@ -3592,9 +3588,10 @@ def test_writer_ops_parser_rejects_a_single_malformed_operation_atomically():
 
 
 def test_writer_ops_parser_allows_many_operations_and_leaves_capacity_to_environment():
-    text = json.dumps({"add": [
-        {"text": f"Alice fact {i}", "source_span_ids": ["s1:1"]} for i in range(33)
-    ], "update": [], "delete": []})
+    text = json.dumps({"operations": [
+        {"op": "add", "text": f"Alice fact {i}", "source_span_ids": ["s1:1"]}
+        for i in range(33)
+    ]})
     assert len(parse_ops(text)) == 33
     assert parse_ops(text, max_ops=32) == []
 
@@ -3729,11 +3726,12 @@ def test_writer_review_is_full_replacement_without_gold_answer_leakage():
     )
 
     prompt = messages[-1]["content"]
-    assert "COMPLETE REPLACEMENT" in prompt
-    assert "full replacement, not a patch" in prompt
+    system = messages[0]["content"]
+    assert "COMPLETE REPLACEMENT" in system
+    assert "full replacement, not a patch" in system
     assert "s2:1" in prompt
     assert "gold answer" not in prompt.lower()
-    assert prompt.endswith("/no_think")
+    assert system.endswith("/no_think")
 
 
 def test_rendered_spans_expose_citable_ids():
@@ -3777,10 +3775,11 @@ def test_writer_learning_targets_exclude_judge_rewrites_and_metadata_questions()
 
 
 def test_writer_parser_accepts_quoted_titles_inside_json_strings():
-    text = json.dumps({"add": [{
+    text = json.dumps({"operations": [{
+        "op": "add",
         "text": "Calvin sang the song \"California Love\".",
         "source_span_ids": ["s2:8"],
-    }], "update": [], "delete": []})
+    }]})
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
     assert diagnostics["contract_valid"]
     assert ops[0]["text"] == 'Calvin sang the song "California Love".'
@@ -3995,60 +3994,19 @@ def test_live_rollout_parser_ignores_search_mentions_inside_native_thinking():
     assert parsed_calls[0]["arguments"]["query_list"] == ["John school photo"]
 
 
-def test_multihop_state_sampling_forces_two_searches_then_final_json():
-    base = {
-        "temperature": 0.8,
-        "max_new_tokens": 4096,
-        "json_schema": "unrelated-shared-schema",
-    }
-
-    first = multihop_state_sampling_params(base, 0)
-    second = multihop_state_sampling_params(base, 1)
-    final = multihop_state_sampling_params(base, 2)
-
-    assert first["regex"] == MULTIHOP_SEARCH_ACTION_REGEX
-    assert second["regex"] == MULTIHOP_SEARCH_ACTION_REGEX
-    assert first["max_new_tokens"] == second["max_new_tokens"] == 768
-    assert "json_schema" not in first and "json_schema" not in second
-    assert final["json_schema"] == MULTIHOP_FINAL_JSON_SCHEMA
-    assert final["max_new_tokens"] == 1024
-    assert "regex" not in final
-    # Request-local state constraints must not leak into solver/other rows.
-    assert base == {
-        "temperature": 0.8,
-        "max_new_tokens": 4096,
-        "json_schema": "unrelated-shared-schema",
-    }
-
-
-def test_multihop_search_action_regex_requires_a_capped_think_before_search():
-    # 2026-09-12: real v30a+v30b data showed 28/38 cross_time_source_
-    # contract failures (11.7% of all candidates) cited zero current-
-    # session ids -- the bare-tag-only regex gave the model nowhere to
-    # write down which current fact it was searching from, so the choice
-    # was invisible and easy to lose track of by COMPOSE time. A <think>
-    # block is now mandatory (not optional) before the search tag so the
-    # model's current-fact commitment is a real, recorded token sequence.
-    # See program.md 2026-09-12.
-    pattern = re.compile(MULTIHOP_SEARCH_ACTION_REGEX)
-    assert pattern.fullmatch(
-        "<think>Using c1, Dana's lake trip.</think>"
-        "<search>Dana camping location</search>"
-    )
-    assert not pattern.fullmatch("<search>Dana camping location</search>")
-    assert not pattern.fullmatch("<think></think><search>Dana camping</search>")
-    assert not pattern.fullmatch(
-        "<think>" + "x" * 601 + "</think><search>Dana camping</search>"
-    )
-
-
-def test_multihop_state_sampling_respects_tighter_existing_token_cap():
-    assert multihop_state_sampling_params(
-        {"max_new_tokens": 96}, 0
-    )["max_new_tokens"] == 96
-    assert multihop_state_sampling_params(
-        {"max_new_tokens": 512}, 2
-    )["max_new_tokens"] == 512
+# 2026-09-16: test_multihop_state_sampling_forces_two_searches_then_final_json,
+# test_multihop_search_action_regex_requires_a_capped_think_before_search, and
+# test_multihop_state_sampling_respects_tighter_existing_token_cap removed --
+# they tested multihop_state_sampling_params/MULTIHOP_SEARCH_ACTION_REGEX/
+# MULTIHOP_FINAL_JSON_SCHEMA, the request-local guided decoding that forced
+# the multi-hop proposer into exactly two grammar-locked search turns then a
+# schema-locked final answer. Removed entirely per explicit user direction
+# ("i dont want any enforcing across the whole project!!"), tied to real
+# evidence that PPO's loss (computed blind to which tokens the grammar mask
+# forced vs the model actually chose) linked this mechanism to the
+# qproposer_grad_norm/KL instability first seen at wave 4. The multi-hop row
+# now generates under the same unconstrained sampling as every other role;
+# see sglang_rollout.py's module-level comment and program.md 2026-09-16.
 
 
 def test_is_valid_search_query_rejects_stray_brackets_and_implausible_length():

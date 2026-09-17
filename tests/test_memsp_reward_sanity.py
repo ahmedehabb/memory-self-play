@@ -731,15 +731,41 @@ def _qprop_reward(cands, per_cand_scores, slotted_ks, reward_type="intermediate_
 
 
 def test_qprop_invalid_candidate_gets_flat_penalty_regardless_of_stage():
+    # gate_D removed from this case 2026-09-15 -- see the dedicated
+    # neutral-exclusion test below. Every OTHER invalid reason (parse
+    # failure, any content gate testing the rollout's OWN output) keeps the
+    # flat penalty unchanged.
     cands = [
         {"valid": False, "reject_stage": "parse"},
         {"valid": False, "reject_stage": "gate_A"},
-        {"valid": False, "reject_stage": "gate_D"},
     ]
     rewards, _ = _qprop_reward(cands, {}, slotted_ks=[])
-    assert rewards == [-1.0, -1.0, -1.0]
+    assert rewards == [-1.0, -1.0]
     assert all(cand["proposer_reward"] == -1.0 for cand in cands)
     assert all(cand["proposer_reward_components"]["trainable"] for cand in cands)
+
+
+def test_qprop_gate_d_duplicate_is_neutral_and_not_trainable():
+    # 2026-09-15: gate_D (cross-step or same-step novelty, exact-text or
+    # semantic) used to get the same flat qprop_invalid_penalty as every
+    # other invalid reason. Corrected after explicit user challenge: with 4
+    # duplicate candidates where only 1 survives to be kept, the other 3
+    # rejections are not something THAT rollout could have controlled (no
+    # rollout has visibility into what other rollouts/prior steps already
+    # asked -- prior_attempt_questions is same-round-retry only), so flat
+    # -1.0 there is noise, not a learnable lesson. Neutral exclusion (like
+    # verification_inconclusive) is the principled treatment.
+    cands = [{
+        "valid": False,
+        "reject_stage": "gate_D",
+        "gates": {"D_novelty": {"passed": False, "reason": "semantic_duplicate"}},
+    }]
+    rewards, _ = _qprop_reward(cands, {}, slotted_ks=[])
+    assert rewards == [0.0]
+    assert cands[0]["proposer_trainable"] is False
+    assert cands[0]["proposer_reward_reason"] == (
+        "excluded_gate_d_duplicate:semantic_duplicate"
+    )
 
 
 def test_qprop_verifier_contract_failure_is_neutral_and_not_trainable():
@@ -921,44 +947,60 @@ def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questio
     assert r_unsolvable[0] > r_calibrated[0]
 
 
-def test_solver_prompt_exposes_only_interface_not_reward_formula():
+def test_no_role_exposes_exact_reward_formula_or_coefficients():
+    # 2026-09-16: writer and proposer used to spell out every exact reward
+    # coefficient (penalty values, credit weights, caps, the literal "reward =
+    # 4 * s * (1 - s)" formula) directly to the model -- a real reward-hacking
+    # surface a model could calibrate against (this project's own diagnosis
+    # already found a real "collision/ambiguous questions score higher" bias;
+    # showing the model the precise peaked-at-0.5 curve makes deliberately
+    # targeting that bias easier, not harder). Rewritten so all three roles
+    # now match solver's own already-established pattern (see
+    # SEARCH_CONTRACT_STATEMENT): qualitative behavioral guidance -- what is
+    # rewarded/penalized and in which direction -- never the exact numbers.
+    # Explicit user direction: "remove that totally !! so no new ones could
+    # use it". _solver_reward_contract(stub, search_mode) was removed
+    # entirely earlier the same day -- its old per-call, config-dependent
+    # sentence pair is now the constant SEARCH_CONTRACT_STATEMENT, baked
+    # into SOLVER_SYSTEM, which takes no trainer config at all any more so
+    # it structurally cannot leak numeric internals.
     stub = _trainer_stub(
         mu=0.01, invalid_penalty=-1.0, reward_type="one_minus_acc",
         grounded_credit=0.3, search_efficiency_penalty=0.05,
     )
     writer = MemSPRayTrainer._writer_reward_contract(stub)
-    solver = MemSPRayTrainer._solver_reward_contract(stub, True)
+    solver = MemSPRayTrainer.SEARCH_CONTRACT_STATEMENT
     proposer = MemSPRayTrainer._qproposer_reward_contract(stub)
-    assert "0.7 * (post-write solver token-F1)" in writer
-    assert "0.01 * (post-write minus pre-write memory tokens)" in writer
-    assert "retrieval encoder's hard limit of 512 tokens" in writer
-    assert "every raw evidence span selected for the question" in writer
-    assert "Merely attaching source IDs to a vague fact does not pass" in writer
+
+    # No exact numeric reward coefficients anywhere, for any role.
+    for text, label in [(writer, "writer"), (solver, "solver"), (proposer, "proposer")]:
+        assert "0.7" not in text, label
+        assert "0.01" not in text, label
+        assert "0.05" not in text, label
+        assert "512" not in text, label
+        assert "4 * s * (1 - s)" not in text, label
+        assert "reward = 1 - s" not in text, label
+        assert "EXACT TRAINING REWARD" not in text, label
+
+    # Writer/proposer reward-contract shims are deliberately empty so no
+    # future call site can accidentally re-expose qualitative reward hints.
+    assert writer == ""
+    assert proposer == ""
     assert "Interface contract" in solver
     assert "one non-empty final answer inside <answer>" in solver
-    assert "EXACT TRAINING REWARD" not in solver
-    assert "0.05 * wasted search calls" not in solver
-    assert "reward = 1 - s" in proposer
-    assert "never repaired, canonicalized, or replaced" in proposer
 
 
-def test_proposer_prompt_reflects_writer_gap_credit_when_enabled():
-    """2026-09-04 bug fix: the contract text used to branch only on
-    qprop_coverage_gap_enable, so under writer-gap credit's actual config
-    (coverage_gap_enable=False, writer_gap_credit_enable=True) the model
-    was shown the OLD "excluded, cannot earn reward" text -- false whenever
-    writer-gap credit is paying a real reward in exactly that case."""
+def test_proposer_prompt_never_reflects_writer_gap_credit():
+    """Trainer configuration must not alter model-visible reward text."""
     stub = _trainer_stub(reward_type="intermediate_difficulty")
     stub.qprop_writer_gap_credit_enable = False
     stub.qprop_writer_gap_lambda = 0.5
     off_text = MemSPRayTrainer._qproposer_reward_contract(stub)
-    assert "excluded from proposer learning" in off_text
+    assert off_text == ""
 
     stub.qprop_writer_gap_credit_enable = True
     on_text = MemSPRayTrainer._qproposer_reward_contract(stub)
-    assert "excluded from proposer learning" not in on_text
-    assert "still earns a" in on_text
-    assert "0.5" in on_text
+    assert on_text == ""
 
 
 def test_qprop_never_slotted_valid_candidate_filled_to_scored_mean_not_penalized():

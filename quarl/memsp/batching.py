@@ -2,7 +2,41 @@
 
 import random
 from math import gcd
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+
+def cluster_duplicate_pairs(flagged_pairs: Sequence[Tuple[int, int]]) -> List[List[int]]:
+    """Union-find over SAME-flagged (i, j) index pairs -> disjoint clusters.
+
+    Pure and order-independent: the same set of pairs always yields the same
+    clusters regardless of what order they're supplied in, which is exactly
+    the property the same-step semantic dedup block in memsp_ray_trainer.py
+    needs (the full pairwise duplicate graph is computed before any
+    exclusion decision, so results cannot depend on rollout/processing
+    order). Each returned cluster is sorted ascending; only indices that
+    appear in at least one flagged pair are returned (singletons are not
+    represented since a lone index has nothing to be deduplicated against).
+    """
+    parent: Dict[int, int] = {}
+
+    def find(x: int) -> int:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent.setdefault(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def union(x: int, y: int) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[rx] = ry
+
+    for i, j in flagged_pairs:
+        union(i, j)
+    clusters: Dict[int, List[int]] = {}
+    for i, j in flagged_pairs:
+        clusters.setdefault(find(i), []).extend([i, j])
+    return [sorted(set(members)) for members in clusters.values()]
 
 # 2026-09-08: was ANSWER_DUPLICATE_JACCARD-gated exact-evidence and
 # pure-answer-content duplicate rejection, plus a question-text Jaccard

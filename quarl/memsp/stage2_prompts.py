@@ -9,13 +9,17 @@ trainer so prompts and parsing never drift apart.
 import json
 import re
 import threading
+from collections import Counter
 from datetime import timedelta
 from dateutil import parser as date_parser
 from typing import Dict, List, Tuple
 
 WRITER_OPS_SYSTEM = (
-    "You are a careful long-term memory maintainer. Preserve atomic factual evidence "
-    "across an ongoing conversation while staying within the memory budget."
+    "You are the writer: a careful long-term memory maintainer for a specific person's "
+    "conversations. Your only output mechanism is one complete JSON memory transaction "
+    "(add/update/delete operations) per turn -- there is no search tool in this role. "
+    "Preserve atomic factual evidence across an ongoing conversation while staying within "
+    "the memory budget."
 )
 
 # These are anti-degeneration ceilings, not content targets. Across 704 saved
@@ -33,103 +37,198 @@ WRITER_MAX_DELETE_OPS = 8
 # second serialization layer. SGLang's native reasoning-parser integration
 # leaves the reasoning prefix unconstrained and applies this schema only after
 # the tokenizer's </think> token; no custom token masks or log-prob handling.
+# 2026-09-17: switched from three separately-bucketed arrays (add/update/
+# delete) to one flat, order-preserving `operations` array, each item self-
+# tagged with `op`. Per explicit user direction/design: the bucketed shape
+# had no way to express the writer's own intended cross-kind sequencing at
+# all (parse_ops used to always flatten add-then-update-then-delete,
+# regardless of what order the model actually listed operations in,
+# because bucket membership carries no ordering information across
+# buckets) -- a flat array's order IS the execution order, which is also
+# the more natural shape for incremental single-pass LLM generation (one
+# homogeneous list to grow, not three lists to partition items into
+# upfront). DELETE's optional `absorbed_into` field is retired from this
+# contract in the same change: repeatedly measured at 0% real usage across
+# this project's history (see program.md), it added a whole extra
+# consolidation code path the writer essentially never actually used.
+# apply_ops_locally/memory_server.py's absorption-handling code is left in
+# place (harmless dead code, not exercised by this contract) rather than
+# torn out in the same change as the wire-schema migration.
 WRITER_OPS_JSON_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["add", "update", "delete"],
+    "required": ["operations"],
     "properties": {
-        "add": {
-            "type": "array", "maxItems": WRITER_MAX_ADD_OPS,
+        "operations": {
+            "type": "array",
+            "maxItems": WRITER_MAX_ADD_OPS + WRITER_MAX_UPDATE_OPS + WRITER_MAX_DELETE_OPS,
             "items": {
-                "type": "object", "additionalProperties": False,
-                "required": ["text", "source_span_ids"],
-                "properties": {
-                    "text": {"type": "string", "minLength": 1},
-                    "source_span_ids": {
-                        "type": "array", "minItems": 1,
-                        "items": {"type": "string", "pattern": r"^s\d+:\d+$"},
+                "oneOf": [
+                    {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["op", "text", "source_span_ids"],
+                        "properties": {
+                            "op": {"const": "add"},
+                            "text": {"type": "string", "minLength": 1},
+                            "source_span_ids": {
+                                "type": "array", "minItems": 1,
+                                "items": {"type": "string", "pattern": r"^s\d+:\d+$"},
+                            },
+                        },
                     },
-                },
-            },
-        },
-        "update": {
-            "type": "array", "maxItems": WRITER_MAX_UPDATE_OPS,
-            "items": {
-                "type": "object", "additionalProperties": False,
-                "required": ["id", "update_kind", "text", "source_span_ids"],
-                "properties": {
-                    "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
-                    "update_kind": {
-                        "type": "string",
-                        "enum": ["progression", "correction", "refinement"],
+                    {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["op", "id", "update_kind", "text", "source_span_ids"],
+                        "properties": {
+                            "op": {"const": "update"},
+                            "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
+                            "update_kind": {
+                                "type": "string",
+                                "enum": ["progression", "correction"],
+                            },
+                            "text": {"type": "string", "minLength": 1},
+                            "source_span_ids": {
+                                "type": "array", "minItems": 1,
+                                "items": {"type": "string", "pattern": r"^s\d+:\d+$"},
+                            },
+                        },
                     },
-                    "text": {"type": "string", "minLength": 1},
-                    "source_span_ids": {
-                        "type": "array", "minItems": 1,
-                        "items": {"type": "string", "pattern": r"^s\d+:\d+$"},
+                    {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["op", "id"],
+                        "properties": {
+                            "op": {"const": "delete"},
+                            "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
+                        },
                     },
-                },
-            },
-        },
-        "delete": {
-            "type": "array", "maxItems": WRITER_MAX_DELETE_OPS,
-            "items": {
-                "type": "object", "additionalProperties": False,
-                "required": ["id"],
-                "properties": {
-                    "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
-                    # Optional. Names a surviving id whose content now fully
-                    # covers this deleted entry's -- typically because a
-                    # sibling UPDATE in the same transaction just rewrote
-                    # that entry's text to include it (manual, ops-only
-                    # consolidation: UPDATE the survivor + DELETE the
-                    # redundant one, no dedicated CONSOLIDATE op needed).
-                    # When present, the environment appends this entry's own
-                    # content into the survivor's history before removing it,
-                    # so nothing is silently lost even if the writer's
-                    # judgment turns out wrong.
-                    "absorbed_into": {"type": "string", "pattern": r"^m[1-9]\d*$"},
-                },
+                ],
             },
         },
     },
 }
 
-# A real chat-history demonstration teaches the response boundary more directly
-# than another prose warning inside the task.  It is deliberately unrelated to
-# LoCoMo and contains no hidden/reasoning tags: the model may reason natively on
-# the actual task, but the demonstrated assistant turn itself starts with `{`
-# and ends with `}`.  Parsing remains strict; this never repairs a rollout.
-WRITER_OPS_DEMO_USER = """Format demonstration for an unrelated memory bank.
+# Fictional demonstrations are instructional text inside the system prompt, not
+# fabricated chat turns. They cover every operation independently and together,
+# using the exact input/output shapes seen by the live writer.
+WRITER_OPS_INCONTEXT_EXAMPLES = r"""FICTIONAL WRITER EXAMPLES
+These examples demonstrate the transaction format only. Their people, facts, ids, and spans do not belong to the live task.
+
+EXAMPLE 1 — ADD
+Input:
+CURRENT BANK STATUS: 0 of 500 tokens already used (0 entries total; 0 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
+(empty)
+NEW SESSION(S):
+[Session s900 — 10:00 am on 8 May, 2023]
+[span_id=s900:1] Ava: I started a pottery class last Sunday.
+Output:
+{"operations":[{"op":"add","text":"Ava started a pottery class last Sunday","source_span_ids":["s900:1"]}]}
+
+EXAMPLE 2 — UPDATE
+Input:
+CURRENT BANK STATUS: 8 of 500 tokens already used (1 entry total; 1 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+[m7] Omar has 2 dogs.
+NEW SESSION(S):
+[Session s901 — 6:00 pm on 2 June, 2023]
+[span_id=s901:1] Omar: I have 3 dogs now.
+Output:
+{"operations":[{"op":"update","id":"m7","update_kind":"progression","text":"Omar has 3 dogs","source_span_ids":["s901:1"]}]}
+
+EXAMPLE 3 — DELETE A RETRIEVED DUPLICATE
+Input:
+CURRENT BANK STATUS: 18 of 500 tokens already used (2 entries total; 2 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+[m11] Lina's favorite walking route is Cedar Loop.
+[m14] Lina's favorite walking route is Cedar Loop.
+NEW SESSION(S):
+[Session s902 — 9:00 am on 4 July, 2023]
+[span_id=s902:1] Lina: Good morning!
+Output:
+{"operations":[{"op":"delete","id":"m14"}]}
+
+EXAMPLE 4 — MIXED TRANSACTION, EXECUTED IN THE ORDER LISTED
+Input:
+CURRENT BANK STATUS: 26 of 500 tokens already used (3 entries total; 3 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+[m20] Noor has 2 cats.
+[m21] Noor's favorite trail is Pine Ridge.
+[m25] Noor's favorite trail is Pine Ridge.
+NEW SESSION(S):
+[Session s903 — 7:30 pm on 9 August, 2023]
+[span_id=s903:1] Noor: I have 3 cats now.
+[span_id=s903:2] Noor: I started volunteering at the food bank last month.
+Output:
+{"operations":[{"op":"update","id":"m20","update_kind":"progression","text":"Noor has 3 cats","source_span_ids":["s903:1"]},{"op":"delete","id":"m25"},{"op":"add","text":"Noor started volunteering at the food bank last month","source_span_ids":["s903:2"]}]}
+
+EXAMPLE 5 — CORRECTION (the old fact was WRONG, not just outdated)
+Input:
+CURRENT BANK STATUS: 34 of 500 tokens already used (4 entries total; 4 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+[m30] Dana's flight leaves on Thursday.
+NEW SESSION(S):
+[Session s904 — 8:00 am on 12 September, 2023]
+[span_id=s904:1] Dana: Actually I got the day wrong earlier -- my flight is Friday, not Thursday.
+Output:
+{"operations":[{"op":"update","id":"m30","update_kind":"correction","text":"Dana's flight leaves on Friday","source_span_ids":["s904:1"]}]}
+Use `update_kind:"correction"` only for this exact shape: the speaker states the OLD fact was never
+true (a mistake, misremembering, or false premise), never for a state that was genuinely true and
+has since changed -- that is `update_kind:"progression"`, shown in the earlier examples.
+
+End of fictional examples. Use only the live task data in the user message below."""
+
+# Keep these short recency reminders in the system message.  They address two
+# observed base-checkpoint failure modes without mixing instructions into the
+# live user payload, whose only job is to carry bank/session data.
+_WRITER_ANTI_REPETITION_REMINDER = (
+    "Final reminder: do not repeat an ADD/UPDATE/DELETE once drafted -- each distinct fact "
+    "appears in the transaction exactly once."
+)
+_WRITER_OUTPUT_PURITY_REMINDER = (
+    "Final reminder: end your response immediately after the JSON object's final closing "
+    "brace -- no quote mark, backtick, bracket, or any other character after it."
+)
+
+# Compatibility exports for utilities that inspect the original one-example
+# assets. They are no longer emitted as user/assistant messages.
+WRITER_OPS_DEMO_USER = """RETRIEVED EXISTING MEMORY WORKING SET:
 (empty)
 
 NEW SESSION(S):
 [Session s900 — 10:00 am on 8 May, 2023]
-[span_id=s900:1] Ava: I started a pottery class last Sunday.
-
-Emit the memory transaction as one bare JSON object."""
-
+[span_id=s900:1] Ava: I started a pottery class last Sunday."""
 WRITER_OPS_DEMO_ASSISTANT = (
-    '{"add":[{"text":"Ava started a pottery class last Sunday",'
-    '"source_span_ids":["s900:1"]}],"update":[],"delete":[]}'
+    '{"operations":[{"op":"add","text":"Ava started a pottery class last Sunday",'
+    '"source_span_ids":["s900:1"]}]}'
 )
 
 
-def writer_ops_messages(task_prompt: str, *, native_thinking: bool = True) -> List[dict]:
-    """Build one native few-shot writer chat without fabricating output tokens.
+def writer_ops_messages(
+    task_prompt: str, *, native_thinking: bool = True, system_prompt: str = WRITER_OPS_SYSTEM,
+) -> List[dict]:
+    """Build one writer chat with examples embedded in the system message.
 
     ``/no_think`` is Qwen3's own user-prompt mode switch, not a fabricated
     reasoning prefix or output repair.  It is opt-in so a matched full-self-play
     arm can test whether native monologues are causing JSON truncation while the
     solver keeps its normal native reasoning and search behavior.
+
+    ``system_prompt`` defaults to the bare WRITER_OPS_SYSTEM (used by
+    writer_review_messages's second-pass review task, which has its own
+    separate WRITER_REVIEW_TEMPLATE). The main write-ops call site
+    (memsp_ray_trainer.py) passes the fuller WRITER_OPS_SYSTEM + static
+    rules instead. Reward details are never model-visible.
     """
+    full_system = (
+        system_prompt
+        + "\n\n" + WRITER_OPS_INCONTEXT_EXAMPLES
+        + "\n\n" + _WRITER_ANTI_REPETITION_REMINDER
+        + "\n" + _WRITER_OUTPUT_PURITY_REMINDER
+    )
     if not native_thinking:
-        task_prompt = f"{task_prompt.rstrip()}\n\n/no_think"
+        full_system += "\n\n/no_think"
     return [
-        {"role": "system", "content": WRITER_OPS_SYSTEM},
-        {"role": "user", "content": WRITER_OPS_DEMO_USER},
-        {"role": "assistant", "content": WRITER_OPS_DEMO_ASSISTANT},
+        {"role": "system", "content": full_system},
         {"role": "user", "content": task_prompt},
     ]
 
@@ -160,6 +259,24 @@ DRAFT TRANSACTION:
 {draft}
 """
 
+# 2026-09-16: previously hardcoded the numeric-only UPDATE restriction --
+# a real inconsistency with the main writer path once that restriction was
+# lifted there. That restriction has since been removed entirely, not just
+# defaulted off (see writer_update_guidance_text's docstring), so this
+# review path (currently dormant by default, prefix_refresh_review_passes:
+# 0) now shares the exact same UPDATE guidance text as the main writer
+# path via writer_update_guidance_text -- no separate restricted mode
+# exists anywhere for it to silently fall back to if ever enabled.
+WRITER_REVIEW_RULES_TEMPLATE = """Review a draft memory transaction against the live evidence and emit one COMPLETE REPLACEMENT transaction. The draft is untrusted: it may be truncated, malformed, omit durable facts, lose exact answer-bearing details, use a wrong operation, or cite a wrong span.
+
+Perform a literal span-by-span coverage audit. Resolve short follow-ups, pronouns, demonstratives, confirmed question premises, exact list members, names, relationships, reasons, quantities, places, and temporal wording. Preserve qualifiers, modality, negation, and distinct independently answerable facts. Do not invent information merely to cite every span.
+
+Keep correct draft operations. Remove or fix unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank.
+{update_guidance}
+DELETE only a true duplicate whose content survives elsewhere or an explicit retraction; to consolidate two redundant entries, list an UPDATE of the survivor followed by a DELETE of the other. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
+
+Use the live bank status to remain within budget. Return the `operations` array, even when empty, executed strictly in the order listed. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation."""
+
 
 def writer_review_messages(
     *,
@@ -181,122 +298,120 @@ def writer_review_messages(
     transaction and remains subject to the exact same fail-closed parser and
     provenance validation as a first-pass writer output.
     """
-    task = WRITER_REVIEW_TEMPLATE.format(
-        memory=memory,
-        sessions=sessions,
-        draft=str(draft).strip() or "(empty or truncated)",
-        diagnostic=str(diagnostic).strip() or "unknown",
-        unreferenced_spans=(", ".join(map(str, unreferenced_spans)) or "(none)"),
-        budget=budget,
-        bank_tokens=bank_tokens,
-        bank_entries=bank_entries,
+    task = (
+        f"CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used "
+        f"({bank_entries} entries total). The complete transaction is atomic: "
+        f"if its resulting bank exceeds {budget} tokens, every operation is "
+        "rejected.\n\n"
+        f"PARSER DIAGNOSTIC FOR THE DRAFT:\n{str(diagnostic).strip() or 'unknown'}\n\n"
+        f"RETRIEVED EXISTING MEMORY WORKING SET:\n{memory}\n\n"
+        f"NEW SESSION(S):\n{sessions}\n\n"
+        "UNREFERENCED SPANS IN THE DRAFT:\n"
+        f"{', '.join(map(str, unreferenced_spans)) or '(none)'}\n\n"
+        "DRAFT TRANSACTION:\n"
+        f"{str(draft).strip() or '(empty or truncated)'}\n"
     )
-    return writer_ops_messages(task, native_thinking=native_thinking)
+    review_rules = WRITER_REVIEW_RULES_TEMPLATE.format(
+        update_guidance=writer_update_guidance_text()
+    )
+    return writer_ops_messages(
+        task,
+        native_thinking=native_thinking,
+        system_prompt=WRITER_OPS_SYSTEM + "\n\n" + review_rules,
+    )
 
 
-def writer_output_contract_text(trust_content_update: bool = False) -> str:
-    """Render the OUTPUT CONTRACT bullet: worked JSON examples, seen before
-    the memory bank/session text -- the model's strongest anchor.
+def writer_output_contract_text() -> str:
+    """Render schema/output rules; demonstrations live in the system examples.
 
-    2026-08-31: DERIVE/CONSOLIDATE (split from a single MERGE op earlier the
-    same session) were removed after landing at 0 usage twice -- val
-    preflight and a full 32-branch self-play run, both zero, even with a
-    front-loaded populated worked example in this exact anchor. Manual
-    consolidation via UPDATE (rewrite the survivor) + DELETE (retire the
-    redundant entry, `absorbed_into` capturing its content into the
-    survivor's history) covers the one case CONSOLIDATE was for, using ops
-    that already have real, validated usage -- see `writer_update_guidance_
-    text` and the DELETE guidance in `WRITER_OPS_TEMPLATE`.
+    2026-09-17: real inference-only data (three independent runs, 660+
+    generations on the untrained base checkpoint) found the dominant
+    failure was one stray character appended right after an otherwise-
+    complete, correctly-shaped bare JSON object -- a `"` in 86% of cases
+    (this project's own eval_zero_shot.py used to suppress it with
+    grammar-constrained decoding, removed project-wide per explicit user
+    direction against any enforcing). Two alternatives were tried and
+    explicitly rejected by the user as papering over the behavior instead
+    of fixing it: (1) a post-hoc parser that tolerated and stripped the
+    stray character, (2) asking the model to wrap the object in an actual
+    JSON string literal to match what it seemed to already be reaching
+    for. The boundary condition is now stated as unambiguously as possible
+    (first/final character rules below) with no parser tolerance at all.
 
-    Also always shows a third example, INDUCTION: a real memory system connects
-    evidence, not just files it -- when >=2 RETRIEVED entries jointly imply a fact
-    none states alone and NEW evidence confirms the connection, ADD the implied
-    fact (see the INDUCTION rule in ``WRITER_OPS_TEMPLATE``). This needs no schema
-    change and no flag: it is an ordinary ADD citing a NEW SESSION span, exactly
-    like any other, so it is safe to demonstrate unconditionally.
-
-    ``trust_content_update`` (default False) adds a fourth worked example
-    demonstrating manual consolidation directly in this anchor -- but only
-    when the run can actually make good on it: a genuine content rewrite of
-    the survivor (not just a numeric-slot edit) needs UPDATE's trust mode to
-    actually land as an in-place update rather than being preserved as a
-    disconnected ADD (see ``validate_update``'s docstring). Showing this
-    pattern here when the run cannot honor it would anchor a behavior that
-    silently doesn't achieve what the example implies.
+    Separately, per explicit user direction/design discussion, the wire
+    schema itself switched from three separately-bucketed arrays (add/
+    update/delete) to one flat, order-preserving `operations` array: the
+    bucketed shape had no way to express the writer's own intended cross-
+    kind sequencing (parse_ops always flattened add-then-update-then-
+    delete regardless of the model's real intent), and a flat array is
+    also the more natural shape for incremental single-pass generation.
+    DELETE's `absorbed_into` field is retired in the same change --
+    measured at 0% real usage repeatedly across this project's history.
     """
-    base = (
-        "- OUTPUT CONTRACT: after any native reasoning, emit exactly one bare JSON object and end the response\n"
-        "  immediately after its closing brace. Do not add XML, Markdown, prose, a span ledger, or a second\n"
-        "  serialization around it. ALWAYS include all three keys `add`, `update`, `delete`; use `[]` when a\n"
-        "  key has no operations. Do not put an `op` field inside an item:\n"
-        '  {"add":[{"text":"one atomic fact stated yesterday","source_span_ids":["s2:3"]}],"update":[{"id":"m2","update_kind":"progression","text":"one atomic new state last Sunday","source_span_ids":["s2:5"]}],"delete":[{"id":"m3"}]}\n'
-        "  When a turn genuinely introduces only new facts, still emit all three keys, with `update`/`delete`\n"
-        "  as empty arrays, exactly like this:\n"
-        '  {"add":[{"text":"another atomic fact stated two days ago","source_span_ids":["s3:1"]}],"update":[],"delete":[]}\n'
-        "  A real memory system also connects evidence, not just files it: when RETRIEVED entries m19\n"
-        "  (\"Caroline discussed her transgender journey\") and m222 (\"Melanie admired Caroline's courage as a\n"
-        "  transgender person\") jointly imply something neither states outright, and new evidence confirms it,\n"
-        "  ADD the implied fact -- both sources stay in the bank untouched, this is purely additive:\n"
-        '  {"add":[{"text":"Caroline is a transgender woman","source_span_ids":["s9:3"]}],"update":[],"delete":[]}'
-    )
-    if not trust_content_update:
-        return base
     return (
-        base + "\n"
-        "  A real memory system also cleans up after itself, not just appends: when two RETRIEVED entries turn\n"
-        "  out to describe the same evolving fact and one is now genuinely redundant, UPDATE the one you keep\n"
-        "  with the fuller/current text, and DELETE the other with `absorbed_into` pointing at the kept id --\n"
-        "  this is the same manual consolidation shown in the DELETE rule below, and it looks like this:\n"
-        '  {"add":[],"update":[{"id":"m9","update_kind":"refinement","text":"Ravi has been riding his new mountain bike to work most days","source_span_ids":["s5:2"]}],"delete":[{"id":"m40","absorbed_into":"m9"}]}'
+        "- OUTPUT CONTRACT: after any native reasoning, return exactly one valid JSON object using standard JSON\n"
+        "  syntax: double quotes for every key and string value, never single quotes. Do not wrap the entire JSON\n"
+        "  object in an outer string or quotes. Do not use Markdown code fences or any other wrapper. The first\n"
+        "  character of your output (after any reasoning) must be `{`, and the absolute final character of your\n"
+        "  entire response must be `}` -- output nothing at all, not even one character (no quote mark, backtick,\n"
+        "  bracket, whitespace, or anything else), after that closing brace. The object has exactly one key,\n"
+        "  `operations`, whose value is a single flat array of operation items -- never separate arrays per kind.\n"
+        "  Each item has its own `op` field (`add`, `update`, or `delete`) and is executed strictly in the order\n"
+        "  you list it, so put operations that logically depend on each other in the order they should happen.\n"
+        "  ADD items contain exactly `op,text,source_span_ids`; UPDATE items contain exactly\n"
+        "  `op,id,update_kind,text,source_span_ids`; DELETE items contain exactly `op,id`. Use `[]` for\n"
+        "  `operations` when there is nothing to record. Follow the realistic fictional examples in this system\n"
+        "  prompt."
     )
 
 
-def writer_update_guidance_text(trust_content_update: bool = False) -> str:
-    """Render the UPDATE bullet, matching whether content trust is enabled.
+def writer_update_guidance_text() -> str:
+    """Render the UPDATE bullet.
 
-    Default text keeps UPDATE restricted to a proven-safe pure numeric-slot
-    change; anything else (a genuine progression, correction, or refinement)
-    is told to use ADD instead, since destructive replacement otherwise
-    cannot be proven safe from the id/update_kind alone (see
-    ``validate_update``'s docstring for why an external judge and trusting
-    the writer's own ``update_kind`` label were both ruled out).
-
-    When ``trust_content_update`` is set, that restriction is lifted: UPDATE
-    enriches, refines, or corrects an existing entry -- its new text is
-    trusted directly, without needing to differ only in a numeric value.
-    The old fact is never actually discarded even here: the environment
-    preserves it in the entry's own history (visible to the solver as a
-    prior state), so a wrong or overly bold update still keeps the old
-    answer-bearing fact retrievable.
+    2026-09-16: the old restricted mode (UPDATE mechanically limited to a
+    pure numeric-slot change, everything else forced through ADD) was
+    removed entirely, not just defaulted off -- per explicit user direction
+    ("why trust content update is bool? we should never have the option of
+    only like numbers update!! we need real update? so we dont need bool
+    and its always on?"). Keeping it as a togglable flag left exactly the
+    kind of dead hard-restriction branch this project avoids on principle:
+    a live path back to the behavior that was found to make UPDATE nearly
+    useless for any real state change. UPDATE now always enriches, refines,
+    or corrects an existing entry directly; the old fact is never actually
+    discarded even so -- the environment preserves it in the entry's own
+    history (visible to the solver as a prior state), so a wrong or overly
+    bold update still keeps the old answer-bearing fact retrievable.
     """
-    if not trust_content_update:
-        return (
-            "- UPDATE is mechanically restricted because a model-selected id and `update_kind` cannot prove\n"
-            "  that destructive replacement is safe. Use it only when the complete old and new facts have the\n"
-            "  same wording frame and differ solely in a numeric value (for example, `has 2 dogs` -> `has 3\n"
-            "  dogs`). An item in the `update` array has exactly `id,update_kind,text,source_span_ids`; it\n"
-            "  never has `op`. For any other progression, correction, or refinement, ADD the complete new\n"
-            "  dated fact instead; the old fact remains independently retrievable. An unsafe UPDATE is also\n"
-            "  preserved as an ADD by the environment, but counts as a wrong-target warning, so emit the\n"
-            "  truthful ADD directly."
-        )
     return (
         "- UPDATE enriches, refines, or corrects an existing entry: the fact refers to the SAME entity or\n"
         "  event as the targeted id and its new text supersedes the old one, without needing to differ only\n"
-        "  in a number. An item in the `update` array has exactly `id,update_kind,text,source_span_ids`; it\n"
-        "  never has `op`. Target the id whose CURRENT state this genuinely continues, corrects, or adds\n"
-        "  detail to -- never a different person's or a different event's entry. The environment preserves\n"
-        "  the old fact in the entry's own history rather than discarding it, so use UPDATE whenever the new\n"
-        "  text is really about the same evolving state; use ADD only for a genuinely new, independent fact."
+        "  in a number. An `update` operation has exactly `op,id,update_kind,text,source_span_ids`. Target the\n"
+        "  id whose CURRENT state this genuinely continues, corrects, or adds detail to -- never a different\n"
+        "  person's or a different event's entry. The environment preserves the old fact in the entry's own\n"
+        "  history rather than discarding it, so use UPDATE whenever the new text is really about the same\n"
+        "  evolving state; use ADD only for a genuinely new, independent fact. When two retrieved entries are\n"
+        "  partial versions of the same evolving fact, list an UPDATE that makes the survivor contain the\n"
+        "  complete fact, then a DELETE of the redundant entry right after it -- operations execute in the\n"
+        "  order listed, so the survivor already holds the complete fact by the time the duplicate is removed.\n"
+        "  Never consolidate independently answer-bearing episodes.\n"
+        "- CHOOSING update_kind: use `progression` when the OLD fact was genuinely true and has since\n"
+        "  changed, advanced, or gained detail -- the normal case for any evolving state. Use `correction`\n"
+        "  only when the speaker states the OLD fact was never true at all: a mistake, misremembering, or a\n"
+        "  premise now stated as false -- not merely outdated. When unsure which applies, use `progression`;\n"
+        "  it is the default and the far more common real case."
     )
 
 
-WRITER_OPS_TEMPLATE = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
-
-CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total
-in the bank -- only the {shown_entries} most relevant to the new session(s) are shown below as your
-retrieved working set). Use this to decide whether you have room to add freely or must consolidate
-before adding.
+# 2026-09-16: split from one WRITER_OPS_TEMPLATE (mixing this huge, never-
+# varying rules block with per-call bank-status numbers and the actual
+# memory/session data) into a static rules block (WRITER_STATIC_RULES,
+# composed into the SYSTEM message) and a data-only task template
+# (WRITER_TASK_TEMPLATE, further down). No wording changed anywhere below,
+# only which message role carries it. Per explicit user direction: "i want
+# all the prompt rules for all roles to be system !! and then task or user
+# prompt only contains like the new data or session or example to take and
+# generate". See program.md 2026-09-16.
+WRITER_STATIC_RULES = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
 Rules:
 - LOSSLESS ATOMICITY: each entry represents exactly one durable fact, event, preference,
@@ -306,10 +421,16 @@ Rules:
   Never replace a specific detail with a broader category (for example, do not rewrite
   "psychology and a counseling certificate" as "mental-health studies"). A fact may exceed
   40 words when that is necessary to remain faithful to its cited spans.
-- Do NOT write one summary of the session. Account for every independent durable fact in the new
-  evidence: emit exactly one ADD/UPDATE when it is not already fully represented, or deliberately
-  emit no operation when a retrieved entry already states the complete unchanged fact. The typed
-  arrays are intended to hold many items. Choose that operation by
+- Do NOT write one summary of the session. This is not "extract everything" versus the memory
+  budget as opposing goals: every entry you add is charged against that budget, so only account
+  for a durable fact when it is actually likely to matter for answering a future question about
+  this person -- a fact's own specificity and consequence for them, not merely that it was
+  explicitly stated, is what makes it worth an entry. Emit exactly one ADD/UPDATE for a fact that
+  clears that bar and is not already fully represented, or deliberately emit no operation when a
+  retrieved entry already states the complete unchanged fact, or when a stated detail is trivial
+  and unlikely to ever be asked about. The `operations` list is intended to hold many items when the
+  session genuinely contains that many memory-worthy facts, not as a target to fill. Choose that
+  operation by
   checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
   the fact, UPDATE when one covers the same person and the exact same state/event, and DELETE only
   under the narrow retraction/duplicate rule below. Do not ADD a fact a retrieved entry already states.
@@ -354,8 +475,8 @@ Rules:
   in that fact (for example, "yesterday", "last Sunday", or "two months ago"). The environment
   mechanically attaches the trusted session timestamp; do not invent or separately list dates.
 - Separate a past event, a current state, and a future intention into different entries.
-- ADD a genuinely new durable fact. An item in the `add` array has exactly
-  `text,source_span_ids`; it never has `op`, `id`, or `update_kind`. Never ADD a restatement or
+- ADD a genuinely new durable fact. An `add` operation has exactly `op,text,source_span_ids`;
+  it never has `id` or `update_kind`. Never ADD a restatement or
   paraphrase of a retrieved entry: the bank already carries entries that are word-for-word
   duplicates of each other, and each one wastes budget and displaces a distinct fact from the
   solver's bounded retrieval results. If the fact is already present and unchanged, emit no
@@ -372,33 +493,25 @@ Rules:
   jointly imply it -- sharing a broad topic or person is not enough on its own.
 {update_guidance}
   Only displayed ids are valid. A repeated unchanged fact needs no operation.
-- When RETRIEVED EXISTING MEMORY WORKING SET is `(empty)`, there are no addressable ids:
-  `update` and `delete` must both be empty arrays. Never guess that an id such as `m0` exists.
+- When RETRIEVED EXISTING MEMORY WORKING SET is `(empty)`, there are no addressable ids: emit no
+  `update` or `delete` operation. Never guess that an id such as `m0` exists.
 - A real long-term memory does not just grow: it also retires what has become redundant, so the
-  budget keeps holding distinct facts instead of restatements. DELETE only (a) a duplicate entry --
-  exact wording or a clear paraphrase -- whose complete answer-bearing content survives in another
-  bank entry, (b) a claim the speaker explicitly retracts as false/never having happened, or (c) a
-  redundant entry you have just folded into a sibling UPDATE in this same response: set
-  `absorbed_into` to that UPDATE's id and the environment records this entry's content in the
-  survivor's own history before removing it, so nothing is lost even if the judgment turns out
-  wrong. Case (c) is how you manually consolidate two partial, overlapping bank entries into one
-  enriched entry using only UPDATE+DELETE: UPDATE the entry you are keeping so its text now covers
-  both, then DELETE the other with `absorbed_into` pointing at the kept id -- do not do this for two
-  entries that are each independently answer-bearing about a different specific episode. A normal
-  state change or contradiction still uses a new ADD so the old dated state survives. "Same broad
-  topic," "old," and "less detailed" are never sufficient on their own -- the complete content must
-  actually survive elsewhere. Never mass-delete. An item in the `delete` array has `id`, and
-  optionally `absorbed_into` for case (c); it never has `op`. Example case (c): m9 says
-  "Ravi got a new bike" and m40 says "Ravi has been riding his new mountain bike to work most days" --
-  `{{"id":"m9","update_kind":"refinement","text":"Ravi has been riding his new mountain bike to work most days","source_span_ids":[...]}}`
-  in `update`, plus `{{"id":"m40","absorbed_into":"m9"}}` in `delete`.
+  budget keeps holding distinct facts instead of restatements. DELETE an exact duplicate or clear
+  paraphrase whenever both are visible in the retrieved working set, even when the NEW SESSION does
+  not mention that duplicated fact; keep one complete survivor and delete the redundant id. DELETE
+  also when the speaker explicitly retracts a claim as false or never having happened. A normal state
+  change or contradiction still uses a new ADD so the old dated state survives. "Same broad topic,"
+  "old," and "less detailed" are never sufficient on their own. Never mass-delete. A `delete`
+  operation has exactly `op,id`.
 - Keep the final memory state under {budget} model tokens. The complete response is one atomic
-  transaction: either every operation applies and the final state fits, or none apply. Array
-  order does not create temporary capacity. Never target one id more than once in a response.
-- ANTI-REPETITION CEILINGS: `add` may contain at most 40 items, `update` at most 24, and `delete`
-  at most 8. These are safety ceilings, never goals. A repeated ADD or a second UPDATE/DELETE of
-  an id is fatal because the complete transaction is rejected. Once an operation is drafted,
-  do not revisit it later in the array; merge any missing same-fact detail into that one item.
+  transaction: either every operation applies and the final state fits, or none apply. Listing
+  operations in a different order does not create temporary capacity. Never target one id more
+  than once in a response.
+- ANTI-REPETITION CEILINGS: at most 40 `add` operations, 24 `update` operations, and 8 `delete`
+  operations in one response. These are safety ceilings, never goals. A repeated ADD or a second
+  UPDATE/DELETE of an id is fatal because the complete transaction is rejected. Once an operation
+  is drafted, do not revisit it later in the list; merge any missing same-fact detail into that
+  one item.
 - Before output, perform a turn-by-turn coverage check over NEW SESSION(S): (1) every durable
   event/state/detail has an operation, (2) its exact names, numbers, relations, reasons, and
   time expressions survive, (3) every entry has an explicit subject, (4) every UPDATE targets the
@@ -409,35 +522,40 @@ Rules:
   entry already states that fact, and convert it to an UPDATE of that id or drop it if one does,
   (3) separately scan the displayed RETRIEVED entries themselves (not just your new operations)
   for a pair that already say the same evolving fact -- a real memory system consolidates what it
-  finds redundant, not just what it is about to add: when you find one, UPDATE the entry you are
-  keeping and DELETE the other with `absorbed_into` set, exactly as shown above, (4) separately
+  finds redundant, not just what it is about to add: when you find one, list an UPDATE of the
+  entry you are keeping followed by a DELETE of the other, exactly as shown above, (4) separately
   check whether the RETRIEVED entries, read together with what the NEW evidence just confirmed,
   jointly imply a fact that no single entry states outright -- if so, ADD that induced fact citing
   the confirming NEW SESSION span, exactly as shown above, (5) every cited
   value starts
   with `s` and comes verbatim from a displayed NEW SESSION span_id (memory ids start with `m` and
-  can never be citations), and (6) every operation has exactly the fields required by its schema.
+  can never be citations), and (6) every operation has exactly the fields required by its kind.
 - Check coverage and operation choice once, then emit the transaction without drafting it repeatedly.
 {output_contract}
 - Emit compact single-line JSON. The JSON syntax uses double quotes; avoid decorative quotation
   marks inside `text`. If a literal quote is answer-bearing, escape it as `\\\"` in the string.
-- The typed arrays may contain as many operations as needed. Do not write ids or source_sessions
+- The `operations` list may contain as many items as needed. Do not write ids or source_sessions
   inside `text`; ids for ADD and all provenance metadata are assigned by the environment. The hard
   memory-token budget determines which valid growth can apply within the anti-repetition ceilings.
 - Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic
   fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.
-- TRAINING-FEEDBACK ALIGNMENT: when this response is used for writer learning, the exact JSON
-  transaction you emit is parsed and applied; it is never repaired into a different transaction.
-  Valid outputs are rewarded for improving downstream answer F1 and grounded answer support, and
-  charged for memory-token growth. An invalid transaction receives the configured invalid-output
-  penalty instead of inheriting credit from facts that were already in memory. The trainer appends
-  the exact numeric weights and penalties used by the current run below this task prompt.
+"""
+
+WRITER_TASK_TEMPLATE = """CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total
+in the bank -- only the {shown_entries} most relevant to the new session(s) are shown below as your
+retrieved working set).
+
 RETRIEVED EXISTING MEMORY WORKING SET:
 {memory}
 
 NEW SESSION(S):
 {sessions}
 """
+
+# Backward-compatible reconstruction of the pre-2026-09-16 combined template
+# for tests and external callers. All in-repository writer call sites use the
+# system/data split above.
+WRITER_OPS_TEMPLATE = WRITER_STATIC_RULES + "\n\n" + WRITER_TASK_TEMPLATE
 
 
 def provenance_prefix(sessions: List[dict]) -> str:
@@ -931,7 +1049,7 @@ MAX_ENTRY_HISTORY = 1
 def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     kind = str(new_op.get("update_kind", "progression")).lower()
-    if kind not in ("progression", "correction", "refinement"):
+    if kind not in ("progression", "correction"):
         kind = "progression"
     status = "retracted" if kind == "correction" else "superseded"
     old_version = {
@@ -954,65 +1072,47 @@ _UPDATE_STOP = {
     "with", "now", "new",
 }
 
-def validate_update(
-    old_entry: dict, new_op: dict, *, trust_content_update: bool = False,
-) -> Tuple[bool, str]:
-    """Allow only mechanically provable updates before semantic verification.
+def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
+    """Trust any genuinely new, non-empty UPDATE content.
 
-    Token overlap, stopword tables, and hand-written relation aliases cannot
-    prove that two facts describe the same state/event. A rejected UPDATE is
-    not lost: every caller preserves the proposed fact as a fresh ADD while
-    retaining the old entry. Until a frozen relation-hidden writer audit is
-    wired in, by default only an exact no-op or a number replacement in an
-    otherwise identical syntactic frame is safe to merge automatically.
+    2026-09-16: the old restricted mode (only an exact no-op or a pure
+    numeric-slot change was mechanically provable enough to merge; anything
+    else -- a genuine progression, correction, or refinement -- was
+    rejected and preserved as a disconnected fresh ADD instead) was removed
+    entirely, not just defaulted off, per explicit user direction ("why
+    trust content update is bool? we should never have the option of only
+    like numbers update!! we need real update? so we dont need bool and its
+    always on?"). That restriction made UPDATE nearly useless for any real
+    state change (a job change, a status change, etc all had to go through
+    ADD alongside the now-stale old fact), and keeping it as a togglable
+    flag left a live path back to that behavior.
 
-    ``trust_content_update`` (default False, so existing callers/behavior
-    are unchanged) is the explicit, self-play-consistent alternative to the
-    two options ruled out for this project: an external judge model, and
-    trusting the writer's own ``update_kind`` label (tried before this
-    function existed -- a destructive write could relabel itself
-    "progression" to bypass the safeguard; see the call sites' own history
-    for why ``update_kind`` is never consulted here even now). Instead of
-    adding a second model to verify the writer's own claim, this trusts the
-    ``id`` the writer already had to get right (it must be an addressable,
-    existing entry -- validated by the caller before this function ever
-    runs) plus the writer's own new content, exactly as in the reference
-    "UPDATE enriches/refines/corrects an existing memory_id without
-    removing prior factual information" design this project's own writer
-    prompt already asks for. The "without removing prior information" half
-    of that contract is enforced by every caller: an accepted update is
-    applied via ``merge_structured_entry``, which appends the OLD fact into
-    the entry's own ``history`` (rendered to the solver, never silently
-    dropped) rather than discarding it -- so trusting the content here does
-    not reopen a destructive-overwrite risk, it only changes which updates
-    ever reach that always-preserving apply step instead of being routed to
-    a disconnected fresh ADD.
+    This trusts the ``id`` the writer already had to get right (it must be
+    an addressable, existing entry -- validated by the caller before this
+    function ever runs) plus the writer's own new content, exactly as in
+    the reference "UPDATE enriches/refines/corrects an existing memory_id
+    without removing prior factual information" design this project's own
+    writer prompt already asks for. The "without removing prior
+    information" half of that contract is enforced by every caller: an
+    accepted update is applied via ``merge_structured_entry``, which
+    appends the OLD fact into the entry's own ``history`` (rendered to the
+    solver, never silently dropped) rather than discarding it -- so
+    trusting the content here does not reopen a destructive-overwrite risk.
+
+    An external judge model and trusting the writer's own ``update_kind``
+    label (tried before this function existed -- a destructive write could
+    relabel itself "progression" to bypass the safeguard) were both ruled
+    out for this project; ``update_kind`` is still never consulted here.
     """
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     old_fact, new_fact = old["fact"].strip(), new["fact"].strip()
     old_norm = re.sub(r"\W+", " ", old_fact.lower()).strip()
     new_norm = re.sub(r"\W+", " ", new_fact.lower()).strip()
-    old_words, new_words = old_norm.split(), new_norm.split()
     if old_norm == new_norm:
         return True, "exact_noop"
-    if trust_content_update:
-        if not new_norm:
-            return False, "empty_update_content"
-        return True, "trusted_content_update"
-    if old_norm and old_norm in new_norm and len(new_words) > len(old_words) + 5:
-        return False, "append_consolidation"
-    old_frame = ["<NUM>" if word.isdigit() else word for word in old_words]
-    new_frame = ["<NUM>" if word.isdigit() else word for word in new_words]
-    old_numbers = [word for word in old_words if word.isdigit()]
-    new_numbers = [word for word in new_words if word.isdigit()]
-    if (
-        old_frame == new_frame
-        and old_numbers
-        and new_numbers
-        and old_numbers != new_numbers
-    ):
-        return True, "exact_numeric_slot_update"
-    return False, "semantic_update_requires_audit"
+    if not new_norm:
+        return False, "empty_update_content"
+    return True, "trusted_content_update"
 
 
 def update_retention_score(old_entry: dict, new_op: dict) -> float:
@@ -1290,10 +1390,18 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     ``consolidate`` (a MERGE op combining >=2 existing entries into one,
     later split into these two single-purpose ops). Removed after landing at
     0 usage twice -- val preflight and a full 32-branch self-play run, both
-    zero, even with a front-loaded populated worked example. Manual
-    consolidation via UPDATE + DELETE's optional ``absorbed_into`` (see
-    below) covers the one real case CONSOLIDATE was for, using ops that
-    already have real, validated usage.
+    zero, even with a front-loaded populated worked example.
+
+    2026-09-17: the wire schema itself switched from three separately-
+    bucketed arrays (``add``/``update``/``delete``) to one flat, order-
+    preserving ``operations`` array, each item self-tagged with ``op`` --
+    see WRITER_OPS_JSON_SCHEMA's own comment. DELETE's ``absorbed_into``
+    field (manual UPDATE+DELETE consolidation) is retired in the same
+    change: measured at 0% real usage repeatedly across this project's
+    history. Everything downstream of this parse step (``apply_ops_locally``,
+    reward computation, provenance attachment) already operated on a flat,
+    ordered ``[{"op": ..., ...}, ...]`` list regardless of wire shape, so
+    only this function's own wire-reading section changed.
     """
     diagnostics = {
         "partial": False,
@@ -1321,6 +1429,21 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     # envelopes were removed because the old prompt simultaneously pre-opened
     # <memory_ops>, showed bare-object examples, and asked the model to close
     # the tag. Do not normalize that obsolete envelope here.
+    #
+    # 2026-09-17: real inference-only bootstrap data (three independent
+    # runs, 660+ combined attempts on the untrained base checkpoint) found
+    # one dominant failure shape: an otherwise-complete, correctly-shaped
+    # JSON object with one stray character (86% of cases a `"`) appended
+    # right after the final closing brace. Two mitigations were tried --
+    # a parser that tolerated and stripped the stray character, and asking
+    # the model to wrap the object in an actual JSON string literal to
+    # match what it seemed to be reaching for -- and both were explicitly
+    # rejected by the user as papering over the behavior rather than
+    # fixing it. This parser stays strict with no tolerance of any kind:
+    # writer_output_contract_text's boundary rules (first char `{`, final
+    # char `}`, nothing at all after it) are the actual fix under test; if
+    # they alone do not resolve it on real data, that is real information
+    # about the base checkpoint, not something to route around here.
     if "<" in scope or ">" in scope:
         return reject("unexpected_markup")
 
@@ -1328,34 +1451,29 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         payload = json.loads(scope)
     except (json.JSONDecodeError, TypeError):
         return reject("invalid_json")
-    kinds = ("add", "update", "delete")
     if not isinstance(payload, dict):
         return reject("invalid_top_level_schema")
-    if set(payload) != set(kinds):
+    if set(payload) != {"operations"}:
         return reject("invalid_top_level_schema")
-    if any(not isinstance(payload[kind], list) for kind in kinds):
+    if not isinstance(payload["operations"], list):
         return reject("operations_not_list")
-    raw_operations = [
-        {"op": kind, **raw}
-        for kind in kinds
-        for raw in payload[kind]
-        if isinstance(raw, dict)
-    ]
-    raw_count = sum(len(payload[kind]) for kind in kinds)
+    raw_count = len(payload["operations"])
+    raw_operations = [raw for raw in payload["operations"] if isinstance(raw, dict)]
     if len(raw_operations) != raw_count:
         return reject("operation_not_object", raw_count)
     diagnostics["raw_operations"] = len(raw_operations)
+    kind_counts = Counter(raw.get("op") for raw in raw_operations)
     per_kind_limits = {
         "add": WRITER_MAX_ADD_OPS,
         "update": WRITER_MAX_UPDATE_OPS,
         "delete": WRITER_MAX_DELETE_OPS,
     }
     for kind, limit in per_kind_limits.items():
-        if len(payload[kind]) > limit:
+        if kind_counts.get(kind, 0) > limit:
             return reject(
                 f"too_many_{kind}_operations",
                 raw_count,
-                len(payload[kind]) - limit,
+                kind_counts[kind] - limit,
             )
     # Optional caller-owned guard for hostile external inputs in addition to
     # the authoritative per-kind contract above.
@@ -1377,28 +1495,13 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
             required = {"op", "id"}
         else:
             error = f"operation_{index}_invalid_kind"
-        # delete's `absorbed_into` is optional (manual UPDATE+DELETE
-        # consolidation, see WRITER_OPS_JSON_SCHEMA) -- everything else keeps
-        # the exact-match contract.
-        if error is None and kind == "delete":
-            if set(raw) - required - {"absorbed_into"} or required - set(raw):
-                error = f"operation_{index}_invalid_fields"
-        elif error is None and set(raw) != required:
+        if error is None and set(raw) != required:
             error = f"operation_{index}_invalid_fields"
         if error is None and kind in ("update", "delete") and (
             not isinstance(raw["id"], str)
             or not re.fullmatch(r"m[1-9]\d*", raw["id"])
         ):
             error = f"operation_{index}_invalid_id"
-        if error is None and kind == "delete" and "absorbed_into" in raw:
-            absorbed_into = raw["absorbed_into"]
-            if (
-                not isinstance(absorbed_into, str)
-                or not re.fullmatch(r"m[1-9]\d*", absorbed_into)
-            ):
-                error = f"operation_{index}_invalid_absorbed_into"
-            elif absorbed_into == raw["id"]:
-                error = f"operation_{index}_self_absorbed_into"
         if error is None and kind in ("add", "update"):
             if not isinstance(raw["text"], str) or not raw["text"].strip():
                 error = f"operation_{index}_invalid_text"
@@ -1410,7 +1513,7 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
                 ):
                     error = f"operation_{index}_invalid_spans"
                 elif kind == "update" and raw["update_kind"] not in {
-                    "progression", "correction", "refinement"
+                    "progression", "correction"
                 }:
                     error = f"operation_{index}_invalid_update_kind"
         if error is not None:
@@ -1535,7 +1638,6 @@ def validate_operation_targets(ops: List[dict], addressable_ids) -> str | None:
 def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
                       next_id_start: int, count_tokens=None,
                       entry_token_limit=None, count_entry_tokens=None,
-                      trust_content_update: bool = False,
                       ) -> Tuple[List[dict], int, Dict[str, int]]:
     """Apply ops to a python-side store with the same semantics as memory_server.
 
@@ -1596,9 +1698,7 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
             touched_ids.add(new_id)
         elif op["op"] in ("update", "delete"):
             if op["op"] == "update":
-                valid_update, update_reason = validate_update(
-                    staged[op["id"]], op, trust_content_update=trust_content_update,
-                )
+                valid_update, update_reason = validate_update(staged[op["id"]], op)
                 # update_kind is proposer-controlled metadata, not proof that
                 # two facts describe the same state/event.  Applying this only
                 # to "correction" let an identical destructive write bypass the

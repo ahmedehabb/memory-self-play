@@ -25,6 +25,7 @@ from openai import OpenAI
 
 from quarl.memsp.live_proposer import (
     PROPOSER_SYSTEM,
+    _response_example,
     build_proposer_row,
     candidate_is_explicit_abstention,
     evidence_label_map,
@@ -121,7 +122,22 @@ def prepare(args: argparse.Namespace) -> None:
                 index=0,
                 context_spans=row["evidence_pool"],
             )
-            current_prompt = proposer["prompt"][1]["content"]
+            # 2026-09-16: the JSON schema example used to be the literal
+            # last line of the live task prompt (the position this probe's
+            # answer_first_prompt reorders); it now lives only in the
+            # system message's in-context examples (see live_proposer.py's
+            # SESSION_STATIC_RULES 2026-09-16 comment), no longer abutting
+            # generation. Append a row-accurate schema example (same
+            # helper the live system-prompt examples are built from) back
+            # onto the task text so this probe's technique -- testing the
+            # effect of field order in the model's immediate pre-
+            # generation context -- still has a real terminal example to
+            # reorder, matching what the live prompt used to end with.
+            labels = evidence_label_map(row["evidence_pool"])
+            current_prompt = (
+                proposer["prompt"][1]["content"] + "\n"
+                + _response_example(labels, row["qtype"], row["evidence_pool"])
+            )
             output = {
                 **row,
                 "system_prompt": PROPOSER_SYSTEM,

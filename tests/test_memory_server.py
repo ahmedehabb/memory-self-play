@@ -298,15 +298,16 @@ def test_reseeded_add_does_not_redirect_sibling_update(client):
     assert result["results"][0]["id"] == "m3"
 
     dump = client.post("/dump", json={"episode_id": "restored-add-update"}).json()
+    # UPDATE content is always trusted (2026-09-16): the genuinely new fact
+    # replaces m1's current text directly, with the old fact preserved in
+    # m1's own history rather than split off into a disconnected m4 ADD.
     assert {entry["id"]: entry["fact"] for entry in dump["entries"]} == {
-        "m1": "Alice lives in Berlin",
+        "m1": "Alice moved to Munich",
         "m2": "Bob lives in Paris",
         "m3": "Caroline lives in Rome",
-        # The structural validator cannot safely assume that residence and a
-        # move are the same state. Preserve both instead of adding a brittle
-        # lives/moved alias merely to make this allocator test merge.
-        "m4": "Alice moved to Munich",
     }
+    m1_history = next(e for e in dump["entries"] if e["id"] == "m1")["history"]
+    assert [h["fact"] for h in m1_history] == ["Alice lives in Berlin"]
 
 
 def test_duplicate_explicit_add_id_rejects_transaction_without_overwrite(client):
@@ -644,19 +645,17 @@ def test_update_delete_ops(client):
     eid = r["results"][0]["id"]
     r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": eid, "text": "Alice lives in Munich"}]}).json()
     assert r["ok"] is True
-    assert r["results"][0]["op"] == "add"
-    assert r["results"][0]["preserved_from_update_id"] == eid
-    new_eid = r["results"][0]["id"]
+    # UPDATE content is always trusted (2026-09-16): applied in place, not
+    # redirected to a fresh ADD.
+    assert r["results"][0]["op"] == "update"
+    assert r["results"][0]["id"] == eid
     d = client.post("/dump", json={"episode_id": "e4"}).json()
-    assert [entry["fact"] for entry in d["entries"]] == [
-        "Alice lives in Berlin", "Alice lives in Munich"
-    ]
+    assert [entry["fact"] for entry in d["entries"]] == ["Alice lives in Munich"]
+    assert [h["fact"] for h in d["entries"][0]["history"]] == ["Alice lives in Berlin"]
     r = client.post("/write", json={"episode_id": "e4", "entries": [{"op": "delete", "id": eid}]}).json()
     assert r["ok"] is True
     remaining = client.post("/dump", json={"episode_id": "e4"}).json()["entries"]
-    assert [(entry["id"], entry["fact"]) for entry in remaining] == [
-        (new_eid, "Alice lives in Munich")
-    ]
+    assert remaining == []
     # bad ops
     assert client.post("/write", json={"episode_id": "e4", "entries": [{"op": "update", "id": "nope", "text": "x"}]}).json()["ok"] is False
 
@@ -672,10 +671,9 @@ def test_delete_absorbed_into_preserves_content_in_survivor_history(client):
     m9, m40 = (r["id"] for r in seeded["results"])
     r = client.post("/write", json={
         "episode_id": "absorb-e1",
-        "trust_content_update": True,
         "entries": [
             {
-                "op": "update", "id": m9, "update_kind": "refinement",
+                "op": "update", "id": m9, "update_kind": "progression",
                 "text": "Ravi has been riding his new mountain bike to work most days",
             },
             {"op": "delete", "id": m40, "absorbed_into": m9},
@@ -790,9 +788,17 @@ def test_write_rejects_derive_consolidate_era_fields_with_clear_error(client):
     assert r.status_code == 422
 
 
-def test_update_kind_cannot_bypass_unrelated_update_preservation(client):
-    for update_kind in ("progression", "refinement"):
-        episode = f"update-kind-bypass-{update_kind}"
+def test_update_kind_never_gates_whether_content_is_trusted(client):
+    """update_kind is proposer-controlled metadata, never a trust gate.
+
+    2026-09-16: UPDATE content is always trusted regardless of update_kind
+    (the flag that used to route only "safe" kinds through was removed
+    entirely -- see validate_update's docstring). This pins that every
+    update_kind value applies its content identically in place, so a label
+    can never change whether -- only how the history entry is annotated.
+    """
+    for update_kind in ("progression", "correction"):
+        episode = f"update-kind-{update_kind}"
         created = client.post("/write", json={
             "episode_id": episode,
             "entries": [{
@@ -808,14 +814,16 @@ def test_update_kind_cannot_bypass_unrelated_update_preservation(client):
             }],
         }).json()
         assert result["ok"] is True
-        assert result["results"][0]["op"] == "add"
-        assert result["results"][0]["preserved_from_update_id"] == target
-        facts = [entry["fact"] for entry in client.post(
+        assert result["results"][0]["op"] == "update"
+        assert result["results"][0]["id"] == target
+        entries = client.post(
             "/dump", json={"episode_id": episode}
-        ).json()["entries"]]
-        assert facts == [
-            "Jolene shared a photo of dinner and drinks",
+        ).json()["entries"]
+        assert [entry["fact"] for entry in entries] == [
             "Jolene shared a photo of her notepad",
+        ]
+        assert [h["fact"] for h in entries[0]["history"]] == [
+            "Jolene shared a photo of dinner and drinks",
         ]
 
 
@@ -875,14 +883,18 @@ def test_update_unions_trusted_lineage(client):
         "entries": [{"op": "update", "id": eid, "text": new}],
     }).json()
     assert update["ok"]
-    assert update["results"][0]["op"] == "add"
-    assert update["results"][0]["preserved_from_update_id"] == eid
+    # UPDATE content is always trusted (2026-09-16): applied in place under
+    # the same id, carrying only the NEW text's own provenance -- the OLD
+    # fact's provenance moves into history, never unioned into the live entry.
+    assert update["results"][0]["op"] == "update"
+    assert update["results"][0]["id"] == eid
     entries = client.post("/dump", json={"episode_id": "lineage-update"}).json()["entries"]
-    assert [entry["source_span_ids"] for entry in entries] == [["s1:3"], ["s2:4"]]
+    assert [entry["source_span_ids"] for entry in entries] == [["s2:4"]]
     assert [entry["fact"] for entry in entries] == [
-        "Alice lived in Berlin.", "Alice moved from Berlin to Munich."
+        "Alice moved from Berlin to Munich."
     ]
-    assert all(entry["history"] == [] for entry in entries)
+    assert [h["fact"] for h in entries[0]["history"]] == ["Alice lived in Berlin."]
+    assert [h["source_span_ids"] for h in entries[0]["history"]] == [["s1:3"]]
 
 
 def test_structured_provenance_survives_text_transport(client):
@@ -919,13 +931,17 @@ def test_correction_marks_old_claim_retracted(client):
         }],
     }).json()
     assert correction["ok"]
-    assert correction["results"][0]["op"] == "add"
-    assert correction["results"][0]["preserved_from_update_id"] == eid
+    # UPDATE content is always trusted (2026-09-16): applied in place under
+    # the same id; a "correction" update_kind marks the superseded fact
+    # "retracted" in history rather than "superseded".
+    assert correction["results"][0]["op"] == "update"
+    assert correction["results"][0]["id"] == eid
     entries = client.post("/dump", json={"episode_id": "correction"}).json()["entries"]
     assert [entry["fact"] for entry in entries] == [
-        "Alice lives in Berlin.", "Alice has always lived in Munich."
+        "Alice has always lived in Munich."
     ]
-    assert all(entry["history"] == [] for entry in entries)
+    assert [h["fact"] for h in entries[0]["history"]] == ["Alice lives in Berlin."]
+    assert [h["status"] for h in entries[0]["history"]] == ["retracted"]
 
 
 def test_per_episode_budget_override(client):
@@ -996,11 +1012,13 @@ def test_conflicting_content_fields_still_rejects_atomically(client):
 def test_repeated_target_skips_only_the_conflicting_op(client):
     # Changed 2026-09-02: a repeated/conflicting target id used to reject
     # the WHOLE transaction; it now drops only the later, conflicting op.
-    # Here the UPDATE's new text isn't a same-frame numeric edit, so
-    # validate_update preserves it as a fresh ADD rather than an in-place
-    # edit (unrelated to this fix) -- "m1" still counts as touched by that
-    # attempt, so the sibling DELETE of "m1" is the one skipped as
-    # conflicting.
+    # The id-conflict check (validate_operation_targets) is purely
+    # reference-based -- any op targeting "m1" twice conflicts regardless
+    # of whether the UPDATE is later applied in place or preserved as a
+    # fresh ADD -- so "m1" still counts as touched by the UPDATE, and the
+    # sibling DELETE of "m1" is the one skipped as conflicting. UPDATE
+    # content is always trusted (2026-09-16), so the UPDATE applies to m1
+    # in place rather than landing as a second entry.
     assert client.post("/write", json={
         "episode_id": "repeated-target", "entries": ["original"],
     }).json()["ok"]
@@ -1016,7 +1034,8 @@ def test_repeated_target_skips_only_the_conflicting_op(client):
         {"op": "delete", "id": "m1", "reason": "conflicting_target_id"}
     ]
     dump = client.post("/dump", json={"episode_id": "repeated-target"}).json()
-    assert {entry["fact"] for entry in dump["entries"]} == {"original", "first update"}
+    assert {entry["fact"] for entry in dump["entries"]} == {"first update"}
+    assert [h["fact"] for h in dump["entries"][0]["history"]] == ["original"]
 
 
 @pytest.mark.parametrize("field,value", [

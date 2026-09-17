@@ -122,13 +122,17 @@ def test_temporal_prompt_prints_the_whole_session_as_semantically_citable():
     row = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context
     )
+    # 2026-09-16: the output-contract JSON now lives in the system message
+    # -- see SESSION_STATIC_RULES's comment in live_proposer.py. Check the
+    # combined system+task text the model actually sees.
     prompt = row["prompt"][1]["content"]
+    full = row["prompt"][0]["content"] + prompt
     for turn in new[0]["turns"]:
         assert turn["text"] in prompt
     for label in evidence_label_map(citable):
         assert f"[{label} |" in prompt
     assert "[-- |" not in prompt
-    assert '"evidence_ids"' in prompt
+    assert '"evidence_ids"' in full
 
 
 def test_temporal_prompt_demonstrates_shared_natural_date_style():
@@ -136,10 +140,14 @@ def test_temporal_prompt_demonstrates_shared_natural_date_style():
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "temporal", random.Random(0), memory_entries=memory
     )
-    prompt = build_proposer_row(
+    # 2026-09-16: QTYPE_GENERATION_RULES["temporal"] moved into the row's
+    # SYSTEM message -- see SESSION_STATIC_RULES's comment in
+    # live_proposer.py. Check the combined system+task text.
+    row = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0,
         context_spans=context,
-    )["prompt"][1]["content"]
+    )
+    prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
 
     assert '"answer":"16 December 2022"' in prompt
     assert 'not an ISO/numeric rewrite such as "2022-12-16"' in prompt
@@ -170,18 +178,25 @@ def test_prior_attempt_questions_shown_without_restricting_citability():
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "temporal", random.Random(0), memory_entries=memory
     )
-    baseline_prompt = build_proposer_row(
+    baseline_row = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
-    )["prompt"][1]["content"]
-    retry_prompt = build_proposer_row(
+    )
+    baseline_prompt = baseline_row["prompt"][1]["content"]
+    retry_row = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
         prior_attempt_questions=["When did Nia return?", "When did Dave move?"],
-    )["prompt"][1]["content"]
+    )
+    retry_prompt = retry_row["prompt"][1]["content"]
 
     assert "ALREADY PROPOSED THIS ROUND" in retry_prompt
     assert "When did Nia return?" in retry_prompt
     assert "When did Dave move?" in retry_prompt
-    assert "genuinely different question" in retry_prompt
+    # 2026-09-16: the static "choose something different" instruction lives
+    # in the system message (SESSION_STATIC_RULES) -- see its comment in
+    # live_proposer.py.
+    assert "genuinely different fact, time, or relation" in (
+        retry_row["prompt"][0]["content"] + retry_prompt
+    )
     # every turn shown in the baseline prompt is still shown, unrestricted
     for turn in new[0]["turns"]:
         assert turn["text"] in retry_prompt
@@ -197,10 +212,14 @@ def test_session_prompt_forbids_unsupported_premises_and_photo_wrappers():
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "single_hop", random.Random(0), memory_entries=memory
     )
-    prompt = build_proposer_row(
+    # 2026-09-16: QTYPE_GENERATION_RULES["single_hop"] moved into the row's
+    # SYSTEM message -- see SESSION_STATIC_RULES's comment in
+    # live_proposer.py. Check the combined system+task text.
+    row = build_proposer_row(
         "s2::k1j1", "s2", "single_hop", citable, index=0,
         context_spans=context,
-    )["prompt"][1]["content"]
+    )
+    prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
     assert "unsupported premise" in prompt
     assert 'Omit redundant wrappers such as "a photo of"' in prompt
 
@@ -233,7 +252,9 @@ def test_proposer_prompt_requires_its_assigned_coverage_label():
     prompt = row["prompt"][1]["content"]
     labels = evidence_label_map(citable)
     required_label = next(label for label, span_id in labels.items() if span_id == "s2:5")
-    assert f"COVERAGE TARGET:" in prompt
+    # 2026-09-16: renamed from "COVERAGE TARGET:" to "REQUIRED EVIDENCE
+    # LABELS:" -- see _coverage_requirement's call site in live_proposer.py.
+    assert "REQUIRED EVIDENCE LABELS:" in prompt
     assert f"[{required_label}]" in prompt
     assert row["extra_info"]["required_evidence_ids"] == ["s2:5"]
 

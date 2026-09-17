@@ -50,10 +50,6 @@ from verl.workers.rollout.schemas import (
 from verl.workers.rollout.sglang_rollout.sglang_rollout import SGLangRollout
 from verl.workers.rollout.sglang_rollout.utils import broadcast_pyobj
 
-from quarl.memsp.multihop_search_proposer import (
-    MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH,
-    MULTIHOP_COMPOSE_FINAL,
-)
 from quarl.memsp.scoring import is_valid_search_query, mask_native_thinking
 from quarl.utils.chat_template import QuarkChatTemplate as QSCT
 from quarl.worker.rollout.schema import QuarkAsyncRolloutRequest
@@ -64,88 +60,40 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 QUARK_SEARCH_DETECTOR_NAME = "quark-search"
 
-# A multi-hop proposer remains one continuous, single-reward trajectory, but
-# each turn has one legal surface form.  Guided decoding prevents an EOS after
-# prose such as "I will search again" from silently ending the trajectory.
+# 2026-09-16: guided (grammar-constrained) decoding for the multi-hop
+# proposer -- MULTIHOP_SEARCH_ACTION_REGEX below forcing every search turn
+# into exactly <think>...</think><search>...</search>, and a JSON-schema
+# lock forcing the third turn straight to a final answer -- REMOVED per
+# explicit user direction: "i dont want any enforcing across the whole
+# project!!". This was the only guided-decoding usage anywhere in this
+# file; solver rows (and every other role) were never grammar-constrained,
+# and real diagnosis (program.md 2026-09-16) tied it directly to the
+# qproposer_grad_norm/KL instability that showed up starting wave 4 (this
+# mechanism landed 2026-09-08/11): PPO's policy-gradient loss is computed
+# over every assistant token including the ones the grammar mask forced,
+# not the ones the model's own unconstrained distribution actually favored
+# -- verl's log-prob recompute (dp_actor.py::_forward_micro_batch) is a
+# plain softmax over the realized tokens with no awareness that SGLang's
+# regex/json_schema forced some of them, so a structurally-mandatory token
+# the model's own distribution considered unlikely produced a
+# disproportionately large loss/gradient purely from being forced, not
+# from anything the model was actually choosing. The multi-hop row now
+# uses the exact same unconstrained sampling as every other role.
 #
-# 2026-09-12: the original bare-tag-only version of this regex (no <think>
-# allowed at all before the forced <search>) had a real, measured cost: real
-# v30a+v30b data showed 28/38 cross_time_source_contract failures (11.7% of
-# ALL candidates) cited zero current-session ids -- a clean pair of two
-# historical facts, current side never chosen. Added a mandatory <think>
-# block before the search tag on the theory that the model needed somewhere
-# to record which current fact it was choosing, or it would forget by
-# COMPOSE time.
-#
-# 2026-09-12 (later): that specific theory is FALSIFIED by real v32a+v32b
-# data. With a 20-300 char cap, 83.6% of think blocks (107/128 sampled)
-# hit the length limit and got cut off mid-sentence in generic boilerplate
-# ("Okay, let's tackle this step by step...") before ever naming a current
-# id -- yet 100% of those same cases (107/107) still correctly cited a
-# valid current id in the final answer anyway. The current session stays
-# visible in the prompt for the whole trajectory, so the model can (and
-# evidently does) just re-derive a fitting current fact at COMPOSE time
-# regardless of whether it "committed" to one early -- the intended
-# recall mechanism was never actually load-bearing. What IS real: pooled
-# missing-current failures fell to 1/240 (0.4%) with this change in place,
-# REAL YIELD kept climbing across v30->v31->v32 (13.8%->20.4%->25.0%, the
-# best of the session), and v31 (unmodified code) also happened to show
-# 0% missing-current by chance -- so causal attribution to THIS specific
-# mechanism remains unproven, but the aggregate outcome with it in place
-# has not regressed and REAL YIELD specifically has kept improving. Kept
-# rather than reverted on that basis (removing a change coincident with
-# the best results of the session, on the strength of disproving one
-# specific hypothesized mechanism alone, would be overcorrecting) --  but
-# fixed the one unambiguous, mechanism-independent bug: the 300-char cap
-# was truncating the vast majority of think blocks mid-sentence, which is
-# objectively wasteful regardless of whether the content matters. Raised
-# to 20-600 so a genuine thought (even a boilerplate one) can complete.
-# See program.md 2026-09-12.
-MULTIHOP_SEARCH_ACTION_REGEX = (
-    r"<think>[^<>]{20,600}</think><search>[^<>\r\n]{1,150}</search>"
-)
-MULTIHOP_FINAL_JSON_SCHEMA = json.dumps({
-    "type": "object",
-    "properties": {
-        "question": {"type": "string"},
-        "answer": {"type": "string"},
-        "evidence_ids": {
-            "type": "array",
-            "items": {"type": "string"},
-            "uniqueItems": True,
-        },
-    },
-    "required": ["question", "answer", "evidence_ids"],
-    "additionalProperties": False,
-})
-
-
-def multihop_state_sampling_params(base: dict, search_count: int) -> dict:
-    """Return request-local guided decoding for one multi-hop state.
-
-    States zero and one emit search calls; state two emits the final JSON.
-    The shared sampling dictionary is never mutated, so solver and all other
-    proposer rows retain their existing behavior and search budget.
-    """
-    params = dict(base)
-    for grammar_key in ("regex", "json_schema", "ebnf", "structural_tag"):
-        params.pop(grammar_key, None)
-    requested = int(params.get("max_new_tokens", 1024))
-    if search_count < 2:
-        params["regex"] = MULTIHOP_SEARCH_ACTION_REGEX
-        # 2026-09-12: was 192 (bare search tag alone), then 448 (a 300-char
-        # think cap) -- real v32a+v32b data showed even 448 wasn't enough:
-        # 83.6% of think blocks hit the 300-char regex ceiling and were cut
-        # off mid-sentence before saying anything substantive, purely
-        # because the CAP was reached, not because 448 tokens ran out (the
-        # regex, not this budget, was the binding constraint at 300 chars).
-        # Raised the regex's own cap to 600 chars; sized this budget with
-        # matching headroom.
-        params["max_new_tokens"] = min(requested, 768)
-    else:
-        params["json_schema"] = MULTIHOP_FINAL_JSON_SCHEMA
-        params["max_new_tokens"] = min(requested, 1024)
-    return params
+# The real problem the forcing was built to solve (58.8% of candidates
+# guessing an answer from world knowledge before ever searching, under the
+# old single-shot prompt) is handled instead by (a) keeping the two-state
+# CONVERSATION structure below -- telling the model what matters right now
+# via an ordinary injected message, not a token-level mask, is legitimate
+# prompting, not enforcement -- and (b) multihop_search_reward_contract()
+# already states plainly, in the model's own prompt, that at least one
+# real search is required before finalizing. A mechanical, reward-level
+# check mirroring solver_search_evidence_valid() (quarl/memsp/scoring.py --
+# a post-hoc check that a real search occurred, feeding the existing
+# invalid-candidate reward penalty, never a generation-time block) is the
+# right next step to make that consequence real rather than only stated;
+# tracked separately rather than folded into this change. See program.md
+# 2026-09-16.
 
 
 def restore_confirmed_matched_stop(output: dict) -> dict:
@@ -351,16 +299,11 @@ class QuarkFunctionCallParser(FunctionCallParser):
 
 class QuarkSGLangRollout(SGLangRollout):
     def generate_sequences(self, prompts: DataProto, **kwargs) -> DataProto:
-        """Forward an optional trainer-selected grammar to SGLang.
+        """Forward only the trainer-selected per-role token cap to SGLang.
 
-        The upstream worker API does not accept per-call rollout kwargs, but
-        DataProto metadata survives dispatch.  Reading the schema here keeps
-        the constraint request-scoped instead of mutating shared sampling
-        parameters that would leak into solver/qproposer generation.
+        MemSP deliberately uses unconstrained generation for every role; a
+        schema or regex must never be forwarded as a decoding grammar.
         """
-        json_schema = prompts.meta_info.get("json_schema")
-        if json_schema is not None:
-            kwargs = {**kwargs, "json_schema": json_schema}
         max_new_tokens = prompts.meta_info.get("max_new_tokens")
         if max_new_tokens is not None:
             kwargs = {**kwargs, "max_new_tokens": int(max_new_tokens)}
@@ -720,20 +663,12 @@ class QuarkSGLangRollout(SGLangRollout):
                     for tool_call, (resp, reward, metrics) in zip(parsed_tool_calls, tool_call_results):
                         _req.update_metrics(metrics, tool_call.function.name)
                     if _mh_is_multihop:
-                        # 2026-09-11: unconditionally enter the COMPOSE state
-                        # after a real search response -- not a correction,
-                        # a normal state transition every multi_hop
-                        # trajectory takes. First search -> one required
-                        # coverage search; second search -> final JSON.
-                        # See the module-level comment above and program.md
-                        # 2026-09-11.
+                        # The post-search choice rules live once in SYSTEM.
+                        # A tool result is new data and is sufficient to resume
+                        # generation; injecting another user instruction here
+                        # would duplicate the rules and violate the role/data
+                        # boundary used by every MemSP prompt.
                         _mh_search_count += 1
-                        _mh_compose_message = (
-                            MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH
-                            if _mh_search_count == 1
-                            else MULTIHOP_COMPOSE_FINAL
-                        )
-                        _req.add_user_message(self.processing_class, _mh_compose_message)
                     if len(_req.input_ids) >= self.config.max_model_len:
                         finish_reason_type = FinishReasonTypeEnum.STOP
                         break
@@ -765,15 +700,12 @@ class QuarkSGLangRollout(SGLangRollout):
                     )
                 # Track vLLM generation time
                 vllm_start = time.time()
-                turn_sampling_params = (
-                    multihop_state_sampling_params(
-                        request_sampling_params, _mh_search_count
-                    )
-                    if _mh_is_multihop
-                    else request_sampling_params
-                )
+                # 2026-09-16: multi-hop rows used to get request-local guided
+                # decoding here (see the module-level comment above for why
+                # that was removed); every role now generates under the same
+                # unconstrained request_sampling_params.
                 output = await self._handle_engine_call(
-                    _req, turn_sampling_params, image_data=image_data
+                    _req, request_sampling_params, image_data=image_data
                 )
                 vllm_time += time.time() - vllm_start
 

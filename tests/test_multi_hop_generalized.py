@@ -170,7 +170,11 @@ def test_multihop_prompt_has_one_pool_and_no_relation_taxonomy():
     row = build_proposer_row(
         "w", "stream", "multi_hop", spans, 0, context_spans=spans,
     )
-    prompt = row["prompt"][1]["content"]
+    # 2026-09-16: static rules/output-contract JSON now live in the system
+    # message (only per-call data is in the task message) -- see
+    # SESSION_STATIC_RULES's comment in live_proposer.py. Check the
+    # combined system+task text the model actually sees.
+    prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
     assert "CURRENT EVIDENCE BUNDLE:" not in prompt
     assert "RETRIEVED HISTORICAL EVIDENCE:" not in prompt
     assert "relation label" not in prompt
@@ -344,9 +348,13 @@ def test_multihop_prompt_requires_minimal_complete_answers_without_length_cap():
     # only inspects prompt wording, so mark one fixture turn historical rather
     # than constructing an impossible current-only multi-hop prompt.
     spans[-1] = {**spans[-1], "source_kind": "historical"}
-    prompt = build_proposer_row(
+    # 2026-09-16: QTYPE_GENERATION_RULES["multi_hop"] moved into the row's
+    # SYSTEM message -- see SESSION_STATIC_RULES's comment in
+    # live_proposer.py. Check the combined system+task text.
+    row = build_proposer_row(
         "w", "stream", "multi_hop", spans, 0, context_spans=spans,
-    )["prompt"][1]["content"]
+    )
+    prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
     assert "120 characters" not in prompt
     normalized_prompt = " ".join(prompt.casefold().split())
     assert "do not shorten a specific answer" in normalized_prompt

@@ -79,6 +79,19 @@ class EpisodeStore:
         # bank size and search volume both grow. Only entries whose text
         # actually changed since the last search need re-embedding.
         self.dense_cache: Dict[str, tuple] = {}  # id -> (text, embedding)
+        # 2026-09-16: same rationale as dense_cache, for BM25's tokenization
+        # step. /search used to re-tokenize (regex word-split, every entry)
+        # on every single call regardless of whether the bank changed since
+        # the last search -- negligible per call, but real CPU cost under a
+        # burst of concurrent search calls against a large bank (measured:
+        # this exact cost pattern contributed to memory_server request
+        # queueing past the client's 90s read-timeout under a ~1500-
+        # trajectory generation burst, killing two real training runs).
+        # BM25Okapi's own corpus-wide IDF/avgdl statistics still can't be
+        # cached (rank_bm25 has no incremental-update API), so this only
+        # removes the tokenization cost, not the full rebuild -- still a
+        # real, safe win with no correctness change.
+        self.bm25_token_cache: Dict[str, tuple] = {}  # id -> (text, tokens)
         # /search runs as a sync FastAPI route, which Starlette executes in a
         # threadpool -- concurrent requests for the SAME episode_id (e.g.
         # parallel writer/solver branches) can genuinely overlap. Reads of
@@ -125,7 +138,13 @@ class WriteEntry(BaseModel):
     source_span_ids: List[str] = Field(default_factory=list)
     history: List[dict] = Field(default_factory=list)
     storage_kind: Optional[Literal["semantic", "lossless_source_ledger"]] = None
-    update_kind: Literal["progression", "correction", "refinement"] = "progression"
+    # 2026-09-17: "refinement" retired -- it was never demonstrated anywhere
+    # in the writer's own prompt (only "progression" ever appeared in
+    # examples) and was behaviorally identical to "progression" downstream
+    # (merge_structured_entry only branches on "correction" vs everything
+    # else) -- pure undemonstrated choice surface, per explicit user
+    # direction ("i dont want anything not grounded").
+    update_kind: Literal["progression", "correction"] = "progression"
     # delete-only, optional: names a surviving id this entry's content is
     # fully covered by (typically because a sibling UPDATE in the same
     # transaction just rewrote that entry to include it). Lets the writer
@@ -168,16 +187,16 @@ class WriteRequest(BaseModel):
     # e.g. streaming validation replaying a trained writer's final bank) may
     # set an explicit id or history -- a live writer commit never should.
     reconstruction_write: bool = False
-    # Default (False): only an exact no-op or a pure numeric-slot change is
-    # trusted to apply an UPDATE destructively; anything else is preserved as
-    # a disconnected fresh ADD (see validate_update's docstring for the full
-    # history -- an external judge and trusting the writer's own update_kind
-    # label were both explicitly ruled out; this flag was chosen instead).
-    # When True, any UPDATE with a genuinely different, non-empty new fact is
-    # trusted and applied via merge_structured_entry, which always preserves
-    # the OLD fact in the entry's own history (rendered to the solver, never
-    # silently dropped) rather than discarding it.
-    trust_content_update: bool = False
+    # 2026-09-16: trust_content_update removed as a request field entirely
+    # (was a bool toggling between trusting genuinely new UPDATE content vs.
+    # a restricted numeric-slot-only mode) per explicit user direction ("why
+    # trust content update is bool? we should never have the option of only
+    # like numbers update!! we need real update? so we dont need bool and
+    # its always on?"). Any UPDATE with a genuinely different, non-empty new
+    # fact is now always trusted and applied via merge_structured_entry,
+    # which always preserves the OLD fact in the entry's own history
+    # (rendered to the solver, never silently dropped) rather than
+    # discarding it -- see validate_update's docstring in stage2_prompts.py.
 
 
 class EpisodeRequest(BaseModel):
@@ -548,15 +567,11 @@ def write(req: WriteRequest):
                         "error": "update history is server-owned",
                     })
                 operation = e.model_dump()
-                valid_update, update_reason = validate_update(
-                    staged[e.id], operation,
-                    trust_content_update=req.trust_content_update,
-                )
+                valid_update, update_reason = validate_update(staged[e.id], operation)
                 # The writer chooses update_kind, so it cannot be a security
                 # boundary for destructive replacement.  Preserve every update
                 # that fails the same-event/state structural check, regardless
-                # of whether it was labeled correction, progression, or
-                # refinement.
+                # of whether it was labeled correction or progression.
                 preserve_as_add = not valid_update
                 if not preserve_as_add:
                     staged[e.id] = merge_structured_entry(staged[e.id], operation)
@@ -763,6 +778,24 @@ def _cached_entry_embeddings(store, ids, texts):
         return [store.dense_cache[eid][1] for eid in ids]
 
 
+def _cached_bm25_document_tokens(store, ids, texts, has_timestamp_flags):
+    """Return one BM25 token list per id, retokenizing only entries whose
+    text changed (or that were never tokenized) since the last call. Mirrors
+    _cached_entry_embeddings's own change-detection pattern exactly."""
+    with store.cache_lock:
+        to_tokenize_idx = [
+            i for i, (eid, text) in enumerate(zip(ids, texts))
+            if store.bm25_token_cache.get(eid, (None, None))[0] != text
+        ]
+        for i in to_tokenize_idx:
+            tokens = _bm25_document_tokens(texts[i], has_timestamp_flags[i])
+            store.bm25_token_cache[ids[i]] = (texts[i], tokens)
+        stale = set(store.bm25_token_cache) - set(ids)
+        for eid in stale:
+            del store.bm25_token_cache[eid]
+        return [store.bm25_token_cache[eid][1] for eid in ids]
+
+
 @app.post("/search")
 def search(req: SearchRequest):
     from rank_bm25 import BM25Okapi
@@ -786,12 +819,25 @@ def search(req: SearchRequest):
 
     ids = list(entries)
     texts = [solver_view(entries[i]) for i in ids]
-    document_tokens = [
-        _bm25_document_tokens(t, bool(entries[i].get("source_sessions")))
-        for i, t in zip(ids, texts)
-    ]
-    document_token_sets = [set(tokens) for tokens in document_tokens]
-    bm25 = BM25Okapi(document_tokens)
+
+    # BM25 (tokenization, corpus-wide IDF/avgdl statistics, and per-query
+    # scoring) is only ever read below when backend is "bm25" (the eligibility
+    # filter) or "hybrid" (score blending) -- for "dense" its result is
+    # computed then immediately discarded (`scores` gets unconditionally
+    # overwritten). The real deployed tool config is dense-only, so this used
+    # to be 100% wasted CPU work on every single search call -- a real
+    # contributor to memory_server request queueing under concurrent load
+    # (measured: this exact throughput pattern killed two real training runs
+    # via the client's 90s read-timeout). Skip it entirely when not needed.
+    bm25 = None
+    document_token_sets = None
+    if req.backend in ("bm25", "hybrid"):
+        has_timestamp_flags = [bool(entries[i].get("source_sessions")) for i in ids]
+        document_tokens = _cached_bm25_document_tokens(
+            store, ids, texts, has_timestamp_flags
+        )
+        document_token_sets = [set(tokens) for tokens in document_tokens]
+        bm25 = BM25Okapi(document_tokens)
 
     entry_embeddings = None
     if req.backend in ("dense", "hybrid"):
@@ -805,7 +851,7 @@ def search(req: SearchRequest):
         if not query_tokens:
             resp.append([])
             continue
-        bm25_scores = bm25.get_scores(query_tokens)
+        bm25_scores = bm25.get_scores(query_tokens) if bm25 is not None else None
         scores = bm25_scores
         if req.backend in ("dense", "hybrid"):
             # The client (quarl/tool/memory_tool.py) is responsible for

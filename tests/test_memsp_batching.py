@@ -8,6 +8,7 @@ import pytest
 
 from quarl.memsp.batching import (
     align_question_groups,
+    cluster_duplicate_pairs,
     last_active_role,
     select_diverse_questions,
     select_unique_questions,
@@ -15,6 +16,19 @@ from quarl.memsp.batching import (
     solver_metrics_by_qtype,
 )
 from quarl.memsp.stage2_prompts import retrieve_entries_multiquery
+
+
+def test_cluster_duplicate_pairs_merges_transitive_chains_order_independently():
+    # i-j and j-k flagged separately must still merge into one 3-way cluster
+    # (the real case: three paraphrases of the same fact, each pair judged
+    # SAME independently, not necessarily every pair explicitly checked).
+    forward = cluster_duplicate_pairs([(0, 1), (1, 2), (5, 6)])
+    backward = cluster_duplicate_pairs([(5, 6), (1, 2), (0, 1)])
+    assert sorted(forward) == sorted(backward) == [[0, 1, 2], [5, 6]]
+
+
+def test_cluster_duplicate_pairs_empty_input_returns_no_clusters():
+    assert cluster_duplicate_pairs([]) == []
 
 
 def test_post_gate_selection_balances_qtypes_and_evidence_before_refill():

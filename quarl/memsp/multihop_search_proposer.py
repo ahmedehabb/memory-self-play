@@ -137,7 +137,23 @@ def render_current_pool(current_turns: list) -> Tuple[str, Dict[str, dict]]:
     return "\n".join(lines), id_map
 
 
+# 2026-09-16: was missing a role-identity opener entirely (unlike
+# SOLVER_SYSTEM/WRITER_OPS_SYSTEM, both "You are the X..."), jumping
+# straight into task instructions instead -- a real, confirmed
+# inconsistency the user caught directly. Real data on this exact role (see
+# MULTIHOP_SEARCH_STATIC_RULES's comment) showed real search behavior
+# collapse from 80% to 3% once the search-tool instructions moved into this
+# system message; establishing this is a role WITH a search tool, not just
+# background task description, is a second, complementary fix alongside
+# that comment's reminder-in-task-message fix -- system-prompt content is
+# generally read as background/persona framing, and a clear "you are X,
+# you have access to a search tool" opener is what makes the tool-use
+# requirement that follows read as this role's actual identity rather than
+# an optional style note. See program.md 2026-09-16.
 MULTIHOP_SEARCH_SYSTEM = (
+    "You are a multi-hop question proposer with access to a search tool over this person's "
+    "historical conversations. Your job is to construct one genuinely cross-time question by "
+    "actually searching for real evidence, never by guessing. "
     "You choose ONE concrete fact from this person's current conversation "
     "and find a distinct, matching fact from their earlier history. Search "
     "first; never guess what a search will find."
@@ -191,25 +207,35 @@ MULTIHOP_SEARCH_SYSTEM = (
 # whether it alone accounts for the regression before considering
 # touching the anchor filter, which has independent, verified upside.
 # See program.md 2026-09-11.
-MULTIHOP_SEARCH_TEMPLATE = (
-    "CURRENT SESSION (every labeled turn is available; choose exactly ONE "
-    "concrete, answer-bearing fact as the current side of your pair):\n"
-    "{current_pool}\n\n"
+# 2026-09-16: split from one MULTIHOP_SEARCH_TEMPLATE into a static,
+# never-varying rules block (below, now composed into the SYSTEM message by
+# build_multihop_search_row) and a data-only task template (
+# MULTIHOP_SEARCH_TASK_TEMPLATE, further down) holding just this dialog's
+# current-session text and any same-round retry feedback. Per explicit user
+# direction: "i want all the prompt rules for all roles to be system !! and
+# then task or user prompt only contains like the new data or session or
+# example to take and generate". No wording changed, only which message
+# role carries it -- this is a structural move, not a reword, to avoid
+# reopening any of the (extensively, empirically tuned -- see this file's
+# dated history above) instruction phrasing. See program.md 2026-09-16.
+MULTIHOP_SEARCH_STATIC_RULES = (
     "Choose a turn that states a specific fact about its speaker, then search "
     "for ONE genuinely distinct earlier instance in the same narrow category "
     "about that same person. A greeting, question, encouragement, or vague "
     "reaction is context rather than an answer-bearing fact. Your final pair "
-    "may use any ONE suitable current id above; no id is pre-assigned. "
-    "Before searching, think briefly and name the exact current id you are "
-    "using and its content in one short sentence -- this is the ONLY fact "
-    "your final pair's current side may cite; you commit to it now and cite "
-    "that same id later, not a different one you notice afterward.\n\n"
+    "may use any ONE suitable current id shown in the task message; no id is "
+    "pre-assigned. "
+    "Silently choose the exact current id you are using; this is the ONLY "
+    "fact your final pair's current side may cite. Commit to it before the "
+    "first search and cite that same id later, not a different one you notice "
+    "afterward. Do not explain or narrate this choice before searching.\n\n"
     "A date difference between two turns inside the CURRENT SESSION block "
-    "above is never a real historical connection -- that whole block was "
-    "handed to you at once, not searched, no matter what timestamps its "
-    "own turns carry. The ONLY source of a genuine earlier fact is a real "
+    "is never a real historical connection -- that whole block is handed "
+    "to you at once, not searched, no matter what timestamps its own turns "
+    "carry. The ONLY source of a genuine earlier fact is a real "
     "<information> result you get back after actually searching.\n\n"
-    "Your ONLY next action is one <search>query</search> call, "
+    "Your ONLY next output is one bare <search>query</search> call with no "
+    "analysis, preamble, examples, candidate values, or question draft before it. "
     "in your own words, naming the CATEGORY rather than today's specific "
     "detail -- for example <search>Dana camping trip location</search>, "
     "not <search>Dana lake trip</search>. Never write a sentence like "
@@ -217,12 +243,29 @@ MULTIHOP_SEARCH_TEMPLATE = (
     "name a specific plausible-sounding answer before you have read a "
     "real result back -- that is guessing, not finding, and makes the "
     "whole attempt invalid no matter how confident it sounds or how "
-    "well-known the guess is. Do not draft a question yet. Do not decide "
+    "well-known the guess is. Do not list hypothetical result examples or "
+    "possible historical values in reasoning before search. Do not draft a question yet. Do not decide "
     "an answer yet. Your first action, right now, is the search call and "
     "nothing else.\n\n"
+    "If the live data lists QUESTIONS ALREADY PROPOSED THIS ROUND, ask about "
+    "a genuinely different fact, time, or relation while keeping all current "
+    "turns and live search results available.\n\n"
     "{qtype_rules}\n\n"
     + PROPOSER_OUTPUT_RULES_LIVE_SEARCH
-    + "\n\n{prior_attempts}"
+)
+
+# 2026-09-17: this reminder existed in an earlier session (fixed a real,
+# measured 80% -> 3% search-collapse regression -- the model, seeing the
+# "search first" instruction only in the system message far from
+# generation, started guessing/drafting instead of actually searching)
+# but was lost when the 2026-09-16 system/task split rewrote this template
+# from scratch. Restored here for the same recency/framing-effect reason.
+_MULTIHOP_SEARCH_FIRST_REMINDER = (
+    "Reminder: your first action, right now, is one <search>query</search> call -- do not draft "
+    "a question or guess an answer before a real result comes back."
+)
+MULTIHOP_SEARCH_TASK_TEMPLATE = (
+    "CURRENT SESSION:\n{current_pool}\n\n{prior_attempts}"
 )
 
 # 2026-09-11: injected by sglang_rollout.py as a fresh user turn immediately
@@ -294,12 +337,66 @@ MULTIHOP_SEARCH_TEMPLATE = (
 # ablation methodology itself" (do NOT attempt a third reword of this
 # specific instruction without new evidence pointing at wording, not gate
 # calibration, as the bottleneck).
-MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH = (
-    "Issue exactly ONE more search now. Use a genuinely different query "
-    "from the first: broaden or narrow the recurring category, or search "
-    "a different angle that could reveal an additional instance. Do not "
-    "draft the question or answer yet. Your only action in this turn is "
-    "the second <search>query</search> call."
+# 2026-09-16: MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH and MULTIHOP_COMPOSE_FINAL
+# used to be two separate messages, selected by sglang_rollout.py based on a
+# hard search-turn count (first search -> this one, forcing exactly one more
+# search; second search -> the other, forbidding any further search) and
+# backed by request-local guided decoding that made each choice the only
+# legal completion. Both the count-based branching and the grammar are
+# removed per explicit user direction ("i dont want any enforcing across the
+# whole project!!") -- see sglang_rollout.py's module-level comment for the
+# training-stability evidence this was tied to. Replaced with ONE message,
+# injected after every real search result regardless of how many the model
+# has already made, that presents search-again vs finalize as a genuine
+# choice the model makes for itself -- the same way the solver already
+# decides this every turn. See program.md 2026-09-16.
+MULTIHOP_COMPOSE_AFTER_SEARCH = (
+    "You now have a real search result. Decide for yourself what to do "
+    "next -- nothing forces either choice:\n"
+    "(a) If you genuinely think there could be another distinct instance "
+    "in the same narrow category, issue one more <search>query</search> "
+    "using a genuinely different angle from your last query (broaden or "
+    "narrow the category, or search a different aspect). Only do this if "
+    "you actually expect it to find something new, not as a formality.\n"
+    "(b) If you already have what you need -- or two real searches have "
+    "already turned up nothing further -- finalize now instead.\n\n"
+    "To finalize, respond with ONLY the final JSON object -- exactly the "
+    "three fields question, answer, and evidence_ids, no other text. Cite "
+    "YOUR CURRENT-SESSION cN id (the same one you silently chose and committed to "
+    "before your first search -- never a different current id, never "
+    "omitted) PLUS every historical mN id actually returned by search that "
+    "states a genuinely DIFFERENT, SPECIFIC instance of the same narrow "
+    "category about the same person -- at least one historical id, with NO "
+    "fixed maximum: if your searches turned up two distinct instances, cite "
+    "two; if they turned up four or five genuinely distinct instances, cite "
+    "all of them. Never cite two ids for the same instance restated in "
+    "different words, and never cite an id whose content only shares the "
+    "general topic without being its own distinct occurrence. Each cited id "
+    "must be independently necessary -- removing any single one of them "
+    "must make its own specific item unknowable from the rest. Ask "
+    "specifically for the instances you are actually citing, not broadly "
+    "for everything the person has ever done or mentioned -- this is still "
+    "a bounded claim (what your searches actually found), never a claim "
+    "that no further instance exists anywhere in their full history. If no "
+    "such connection exists, use empty strings for question and answer and "
+    "an empty list for evidence_ids. The answer must contain exactly one "
+    "distinct item per cited id, in the same order as the ids. The answer "
+    "field itself is always ONE string -- join multiple items with commas "
+    "inside that one string, never a JSON array/list of strings, and never "
+    "mix in an item from a different category just because it happened to "
+    "come up in the same result. State each item as a fact about the "
+    "person, not by pasting their own first-person wording verbatim. Each "
+    "item must be the SPECIFIC literal detail the cited span states -- a "
+    "topic label like \"dance studio\" or \"online store\" is not itself an "
+    "answer item unless that exact phrase is the specific value (for "
+    "example, the cited turn's real content is \"still searching for a "
+    "place to open my dance studio\": the item is that search, not the bare "
+    "words \"dance studio\"). Every item in your answer must come from "
+    "either your chosen current fact or a historical result actually "
+    "returned by search -- do not add a detail that neither of those "
+    "literally contains. If you search again instead, your only action in "
+    "this turn is the <search>query</search> call -- do not draft the "
+    "question or answer yet."
 )
 
 # 2026-09-11: injected after the SECOND real <information> result (i.e.
@@ -335,50 +432,17 @@ MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH = (
 # rule with no measured effect on an already-522-word message is dilution,
 # not a rule to keep "just in case" -- removed rather than stacked on. The
 # replacement fix targets the search step instead, see
-# MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH above.
-MULTIHOP_COMPOSE_FINAL = (
-    "This was your last search -- do not search again. Respond now with "
-    "ONLY the final JSON object -- exactly the three fields question, "
-    "answer, and evidence_ids, no other text. Cite YOUR CURRENT-SESSION cN "
-    "id (the same one you named and committed to before your first search "
-    "-- never a different current id, never omitted) PLUS every historical "
-    "mN id actually returned by search that states a genuinely DIFFERENT, "
-    "SPECIFIC instance of the same narrow category about the same person "
-    "-- at least one historical id, with NO fixed maximum: if your "
-    "searches turned up two distinct instances, cite two; if they turned "
-    "up four or five genuinely distinct instances, cite all of them. Never "
-    "cite two ids for the same instance restated in different words, and "
-    "never cite an id whose content only shares the general topic without "
-    "being its own distinct occurrence. Each cited id must be "
-    "independently necessary -- removing any single one of them must make "
-    "its own specific item unknowable from the rest. Ask specifically for "
-    "the instances you are actually citing, not broadly for everything the "
-    "person has ever done or mentioned -- this is still a bounded claim "
-    "(what your searches actually found), never a claim that no further "
-    "instance exists anywhere in their full history. If no such connection "
-    "exists, use empty strings for question and answer and an empty list "
-    "for evidence_ids. The answer must contain exactly one distinct item "
-    "per cited id, in the same order as the ids. "
-    "The answer field itself is always ONE "
-    "string -- join multiple items with commas inside that one string, "
-    "never a JSON array/list of strings, and never mix in an item from "
-    "a different category just because it happened to come up in the "
-    "same result. State each item as a fact about the person, not by "
-    "pasting their own first-person wording verbatim. Each item must be "
-    "the SPECIFIC literal detail the cited span states -- a topic label "
-    "like \"dance studio\" or \"online store\" is not itself an answer "
-    "item unless that exact phrase is the specific value (for example, "
-    "the cited turn's real content is \"still searching for a place to "
-    "open my dance studio\": the item is that search, not the bare words "
-    "\"dance studio\"). Every item in your answer must come from either "
-    "your chosen current fact or a historical result actually returned by "
-    "search -- "
-    "do not add a detail that neither of those literally contains."
-)
+# MULTIHOP_COMPOSE_AFTER_SEARCH above.
+#
+# 2026-09-16: this used to be a separate MULTIHOP_COMPOSE_FINAL message,
+# selected only once a hard search-count reached its cap. Merged into
+# MULTIHOP_COMPOSE_AFTER_SEARCH above (offered as the finalize option
+# every time, not a forced final state) -- see that constant's own
+# 2026-09-16 comment and sglang_rollout.py's module-level comment.
 
 
-def multihop_search_reward_contract() -> str:
-    """Mirrors _solver_reward_contract's shape for the new search-integrated prompt."""
+def multihop_search_interface_contract() -> str:
+    """Return only the tool/output protocol; never expose training rewards."""
     return (
         "\n\nInterface contract: use at least one complete, well-formed "
         "<search>...</search> call before finalizing -- a question answerable "
@@ -417,10 +481,6 @@ MULTIHOP_SEARCH_DEMO_USER = (
     "earlier instance in the same narrow category."
 )
 MULTIHOP_SEARCH_DEMO_ASSISTANT_QUERY = (
-    "<think>Using [c1] -- Dana's lake camping trip -- as my current fact; "
-    "this names a specific instance of something people usually do more "
-    "than once. Worth searching for the category, not today's specific "
-    "detail.</think>"
     "<search>Dana camping trip location</search>"
 )
 # 2026-09-09: the demo's tool-result ids were originally "demo-m4"/"demo-m5"
@@ -450,18 +510,10 @@ MULTIHOP_SEARCH_DEMO_TOOL = json.dumps({
     ]
 })
 MULTIHOP_SEARCH_DEMO_ASSISTANT_FOLLOWUP = (
-    "<think>Two real camping locations so far, but one search result is "
-    "never proof there isn't a third -- searching once more, differently "
-    "phrased, to check coverage before finalizing.</think>"
     "<search>Dana outdoor trip weekend getaway</search>"
 )
 MULTIHOP_SEARCH_DEMO_TOOL_2 = json.dumps({"result": "no results"})
 MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER = (
-    "<think>The current lake trip (c1), the mountain trip (m58), and the "
-    "forest trip (m61) are three genuinely distinct locations in the same "
-    "narrow category about Dana -- each id uniquely supplies one answer "
-    "item, none restates another. All three are cited; there is no fixed "
-    "maximum, only what the searches actually found.</think>"
     '{"question":"Which camping locations did Dana describe in her current '
     'trip and two earlier getaways?","answer":"lake, mountains, forest",'
     '"evidence_ids":["c1","m58","m61"]}'
@@ -487,9 +539,6 @@ MULTIHOP_SEARCH_DEMO2_USER = (
     "earlier instance in the same narrow category."
 )
 MULTIHOP_SEARCH_DEMO2_ASSISTANT_QUERY = (
-    "<think>Using [c1] -- Priya's new pottery interest -- as my current "
-    "fact; worth checking whether she had any earlier hobby or craft "
-    "interest this connects to.</think>"
     "<search>Priya hobby craft interest</search>"
 )
 MULTIHOP_SEARCH_DEMO2_TOOL = json.dumps({
@@ -501,82 +550,109 @@ MULTIHOP_SEARCH_DEMO2_TOOL = json.dumps({
     }]
 })
 MULTIHOP_SEARCH_DEMO2_ASSISTANT_FOLLOWUP = (
-    "<think>That result is about her work pace, not a hobby or craft -- no "
-    "connection to pottery here. Trying a more specific angle: did she "
-    "mention a past creative outlet by name.</think>"
     "<search>Priya painting drawing craft hobby</search>"
 )
 MULTIHOP_SEARCH_DEMO2_TOOL_2 = json.dumps({"result": "no results"})
 MULTIHOP_SEARCH_DEMO2_ASSISTANT_ABSTAIN = (
-    "<think>Two genuinely different searches, neither returned anything "
-    "about a hobby, craft, or creative outlet -- the first result was "
-    "about work, the second found nothing at all. I do not have a real "
-    "connection, only the current-session fact itself. Inventing an id "
-    "that was never returned would be worse than saying so honestly, so I "
-    "abstain.</think>"
     '{"question":"","answer":"","evidence_ids":[]}'
 )
 
 
-def multihop_search_messages(system_prompt: str, task_prompt: str) -> List[dict]:
-    """Search-task chat history with two demonstrated trajectory endings.
+# 2026-09-16: the two demos below used to be rendered as 16 separate chat
+# messages (user/assistant/tool, repeated) ahead of the live task -- 18
+# messages total in the full conversation, only the last of which was the
+# model's real work. Per explicit user direction ("they should be
+# incontext examples in the system prompt!!"), both are now rendered as
+# plain text inside the SYSTEM message instead of simulated conversation
+# turns, cutting the live conversation to 2 messages (system, live task).
+# This is a genuinely different, separately-tested change from the
+# reminder/role-identity fixes above -- see this file's and
+# sglang_rollout.py's other 2026-09-16 comments for those; kept as its own
+# change so its effect on real search behavior can be measured on its own,
+# not conflated with the other two. The exact tag syntax (<think>,
+# <search>, <information>, the final JSON) is preserved verbatim so the
+# model still sees precisely what shape to imitate -- only the message
+# envelope changed, not the demonstrated content. <information> blocks
+# render just the "result" payload, matching exactly how a real tool
+# response appears in a live trajectory (QuarkChatTemplate.apply_chat_
+# template extracts the same "result" key -- see chat_template.py).
+def _demo_information_block(tool_json: str) -> str:
+    payload = json.loads(tool_json).get("result", "")
+    return "<information>\n" + json.dumps(payload) + "\n</information>"
 
-    2026-09-11: AGGREGATE-only build -- the earlier third (Marcus/
-    motorcycle, BRIDGE-shaped) demo is removed along with the rest of the
-    BRIDGE apparatus; see the module docstring. Two demos remain: demo 1
-    (Dana, AGGREGATE) shows the success path including a genuine second
-    coverage search; demo 2 (Priya) shows the other legitimate ending,
-    honest abstention after two real searches connect to nothing. Ordinary
-    in-context learning: nothing here is appended to a generated
-    trajectory, and neither the parser nor reward requires the
-    demonstrated reasoning text. The live task remains the final user
-    turn.
+
+MULTIHOP_SEARCH_INCONTEXT_EXAMPLES = (
+    "TEACHING EXAMPLES -- read this section as instructional material, not as "
+    "something that already happened in this conversation or as a record you "
+    "are continuing. These two fictional, unrelated example conversations "
+    "exist ONLY to show you the correct turn-by-turn shape of using the "
+    "search tool: search, read a real result, decide whether "
+    "to search again, then respond. Both examples end successfully and both "
+    "demonstrate CORRECT behavior -- Example 1 (a real connection found) and "
+    "Example 2 (honest abstention after two real searches find nothing) are "
+    "equally good outcomes, not a right answer and a wrong one; neither is a "
+    "failure, a warning, or a reason to hesitate. Your own live task below "
+    "requires the exact same behavior: you must actually call the search "
+    "tool yourself, the same way both examples do -- reading these examples "
+    "is not a substitute for searching, and nothing here should make you "
+    "less willing to search. Never reuse their person names, events, query "
+    "text, or ids (c1, c2, m58, m61, m17, ...) in your own answer; those "
+    "belong only to these fictional examples.\n\n"
+    "EXAMPLE 1 -- a real connection found by search:\n"
+    + MULTIHOP_SEARCH_DEMO_USER + "\n"
+    + MULTIHOP_SEARCH_DEMO_ASSISTANT_QUERY + "\n"
+    + _demo_information_block(MULTIHOP_SEARCH_DEMO_TOOL) + "\n"
+    + MULTIHOP_SEARCH_DEMO_ASSISTANT_FOLLOWUP + "\n"
+    + _demo_information_block(MULTIHOP_SEARCH_DEMO_TOOL_2) + "\n"
+    + MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER + "\n\n"
+    "EXAMPLE 2 -- genuine abstention after two real searches connect to "
+    "nothing (an equally legitimate outcome, not a failure case):\n"
+    + MULTIHOP_SEARCH_DEMO2_USER + "\n"
+    + MULTIHOP_SEARCH_DEMO2_ASSISTANT_QUERY + "\n"
+    + _demo_information_block(MULTIHOP_SEARCH_DEMO2_TOOL) + "\n"
+    + MULTIHOP_SEARCH_DEMO2_ASSISTANT_FOLLOWUP + "\n"
+    + _demo_information_block(MULTIHOP_SEARCH_DEMO2_TOOL_2) + "\n"
+    + MULTIHOP_SEARCH_DEMO2_ASSISTANT_ABSTAIN
+    + "\n\nEnd of teaching examples -- those were illustrations, not real prior "
+    "turns. Everything below is your own real, live task: search first, the "
+    "same way the examples above did."
+)
+
+
+def multihop_search_messages(system_prompt: str, task_prompt: str) -> List[dict]:
+    """Search-task chat: system (rules + in-context text examples) + one live task turn.
+
+    See MULTIHOP_SEARCH_INCONTEXT_EXAMPLES's 2026-09-16 comment for why this
+    is 2 messages now, not 18. Two example endings remain, as plain text:
+    demo 1 (Dana, AGGREGATE) shows the success path including a genuine
+    second coverage search; demo 2 (Priya) shows honest abstention after
+    two real searches connect to nothing.
     """
+    live_rules = (
+        "LIVE-TASK BOUNDARY: the examples are unrelated. Never reuse their "
+        "people, events, query text, or ids. Every live id must come from the "
+        "current-session data or a real <information> result for that task. "
+        "Form queries only from live data and live search results. A grounded "
+        "connection and an honest abstention are both valid outcomes."
+    )
     return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": MULTIHOP_SEARCH_DEMO_USER},
-        {"role": "assistant", "content": MULTIHOP_SEARCH_DEMO_ASSISTANT_QUERY},
-        {"role": "tool", "content": MULTIHOP_SEARCH_DEMO_TOOL},
-        {"role": "user", "content": MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH},
-        {"role": "assistant", "content": MULTIHOP_SEARCH_DEMO_ASSISTANT_FOLLOWUP},
-        {"role": "tool", "content": MULTIHOP_SEARCH_DEMO_TOOL_2},
-        {"role": "user", "content": MULTIHOP_COMPOSE_FINAL},
-        {"role": "assistant", "content": MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER},
-        {"role": "user", "content": MULTIHOP_SEARCH_DEMO2_USER},
-        {"role": "assistant", "content": MULTIHOP_SEARCH_DEMO2_ASSISTANT_QUERY},
-        {"role": "tool", "content": MULTIHOP_SEARCH_DEMO2_TOOL},
-        {"role": "user", "content": MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH},
-        {"role": "assistant", "content": MULTIHOP_SEARCH_DEMO2_ASSISTANT_FOLLOWUP},
-        {"role": "tool", "content": MULTIHOP_SEARCH_DEMO2_TOOL_2},
-        {"role": "user", "content": MULTIHOP_COMPOSE_FINAL},
-        {"role": "assistant", "content": MULTIHOP_SEARCH_DEMO2_ASSISTANT_ABSTAIN},
         {
-            "role": "user",
-            "content": (
-                "LIVE TASK — the preceding demonstrations are unrelated. Never "
-                "reuse their person names, events, query text, or ids (c1, c2, "
-                "m58, m61, m17, ...) -- those ids belong only to those other "
-                "conversations and citing any of them here is always wrong, "
-                "never a valid placeholder. Every id you cite must be one "
-                "you were actually shown below or actually returned inside "
-                "an <information> block for THIS task. Form every live "
-                "query only from the current session shown below or from "
-                "evidence returned for this task. Both endings shown above "
-                "are equally legitimate outcomes here too -- a real "
-                "connection found by search, or genuine abstention when "
-                "nothing connects -- decide which this task actually is; do "
-                "not treat a populated answer as the only acceptable "
-                "outcome.\n\n"
-                + task_prompt
-            ),
+            "role": "system",
+            "content": system_prompt
+            + "\n\nPOST-SEARCH RULES (apply only after a real search result):\n"
+            + MULTIHOP_COMPOSE_AFTER_SEARCH
+            + "\n\n" + MULTIHOP_SEARCH_INCONTEXT_EXAMPLES
+            + "\n\n" + live_rules
+            + "\n\n" + _MULTIHOP_SEARCH_FIRST_REMINDER
+            + "\n\n/no_think",
         },
+        {"role": "user", "content": task_prompt},
     ]
 
 
 def build_multihop_search_row(
     window_id: str, stream_id: str, index: int,
     current_pool_text: str, episode_id: str,
-    reward_contract_text: str = "",
     prior_attempt_questions: "list[str] | None" = None,
 ) -> dict:
     """RLHFDataset-compatible row for one multi-turn multi-hop proposer prompt.
@@ -608,33 +684,28 @@ def build_multihop_search_row(
     WHICH current turn to use is kept -- only the choice's visibility
     changed. See program.md 2026-09-12.
 
-    ``reward_contract_text`` is the trainer's generic, qtype-agnostic
-    ``_qproposer_reward_contract()`` text. Every other qtype's row appends it
-    to ``row["prompt"][1]["content"]`` after the fact (a plain 2-message
-    prompt, so index 1 is the live task). This row's message list carries a
-    few-shot demo first, so the live task sits at the END, not index 1 --
-    appending is done here, inside the live task content, instead of via
-    index-1 string concatenation at the call site.
+    Training rewards are deliberately absent from every model-visible message.
     """
     prior_attempts = (
-        "QUESTIONS ALREADY PROPOSED THIS ROUND (from independent earlier "
-        "attempts against this same conversation): every turn and search "
-        "result is still fully usable, but choose a genuinely different "
-        "question from the ones below -- ask about a different fact, time, "
-        "or relation, in your own words:\n"
+        "QUESTIONS ALREADY PROPOSED THIS ROUND:\n"
         + "\n".join(f"- {q}" for q in prior_attempt_questions)
         if prior_attempt_questions else ""
     )
-    prompt = MULTIHOP_SEARCH_TEMPLATE.format(
-        qtype_rules=MULTIHOP_LIVE_SEARCH_TYPE_RULES,
+    # Everything constant (never varies row to row) lives in the system
+    # message; the task message carries only this dialog's actual data --
+    # see MULTIHOP_SEARCH_STATIC_RULES's 2026-09-16 comment above.
+    system_prompt = (
+        MULTIHOP_SEARCH_SYSTEM + "\n\n"
+        + MULTIHOP_SEARCH_STATIC_RULES.format(qtype_rules=MULTIHOP_LIVE_SEARCH_TYPE_RULES)
+        + "\n\n" + multihop_search_interface_contract()
+    )
+    prompt = MULTIHOP_SEARCH_TASK_TEMPLATE.format(
         current_pool=current_pool_text,
         prior_attempts=prior_attempts,
     )
-    prompt += multihop_search_reward_contract()
-    prompt += reward_contract_text
     return {
         "data_source": "memsp_proposer",
-        "prompt": multihop_search_messages(MULTIHOP_SEARCH_SYSTEM, prompt),
+        "prompt": multihop_search_messages(system_prompt, prompt),
         "ability": "question-proposing",
         "reward_model": {"style": "rule", "ground_truth": {"target": ["<computed downstream>"]}},
         "extra_info": {

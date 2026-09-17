@@ -127,7 +127,6 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
     memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \
-    memsp.gates.enable_gate_d="${ENABLE_GATE_D:-false}" \
     memsp.validation_max_batches=4
 status=$?
 set -e

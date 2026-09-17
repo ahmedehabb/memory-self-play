@@ -11,6 +11,8 @@ INFERENCE_LAUNCHER = REPO_ROOT / "scripts" / "launch_inference_audit.sh"
 REAL_TRAINING_LAUNCHER = REPO_ROOT / "scripts" / "launch_real_training.sh"
 FIXED_BANK_DIAGNOSTIC_LAUNCHER = REPO_ROOT / "scripts" / "run_fixed_bank_diagnostic.sh"
 ZERO_SHOT_EVAL = REPO_ROOT / "examples" / "memsp" / "eval_zero_shot.py"
+PREFIX_CACHE_BUILDER = REPO_ROOT / "examples" / "memsp" / "build_prefix_cache.py"
+STAGE2_DATASET_BUILDER = REPO_ROOT / "examples" / "memsp" / "build_stage2_dataset.py"
 V34_LAUNCHER = REPO_ROOT / "outputs" / ".launch_v34_gate_reward_novelty_fixes.sh"
 
 
@@ -79,12 +81,13 @@ def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
         encoding="utf-8"
     )
 
-    assert "ENABLE_GATE_D=${ENABLE_GATE_D:-false}" in launcher
-    assert "memsp.gates.enable_gate_d=${ENABLE_GATE_D}" in launcher
     assert "memsp.m7.enable_solver_verification=true" in launcher
     assert "ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}" in launcher
     assert "memsp.m7.enable_gate_mh=${ENABLE_GATE_MH}" in launcher
-    assert "enable_gate_d: false" in config
+    # 2026-09-15: cross-step Gate D removed entirely per explicit user
+    # direction; only same-step semantic dedup remains, off by default
+    # until validated by a real hillclimb run.
+    assert "same_step_semantic_dedup: false" in config
 
 
 def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
@@ -163,7 +166,23 @@ def test_fresh_writer_runs_keep_native_thinking_explicitly_enabled():
     )
 
     assert "WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}" in train_launcher
-    assert "writer_native_thinking: false" in config
+    assert "writer_native_thinking: true" in config
+
+
+def test_standalone_writer_tools_use_system_data_split_without_schema_forcing():
+    sources = [
+        path.read_text(encoding="utf-8")
+        for path in (PREFIX_CACHE_BUILDER, STAGE2_DATASET_BUILDER, ZERO_SHOT_EVAL)
+    ]
+
+    for source in sources:
+        assert "WRITER_STATIC_RULES" in source
+        assert "WRITER_TASK_TEMPLATE" in source
+        assert "writer_ops_messages(" in source
+        assert "WRITER_OPS_TEMPLATE.format(" not in source
+        assert "writer_update_guidance_text(False)" not in source
+    assert "WRITER_OPS_JSON_SCHEMA" not in sources[-1]
+    assert "response_format" not in sources[-1]
 
 
 def test_inference_audit_restores_writer_length_and_runs_multihop_gate():

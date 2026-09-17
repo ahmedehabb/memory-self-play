@@ -45,6 +45,7 @@ from verl import DataProto
 from verl.trainer.ppo.ray_trainer import compute_response_mask, marked_timer
 from quarl.memsp.batching import (
     align_question_groups,
+    cluster_duplicate_pairs,
     last_active_role,
     select_diverse_questions,
     shuffle_solver_prompt_rows,
@@ -133,6 +134,36 @@ def accumulated_information_entries(response: str) -> List[dict]:
     return entries
 
 
+# 2026-09-15: Gate D's cross-step novelty check used to reject on token-
+# Jaccard similarity, removed project-wide per explicit user direction ("I
+# dont want any jaccard in the project ?? bec it has a lot of false
+# positives") -- see that date's Gate D block. It has been exact-text-only
+# since, which catches literal repeats but misses paraphrased near-
+# duplicates (real data: "What event is depicted in the photo shared by
+# Jon?" / "What event was the photo from?" / "What event was the photo Jon
+# shared about?" -- four differently-worded questions about one photo, none
+# byte-identical, all four counted as "distinct" questions). Per explicit
+# user direction to use a genuine semantic check instead of a similarity
+# THRESHOLD: this reuses the SAME solver-as-judge mechanism every other
+# gate in this file already uses (writer_semantic_preservation_check is the
+# closest existing template -- seed a synthetic single-fact episode, ask a
+# classification question, read the raw response) rather than an embedding/
+# token-overlap score. Deliberately a plain SAME/DIFFERENT classification,
+# not a numeric similarity -- there is no threshold to misconfigure.
+SEMANTIC_DUPLICATE_JUDGE_QUESTION = (
+    "Does the SECOND question below ask for the exact same specific piece of "
+    "information as the FIRST question (even if worded differently, such "
+    "that answering it would just restate the same fact) -- or does it ask "
+    "about a genuinely different event, detail, person, or time?\n\n"
+    "FIRST question (already asked): {historical_question}\n"
+    "FIRST question's answer: {historical_answer}\n\n"
+    "SECOND question (proposed): {candidate_question}\n\n"
+    "Answer with exactly one word: SAME if the second question asks for the "
+    "same specific fact as the first, or DIFFERENT if it asks about "
+    "something else. Give ONLY that one word, nothing else."
+)
+
+
 SOLVER_SEARCH_DEMO_USER = (
     "Demonstration question: When did Nia return from her retreat, and which "
     "instruments has she learned? Search the memory store before answering."
@@ -182,31 +213,76 @@ SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER = (
     "<answer>the Friday before 17 December 2022; piano and violin</answer>"
 )
 
+SOLVER_FIXED_INCONTEXT_EXAMPLE = """FICTIONAL FIXED-MEMORY EXAMPLE
+Input memory:
+[demo-m1] Kira returned from a conference last Friday (16 December 2022) [recorded: 17 December 2022].
+Input question:
+<question_type>temporal</question_type>
+When did Kira return from the conference?
+Output:
+<answer>the Friday before 17 December 2022</answer>
+This example is unrelated to the live task. Never reuse its person, event, or memory id."""
+
+
+# 2026-09-16: was 7 separate chat messages (user/assistant/tool, repeated)
+# ahead of the live task. Per explicit user direction ("and same for
+# solver please?", following the same change to the multi-hop proposer --
+# see multihop_search_proposer.py's MULTIHOP_SEARCH_INCONTEXT_EXAMPLES
+# comment), rendered as plain text inside the SYSTEM message instead,
+# cutting the live conversation to 2 messages. Exact tag syntax preserved
+# verbatim (<search>, <information>, <answer>) so the model still sees
+# precisely what shape to imitate. Framed explicitly as teaching material,
+# not something that already happened, per the same concern raised for the
+# proposer: an under-labeled example risks being read as a real prior turn,
+# or its outcome misread as discouraging rather than illustrative.
+def _solver_demo_information_block(tool_json: str) -> str:
+    payload = json.loads(tool_json).get("result", "")
+    return "<information>\n" + json.dumps(payload) + "\n</information>"
+
+
+SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
+    "TEACHING EXAMPLE -- read this as instructional material, not as something "
+    "that already happened in this conversation or as a record you are "
+    "continuing. This one fictional demonstration exists ONLY to show the "
+    "correct shape of using the search tool across multiple questions in one "
+    "answer: search, read a real result, search again for the still-missing "
+    "part, then answer once you have everything. Your own live task below "
+    "requires the exact same behavior: you must actually call the search "
+    "tool yourself, the same way this example does -- reading it is not a "
+    "substitute for searching. Never reuse its person names, events, or "
+    "query text; they belong only to this fictional example.\n\n"
+    + SOLVER_SEARCH_DEMO_USER + "\n"
+    + SOLVER_SEARCH_DEMO_ASSISTANT_QUERY + "\n"
+    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_TOOL) + "\n"
+    + SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP + "\n"
+    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_TOOL_2) + "\n"
+    + SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER
+    + "\n\nEnd of teaching example -- that was an illustration, not a real "
+    "prior turn. Everything below is your own real, live task: search "
+    "first, the same way the example above did."
+)
+
 
 def solver_search_messages(system_prompt: str, task_prompt: str) -> List[dict]:
-    """Search-task chat history with a native post-result synthesis example.
+    """Search-task chat: system (rules + in-context text example) + one live task turn.
 
-    This is ordinary in-context learning.  Nothing is appended to a generated
+    See SOLVER_SEARCH_INCONTEXT_EXAMPLE's 2026-09-16 comment for why this is
+    2 messages now, not 7. Nothing here is appended to a generated
     trajectory, and neither the parser nor reward requires the demonstrated
-    reasoning text.  The live task remains the final user turn.
+    reasoning text.
     """
+    live_boundary = (
+        "LIVE-TASK BOUNDARY: the example is unrelated. Never reuse its person, "
+        "events, or query text. Form every live query only from the live question "
+        "or evidence returned for that question."
+    )
     return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": SOLVER_SEARCH_DEMO_USER},
-        {"role": "assistant", "content": SOLVER_SEARCH_DEMO_ASSISTANT_QUERY},
-        {"role": "tool", "content": SOLVER_SEARCH_DEMO_TOOL},
-        {"role": "assistant", "content": SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP},
-        {"role": "tool", "content": SOLVER_SEARCH_DEMO_TOOL_2},
-        {"role": "assistant", "content": SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER},
         {
-            "role": "user",
-            "content": (
-                "LIVE TASK — the preceding demonstration is unrelated. Never "
-                "reuse its person names, events, or query text. Form every live "
-                "query only from this task or from evidence returned for this task.\n\n"
-                + task_prompt
-            ),
+            "role": "system",
+            "content": system_prompt + "\n\n" + SOLVER_SEARCH_INCONTEXT_EXAMPLE
+            + "\n\n" + live_boundary,
         },
+        {"role": "user", "content": task_prompt},
     ]
 
 
@@ -410,14 +486,42 @@ def _combine_gate_a_verdict(
     verdict contract, while the independent direct-evidence support pass said
     Correct and the deterministic calendar/granularity contract found no
     defect. Preserve those three-way agreements instead of quarantining a
-    valid temporal question because one XML label was missing. An explicit
-    Invalid quality judgment is never rescued, and this exception does not
-    apply to non-temporal qtypes.
+    valid temporal question because one XML label was missing.
+
+    2026-09-16: an explicit Invalid quality verdict for temporal IS now
+    rescued, in two stages. First, if temporal_mechanically_supported is
+    true (checked before the quality-invalid short-circuit below), since
+    that is a deterministic, non-LLM check (regex + date arithmetic, see
+    its own docstring) precisely calibrated to prove the emitted value
+    rather than merely plausible-sounding dates -- the same kind of
+    mechanical override this file already trusts elsewhere (Gate B's
+    temporal_mechanical rescue, live_proposer's contract checks).
+
+    Second, and more broadly: for temporal specifically, an explicit Invalid
+    quality verdict no longer overrides an independently Correct support
+    verdict at all. Real data kept surfacing new sub-patterns the mechanical
+    check does not cover (life-stage vague answers, calculated relative
+    dates, same-day-timing answers where the message's own timestamp IS the
+    answer, even plain directly-stated dates) where the candidate-HIDDEN
+    quality pass answers "Unknown" -- it has no candidate to anchor its own
+    reasoning against and is measurably less reliable at temporal's
+    non-trivial calendar inference than the candidate-SHOWN support pass,
+    which independently re-derives the same evidence with the calendar-
+    resolution rules spelled out in its own prompt. A dedicated false-
+    acceptance audit (not just this false-rejection investigation) found
+    zero bad temporal acceptances across 40 sampled Gate A support-verdict
+    passes, including real relative-date arithmetic -- that pass has earned
+    the trust the hidden quality pass has repeatedly failed to earn for
+    this qtype. This does not apply to non-temporal qtypes, where an
+    explicit Invalid quality verdict is still never rescued by any support
+    verdict.
     """
+    if qtype == "temporal" and (
+        temporal_mechanically_supported or support_verdict == "correct"
+    ):
+        return "correct"
     if quality_verdict == "invalid":
         return "incorrect"
-    if qtype == "temporal" and temporal_mechanically_supported:
-        return "correct"
     if quality_verdict == "valid" and (
         support_verdict == "correct" or hidden_exact
     ):
@@ -1376,18 +1480,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.writer_consolidation_credit_cap,
         ) < 0.0:
             raise ValueError("memsp writer quality penalties must be non-negative")
-        # Default False (today's numeric-only-update behavior, unchanged).
-        # When True, any UPDATE with a genuinely different, non-empty new
-        # fact is trusted and applied via merge_structured_entry -- which
-        # always preserves the OLD fact in the entry's own history rather
-        # than discarding it -- instead of only a pure numeric-slot change.
-        # See validate_update's docstring: neither an external judge nor
-        # trusting the writer's own update_kind label (tried before this
-        # flag existed, found gameable) were acceptable, so this flag is
-        # explicit, arm-scoped, and off by default.
-        self.writer_trust_update_content = bool(
-            mcfg.get("writer_trust_update_content", False)
-        )
+        # 2026-09-16: writer_trust_update_content removed as a config knob
+        # entirely (was a bool toggling content-trusted UPDATE vs. a
+        # restricted numeric-slot-only mode) per explicit user direction
+        # ("why trust content update is bool? we should never have the
+        # option of only like numbers update!! we need real update? so we
+        # dont need bool and its always on?"). Numeric-only UPDATE blocked
+        # UPDATE from ever firing on a genuine state change (job change,
+        # status change, etc), only a bare-number edit ("2 dogs -> 3
+        # dogs"), forcing every real update through ADD alongside the
+        # now-stale old fact -- content-trusted UPDATE is applied via
+        # merge_structured_entry, which always preserves the OLD fact in
+        # the entry's own history rather than discarding it, so there is no
+        # destructive-replacement risk from always trusting content.
         self.writer_type_balanced_reward = bool(
             mcfg.get("writer_type_balanced_reward", True)
         )
@@ -1581,9 +1686,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_adv_estimator = str(mcfg.get("writer_adv_estimator", "grpo"))
         refresh_cfg = mcfg.get("prefix_refresh", OmegaConf.create({}))
         self.prefix_refresh_enabled = bool(refresh_cfg.get("enable", True))
-        self.prefix_json_schema_constraint = bool(
-            refresh_cfg.get("json_schema_constraint", True)
-        )
         rollout_response_length = int(self.config.actor_rollout_ref.rollout.response_length)
         self.trainable_max_new_tokens = int(
             mcfg.get("trainable_max_new_tokens", 0) or rollout_response_length
@@ -1862,7 +1964,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # already receives ordinary proposer_reward like every other
             # qtype, so crediting a separate search-plan generation no
             # longer applies. See quarl/memsp/multihop_search_proposer.py.
-            self.qprop_dedup_buffer = int(m7.get("dedup_buffer", 32))
             # See gate_candidate's own docstring (live_proposer.py) for the
             # full rationale. Default False as of 2026-08-04 (LLM-taste/
             # labeling audits, not sufficiency or correctness checks --
@@ -2017,10 +2118,35 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # `_solver_verify_gates_abc`, which uses
             # qprop_verification_distractors and an empty bank respectively)
             # so only the optional gate-D ablation's lexical threshold remains
-            # here. Gate D is off by default because similarity is not answer
-            # validity.
+            # here. Cross-step novelty (Gate D as it originally existed --
+            # comparing this step's candidates against a growing buffer of
+            # every prior step's accepted questions) was removed entirely on
+            # 2026-09-15 per explicit user direction: over-engineered, and
+            # the 4*s*(1-s) proposer reward already decays a repeated EXACT
+            # question toward the global REINFORCE++ baseline as the solver
+            # masters it, so a hand-rolled cross-step blocker was solving a
+            # problem the reward already self-corrects (see this date's
+            # program.md entry). What real audit data (a step's own output
+            # padded with paraphrases like "what event is in the photo Jon
+            # shared" worded 4 different ways) actually showed was a
+            # same-step problem, which cross-step novelty wouldn't even have
+            # caught -- see qprop_same_step_semantic_dedup below.
             gates = mcfg.get("gates", OmegaConf.create({}))
-            self.qprop_enable_gate_d = bool(gates.get("enable_gate_d", False))
+            # Same-step paraphrase dedup: computes the FULL pairwise
+            # duplicate graph for one step's own candidates (scoped to pairs
+            # sharing evidence_ids -- a mechanical, zero-false-positive
+            # pre-filter, not a text-similarity heuristic) via one batched
+            # solver-as-judge SAME/DIFFERENT pass, before any exclusion
+            # decision is made -- see the same-step block in
+            # _gate_proposals and cluster_duplicate_pairs (batching.py) for
+            # why this is safe despite same-batch dedup's usual
+            # rollout-order-dependence risk (see select_diverse_questions's
+            # own docstring): the decision here never depends on which
+            # candidate happens to be checked first, because the graph is
+            # complete before anything is excluded.
+            self.qprop_same_step_semantic_dedup = bool(
+                gates.get("same_step_semantic_dedup", False)
+            )
             self._gate_cfg = {
                 "dedup_threshold": float(gates.get("dedup_sim_threshold", 0.7)),
             }
@@ -2499,16 +2625,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         challenger does not make the incumbent policy state younger.
         """
         result = super()._save_checkpoint()
-        factory = getattr(self, "_factory", None)
-        buffers = factory.dedup_buffers if factory is not None else {}
         reservoir = getattr(self, "_proposer_reservoir", {})
         prefixes = getattr(self, "_online_prefixes", {})
         payload = {
-            "version": 5,
-            "gate_d_dedup_buffers": {
-                str(stream_id): [sorted(tokens) for tokens in history]
-                for stream_id, history in buffers.items()
-            },
+            # 2026-09-15: version 6 drops gate_d_dedup_buffers -- cross-step
+            # Gate D (the mechanism that buffer served) was removed
+            # entirely per explicit user direction; same-step semantic
+            # dedup keeps no cross-step state to persist.
+            "version": 6,
             "proposer_reservoir": {
                 str(stream_id): list(entries)
                 for stream_id, entries in reservoir.items()
@@ -2543,18 +2667,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             return result
         path = self._memsp_checkpoint_state_path()
         if not os.path.exists(path):
-            message = (
-                "MemSP checkpoint has no memsp_state.json; Gate-D novelty "
-                f"history cannot be restored from {path}"
+            logger.warning(
+                "MemSP checkpoint has no memsp_state.json; proposer "
+                f"reservoir/prefix history cannot be restored from {path}"
             )
-            if getattr(self, "qprop_enable_gate_d", False):
-                raise RuntimeError(message)
-            logger.warning(message)
             return result
         with open(path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
         version = payload.get("version")
-        if version not in (1, 2, 3, 4, 5):
+        if version not in (1, 2, 3, 4, 5, 6):
             raise RuntimeError(
                 "unsupported MemSP checkpoint state version: "
                 f"{payload.get('version')!r}"
@@ -2625,25 +2746,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # preserve; start these three fresh instead of restoring a
                 # value we know is wrong.
                 self._online_prefixes = {}
-        serialized = payload.get("gate_d_dedup_buffers")
-        if not isinstance(serialized, dict):
-            raise RuntimeError("invalid Gate-D checkpoint buffer payload")
-        restored = {}
-        limit = int(getattr(self, "qprop_dedup_buffer", 64))
-        for stream_id, history in serialized.items():
-            if not isinstance(stream_id, str) or not isinstance(history, list):
-                raise RuntimeError("invalid Gate-D checkpoint buffer entry")
-            token_sets = []
-            for tokens in history:
-                if not isinstance(tokens, list) or not all(
-                    isinstance(token, str) for token in tokens
-                ):
-                    raise RuntimeError(
-                        "invalid Gate-D checkpoint token-set entry"
-                    )
-                token_sets.append(set(tokens))
-            restored[stream_id] = token_sets[-limit:]
-        self.factory.dedup_buffers = restored
+        # version <= 5 checkpoints may still carry gate_d_dedup_buffers from
+        # the now-removed cross-step Gate D. Nothing reads
+        # factory.dedup_buffers live anymore, so it is intentionally not
+        # restored -- just accepted and ignored for old-checkpoint
+        # compatibility rather than erroring.
         return result
 
     # ------------------------------------------------------------- memory ops
@@ -3388,7 +3495,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             raise ValueError("prefix refresh requires at least one candidate")
 
         from quarl.memsp.stage2_prompts import (
-            WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, apply_ops_locally,
+            WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE, apply_ops_locally,
             attach_provenance, drop_invalid_provenance_ops, drop_invalid_target_ops,
             render_memory,
             render_sessions,
@@ -3447,22 +3554,26 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         dense_retriever=self._writer_dense_retriever,
                     )
                     session_text = render_sessions([session])
-                    prompt = WRITER_OPS_TEMPLATE.format(
+                    # 2026-09-16: static rules (never vary row to row) live
+                    # in the system message now; the task message carries
+                    # only this call's actual bank-status numbers and data.
+                    # See WRITER_STATIC_RULES's comment in stage2_prompts.py.
+                    system_prompt = WRITER_OPS_SYSTEM + "\n\n" + WRITER_STATIC_RULES.format(
+                        budget=budget,
+                        output_contract=writer_output_contract_text(),
+                        update_guidance=writer_update_guidance_text(),
+                    )
+                    prompt = WRITER_TASK_TEMPLATE.format(
                         budget=budget,
                         bank_tokens=bank_tokens,
                         bank_entries=len(states[candidate_idx][sid]),
                         shown_entries=len(working),
                         memory=render_memory(working),
                         sessions=session_text,
-                        output_contract=writer_output_contract_text(
-                            self.writer_trust_update_content
-                        ),
-                        update_guidance=writer_update_guidance_text(
-                            self.writer_trust_update_content
-                        ),
-                    ) + self._writer_reward_contract()
+                    )
                     messages = writer_ops_messages(
-                        prompt, native_thinking=self.writer_native_thinking
+                        prompt, native_thinking=self.writer_native_thinking,
+                        system_prompt=system_prompt,
                     )
                     row_index = len(rows)
                     rows.append({
@@ -3758,7 +3869,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     ),
                     entry_token_limit=self.dense_entry_max_tokens,
                     count_entry_tokens=self._dense_entry_token_count,
-                    trust_content_update=self.writer_trust_update_content,
                 )
                 review_apply_stats = (
                     dict(stats) if selected_response_source == "review" else None
@@ -3829,7 +3939,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                                 ),
                                 entry_token_limit=self.dense_entry_max_tokens,
                                 count_entry_tokens=self._dense_entry_token_count,
-                                trust_content_update=self.writer_trust_update_content,
                             )
                         )
                         if not fallback_stats.get("transaction_rejected", 0):
@@ -3997,7 +4106,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if not self.prefix_refresh_enabled or not self._online_prefixes:
             return batch
         from quarl.memsp.stage2_prompts import (
-            WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, render_memory, render_sessions,
+            WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE,
+            render_memory, render_sessions,
             retrieve_entries_multiquery, session_turn_queries, writer_ops_messages,
             writer_output_contract_text, writer_update_guidance_text,
         )
@@ -4039,24 +4149,26 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 len(self.tokenizer.encode(charged_text(e), add_special_tokens=False))
                 for e in prefix
             )
-            prompt = WRITER_OPS_TEMPLATE.format(
+            # 2026-09-16: see the sibling call site's comment above (same
+            # split, static rules -> system, data -> task).
+            system_prompt = WRITER_OPS_SYSTEM + "\n\n" + WRITER_STATIC_RULES.format(
+                budget=ei["memory_target_tokens"],
+                output_contract=writer_output_contract_text(),
+                update_guidance=writer_update_guidance_text(),
+            )
+            prompt = WRITER_TASK_TEMPLATE.format(
                 budget=ei["memory_target_tokens"],
                 bank_tokens=bank_tokens,
                 bank_entries=len(prefix),
                 shown_entries=len(working),
                 memory=render_memory(working),
                 sessions=render_sessions(new_sessions),
-                output_contract=writer_output_contract_text(
-                    self.writer_trust_update_content
-                ),
-                update_guidance=writer_update_guidance_text(
-                    self.writer_trust_update_content
-                ),
-            ) + self._writer_reward_contract()
+            )
             rows.append({
                 "data_source": "memsp_stage4_online",
                 "prompt": writer_ops_messages(
-                    prompt, native_thinking=self.writer_native_thinking
+                    prompt, native_thinking=self.writer_native_thinking,
+                    system_prompt=system_prompt,
                 ),
                 "ability": "memory-maintenance",
                 "reward_model": {"style": "rule", "ground_truth": {"target": ["<computed downstream>"]}},
@@ -4065,64 +4177,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         return self._prepare_solving_batch_from_data(rows)
 
     def _writer_reward_contract(self) -> str:
-        """Tell the policy the exact causal signal assigned to its own output."""
-        balance = (
-            "averaged within question type and then equally across represented types"
-            if self.writer_type_balanced_reward else
-            "averaged across all probe questions"
-        )
-        entry_limit_rule = (
-            f"- Every individual rendered memory entry must fit the retrieval encoder's hard "
-            f"limit of {self.dense_entry_max_tokens} tokens. An ADD/UPDATE exceeding it rejects "
-            "the complete transaction; keep answer-bearing facts atomic instead of consolidating "
-            "many facts into one long entry.\n"
-            if self.dense_entry_max_tokens else ""
-        )
-        return (
-            "\n\nEXACT TRAINING REWARD FOR THIS RUN:\n"
-            f"- The exact emitted transaction is scored; there is no JSON repair or judge-authored rewrite.\n"
-            f"- If the transaction contract is invalid, reward = {self.writer_invalid_penalty:g}.\n"
-            f"- If a valid transaction is atomically rejected by the stated whole-bank budget or "
-            f"entry limit, zero operations apply and reward = "
-            f"{self.writer_transaction_rejected_penalty:g}.\n"
-            f"- Otherwise, per-probe content reward = "
-            + (
-                "(post-write grounded-memory sufficiency) * ["
-                f"{self.writer_grounded_credit:g} + "
-                f"{1.0 - self.writer_grounded_credit:g} * "
-                "(post-write solver token-F1)]"
-                if self.writer_grounding_gated_f1 else
-                f"{1.0 - self.writer_grounded_credit:g} * "
-                "(post-write solver token-F1) + "
-                f"{self.writer_grounded_credit:g} * "
-                "(post-write grounded-memory sufficiency)"
-            )
-            + f", {balance}.\n"
-            "- Grounded-memory sufficiency requires every raw evidence span selected for the "
-            "question to remain in the provenance of the relevant memory entries, and the answer "
-            "must be recoverable from those entries. Merely attaching source IDs to a vague fact "
-            "does not pass.\n"
-            f"- Final reward subtracts {self.mu:g} * "
-            f"(post-write minus pre-write memory tokens) / the stated memory-token budget. "
-            "This size charge is always action-relative, independent of the content-reward "
-            "terms above.\n" + entry_limit_rule +
-            f"- Every exact-duplicate entry your transaction adds to the bank (post-write count "
-            f"minus pre-write count, floored at 0) costs {self.writer_exact_duplicate_penalty:g} "
-            f"reward each, capped at {self.writer_quality_penalty_cap:g} total for this response.\n"
-            f"- The reverse also pays: every exact-duplicate entry you remove via DELETE/UPDATE "
-            f"that was already in the bank before this step (not one you just created) earns "
-            f"{self.writer_consolidation_credit:g} reward each, capped at "
-            f"{self.writer_consolidation_credit_cap:g} total -- a genuine consolidation always "
-            "nets a gain, not merely the absence of the charge above.\n"
-            f"- Every ADD/UPDATE citing a source_span_id that does not exist in the displayed "
-            f"NEW SESSION(S), and every UPDATE/DELETE targeting a memory id you were not shown, "
-            f"is DROPPED from your transaction -- every other op you emitted still applies -- and "
-            f"costs {self.writer_bad_reference_penalty:g} reward each, capped at "
-            f"{self.writer_quality_penalty_cap:g} total. Never invent an id.\n"
-            "Therefore preserve exact answer-bearing facts, avoid duplicate growth, consolidate "
-            "redundant existing entries with DELETE/UPDATE when you find them, cite only ids you "
-            "were actually shown, and do not trade correctness for a superficially smaller bank.\n"
-        )
+        """Compatibility shim: reward internals are never model-visible."""
+        return ""
 
     def _commit_memories_stage2(self, writer_batch: DataProto) -> List[Dict[str, Any]]:
         """Stage 2: seed the episode store with cached M_k, apply the writer's
@@ -4321,7 +4377,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if ops:
                 out = self._mem("write", {
                     "episode_id": eid, "entries": ops,
-                    "trust_content_update": self.writer_trust_update_content,
                 })
                 if out.get("ok"):
                     # Prevalidation (drop_invalid_target_ops, above) already
@@ -4746,12 +4801,27 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
     # ------------------------------------------------------------- solver data
 
+    # 2026-09-16: SOLVER_SYSTEM is reassigned once more below (after
+    # INFERENCE_RULE, the last rule constant this class body defines) to
+    # append AGGREGATION_RULE/INFERENCE_RULE/TIME_ANSWER_RULE/
+    # ANSWER_SPAN_RULE and a unified search-requirement statement -- these
+    # were previously re-spliced into every one of the four SOLVER_*_
+    # TEMPLATE strings below (identically, every call), which belongs in
+    # the constant SYSTEM message, not repeated in each per-call task
+    # template. Per explicit user direction: "i want all the prompt rules
+    # for all roles to be system !! and then task or user prompt only
+    # contains like the new data or session or example to take and
+    # generate". No wording changed, only which message role carries it.
+    # See program.md 2026-09-16.
     SOLVER_SYSTEM = (
-        "You are an accurate personal-memory assistant. Ground every private fact in retrieved "
-        "memory evidence, reason carefully about speaker identity and time, and never invent "
-        "missing personal facts. For an explicitly labeled open_domain question, you may combine "
-        "the retrieved personal evidence with stable public knowledge only to perform the exact "
-        "classification or category mapping requested by the question."
+        "You are the solver: an accurate personal-memory assistant that answers questions about a "
+        "specific person's life. When no memory evidence is shown to you directly, you have access "
+        "to a search tool over that person's long-term memory and must use it before answering. "
+        "Ground every private fact in retrieved memory evidence, reason carefully about speaker "
+        "identity and time, and never invent missing personal facts. For an explicitly labeled "
+        "open_domain question, you may combine the retrieved personal evidence with stable public "
+        "knowledge only to perform the exact classification or category mapping requested by the "
+        "question."
     )
     # LoCoMo resolves day offsets such as "yesterday" against the recording
     # timestamp, but its official answers overwhelmingly retain anchored wording
@@ -4759,9 +4829,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     # Copying the recording date or inventing a boundary day are the dominant
     # observed temporal errors.
     TIME_ANSWER_RULE = (
-        "For a question about when something happened, return only the event time. If the evidence "
-        "states an explicit event date, use it. A parenthetical time immediately following a "
-        "relative expression is the memory renderer's mechanical resolution aid, while "
+        "For a question about when something happened, return only the event time. If the event "
+        "was originally stated as a standalone explicit calendar date, use it. A parenthetical "
+        "calendar date immediately following a relative expression is only the memory renderer's "
+        "mechanical resolution aid and does NOT replace that original expression's granularity, while "
         "[recorded: ...] is only the source timestamp. Preserve the ORIGINAL expression's "
         "granularity: for 'yesterday' use its resolved calendar day, but for 'last Friday', 'last "
         "week', or 'the weekend after' return the anchored weekday/week/weekend form required "
@@ -4887,16 +4958,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
     @classmethod
     def _solver_typed_question(cls, question: dict) -> str:
-        """Attach known benchmark/self-play type as solve guidance, never evidence."""
+        """Attach only the known question type as live metadata, never instructions."""
         qtype = str(question.get("qtype") or "single_hop")
-        rule = cls.SOLVER_QTYPE_RULES.get(
-            qtype,
-            "GENERAL SOLVE PLAN: retrieve direct evidence and return the shortest complete answer.",
-        )
         return (
             f"<question_type>{qtype}</question_type>\n"
-            f"<solve_plan>{rule}</solve_plan>\n"
             f"{question['q']}"
+        )
+
+    @classmethod
+    def _solver_qtype_system_rule(cls, qtype: str) -> str:
+        return cls.SOLVER_QTYPE_RULES.get(
+            str(qtype or "single_hop"),
+            "GENERAL SOLVE PLAN: retrieve direct evidence and return the shortest complete answer.",
         )
 
     INFERENCE_RULE = (
@@ -4910,19 +4983,38 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "question is yes/no, give Yes/No plus one short evidence-based reason when needed to match "
         "the inferred claim. For every other question, do not infer beyond explicit evidence. "
     )
-    SOLVER_TEMPLATE = (
-        "Your long-term memory about past conversations:\n{memory}\n\n"
+    # Unifies the old per-call `_solver_reward_contract(search_mode)` (which
+    # selected one of two sentences and was appended to the task message
+    # every call) into one statement that is true regardless of mode: which
+    # branch applies is decided by what the model actually sees in its own
+    # task prompt, not by which sentence got selected server-side. Verified
+    # correct for all four solver templates: SOLVER_TEMPLATE and
+    # SOLVER_VERIFICATION_TEMPLATE/SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE
+    # always show evidence directly (memory/information_json), so the "no
+    # search required" branch applies -- consistent with (not contradicting)
+    # those templates' own "do not emit <search>" lines; SOLVER_SEARCH_
+    # TEMPLATE shows no evidence up front, so the "must search" branch
+    # applies. See program.md 2026-09-16.
+    SEARCH_CONTRACT_STATEMENT = (
+        "\n\nInterface contract: if no memory evidence is visible anywhere in this prompt, "
+        "you must use at least one complete, well-formed <search>...</search> call before "
+        "answering; if memory evidence is already shown directly, no search call is required "
+        "or permitted. Return exactly one non-empty final answer inside <answer> and </answer>."
+    )
+    SOLVER_SYSTEM = (
+        SOLVER_SYSTEM + "\n\n" + AGGREGATION_RULE + INFERENCE_RULE + TIME_ANSWER_RULE
+        + ANSWER_SPAN_RULE + SEARCH_CONTRACT_STATEMENT
+    )
+    SOLVER_FIXED_MEMORY_RULES = (
         "Answer using ONLY this memory. Identify who each fact is about; do not confuse a "
         "mentioned person with the speaker. For mutable states, prefer the latest evidence "
-        "that is valid for the date asked, while preserving older historical facts. "
-        + AGGREGATION_RULE
-        + INFERENCE_RULE
-        + TIME_ANSWER_RULE +
-        " If the "
+        "that is valid for the date asked, while preserving older historical facts. If the "
         "memory is insufficient, do not guess. Reason from the visible evidence before answering; "
-        "the runtime does not require or insert reasoning tags. Follow this final-answer rule: "
-        + ANSWER_SPAN_RULE + " Give the final answer "
-        "inside <answer> and </answer>.\n\nQuestion: {question}"
+        "the runtime does not require or insert reasoning tags."
+    )
+    SOLVER_TEMPLATE = (
+        "LONG-TERM MEMORY:\n{memory}\n\n"
+        "QUESTION:\n{question}"
     )
     # Gate A/B/C/MH are evidence-oracle checks, not retrieval-policy checks.
     # Their evidence is already selected by the gate construction, so putting
@@ -4938,15 +5030,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "<information>\n{information_json}\n</information>\n\n"
         "Use ONLY the information above. Identify who each fact is about; do not confuse a "
         "mentioned person with the speaker. For mutable states, use evidence valid for the "
-        "date asked. "
-        + AGGREGATION_RULE
-        + INFERENCE_RULE
-        + TIME_ANSWER_RULE
-        + " If the information is insufficient, do not guess; answer Unknown. Reason from "
-        "the supplied evidence, then follow this final-answer rule: "
-        + ANSWER_SPAN_RULE
-        + " Give exactly one final answer inside <answer> and </answer>.\n\n"
-        "Question: {question}"
+        "date asked. If the information is insufficient, do not guess; answer Unknown. Reason "
+        "from the supplied evidence before answering."
+        "\n\nQuestion: {question}"
     )
     # Gates A/B show the candidate only after a separate candidate-hidden
     # question-quality pass.  This second pass therefore judges answer support
@@ -4967,13 +5053,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "evidence. Correct means every answer component requested by the question is supported, "
         "people and times are identified correctly, and the candidate adds no unsupported or "
         "contradictory claim. Do not require the candidate to repeat context already stated in "
-        "the question, and do not demand finer detail than the evidence provides. Harmless "
+        "the question, and do not demand finer detail than the evidence provides. "
+        "If the question asks for MULTIPLE distinct instances of a category (an enumeration/list "
+        "answer, e.g. 'what activities did X mention'), the candidate does not have to name every "
+        "instance the evidence happens to support -- judge each LISTED item on its own: Correct "
+        "requires only that every item the candidate actually lists is real, distinct, and "
+        "genuinely supported, and that the candidate does not claim or imply its list is "
+        "exhaustive when it is not. An evidence-supported instance the candidate simply did not "
+        "mention is not a 'missing component' and is not by itself grounds for Incorrect -- only "
+        "mark such a list Incorrect when a listed item is unsupported, misidentified, "
+        "misattributed, or duplicates another listed item, or when the candidate lists nothing "
+        "despite the evidence clearly supporting at least one genuine instance. Harmless "
         "paraphrases, concise answers, extra non-changing explanation, and equivalent date "
         "formats remain Correct. Two independently true facts do not support an asserted cause, "
         "motivation, influence, connection, shared theme, or other relation: that relation must "
         "be explicit in the evidence, or the verdict is Incorrect. A question's unsupported "
-        "premise is not evidence and cannot make the candidate correct. Incorrect means a "
-        "requested answer component is missing, the "
+        "premise is not evidence and cannot make the candidate correct. For a question asking for "
+        "ONE specific answer (not an enumeration), Incorrect means a requested answer component is "
+        "missing, the "
         "candidate changes an entity, time, count, or relation, adds an unsupported claim, or the "
         "evidence does not support the candidate. Examine meaning rather than token overlap. "
         "For temporal questions, perform the same calendar resolution required of the answerer: "
@@ -5002,7 +5099,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "remaining evidence logically entails a removed prerequisite or paraphrased core value, "
         "that citation was not necessary and the reduced view is Correct. If any requested value "
         "or relation remains unknown, return Incorrect. Do not recover a removed episodic fact "
-        "from the question, candidate, likelihood, stereotypes, or neighboring context. Check "
+        "from the question, candidate, likelihood, stereotypes, or neighboring context. When the "
+        "candidate answer lists multiple distinct items, check each one independently against the "
+        "reduced evidence: a broader or generic mention of the same general topic elsewhere in the "
+        "remaining evidence is NOT entailment of a specific removed item -- for example, if the "
+        "removed node stated 'my online store is officially open' and the remaining evidence only "
+        "says 'I've been working hard on my online store', that generic remark does not restate the "
+        "specific opening event, so that item's requested value is unknown. Only an explicit, "
+        "equally specific restatement of that exact item in the remaining evidence counts. If even "
+        "one listed item loses its specific support this way, return Incorrect for the whole "
+        "candidate. Check "
         "once and end exactly with <answer>Correct</answer> or <answer>Incorrect</answer>."
     )
     # Citation necessity alone is gameable: two independent answer slots
@@ -5112,7 +5218,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "not evidence; the raw evidence itself must establish them.\n"
         "1. Determinacy: every requested slot must have a specific answer fixed by the evidence. "
         "Reject vague placeholders, unresolved references, answer-shaped restatements, and "
-        "questions requiring an unstated name, interpretation, or visual fact. Actively try to "
+        "questions requiring an unstated name, interpretation, or visual fact. This check never "
+        "overrides an answer form the TYPE_CONTRACT below explicitly permits -- for example, "
+        "temporal's contract allows a coarse, evidence-supported life-stage phrase ('growing up', "
+        "'when he was younger') or a calculated relative-time resolution ('about four months "
+        "before 6 December 2023') as a specific, valid answer; do not reject either as a vague "
+        "placeholder just because it names a stage or a computed span rather than a bare date. "
+        "Actively try to "
         "construct a second different slot assignment from the displayed corpus; if two distinct "
         "answers fit the wording, the question is Invalid even when one pair matches citations.\n"
         "2. Assertion fidelity: preserve subject, entity identity, negation, modality, time, and "
@@ -5155,7 +5267,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     )
     # M6.4: retrieval mode for memories too large to show in full — the model
     # searches with <search>query</search>; top entries return in <information>
-    SOLVER_SEARCH_TEMPLATE = (
+    SOLVER_SEARCH_RULES = (
         "You have a searchable long-term memory about past conversations. Work in two phases.\n\n"
         "PHASE 1 -- RETRIEVE. On the first assistant turn, choose one concise evidence query and "
         "immediately emit it inside <search> and </search>. Do not answer yet and do not rehearse "
@@ -5169,29 +5281,25 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "PHASE 2 -- READ. After <information> is returned, continue in a fresh native assistant turn "
         "and assess only the actual returned entries; synthesize all accumulated search results before "
         "the final answer. Native reasoning is model-owned and not a required reasoning tag; the runtime "
-        "does not supply or enforce reasoning text. For a singular non-multi-hop question, stop and answer "
-        "when the entries contain the "
-        "complete answer; otherwise use one genuinely different follow-up query when a requested "
-        "facet is still missing and search budget remains. For every multi_hop question, never "
-        "answer after only one search call: issue a second distinct facet query first, even if the "
-        "first result looks sufficient. One top-ranked result is not evidence that a plural/list/"
-        "count, comparison, two-person, or across-time request is complete. Aim the second query at "
-        "the missing person, episode, list member, or event "
-        "type revealed by the question and first results; a singular question normally needs only "
-        "one search. Never repeat a "
+        "does not supply or enforce reasoning text. Decide whether to search again or answer now based "
+        "on whether the accumulated entries actually establish every part the question requests -- not "
+        "on the question's type. Stop and answer once they genuinely do. A plural/list/count/"
+        "comparison/two-person/across-time question typically needs evidence from more than one "
+        "distinct source to be genuinely complete: check carefully whether a single top-ranked result "
+        "really covers every requested part before treating it as sufficient, and if it does not, use "
+        "one genuinely different follow-up query aimed at the still-missing person, episode, list "
+        "member, or event. A singular question is often genuinely answered by one result -- do not "
+        "search again just because the question happens to be multi-part in shape once you actually "
+        "have everything it requests. Never repeat a "
         "query. When the budget is exhausted, answer from accumulated evidence. Identify who each "
         "fact is about and distinguish event time from recording time. For every temporal question, "
         "make an event-time ledger before answering: bind the exact event clause to its entry "
         "timestamp, resolve expressions such as yesterday/last week/the Friday before, and return "
         "the event time at the expression's granularity—not the entry timestamp. "
-        + AGGREGATION_RULE
-        + INFERENCE_RULE
-        + TIME_ANSWER_RULE +
-        " Ground private facts in retrieved evidence; do not guess an absent private fact. Follow "
-        "this final-answer rule: "
-        + ANSWER_SPAN_RULE + " Give the final answer "
-        "inside <answer> and </answer>.\n\n"
-        "Question: {question}"
+        "Ground private facts in retrieved evidence; do not guess an absent private fact."
+    )
+    SOLVER_SEARCH_TEMPLATE = (
+        "QUESTION:\n{question}"
     )
     SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE = (
         "The retrieval phase is complete. Below are all unique memory entries returned by its "
@@ -5204,26 +5312,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "time, list completeness, and distractors before answering.\n\n"
         "<information>\n{information_json}\n</information>\n\n"
         "BASE ANSWER:\n{base_answer}\n\n"
-        + AGGREGATION_RULE
-        + INFERENCE_RULE
-        + TIME_ANSWER_RULE
-        + " Follow this final-answer rule: "
-        + ANSWER_SPAN_RULE
-        + " Give exactly one final answer inside <answer> and </answer>.\n\n"
         "Question: {question}"
     )
-
-    def _solver_reward_contract(self, search_mode: bool) -> str:
-        evidence_rule = (
-            "Use at least one complete, well-formed <search>...</search> call before answering, "
-            "because no memory evidence is visible in the initial prompt. "
-            if search_mode else
-            "The memory evidence is already visible, so no search call is required. "
-        )
-        return (
-            "\n\nInterface contract: " + evidence_rule
-            + "Return exactly one non-empty final answer inside <answer> and </answer>."
-        )
 
     def _select_solver_update_rows(self, extra, acc) -> List[int]:
         """Choose which solver branches reach the optimizer.
@@ -5425,6 +5515,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 tool_create_kwargs["revision"] = revision
             for j, q in enumerate(qs):
                 solver_typed_question = MemSPRayTrainer._solver_typed_question(q)
+                normal_solver_mode = False
                 if direct_evidence_json is not None and composition_verification:
                     user = self.SOLVER_COMPOSITION_VERIFICATION_TEMPLATE.format(
                         information_json=direct_evidence_json,
@@ -5483,10 +5574,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     )
                     effective_search_mode = False
                 elif direct_evidence_json is not None:
-                    # Verification is deliberately tool-less.  In particular,
-                    # do not append `_solver_reward_contract(search_mode=True)`:
-                    # that contract says reward is zero without a search, which
-                    # is the opposite of this oracle task's semantics.
+                    # Verification is deliberately tool-less; SOLVER_SYSTEM's
+                    # SEARCH_CONTRACT_STATEMENT (2026-09-16) already covers
+                    # this correctly without a per-call append -- it states
+                    # "if evidence is already shown, no search call is
+                    # required or permitted", which is unconditionally true
+                    # here since this template always shows evidence
+                    # directly. See that constant's own comment.
                     user = self.SOLVER_VERIFICATION_TEMPLATE.format(
                         information_json=direct_evidence_json,
                         question=solver_typed_question,
@@ -5497,20 +5591,44 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         question=solver_typed_question
                     )
                     effective_search_mode = True
+                    normal_solver_mode = True
                 else:
                     user = self.SOLVER_TEMPLATE.format(
                         memory=rec["memory_text"] or "- (empty)",
                         question=solver_typed_question,
                     )
                     effective_search_mode = False
-                direct_verification = direct_evidence_json is not None
-                if not direct_verification:
-                    user += self._solver_reward_contract(effective_search_mode)
+                    normal_solver_mode = True
                 row_has_live_tool = effective_search_mode
+                solver_system = self.SOLVER_SYSTEM
+                if normal_solver_mode:
+                    solver_system += "\n\n" + self._solver_qtype_system_rule(
+                        q.get("qtype") or "single_hop"
+                    )
+                    solver_system += "\n\n" + (
+                        self.SOLVER_SEARCH_RULES
+                        if effective_search_mode else (
+                            self.SOLVER_FIXED_MEMORY_RULES
+                            + "\n\n" + SOLVER_FIXED_INCONTEXT_EXAMPLE
+                        )
+                    )
+                    # Qwen3 native reasoning repeatedly overrides the explicit
+                    # weekday-granularity contract with the parenthetical
+                    # calendar aid (and can spend the whole response debating
+                    # the two).  Its documented mode switch fixes that narrow
+                    # fixed-evidence temporal failure.  Keep native reasoning
+                    # for search-mode and fixed single/multi-hop rows, where it
+                    # is useful and where globally disabling it caused fake
+                    # search tags despite evidence already being visible.
+                    if (
+                        not effective_search_mode
+                        and str(q.get("qtype") or "") == "temporal"
+                    ):
+                        solver_system += "\n\n/no_think"
                 prompt_messages = (
-                    solver_search_messages(self.SOLVER_SYSTEM, user)
+                    solver_search_messages(solver_system, user)
                     if effective_search_mode else [
-                        {"role": "system", "content": self.SOLVER_SYSTEM},
+                        {"role": "system", "content": solver_system},
                         {"role": "user", "content": user},
                     ]
                 )
@@ -7737,6 +7855,25 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         best_token_bleu(prediction, [extra["answer"]])
                         if prediction is not None else 0.0
                     )
+                    # 2026-09-14: diagnostic only, alongside lenient/bleu above --
+                    # canonical_score (symmetric token-F1) is measurably biased
+                    # against a correct answer that merely differs in verbosity
+                    # from gold (see containment_score's own docstring: a
+                    # controlled 215-question test found symmetric F1 scored
+                    # known-wrong answers as MORE similar to gold than known-
+                    # correct ones in some cases -- an inverted result this
+                    # asymmetric form corrects). User raised this directly while
+                    # reviewing real wave4 validation regressions where a
+                    # paraphrased-but-substantively-correct prediction scored as
+                    # a regression under canonical_score alone. Never substitutes
+                    # for canonical_score in the reported headline metric --
+                    # paper-comparability is preserved -- purely an additional
+                    # lens for judging whether a "regression" is real content
+                    # loss or a wording/length mismatch artifact.
+                    containment_f1_score = (
+                        containment_score(prediction, extra["answer"])
+                        if prediction is not None else 0.0
+                    )
                     system_contract_score = canonical_score
                     # Same two-part gate as training (see comment there):
                     # at least one search occurred AND every attempted
@@ -7779,6 +7916,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "score_system_contract": float(system_contract_score),
                         "score_lenient": float(lenient_score),
                         "score_bleu": float(bleu_score),
+                        "score_containment": float(containment_f1_score),
                         "search_evidence_valid": bool(search_evidence_valid),
                         "qtype": extra.get("qtype", ""),
                         "distance": int(chunk_q.get("distance", 0)),
@@ -7939,6 +8077,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "val/question_micro_bleu": float(np.mean(
                 [r["score_bleu"] for r in val_records]
             )) if val_records else 0.0,
+            "val/question_micro_f1_containment": float(np.mean(
+                [r["score_containment"] for r in val_records]
+            )) if val_records else 0.0,
             "val/question_micro_f1_system_contract": float(np.mean(
                 [r["score_system_contract"] for r in val_records]
             )) if val_records else 0.0,
@@ -8028,16 +8169,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         else:
             phase_max_new_tokens = self.trainable_max_new_tokens
         gen_batch.meta_info["max_new_tokens"] = phase_max_new_tokens
-        if phase.startswith("prefix_refresh") and self.prefix_json_schema_constraint:
-            # This path is inference-only: it builds the canonical cache but is
-            # never used in a PPO loss. Constraining trainable writer rollouts
-            # here would be incorrect until actor log-prob computation can
-            # replay the same grammar mask used by SGLang.
-            from quarl.memsp.stage2_prompts import WRITER_OPS_JSON_SCHEMA
-            gen_batch.meta_info["json_schema"] = json.dumps(
-                WRITER_OPS_JSON_SCHEMA, separators=(",", ":")
-            )
-
+        # 2026-09-16: grammar-constrained (json_schema) generation for the
+        # prefix-refresh contract-recovery path removed per explicit,
+        # project-wide user direction ("i dont want any enforcing across
+        # the whole project!!") -- this path was the last guided-decoding
+        # use left after the multi-hop proposer's removal (see
+        # sglang_rollout.py's 2026-09-16 module comment); being
+        # inference-only rather than PPO-trained did not exempt it. The
+        # unconstrained recovery call (native reasoning + the fail-closed
+        # parser/gate below) is unchanged; only the SGLang grammar mask is
+        # gone. WRITER_OPS_JSON_SCHEMA itself stays defined (stage2_prompts.py)
+        # since it is still the schema tests assert against and the prose
+        # the writer's own contract text describes -- only its use AS A
+        # DECODING GRAMMAR is removed.
         gen_batch = gen_batch.repeat(repeat_times=n, interleave=True)
 
         if not self.async_rollout_mode:
@@ -8208,7 +8352,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     count_entry_tokens=lambda t: len(
                         self.tokenizer.encode(t, add_special_tokens=False)
                     ),
-                    trust_content_update=self.writer_trust_update_content,
                 )
                 if dry_run_stats.get("transaction_rejected"):
                     reason = (
@@ -8345,85 +8488,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     # ------------------------------------------------------------- M7 proposer
 
     def _qproposer_reward_contract(self) -> str:
-        if self.qprop_reward_type == "one_minus_acc":
-            formula = "reward = 1 - s"
-        else:
-            formula = "reward = 4 * s * (1 - s)"
-        if self.qprop_coverage_gap_enable:
-            gap_rule = (
-                f"A valid slotted question that no post-write memory supports is instead trainable with "
-                f"coverage-gap reward {self.qprop_coverage_gap_reward:g}."
-            )
-        elif getattr(self, "qprop_writer_gap_credit_enable", False):
-            # 2026-09-04 bug fix: this branch was missing entirely -- under
-            # arm C/D's actual config (writer_gap_credit_enable=True,
-            # coverage_gap_enable=False) the model was shown the OLD
-            # "excluded, cannot earn reward" text below, which is false
-            # whenever writer-gap credit is active.
-            gap_rule = (
-                "A valid question that no writer alternative supports still earns a "
-                f"reward of up to {self.qprop_writer_gap_lambda:g} (scaling down as more "
-                "contract-valid writer alternatives support it, down to the plain "
-                "difficulty reward once every valid alternative does) -- it is not excluded."
-            )
-        else:
-            gap_rule = (
-                "A valid question that no post-write memory supports is excluded from proposer learning; "
-                "it cannot earn difficulty reward from solver failure."
-            )
-        answer_reward_label = (
-            "standard normalized exact match"
-            if getattr(self, "answer_reward_metric", "token_f1") == "exact_match"
-            else "lenient token-F1"
-        )
-        hard_checks = [
-            "the JSON/schema contract",
-            "the qtype-specific evidence/source contract",
-        ]
-        if getattr(self, "qprop_enable_gate_q", False):
-            hard_checks.append("the optional solver-view quality gate Q")
-        if getattr(self, "qprop_enable_gate_mh", False):
-            hard_checks.append("the optional multi-hop leave-one-out gate MH")
-        if getattr(self, "qprop_gate_t_hard_reject", False):
-            hard_checks.append("the temporal absolute-answer gate T")
-        if getattr(self, "qprop_gate_a_hard_reject", False):
-            hard_checks.append("the direct-evidence grounding gate A")
-        if getattr(self, "qprop_gate_b_hard_reject", False):
-            hard_checks.append("the full-corpus consistency gate B")
-        if getattr(self, "qprop_gate_c_hard_reject", False):
-            hard_checks.append("the no-memory/public-prior gate C")
-        if getattr(self, "qprop_gate_ab_joint_contradiction_hard_reject", False):
-            hard_checks.append("the narrow joint A/B contradiction check")
-        if getattr(self, "qprop_enable_gate_d", False):
-            hard_checks.append("the historical lexical-novelty gate D")
-        hard_check_text = ", ".join(hard_checks)
-        shadow_checks = []
-        if not getattr(self, "qprop_gate_a_hard_reject", False):
-            shadow_checks.append("A/direct-evidence grounding")
-        if not getattr(self, "qprop_gate_b_hard_reject", False):
-            shadow_checks.append("B/full-corpus consistency")
-        if not getattr(self, "qprop_gate_t_hard_reject", False):
-            shadow_checks.append("T/temporal answer form")
-        if not getattr(self, "qprop_gate_c_hard_reject", False):
-            shadow_checks.append("C/public-prior answerability")
-        shadow_text = ", ".join(shadow_checks) or "none"
-        return (
-            "\n\nEXACT TRAINING REWARD FOR THIS RUN:\n"
-            "- Your exact emitted JSON question and answer are graded. They are never repaired, "
-            "canonicalized, or replaced with a judge-authored correction; a candidate that needs a "
-            "correction is rejected.\n"
-            f"- The hard checks enabled in this run are only: {hard_check_text}. Failure gets "
-            f"reward {self.qprop_invalid_penalty:g}.\n"
-            f"- These checks are diagnostics, not automatic validity constraints in this run: "
-            f"{shadow_text}. Do not distort an otherwise faithful question merely to guess a "
-            "diagnostic model's preferred wording.\n"
-            f"- For a valid selected question supported by post-write memory, let s be mean raw solver "
-            f"{answer_reward_label} over memory-supported solver branches; {formula}.\n"
-            f"- {gap_rule} A valid candidate that receives no solver slot is excluded from the proposer "
-            "optimizer rather than blamed for capacity.\n"
-            "Generate one grounded, unambiguous, searchable question whose difficulty comes from the "
-            "memory reasoning task, not vagueness, conversational wording, or an unsupported answer."
-        )
+        """Compatibility shim: reward internals are never model-visible."""
+        return ""
 
     def _propose_questions(
         self, batch: DataProto, timing_raw: Dict
@@ -8739,7 +8805,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         wid, stream_id, index=len(rows),
                         current_pool_text=dialog["multihop_current_pool_text"],
                         episode_id=dialog["multihop_episode_id"],
-                        reward_contract_text=self._qproposer_reward_contract(),
                     )
                 else:
                     row = build_proposer_row(
@@ -8748,7 +8813,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         composition_mode=composition_mode,
                         required_evidence_ids=required_evidence_ids,
                     )
-                    row["prompt"][1]["content"] += self._qproposer_reward_contract()
                 rows.append(row)
                 tasks.append({"window_id": wid, "stream_id": stream_id, "qtype": qtype,
                               "spans": spans, "sessions": prefix + new,
@@ -8939,7 +9003,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         task["window_id"], task["stream_id"], index=row_index,
                         current_pool_text=dialog["multihop_current_pool_text"],
                         episode_id=dialog["multihop_episode_id"],
-                        reward_contract_text=self._qproposer_reward_contract(),
                         prior_attempt_questions=prior_questions,
                     ))
                 else:
@@ -9757,6 +9820,96 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 )
         return results["a"], results["b"], results["c"], results["mh"]
 
+    def _gate_d_semantic_duplicate_check(
+        self,
+        checks: List[Tuple[int, str, str, str]],
+        timing_raw: Optional[Dict],
+    ) -> set:
+        """SAME/DIFFERENT solver-as-judge classification, one pair per check.
+
+        `checks` is a list of (candidate_key, candidate_question,
+        historical_question, historical_answer) tuples -- ALREADY narrowed
+        by the caller to the small number of comparisons actually needed
+        (recent history only, exact-text survivors only). Mirrors
+        `writer_semantic_preservation_check`'s own seed-one-fact/ask-one-
+        question/read-raw-response shape (the closest existing template for
+        "compare two pieces of text via the solver model"), batched through
+        the same `_assemble_solver_branches`/`_generate_solver_trajectories`
+        pair every other gate in this file uses -- never a separate judge
+        API, never a standalone round trip per pair (see
+        `_solver_verify_gates_abc`'s own docstring for why a per-check round
+        trip was previously a real H100 memory regression).
+
+        Returns the set of candidate_keys flagged SAME (semantic duplicate).
+        A malformed, empty, or ambiguous response does not flag -- this
+        check can only REJECT on an explicit SAME verdict, matching the
+        fail-open handling every other gate in this file uses for
+        inconclusive judge output.
+        """
+        if not checks:
+            return set()
+        mem_records: List[dict] = []
+        questions_per_mem: List[List[dict]] = []
+        for i, (_key, candidate_q, hist_q, hist_a) in enumerate(checks):
+            episode_id = (
+                f"gatedsem::{self.memory_namespace}::"
+                f"s{self.global_steps}::c{i}"
+            )
+            self._mem("reset", {"episode_id": episode_id})
+            seed_out = self._mem("write", {
+                "episode_id": episode_id,
+                "entries": [f"{hist_q} {hist_a}"],
+                "reconstruction_write": True,
+            })
+            if not seed_out.get("ok"):
+                raise RuntimeError(
+                    "gate_D semantic check could not seed episode "
+                    f"{episode_id}: {seed_out.get('error')}"
+                )
+            committed = self._mem("commit", {"episode_id": episode_id})
+            mem_records.append({
+                "episode_id": episode_id,
+                "store_id": committed.get("store_id"),
+                "revision": committed.get("revision"),
+                "memory_text": f"{hist_q} {hist_a}",
+            })
+            judge_q = SEMANTIC_DUPLICATE_JUDGE_QUESTION.format(
+                historical_question=hist_q,
+                historical_answer=hist_a,
+                candidate_question=candidate_q,
+            )
+            questions_per_mem.append([{"q": judge_q, "a": ""}])
+        dummy_c = [[1] for _ in mem_records]
+        batch, _rows = self._assemble_solver_branches(
+            mem_records, questions_per_mem, dummy_c,
+            shuffle_seed=stable_int_seed(
+                self.run_namespace, self.global_steps,
+                "gate_d_semantic_check", base_seed=self.data_seed,
+            ),
+            force_in_context=True,
+        )
+        if batch is None:
+            raise RuntimeError(
+                "gate_D semantic check assembled no solver batch for "
+                f"{len(mem_records)} comparisons"
+            )
+        gen = self._generate_solver_trajectories(
+            batch, timing_raw or {}, rollout_n=1, do_sample=False,
+        )
+        responses = self.tokenizer.batch_decode(
+            gen.batch["responses"], skip_special_tokens=True
+        )
+        extra = gen.non_tensor_batch["extra_info"]
+        flagged: set = set()
+        for i in range(len(responses)):
+            local_idx = extra[i].get("writer_idx")
+            if local_idx is None or local_idx < 0 or local_idx >= len(checks):
+                continue
+            verdict = strip_leading_think(responses[i]).strip().upper()
+            if verdict.startswith("SAME"):
+                flagged.add(checks[local_idx][0])
+        return flagged
+
     def _gate_proposals(
         self, prop_gen: DataProto, tasks: List[dict], timing_raw: Optional[Dict] = None
     ) -> List[dict]:
@@ -9821,13 +9974,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # 2026-09-11: briefly auto-appended the assigned anchor id here
             # when the model's own JSON omitted it (see program.md same
             # date) -- reverted. An external review caught a real
-            # contradiction: `_qproposer_reward_contract()` tells the model
-            # explicitly "Your exact emitted JSON question and answer are
-            # graded. They are never repaired, canonicalized, or replaced
-            # with a judge-authored correction; a candidate that needs a
-            # correction is rejected" (line ~8416), and the same "never
-            # repaired or coerced" principle is stated for the writer role
-            # elsewhere in this file (~line 1295) -- this file-wide
+            # contradiction: the strict parser/output contract requires the
+            # exact emitted JSON and never repairs, canonicalizes, or replaces
+            # it with a judge-authored correction; the same "never repaired or
+            # coerced" principle applies to the writer role -- this file-wide
             # invariant does not carve out an exception for evidence_ids.
             # Verified the real yield directly against v25a+v25b (n=240):
             # of ~29-50 candidates whose own JSON omitted the anchor label,
@@ -10051,55 +10201,90 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             for k, rec in ex.map(finish, list(parsed.keys())):
                 cands[k] = rec
 
-        # Gate D compares this PPO batch only with questions accepted before the
-        # batch. Mutating the buffer after every sibling made acceptance depend
-        # on rollout order: the first paraphrase passed and equally valid later
-        # siblings received -1. That corrupts GRPO credit. Same-batch redundancy
-        # is handled by live-slot selection; it is not a question-validity error.
-        if self.qprop_enable_gate_d:
-            # 2026-09-09: was token-Jaccard >= dedup_threshold, same as
-            # Factory.gate_d -- removed project-wide per explicit user
-            # direction ("I dont want any jaccard in the project ?? bec it
-            # has a lot of false positives"). Exact normalized-text match
-            # only, matching dedup_buffers' own storage format (a list of
-            # normalized question strings per stream, not token sets).
-            historical = {
-                sid: list(buf) for sid, buf in self.factory.dedup_buffers.items()
-            }
-            accepted_texts = []
+        # 2026-09-15: cross-step novelty (comparing this step's candidates
+        # against a buffer of every prior step's accepted questions) was
+        # removed entirely here per explicit user direction -- over-
+        # engineered, and the 4*s*(1-s) proposer reward already decays a
+        # repeated EXACT question toward the global REINFORCE++ baseline as
+        # the solver masters it. What real audit data actually showed was a
+        # same-step problem (see the block below); every candidate gets a
+        # neutral "not evaluated" D_novelty marker instead.
+        for rec in cands:
+            if rec["valid"]:
+                rec.setdefault("gates", {})["D_novelty"] = {
+                    "passed": True,
+                    "disabled": True,
+                    "reason": "cross_step_check_removed",
+                }
+
+        # Same-step paraphrase dedup. Deliberately safe despite same-batch
+        # dedup's usual "corrupts GRPO credit via rollout order" risk (see
+        # the removed cross-step block's own former docstring, which is why
+        # that mechanism only ever compared against a FROZEN pre-batch
+        # snapshot): the full pairwise duplicate graph here is computed in
+        # one batched judge pass BEFORE any exclusion decision is made;
+        # nothing depends on which candidate happens to be checked first.
+        # Scoped to same-(dialog, evidence_ids) pairs only -- a mechanical,
+        # zero-false-positive pre-filter (true
+        # paraphrase duplicates cite the same underlying fact) that also
+        # bounds the O(n^2) judge-call cost to the rare groups that actually
+        # share evidence, instead of comparing every candidate in a dialog
+        # against every other one.
+        if self.qprop_same_step_semantic_dedup:
+            by_evidence_group: Dict[Tuple[str, Tuple[str, ...]], List[int]] = (
+                defaultdict(list)
+            )
             for k in range(n):
                 rec = cands[k]
-                if rec["valid"]:
-                    sid = tasks[k]["stream_id"]
-                    normalized_q = " ".join(re.findall(r"\w+", rec["q"].lower()))
-                    duplicate = normalized_q in historical.get(sid, [])
-                    if duplicate:
-                        rec["valid"] = False
-                        rec["reject_stage"] = "gate_D"
-                        rec.setdefault("gates", {})["D_novelty"] = {
-                            "passed": False,
-                            "reason": "historical_exact_duplicate",
-                        }
-                    else:
-                        rec.setdefault("gates", {})["D_novelty"] = {
-                            "passed": True,
-                        }
-                        accepted_texts.append((sid, normalized_q))
-            for sid, normalized_q in accepted_texts:
-                self.factory.dedup_buffers.setdefault(sid, []).append(normalized_q)
-            # Bound the novelty window so late-run proposals aren't rejected
-            # wholesale. This state is intentionally not mutated when gate D
-            # is disabled for a repeated-exposure control.
-            for buf in self.factory.dedup_buffers.values():
-                del buf[:-self.qprop_dedup_buffer]
-        else:
-            for rec in cands:
-                if rec["valid"]:
-                    rec.setdefault("gates", {})["D_novelty"] = {
-                        "passed": True,
-                        "disabled": True,
-                        "reason": "disabled_by_config",
-                    }
+                if not rec["valid"]:
+                    continue
+                sid = tasks[k]["stream_id"]
+                ev = tuple(sorted(map(str, rec.get("selected_evidence_ids")
+                                      or rec.get("evidence_ids") or [])))
+                if not ev:
+                    continue
+                by_evidence_group[(sid, ev)].append(k)
+            pair_checks: List[Tuple[Tuple[int, int], str, str, str]] = []
+            for ks in by_evidence_group.values():
+                if len(ks) < 2:
+                    continue
+                for a_idx in range(len(ks)):
+                    for b_idx in range(a_idx + 1, len(ks)):
+                        i, j = ks[a_idx], ks[b_idx]
+                        pair_checks.append((
+                            (i, j), cands[i]["q"], cands[j]["q"], cands[j]["a"],
+                        ))
+            # 2026-09-16: added after a real run showed zero gate_D
+            # same-step rejections despite 226 real evidence-sharing groups
+            # (including exact 4x-repeated questions) existing in its own
+            # candidate pool -- this makes the mechanism's actual behavior
+            # observable in every future run's logs instead of only being
+            # inferable (unreliably) from JSONL absence after the fact.
+            logger.info(
+                "[same_step_semantic_dedup] evidence_groups_multi=%d "
+                "pair_checks=%d",
+                sum(1 for ks in by_evidence_group.values() if len(ks) >= 2),
+                len(pair_checks),
+            )
+            if pair_checks:
+                flagged_pairs = self._gate_d_semantic_duplicate_check(
+                    pair_checks, timing_raw
+                )
+                logger.info(
+                    "[same_step_semantic_dedup] flagged_pairs=%d",
+                    len(flagged_pairs),
+                )
+                if flagged_pairs:
+                    for members in cluster_duplicate_pairs(sorted(flagged_pairs)):
+                        for k in members[1:]:
+                            rec = cands[k]
+                            rec["valid"] = False
+                            rec["reject_stage"] = "gate_D"
+                            rec.setdefault("gates", {})["D_novelty"] = {
+                                "passed": False,
+                                "reason": "same_step_semantic_duplicate",
+                            }
+
         for rec in cands:
             rec.setdefault("selection_stage", None)
             rec["quality_rejected"] = bool(
@@ -10228,6 +10413,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         excluded_unverified, excluded_shadow_review = [], []
         excluded_curriculum, excluded_abstention = [], []
         excluded_multistage = []
+        excluded_gate_d_duplicate = []
         gap_credit_actionable, gap_credit_inherited, gap_credit_inconclusive = [], [], []
         support_fractions_valid_writers = []
 
@@ -10296,6 +10482,39 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         f"{rec.get('verification_inconclusive_stage', 'unknown')}"
                     )
                     rec["solver_success_rate"] = None
+                    continue
+                if rec.get("reject_stage") == "gate_D":
+                    # 2026-09-15: was the same flat qprop_invalid_penalty as
+                    # every other gate rejection, per "no per-gate severity
+                    # ranking to hand-pick" below -- corrected after explicit
+                    # user challenge. That principle holds for gates testing
+                    # something THIS generation could have controlled
+                    # (malformed JSON, an unsupported answer, a wrong fact):
+                    # reasoning harder on that one rollout could have avoided
+                    # the mistake, so a flat penalty teaches something real.
+                    # Gate D (cross-step novelty, exact-text or the semantic
+                    # extension) is not that kind of gate: confirmed by
+                    # reading every proposer prompt this session, no rollout
+                    # ever sees what OTHER windows/prior steps already asked
+                    # (prior_attempt_questions is explicitly same-round-retry
+                    # only, see its own docstring). Four independent rollouts
+                    # that happen to recognize the same good fact are not
+                    # four decisions of differing quality -- whichever gets
+                    # processed first passes purely by chance of ordering,
+                    # and flatly punishing the other three with -1.0 teaches
+                    # "recognizing this fact is bad" 3 times out of 4 for a
+                    # judgment that was, in each individual rollout, exactly
+                    # as sound as the one that got rewarded +1.0. That is
+                    # noise, not a learnable lesson -- neutral exclusion
+                    # (like verification_inconclusive above) is the
+                    # principled treatment, not a punishment.
+                    rec["proposer_trainable"] = False
+                    rec["proposer_reward_reason"] = (
+                        "excluded_gate_d_duplicate:"
+                        f"{rec.get('gates', {}).get('D_novelty', {}).get('reason', 'unknown')}"
+                    )
+                    rec["solver_success_rate"] = None
+                    excluded_gate_d_duplicate.append(k)
                     continue
                 # One flat penalty for any invalid reason (parse failure or any
                 # gate) -- no per-gate severity ranking to hand-pick.
@@ -10444,6 +10663,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         neutral_excluded = (
             excluded_unverified + excluded_shadow_review
             + excluded_curriculum + excluded_abstention + excluded_multistage
+            + excluded_gate_d_duplicate
         )
         for k in unused_valid + neutral_excluded:
             vals[k] = fill

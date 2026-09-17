@@ -84,42 +84,14 @@ DEFAULT_OLD_MODULE = (
     / "SSP_staging.v51_fixed_full_20260823/quarl/memsp/live_proposer.py"
 )
 
-# V93's recorded reward fields show invalid_penalty=0, minimax 4s(1-s),
-# token-F1, and coverage-gap disabled.  Appending the contract matters because
-# the trained actor saw it during proposer rollouts.
-V93_REWARD_CONTRACT = (
-    "\n\nEXACT TRAINING REWARD FOR THIS RUN:\n"
-    "- Your exact emitted JSON question and answer are graded. They are never repaired, "
-    "canonicalized, or replaced with a judge-authored correction; a candidate that needs a "
-    "correction is rejected.\n"
-    "- Unparseable output or rejection by the format, solver-view quality, grounding, "
-    "multi-hop necessity, temporal-answer, uniqueness, memory-necessity, or novelty gate gets "
-    "reward 0.\n"
-    "- For a valid selected question supported by post-write memory, let s be mean raw solver "
-    "lenient token-F1 over memory-supported solver branches; reward = 4 * s * (1 - s).\n"
-    "- A valid question that no post-write memory supports is excluded from proposer learning; "
-    "it cannot earn difficulty reward from solver failure. A valid candidate that receives no "
-    "solver slot is excluded from the proposer optimizer rather than blamed for capacity.\n"
-    "Generate one grounded, unambiguous, searchable question whose difficulty comes from the "
-    "memory reasoning task, not vagueness, conversational wording, or an unsupported answer."
-)
+# Reward internals are never appended to model-visible prompts, including this
+# historical A/B utility.
+V93_REWARD_CONTRACT = ""
 
 
 def repaired_reward_contract() -> str:
-    """Reconstruct the active default contract without initializing a trainer."""
-    trainer = object.__new__(MemSPRayTrainer)
-    trainer.qprop_reward_type = "intermediate_difficulty"
-    trainer.qprop_invalid_penalty = 0.0
-    trainer.qprop_coverage_gap_enable = False
-    trainer.qprop_enable_gate_q = False
-    trainer.qprop_enable_gate_mh = False
-    trainer.qprop_gate_t_hard_reject = False
-    trainer.qprop_gate_a_hard_reject = False
-    trainer.qprop_gate_b_hard_reject = False
-    trainer.qprop_gate_c_hard_reject = False
-    trainer.qprop_gate_ab_joint_contradiction_hard_reject = False
-    trainer.qprop_enable_gate_d = False
-    return trainer._qproposer_reward_contract()
+    """Keep reward internals out of the current model-visible prompt."""
+    return ""
 
 
 def stable_seed(*parts: Any, base: int) -> int:

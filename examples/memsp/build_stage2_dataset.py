@@ -30,9 +30,11 @@ import pandas as pd
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
-    WRITER_OPS_SYSTEM, WRITER_OPS_TEMPLATE, canonicalize_relative_date, charged_text,
+    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE,
+    canonicalize_relative_date, charged_text,
     render_memory, render_sessions, retrieve_entries_multiquery, session_turn_queries,
-    validate_memory_state, writer_output_contract_text, writer_update_guidance_text,
+    validate_memory_state, writer_ops_messages, writer_output_contract_text,
+    writer_update_guidance_text,
 )
 
 WID_RE = re.compile(r"_w1_(\d+)$")
@@ -227,15 +229,18 @@ def main():
             # naming ("budget_words") -- the trainer recomputes the real
             # token-based bank status online at each step regardless.
             bank_tokens_est = sum(len(charged_text(e).split()) for e in mk)
-            prompt_user = WRITER_OPS_TEMPLATE.format(
+            system_prompt = WRITER_OPS_SYSTEM + "\n\n" + WRITER_STATIC_RULES.format(
+                budget=memory_target_tokens,
+                output_contract=writer_output_contract_text(),
+                update_guidance=writer_update_guidance_text(),
+            )
+            prompt_user = WRITER_TASK_TEMPLATE.format(
                 budget=memory_target_tokens,
                 bank_tokens=bank_tokens_est,
                 bank_entries=len(mk),
                 shown_entries=len(working),
                 memory=render_memory(working),
                 sessions=render_sessions(new_sessions),
-                output_contract=writer_output_contract_text(),
-                update_guidance=writer_update_guidance_text(False),
             )
 
             def pack(q, kind):
@@ -255,8 +260,11 @@ def main():
 
             rows.append({
                 "data_source": "memsp_stage2",
-                "prompt": [{"role": "system", "content": WRITER_OPS_SYSTEM},
-                           {"role": "user", "content": prompt_user}],
+                "prompt": writer_ops_messages(
+                    prompt_user,
+                    native_thinking=True,
+                    system_prompt=system_prompt,
+                ),
                 "ability": "memory-maintenance",
                 "reward_model": {"style": "rule", "ground_truth": {"target": ["<computed downstream>"]}},
                 "extra_info": {

@@ -350,19 +350,24 @@ memsp:
   gradient_alignment_probe: false
   gradient_alignment_samples: 8192
   validation_max_batches: 999     # max merged 32-question solver rounds; 999 evaluates every validation conversation fully
-  # Qwen3-native mode switch for the structured writer only. False appends the
-  # model's documented /no_think instruction; it never injects reasoning tags
-  # or changes solver reasoning/search. Native-thinking historical arms must
-  # opt in explicitly for matched reproduction.
-  writer_native_thinking: false
-  # Default false: only an exact no-op or a pure numeric-slot change is
-  # trusted to apply an UPDATE destructively; anything else is preserved as
-  # a disconnected fresh ADD (see validate_update's docstring in
-  # stage2_prompts.py). When true, any UPDATE with a genuinely different,
-  # non-empty new fact is trusted and applied -- the OLD fact is still never
-  # discarded, it moves into the entry's own history, which is rendered to
-  # the solver rather than silently dropped.
-  writer_trust_update_content: false
+  # Qwen3-native mode switch for the structured writer only. Fresh runs keep
+  # native reasoning enabled; false is reserved for explicit historical or
+  # diagnostic no-think arms and appends the model's documented /no_think
+  # instruction without injecting reasoning tags.
+  writer_native_thinking: true
+  # 2026-09-16: writer_trust_update_content removed entirely (was a bool
+  # gating a restricted numeric-only-slot-change UPDATE mode) per explicit
+  # user direction ("why trust content update is bool? we should never have
+  # the option of only like numbers update!! we need real update? so we
+  # dont need bool and its always on?"). Any UPDATE with a genuinely
+  # different, non-empty new fact is now always trusted and applied -- the
+  # OLD fact is still never discarded, it moves into the entry's own
+  # history, which is rendered to the solver rather than silently dropped
+  # (see validate_update's docstring in stage2_prompts.py). The removed
+  # restricted mode blocked UPDATE from ever firing when a real state
+  # actually changed (job change, status change, etc -- only a bare-number
+  # edit like "2 dogs -> 3 dogs" ever qualified), forcing every real update
+  # into a new ADD alongside the stale old fact.
   # Optional saved val/step_NNNN_memory.json. When set, validation skips the
   # current writer and answers from these identical frozen banks, isolating
   # solver+retrieval changes across checkpoints/runs. Null keeps end-to-end
@@ -377,14 +382,11 @@ memsp:
   validation_secondary_fixed_memory_path: null
   prefix_refresh:
     enable: true
-    # Prefix/validation rebuilds are inference-only and therefore can use the
-    # SGLang JSON-schema grammar without creating a PPO log-prob mismatch.
-    # For Qwen3, setting rollout.engine_kwargs.sglang.reasoning_parser=qwen3
-    # preserves native thinking and constrains only the post-</think> payload.
-    # Training writer rollouts remain unconstrained and strictly penalized:
-    # their old/new log-probs are computed by the FSDP actor, which does not
-    # currently replay SGLang's grammar mask.
-    json_schema_constraint: true
+    # 2026-09-16: json_schema_constraint (SGLang grammar-masked generation
+    # for prefix/validation rebuilds) removed entirely per explicit,
+    # project-wide user direction ("i dont want any enforcing across the
+    # whole project!!") -- being inference-only did not exempt it. See
+    # memsp_ray_trainer.py's _generate_role_trajectories 2026-09-16 comment.
     # Zero inherits rollout response_length. Native thinking and exhaustive
     # atomic JSON share one generation envelope, so production launchers may
     # reserve a larger inference-only cap while trainable roles stay fixed.
@@ -492,7 +494,17 @@ memsp:
   gates:
     distractor_spans: 4
     necessity_samples: 4
-    enable_gate_d: false         # lexical novelty is a selector/audit signal, not validity
+    # 2026-09-15: cross-step novelty (enable_gate_d/semantic_check/
+    # semantic_window) removed entirely per explicit user direction --
+    # over-engineered, and the 4*s*(1-s) proposer reward already decays a
+    # repeated exact question as the solver masters it. Real audit data
+    # showed a same-step problem instead -- see same_step_semantic_dedup.
+    same_step_semantic_dedup: false  # same-step paraphrase clustering
+                                   # (evidence-id-scoped pairwise judge, full graph
+                                   # computed before any exclusion so it cannot depend on
+                                   # rollout order) -- catches redundant reward-farmed
+                                   # paraphrases within one dialog's own live candidates, which
+                                   # exact-text select_diverse_questions cannot see
     dedup_sim_threshold: 0.7
     supersession: relabel_latest  # or reject
   m7:                             # plan M7: live gated proposer (self-play, mandatory)

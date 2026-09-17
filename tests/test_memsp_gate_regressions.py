@@ -176,48 +176,83 @@ def test_gate_b_full_corpus_quality_rejects_ambiguous_aggregation():
 
 
 def test_post_retrieval_synthesis_prompt_has_no_search_instruction():
+    # 2026-09-16: the final-answer-format rule ("<answer>...</answer>") moved
+    # to SOLVER_SYSTEM's SEARCH_CONTRACT_STATEMENT (a constant, shared by
+    # every solver template) rather than being repeated in this one
+    # template -- see that constant's own comment. Check the combined
+    # system+task text, matching what the model actually sees at runtime.
     prompt = MemSPRayTrainer.SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE.format(
         information_json='[{"id":"m1","fact":"Alice moved."}]',
         base_answer="Boston",
         question="Where did Alice move?",
     )
+    full = MemSPRayTrainer.SOLVER_SYSTEM + prompt
 
     assert "retrieval phase is complete" in prompt
     assert "do not emit <search>" in prompt
     assert "Where did Alice move?" in prompt
     assert "BASE ANSWER:\nBoston" in prompt
     assert "preserve it when it is supported and complete" in prompt
-    assert "<answer>" in prompt
+    assert "<answer>" in full
 
 
 def test_solver_does_not_treat_first_multihop_match_as_complete():
+    """2026-09-16: the old hard rule ("For every multi_hop question, never
+    answer after only one search call") was removed entirely per explicit
+    user direction ("i dont want any hard rules that is so bad like that!!!!")
+    -- replaced with completeness-based guidance that applies uniformly
+    regardless of the question's type. This pins that replacement stays in
+    place: multi-hop-shaped questions are pointed at checking whether a
+    single result really covers everything asked, not gated on qtype alone,
+    and the old absolute "never answer after one search" rule must not
+    reappear. See SOLVER_SEARCH_RULES's PHASE 2 text."""
     prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(
         question=MemSPRayTrainer._solver_typed_question({
             "q": "Which games did Ana and Bo prefer?",
             "qtype": "multi_hop",
         })
     )
-    assert "For a singular non-multi-hop question, stop and answer" in prompt
-    assert "For every multi_hop question, never" in prompt
-    assert "issue a second distinct facet query" in prompt
-    assert "first result looks sufficient" in prompt
-    assert "One top-ranked result is not evidence" in prompt
+    full = (
+        MemSPRayTrainer.SOLVER_SYSTEM + "\n\n"
+        + MemSPRayTrainer._solver_qtype_system_rule("multi_hop") + "\n\n"
+        + MemSPRayTrainer.SOLVER_SEARCH_RULES + prompt
+    )
+    assert "For every multi_hop question, never" not in full
+    assert (
+        "check carefully whether a single top-ranked result really covers "
+        "every requested part before treating it as sufficient"
+    ) in full
+    assert "genuinely different follow-up query" in full
+    assert "do not search again just because the question happens to be "\
+        "multi-part in shape once you actually have everything it requests" in full
 
 
 def test_solver_preserves_temporal_granularity_and_ordinal_event_identity():
+    # 2026-09-16: TIME_ANSWER_RULE moved into SOLVER_SYSTEM (constant across
+    # every solver template) instead of being re-spliced into each one --
+    # see SOLVER_SYSTEM's reassignment comment. The ordinal/event-identity
+    # rule lives in SOLVER_QTYPE_RULES["temporal"], appended to the system
+    # message per-row by _solver_qtype_system_rule (see the real
+    # construction around _generate_solver_trajectories). Check the
+    # combined system+task text the model actually sees.
     prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(
         question=MemSPRayTrainer._solver_typed_question({
             "q": "When did Nate win his first tournament?",
             "qtype": "temporal",
         })
     )
-    assert "Preserve the ORIGINAL expression's granularity" in prompt
-    assert "for 'last Friday', 'last week', or 'the weekend after'" in prompt
-    assert "An ordinal such as first, second, third, fourth" in prompt
-    assert "later entry that merely mentions the old event does not move" in prompt
-    assert "make an event-time ledger before answering" in prompt
-    assert "not the entry timestamp" in prompt
-    assert "use that parenthetical value" not in prompt
+    full = (
+        MemSPRayTrainer.SOLVER_SYSTEM + "\n\n"
+        + MemSPRayTrainer._solver_qtype_system_rule("temporal") + "\n\n"
+        + MemSPRayTrainer.SOLVER_SEARCH_RULES + prompt
+    )
+    assert "Preserve the ORIGINAL expression's granularity" in full
+    assert "for 'last Friday', 'last week', or 'the weekend after'" in full
+    assert "An ordinal such as first, second, third, fourth" in full
+    assert "later entry that merely mentions the old event does not move" in full
+    assert "make an event-time ledger before answering" in full
+    assert "not the entry timestamp" in full
+    assert "use that parenthetical value" not in full
 
 
 @pytest.mark.parametrize(
@@ -446,9 +481,11 @@ def test_atomic_proposer_requires_full_bank_retrieval_specific_anchor(qtype):
         "timestamp": "23 October 2023",
         "text": "Dave: I restored a car last year and sold it to a collector.",
     }]
-    prompt = build_proposer_row(
-        "w", "stream", qtype, spans, 0, context_spans=spans
-    )["prompt"][1]["content"]
+    # 2026-09-16: WHOLE_SESSION_INSTRUCTIONS[qtype] moved into the row's
+    # SYSTEM message (constant per qtype) instead of the per-call task
+    # message -- see SESSION_STATIC_RULES's comment in live_proposer.py.
+    row = build_proposer_row("w", "stream", qtype, spans, 0, context_spans=spans)
+    prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
 
     assert "long-term bank contains many photos, trips, pets, cars" in prompt
     assert "the car he later sold to a collector" in prompt
@@ -461,12 +498,16 @@ def test_atomic_proposer_preserves_modality_and_personalizes_public_facts():
         "timestamp": "23 October 2023",
         "text": "Tim: I might visit Edinburgh because I am an Emma Watson fan.",
     }]
-    single = build_proposer_row(
+    # 2026-09-16: QTYPE_GENERATION_RULES[qtype] moved into the row's SYSTEM
+    # message -- see SESSION_STATIC_RULES's comment in live_proposer.py.
+    single_row = build_proposer_row(
         "w", "stream", "single_hop", spans, 0, context_spans=spans
-    )["prompt"][1]["content"]
-    temporal = build_proposer_row(
+    )
+    single = single_row["prompt"][0]["content"] + single_row["prompt"][1]["content"]
+    temporal_row = build_proposer_row(
         "w", "stream", "temporal", spans, 0, context_spans=spans
-    )["prompt"][1]["content"]
+    )
+    temporal = temporal_row["prompt"][0]["content"] + temporal_row["prompt"][1]["content"]
 
     assert "ask whom Tim is a fan of" in single
     assert "Maybe" in single and "not a decision" in single
@@ -556,10 +597,14 @@ def test_multihop_prompt_requires_real_connection_not_shared_topic_alone():
             "timestamp": "1 January 2023", "text": "Jo: A colleague invited me to beginner yoga.",
         },
     ]
-    prompt = build_proposer_row(
+    # 2026-09-16: QTYPE_GENERATION_RULES["multi_hop"] moved into the row's
+    # SYSTEM message -- see SESSION_STATIC_RULES's comment in
+    # live_proposer.py.
+    row = build_proposer_row(
         "w", "stream", "multi_hop", spans, 0, context_spans=[spans[0]],
         composition_mode="evidence_driven",
-    )["prompt"][1]["content"]
+    )
+    prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
 
     assert "The connection must be real, not just a shared topic" in prompt
     assert "abstain" in prompt.lower()
@@ -594,12 +639,65 @@ def test_gate_a_rescues_only_temporal_protocol_inconclusive_with_support():
         qtype="multi_hop",
         temporal_contract_ok=True,
     ) == "inconclusive"
+
+
+def test_gate_a_temporal_explicit_invalid_quality_no_longer_overrides_correct_support():
+    # 2026-09-16: real data kept surfacing new sub-patterns (life-stage vague
+    # answers, calculated relative dates, same-day-timing answers, even
+    # plain directly-stated dates) where the candidate-HIDDEN quality pass
+    # answers "Unknown" -- it has no candidate to anchor its own reasoning
+    # and is measurably less reliable at temporal's non-trivial calendar
+    # inference than the candidate-SHOWN support pass, which independently
+    # re-derives the same evidence with calendar-resolution rules spelled
+    # out in its own prompt. A dedicated false-acceptance audit found zero
+    # bad temporal acceptances across 40 sampled support-verdict passes, so
+    # that pass has earned the trust the hidden quality pass repeatedly
+    # failed to earn for this qtype. This is temporal-only.
     assert _combine_gate_a_verdict(
         quality_verdict="invalid",
         support_verdict="correct",
         hidden_exact=True,
         qtype="temporal",
         temporal_contract_ok=True,
+    ) == "correct"
+    assert _combine_gate_a_verdict(
+        quality_verdict="invalid",
+        support_verdict="correct",
+        hidden_exact=False,
+        qtype="multi_hop",
+        temporal_contract_ok=True,
+    ) == "incorrect"
+    # A genuinely incorrect temporal support verdict still is not rescued --
+    # this only stops Invalid quality from overriding a CORRECT support read.
+    assert _combine_gate_a_verdict(
+        quality_verdict="invalid",
+        support_verdict="incorrect",
+        hidden_exact=False,
+        qtype="temporal",
+        temporal_contract_ok=True,
+    ) == "incorrect"
+
+
+def test_gate_a_temporal_mechanical_proof_rescues_an_explicit_invalid_quality_verdict():
+    # temporal_mechanically_supported is now a redundant-but-still-correct
+    # path given the broader support_verdict=="correct" rescue above; kept
+    # as its own gate since it's a deterministic, non-LLM proof (regex +
+    # date arithmetic) independent of any LLM verdict at all.
+    assert _combine_gate_a_verdict(
+        quality_verdict="invalid",
+        support_verdict="correct",
+        hidden_exact=False,
+        qtype="temporal",
+        temporal_contract_ok=True,
+        temporal_mechanically_supported=True,
+    ) == "correct"
+    assert _combine_gate_a_verdict(
+        quality_verdict="invalid",
+        support_verdict="correct",
+        hidden_exact=False,
+        qtype="multi_hop",
+        temporal_contract_ok=True,
+        temporal_mechanically_supported=True,
     ) == "incorrect"
 
 
@@ -716,8 +814,7 @@ def test_prefix_exact_memory_dedup_keeps_earliest_id_and_all_evidence():
 
 def test_prefix_candidate_contract_includes_provenance_and_edit_targets():
     unknown_span = json.dumps({
-        "add": [{"text": "Alice likes tea", "source_span_ids": ["s9:9"]}],
-        "update": [], "delete": [],
+        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s9:9"]}],
     })
     _ops, diagnostics = parse_and_validate_writer_operations(
         unknown_span,
@@ -728,12 +825,10 @@ def test_prefix_candidate_contract_includes_provenance_and_edit_targets():
     assert diagnostics["error"] == "unknown_source_span_ids:['s9:9']"
 
     hidden_target = json.dumps({
-        "add": [],
-        "update": [{
-            "id": "m2", "update_kind": "progression",
+        "operations": [{
+            "op": "update", "id": "m2", "update_kind": "progression",
             "text": "Alice now likes coffee", "source_span_ids": ["s1:1"],
         }],
-        "delete": [],
     })
     _ops, diagnostics = parse_and_validate_writer_operations(
         hidden_target,
@@ -755,12 +850,10 @@ def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
             return responses
 
     draft = json.dumps({
-        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-        "update": [], "delete": [],
+        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
     })
     review = json.dumps({
-        "add": [{"text": "Alice likes tea", "source_span_ids": ["s3:3"]}],
-        "update": [], "delete": [],
+        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s3:3"]}],
     })
 
     trainer = SimpleNamespace(
@@ -779,7 +872,6 @@ def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
         _writer_reward_contract=lambda: "",
-        writer_trust_update_content=False,
         _dense_entry_token_count=lambda text: len(text.split()),
         _prepare_solving_batch_from_data=lambda rows: rows,
         _generate_role_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
@@ -826,8 +918,7 @@ def test_prefix_refresh_review_passes_zero_never_calls_review():
             return responses
 
     draft = json.dumps({
-        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-        "update": [], "delete": [],
+        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
     })
 
     def fail_if_review_called(*_args, **_kwargs):
@@ -852,7 +943,6 @@ def test_prefix_refresh_review_passes_zero_never_calls_review():
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
         _writer_reward_contract=lambda: "",
-        writer_trust_update_content=False,
         _dense_entry_token_count=lambda text: len(text.split()),
         _prepare_solving_batch_from_data=lambda rows: rows,
         _generate_role_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
@@ -886,8 +976,7 @@ def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
     invalid_draft = "<think>unfinished"
     invalid_review = "<think>also unfinished"
     recovered = json.dumps({
-        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-        "update": [], "delete": [],
+        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
     })
     recovery_rows = []
 
@@ -914,7 +1003,6 @@ def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
         _writer_reward_contract=lambda: "",
-        writer_trust_update_content=False,
         _dense_entry_token_count=lambda text: len(text.split()),
         _prepare_solving_batch_from_data=lambda rows: rows,
         _generate_role_trajectories=generate,
@@ -934,7 +1022,10 @@ def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
     snapshots, _totals, records, _stats = run(0.0, 1)[0]
 
     assert len(recovery_rows) == 1
-    assert recovery_rows[0]["prompt"][-1]["content"].endswith("/no_think")
+    # 2026-09-16: writer_ops_messages now returns [system, user] with the
+    # /no_think suffix appended to the SYSTEM message (see its 2026-09-16
+    # comment), not the last (task/user) message.
+    assert recovery_rows[0]["prompt"][0]["content"].endswith("/no_think")
     assert [entry["fact"] for entry in snapshots["stream"][0]] == [
         "Alice likes tea"
     ]
@@ -955,19 +1046,16 @@ def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
             return responses
 
     draft = json.dumps({
-        "add": [{"text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-        "update": [], "delete": [],
+        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
     })
-    review = json.dumps({
-        "add": [
-            {
-                "text": f"Alice durable but needlessly verbose fact number {index}",
-                "source_span_ids": ["s1:1"],
-            }
-            for index in range(20)
-        ],
-        "update": [], "delete": [],
-    })
+    review = json.dumps({"operations": [
+        {
+            "op": "add",
+            "text": f"Alice durable but needlessly verbose fact number {index}",
+            "source_span_ids": ["s1:1"],
+        }
+        for index in range(20)
+    ]})
 
     def generate(_rows, _timing, **kwargs):
         assert kwargs["phase"] == "prefix_refresh"
@@ -1001,7 +1089,6 @@ def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 50,
         _writer_reward_contract=lambda: "",
-        writer_trust_update_content=False,
         _dense_entry_token_count=lambda text: len(text.split()),
         _prepare_solving_batch_from_data=lambda rows: rows,
         _generate_role_trajectories=generate,
@@ -1045,12 +1132,11 @@ def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
         for row_index, _row in enumerate(rows):
             candidate_index = min(row_index, 2)
             responses.append(json.dumps({
-                "add": [{
+                "operations": [{
+                    "op": "add",
                     "text": f"Alice candidate {candidate_index} session {session_index}",
                     "source_span_ids": [f"s{session_index}:1"],
                 }],
-                "update": [],
-                "delete": [],
             }))
         return SimpleNamespace(batch={"responses": responses})
 
@@ -1068,7 +1154,6 @@ def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 1000,
         _writer_reward_contract=lambda: "",
-        writer_trust_update_content=False,
         _dense_entry_token_count=lambda text: len(text.split()),
         _prepare_solving_batch_from_data=prepare,
         _generate_role_trajectories=generate,
