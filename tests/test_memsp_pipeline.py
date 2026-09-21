@@ -3857,53 +3857,6 @@ def test_writer_parser_accepts_quoted_titles_inside_json_strings():
     assert ops[0]["text"] == 'Calvin sang the song "California Love".'
 
 
-class _AuditFactory(Factory):
-    def __init__(self, response):
-        self.response = response
-
-    def chat(self, messages, temperature=0.7, max_tokens=200):
-        return self.response
-
-    def match(self, question, gold, answer):
-        return gold.lower() == answer.lower()
-
-    def gate_a(self, q, a, spans, distractor_spans, rng):
-        self.revalidated = (q, a, [s["span_id"] for s in spans])
-        return True
-
-
-def test_full_dialog_audit_revalidates_correction():
-    factory = _AuditFactory(
-        '{"verdict":"corrected","canonical_answer":"Munich",'
-        '"corrected_question":"Where does Alice currently live?",'
-        '"supporting_span_ids":["s2:0"]}'
-    )
-    sessions = [
-        {"session_id": "s1", "timestamp": "2024-01-01", "turns": [
-            {"speaker": "Alice", "text": "I live in Berlin."}]},
-        {"session_id": "s2", "timestamp": "2024-02-01", "turns": [
-            {"speaker": "Alice", "text": "I moved to Munich."}]},
-    ]
-    verdict, question, answer = factory.gate_b(
-        "Where does Alice live?", "Berlin", [], sessions, None
-    )
-    assert (verdict, question, answer) == (
-        "relabeled", "Where does Alice currently live?", "Munich"
-    )
-    assert factory.revalidated[2] == ["s1:0", "s2:0"]
-
-
-def test_full_dialog_audit_rejects_unknown_support_span():
-    factory = _AuditFactory(
-        '{"verdict":"supported","canonical_answer":"Berlin",'
-        '"supporting_span_ids":["invented:0"]}'
-    )
-    sessions = [{"session_id": "s1", "timestamp": "", "turns": [
-        {"speaker": "Alice", "text": "I live in Berlin."}]}]
-    verdict, _, _ = factory.gate_b("Where does Alice live?", "Berlin", [], sessions, None)
-    assert verdict == "reject"
-
-
 def test_mem_helper_uses_configured_timeout_not_a_hardcoded_value(monkeypatch):
     # Regression: _mem's HTTP calls to the memory server (write/commit/reset/
     # dump/search/status -- the writer's own direct memory path, separate

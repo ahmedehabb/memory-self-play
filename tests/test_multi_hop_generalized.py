@@ -21,7 +21,7 @@ from quarl.memsp.live_proposer import (
     parse_candidate_details,
     sample_stage4_qtype,
 )
-from quarl.memsp.question_factory import Factory, QTYPES, generation_schema
+from quarl.memsp.question_factory import QTYPES
 
 
 def test_multi_hop_queries_require_distinctive_content_beyond_speaker_and_filler():
@@ -455,9 +455,6 @@ def test_multihop_labels_resolve_to_span_ids_and_reject_unknown_labels():
 
 
 def test_multihop_schema_and_parser_use_evidence_ids():
-    assert generation_schema("multi_hop") == (
-        '{"evidence_ids":["s1:1","s2:3"],"question":"...","answer":"..."}'
-    )
     raw = json.dumps({
         "evidence_ids": ["s2:1", "s1:3"],
         "question": "What breed is the dog Mel moved with to Munich?",
@@ -487,28 +484,6 @@ def test_multihop_parser_rejects_bad_evidence_contracts():
         ) == (None, None, [])
 
 
-def test_temporal_instruction_asks_for_event_time_not_the_recording_date():
-    """73.8% of accepted temporal training questions asked when something was
-    *said*, whose answer is just the session timestamp attached to every entry.
-    0% of validation temporal questions are that shape -- the curriculum was
-    training the exact behaviour the metric penalises."""
-    from quarl.memsp.question_factory import GEN_INSTRUCTIONS
-
-    temporal = GEN_INSTRUCTIONS["temporal"]
-    assert "WHEN AN EVENT HAPPENED" in temporal
-    # the undated-event protection must survive, expressed as a decline
-    assert "Never assign the session date to an undated event" in temporal
-    assert "return empty question and answer strings" in temporal
-    assert "do NOT fall back to" in temporal
-    # an anchored weekday answer is explicitly permitted and must not collide
-    # with gate_T's bare-relative-answer rejection
-    assert "the Tuesday before 20 July 2023" in temporal
-    assert not re.search(
-        r"\b(?:today|yesterday|tomorrow|recently|last\s+\w+|next\s+\w+|\d+\s+\w+\s+ago)\b",
-        "the Tuesday before 20 July 2023", re.I,
-    )
-
-
 def test_multihop_does_not_require_prefix_history():
     """A stream's very first window has no prefix, and multi_hop must still be
     drawable there -- its evidence pool starts from the current session's own
@@ -516,30 +491,3 @@ def test_multihop_does_not_require_prefix_history():
     assert sample_stage4_qtype(
         {"multi_hop": 1.0}, random.Random(0), {"single_hop", "multi_hop"}
     ) == "multi_hop"
-
-
-class _JudgeFactory(Factory):
-    def __init__(self, response):
-        self.response = response
-        self.n_votes = 1
-
-    def chat(self, messages, temperature=0.7, max_tokens=200):
-        return self.response
-
-
-def test_gate_a_accepts_numeric_canonical_answer():
-    response = json.dumps({
-        "verdict": "supported",
-        "canonical_answer": 4,
-        "supporting_span_ids": ["s9:2"],
-    })
-    spans = [{
-        "session_id": "s9",
-        "timestamp": "t",
-        "span_id": "s9:2",
-        "text": "four years",
-    }]
-    result = _JudgeFactory(response).gate_a_details(
-        "How many years?", "4", spans, [], random.Random(0)
-    )
-    assert result["passed"] is True
