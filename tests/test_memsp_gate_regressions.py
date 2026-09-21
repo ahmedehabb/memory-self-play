@@ -9,6 +9,8 @@ from quarl.memsp.live_proposer import (
     build_proposer_row,
     evidence_label_map,
     gate_candidate,
+    multihop_answer_item_violation,
+    temporal_recording_time_default_violation,
     proposer_format_contract_violation,
     question_requests_time,
     temporal_answer_contract_violation,
@@ -433,8 +435,8 @@ def test_multihop_temporal_clause_cannot_bypass_gate_t():
     ]
     rec = gate_candidate(
         Factory(), sessions=[], stream_id="stream",
-        q="What activity helps Maria relax, and when did she start it?",
-        a="aerial yoga, recently", spans=spans, qtype="multi_hop",
+        q="When did Maria start the activity that helps her relax?",
+        a="recently", spans=spans, qtype="multi_hop",
         rng=random.Random(0), skip_dedup=True,
         gate_t_hard_reject=False,
         precomputed_gate_a={"passed": True},
@@ -525,7 +527,7 @@ def test_format_gate_defers_apparent_placeholder_answers_to_evidence_gate(answer
     # ``It``/``Unknown`` can be real titles or names, while the referent of
     # ``that thing`` depends on cited context. None is a wire-format defect.
     assert proposer_format_contract_violation(
-        "What title or locally resolved value was stated?", answer
+        "What title or locally resolved value did Ann state?", answer
     ) is None
 
 
@@ -575,6 +577,63 @@ def test_format_gate_catches_a_bare_assigned_label_mentioned_in_prose():
     assert proposer_format_contract_violation(
         "Which road did Dave take?", "E3", candidate_labels=labels.keys(),
     ) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What changed in Joan's current session and an earlier conversation?",
+        "Which places did Joan mention across sessions?",
+        "What did Joan discuss in the previous chat?",
+    ],
+)
+def test_format_gate_rejects_pipeline_provenance_language(question):
+    assert proposer_format_contract_violation(
+        question, "coastal town"
+    ) == "forbidden_provenance_reference"
+
+
+def test_format_gate_uses_original_full_prompt_label_namespace():
+    """A cited subset has a different salted label map from the full prompt.
+
+    Gate-time label detection must therefore use the original prompt map, not
+    recompute a fresh salt from only the one span the proposer cited.
+    """
+    full_spans = [
+        {
+            "span_id": "s25:22", "session_id": "s25",
+            "source_kind": "current", "timestamp": "19 August 2022",
+            "text": "Kylie: The photo was taken at a mountain resort.",
+        },
+        {
+            "span_id": "s25:24", "session_id": "s25",
+            "source_kind": "current", "timestamp": "19 August 2022",
+            "text": "Kylie: I was snowboarding there.",
+        },
+    ]
+    original_labels = evidence_label_map(full_spans)
+    leaked_label = next(iter(original_labels))
+    cited_span_id = original_labels[leaked_label]
+    cited_span = next(
+        span for span in full_spans if span["span_id"] == cited_span_id
+    )
+    assert leaked_label not in evidence_label_map([cited_span])
+
+    rec = gate_candidate(
+        Factory(), sessions=[], stream_id="stream",
+        q=f"Where was the photo in [{leaked_label}] taken?",
+        a="a mountain resort", spans=[cited_span], qtype="single_hop",
+        rng=random.Random(0), skip_dedup=True,
+        precomputed_gate_a={"passed": True},
+        precomputed_gate_b={"passed": True},
+        precomputed_gate_c={"passed": True},
+        candidate_labels=original_labels.keys(),
+    )
+    assert rec["valid"] is False
+    assert rec["reject_stage"] == "gate_format"
+    assert rec["gates"]["format"]["reason"] == (
+        "forbidden_evidence_label_reference"
+    )
 
 
 def test_multihop_prompt_requires_real_connection_not_shared_topic_alone():
@@ -839,7 +898,7 @@ def test_prefix_candidate_contract_includes_provenance_and_edit_targets():
     assert "m2" in diagnostics["error"]
 
 
-def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
+def test_prefix_refresh_uses_only_normal_policy_generation():
     class FakeTokenizer:
         @staticmethod
         def encode(text, add_special_tokens=False):
@@ -850,82 +909,15 @@ def test_prefix_uses_valid_first_pass_when_review_invents_provenance():
             return responses
 
     draft = json.dumps({
-        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-    })
-    review = json.dumps({
-        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s3:3"]}],
-    })
-
-    trainer = SimpleNamespace(
-        stream_sessions={"stream": [{
-            "session_id": "s1",
-            "turns": [{"speaker": "Alice", "text": "I like tea"}],
-        }]},
-        actor_rollout_wg=SimpleNamespace(world_size=1),
-        tokenizer=FakeTokenizer(),
-        writer_retrieval_topk=10,
-        _writer_dense_retriever=None,
-        writer_native_thinking=True,
-        prefix_refresh_review_passes=1,
-        prefix_refresh_review_temperature=0.0,
-        dense_entry_max_tokens=1000,
-        global_steps=0,
-        _prefix_budget=lambda _session, _stream: 100,
-        _writer_reward_contract=lambda: "",
-        _dense_entry_token_count=lambda text: len(text.split()),
-        _prepare_solving_batch_from_data=lambda rows: rows,
-        _generate_role_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
-            batch={"responses": [draft]}
-        ),
-        _review_writer_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
-            batch={"responses": [review]},
-            non_tensor_batch={"extra_info": [{
-                "writer_initial_draft_response": draft,
-                "writer_initial_draft_diagnostics": json.dumps({
-                    "contract_valid": True,
-                }),
-                "writer_review_pass": 1,
-            }]},
-        ),
-    )
-    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
-
-    snapshots, _totals, records, _stats = run(0.0, 1)[0]
-
-    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
-        "Alice likes tea"
-    ]
-    assert records[0]["selected_response_source"] == (
-        "first_pass_contract_fallback"
-    )
-    assert records[0]["review_parse_diagnostics"]["contract_valid"] is False
-    assert records[0]["apply_stats"]["transaction_rejected"] == 0
-
-
-def test_prefix_refresh_review_passes_zero_never_calls_review():
-    """2026-09-05: prefix_refresh_review_passes is independent from the
-    (now-removed) main writer review. With it set to 0, prefix refresh
-    (and by extension validation, which shares this builder) must never
-    call _review_writer_trajectories, must commit the direct generation's
-    own content, and must label it accordingly rather than as "review"."""
-    class FakeTokenizer:
-        @staticmethod
-        def encode(text, add_special_tokens=False):
-            return str(text).split()
-
-        @staticmethod
-        def batch_decode(responses, skip_special_tokens=True):
-            return responses
-
-    draft = json.dumps({
-        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
+        "operations": [
+            {"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]},
+            {"op": "update", "id": "", "update_kind": "progression",
+             "text": "invalid sibling", "source_span_ids": ["s1:1"]},
+        ],
     })
 
     def fail_if_review_called(*_args, **_kwargs):
-        raise AssertionError(
-            "_review_writer_trajectories must never be called when "
-            "prefix_refresh_review_passes == 0"
-        )
+        raise AssertionError("prefix refresh must not call a review/rewrite policy")
 
     trainer = SimpleNamespace(
         stream_sessions={"stream": [{
@@ -937,8 +929,6 @@ def test_prefix_refresh_review_passes_zero_never_calls_review():
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
         writer_native_thinking=True,
-        prefix_refresh_review_passes=0,
-        prefix_refresh_review_temperature=0.0,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
@@ -954,16 +944,19 @@ def test_prefix_refresh_review_passes_zero_never_calls_review():
 
     snapshots, _totals, records, _stats = run(0.0, 1)[0]
 
-    # the draft's own content is what gets committed -- no review took a
-    # second pass at it, but it is still applied as the writer's action.
     assert [entry["fact"] for entry in snapshots["stream"][0]] == [
         "Alice likes tea"
     ]
-    assert records[0]["selected_response_source"] == "first_pass_no_review"
+    assert records[0]["selected_response_source"] == "normal_policy"
+    assert records[0]["parse_diagnostics"]["contract_valid"] is False
+    assert records[0]["parse_diagnostics"]["envelope_valid"] is True
+    assert records[0]["parse_diagnostics"]["valid_operation_frac"] == 0.5
+    assert records[0]["review_raw_response"] is None
+    assert records[0]["contract_recovery_raw_response"] is None
     assert records[0]["apply_stats"]["transaction_rejected"] == 0
 
 
-def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
+def test_prefix_refresh_does_not_recover_invalid_normal_policy_generation():
     class FakeTokenizer:
         @staticmethod
         def encode(text, add_special_tokens=False):
@@ -974,103 +967,10 @@ def test_prefix_recovers_only_when_draft_and_review_are_both_invalid():
             return responses
 
     invalid_draft = "<think>unfinished"
-    invalid_review = "<think>also unfinished"
-    recovered = json.dumps({
-        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-    })
-    recovery_rows = []
 
-    def generate(rows, _timing, **kwargs):
-        if kwargs["phase"] == "prefix_refresh_contract_recovery":
-            recovery_rows.extend(rows)
-            return SimpleNamespace(batch={"responses": [recovered] * len(rows)})
-        assert kwargs["phase"] == "prefix_refresh"
-        return SimpleNamespace(batch={"responses": [invalid_draft]})
-
-    trainer = SimpleNamespace(
-        stream_sessions={"stream": [{
-            "session_id": "s1",
-            "turns": [{"speaker": "Alice", "text": "I like tea"}],
-        }]},
-        actor_rollout_wg=SimpleNamespace(world_size=1),
-        tokenizer=FakeTokenizer(),
-        writer_retrieval_topk=10,
-        _writer_dense_retriever=None,
-        writer_native_thinking=True,
-        prefix_refresh_review_passes=1,
-        prefix_refresh_review_temperature=0.0,
-        dense_entry_max_tokens=1000,
-        global_steps=0,
-        _prefix_budget=lambda _session, _stream: 100,
-        _writer_reward_contract=lambda: "",
-        _dense_entry_token_count=lambda text: len(text.split()),
-        _prepare_solving_batch_from_data=lambda rows: rows,
-        _generate_role_trajectories=generate,
-        _review_writer_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
-            batch={"responses": [invalid_review]},
-            non_tensor_batch={"extra_info": [{
-                "writer_initial_draft_response": invalid_draft,
-                "writer_initial_draft_diagnostics": json.dumps({
-                    "contract_valid": False,
-                }),
-                "writer_review_pass": 1,
-            }]},
-        ),
-    )
-    run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
-
-    snapshots, _totals, records, _stats = run(0.0, 1)[0]
-
-    assert len(recovery_rows) == 1
-    # 2026-09-16: writer_ops_messages now returns [system, user] with the
-    # /no_think suffix appended to the SYSTEM message (see its 2026-09-16
-    # comment), not the last (task/user) message.
-    assert recovery_rows[0]["prompt"][0]["content"].endswith("/no_think")
-    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
-        "Alice likes tea"
-    ]
-    assert records[0]["selected_response_source"] == "contract_recovery"
-    assert records[0]["contract_recovery_parse_diagnostics"][
-        "contract_valid"
-    ] is True
-
-
-def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
-    class FakeTokenizer:
-        @staticmethod
-        def encode(text, add_special_tokens=False):
-            return str(text).split()
-
-        @staticmethod
-        def batch_decode(responses, skip_special_tokens=True):
-            return responses
-
-    draft = json.dumps({
-        "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]}],
-    })
-    review = json.dumps({"operations": [
-        {
-            "op": "add",
-            "text": f"Alice durable but needlessly verbose fact number {index}",
-            "source_span_ids": ["s1:1"],
-        }
-        for index in range(20)
-    ]})
-
-    def generate(_rows, _timing, **kwargs):
-        assert kwargs["phase"] == "prefix_refresh"
-        return SimpleNamespace(batch={"responses": [draft]})
-
-    def review_generation(_generated, _contexts, _timing, **_kwargs):
-        return SimpleNamespace(
-            batch={"responses": [review]},
-            non_tensor_batch={"extra_info": [{
-                "writer_initial_draft_response": draft,
-                "writer_initial_draft_diagnostics": json.dumps({
-                    "contract_valid": True,
-                }),
-                "writer_review_pass": 1,
-            }]},
+    def fail_if_review_called(*_args, **_kwargs):
+        raise AssertionError(
+            "prefix refresh must not call a review/recovery policy"
         )
 
     trainer = SimpleNamespace(
@@ -1082,29 +982,27 @@ def test_prefix_uses_valid_first_pass_when_review_exceeds_budget():
         tokenizer=FakeTokenizer(),
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
-        writer_native_thinking=False,
-        prefix_refresh_review_passes=1,
-        prefix_refresh_review_temperature=0.0,
+        writer_native_thinking=True,
         dense_entry_max_tokens=1000,
         global_steps=0,
-        _prefix_budget=lambda _session, _stream: 50,
+        _prefix_budget=lambda _session, _stream: 100,
         _writer_reward_contract=lambda: "",
         _dense_entry_token_count=lambda text: len(text.split()),
         _prepare_solving_batch_from_data=lambda rows: rows,
-        _generate_role_trajectories=generate,
-        _review_writer_trajectories=review_generation,
+        _generate_role_trajectories=lambda *_args, **_kwargs: SimpleNamespace(
+            batch={"responses": [invalid_draft]}
+        ),
+        _review_writer_trajectories=fail_if_review_called,
     )
     run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
 
-    snapshots, totals, records, _stats = run(0.0, 1)[0]
+    snapshots, _totals, records, _stats = run(0.0, 1)[0]
 
-    assert [entry["fact"] for entry in snapshots["stream"][0]] == [
-        "Alice likes tea"
-    ]
-    assert records[0]["selected_response_source"] == "first_pass_budget_fallback"
-    assert records[0]["review_apply_stats"]["transaction_rejected"] == 1
+    assert snapshots["stream"][0] == []
+    assert records[0]["selected_response_source"] == "normal_policy"
+    assert records[0]["parse_diagnostics"]["contract_valid"] is False
+    assert records[0]["contract_recovery_raw_response"] is None
     assert records[0]["apply_stats"]["transaction_rejected"] == 0
-    assert totals["stream::transaction_rejected"] == 0
 
 
 def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
@@ -1565,7 +1463,7 @@ def test_gate_candidate_excludes_inconclusive_verification_neutrally(stage):
         Factory(),
         sessions=[],
         stream_id="stream",
-        q="What is the dog's name?",
+        q="What is Ann's dog's name?",
         a="Rex",
         spans=[span],
         qtype="single_hop",
@@ -1582,3 +1480,103 @@ def test_gate_candidate_excludes_inconclusive_verification_neutrally(stage):
     assert rec["selection_stage"] == (
         f"gate_{stage}_verification_inconclusive"
     )
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What did Tim do in his yoga session?",
+        "What did Jon talk about in a conversation with his mother?",
+        "Where has Dana gone camping?",
+        "What do Jon and Gina both have in common?",
+    ],
+)
+def test_format_gate_keeps_legitimate_session_and_conversation_words(question):
+    assert proposer_format_contract_violation(question, "answer") is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Where did Paul take the river photo and where was the concert he attended?",
+        "Which brands did John consider and what projects was he on?",
+    ],
+)
+def test_format_gate_rejects_joined_questions(question):
+    assert proposer_format_contract_violation(question, "x, y") == (
+        "multiple_information_needs"
+    )
+
+
+def test_multihop_items_reject_duplicates_and_unsupported_items():
+    spans = [
+        {"text": "Dana: We camped by the lake last summer."},
+        {"text": "Dana: Set up camp in the forest behind my cousin's place."},
+    ]
+    assert multihop_answer_item_violation("lake, lake", spans) == (
+        "multihop_duplicate_items"
+    )
+    assert multihop_answer_item_violation("lake, mountains", spans) == (
+        "multihop_item_not_in_evidence"
+    )
+    assert multihop_answer_item_violation("lake, forest", spans) is None
+    assert multihop_answer_item_violation("lake", spans) is None
+
+
+def test_format_gate_rejects_overlong_question_and_answer():
+    long_q = "What did Ann say " + " ".join(["word"] * 18) + "?"
+    assert proposer_format_contract_violation(long_q, "x") == "question_too_long"
+    assert proposer_format_contract_violation(
+        "Where did Ann go?", " ".join(["w"] * 25)
+    ) == "answer_too_long"
+
+
+def test_temporal_recording_date_default_and_clock_time_rejected():
+    plain = [{"timestamp": "5:51 pm on 12 June, 2022",
+              "text": "Alice: I recently created a garden in my backyard."}]
+    assert temporal_recording_time_default_violation(
+        "12 June 2022", plain, "When did Alice create her garden?"
+    ) == "temporal_recording_date_default"
+    assert temporal_recording_time_default_violation(
+        "5:51 pm on 12 June, 2022", plain
+    ) == "temporal_clock_time_answer"
+
+
+def test_temporal_recording_date_allowed_with_same_day_cue_or_sharing_event():
+    cue = [{"timestamp": "5:51 pm on 12 June, 2022",
+            "text": "Alice: I just got an interview today!"}]
+    assert temporal_recording_time_default_violation("12 June 2022", cue) is None
+    plain = [{"timestamp": "5:51 pm on 12 June, 2022", "text": "Tim: my books."}]
+    assert temporal_recording_time_default_violation(
+        "12 June 2022", plain, "When did Tim share the photo of his books?"
+    ) is None
+    resolved = [{"timestamp": "17 December, 2022",
+                 "text": "Nia: I returned yesterday."}]
+    assert temporal_recording_time_default_violation("16 December 2022", resolved) is None
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["What does the shared photo depict?", "When was the scrimmage?",
+     "Where was the photo taken?"],
+)
+def test_format_gate_rejects_questions_naming_nobody(question):
+    assert proposer_format_contract_violation(question, "x") == "unanchored_question"
+
+
+def test_format_gate_accepts_named_anchor():
+    assert proposer_format_contract_violation(
+        "What is depicted on the concert poster shared by Paul?", "a man"
+    ) is None
+
+
+def test_format_quality_rules_switch_keeps_interface_leak_checks():
+    assert proposer_format_contract_violation(
+        "What does the shared photo depict?", "x", quality_rules=False
+    ) is None
+    assert proposer_format_contract_violation(
+        "What changed in Ann's current session?", "x", quality_rules=False
+    ) == "forbidden_provenance_reference"
+    assert proposer_format_contract_violation(
+        "What did [Name] say?", "x", quality_rules=False
+    ) == "unresolved_template_placeholder"

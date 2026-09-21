@@ -373,10 +373,13 @@ MULTIHOP_COMPOSE_AFTER_SEARCH = (
     "different words, and never cite an id whose content only shares the "
     "general topic without being its own distinct occurrence. Each cited id "
     "must be independently necessary -- removing any single one of them "
-    "must make its own specific item unknowable from the rest. Ask "
-    "specifically for the instances you are actually citing, not broadly "
-    "for everything the person has ever done or mentioned -- this is still "
-    "a bounded claim (what your searches actually found), never a claim "
+    "must make its own specific item unknowable from the rest. Write "
+    "the question the way a person would naturally ask about the category "
+    "(for example \"Where has Dana gone camping?\"), in the person's world "
+    "only: never mention that some facts are from the current or an earlier "
+    "session or conversation, never count or enumerate the cited instances "
+    "in the question, and never describe the retrieval path. The answer is "
+    "still bounded to what your searches actually found -- never a claim "
     "that no further instance exists anywhere in their full history. If no "
     "such connection exists, use empty strings for question and answer and "
     "an empty list for evidence_ids. The answer must contain exactly one "
@@ -514,8 +517,7 @@ MULTIHOP_SEARCH_DEMO_ASSISTANT_FOLLOWUP = (
 )
 MULTIHOP_SEARCH_DEMO_TOOL_2 = json.dumps({"result": "no results"})
 MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER = (
-    '{"question":"Which camping locations did Dana describe in her current '
-    'trip and two earlier getaways?","answer":"lake, mountains, forest",'
+    '{"question":"Where has Dana gone camping?","answer":"lake, mountains, forest",'
     '"evidence_ids":["c1","m58","m61"]}'
 )
 

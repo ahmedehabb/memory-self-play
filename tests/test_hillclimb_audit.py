@@ -110,6 +110,25 @@ def test_writer_audit_parses_operation_mix_after_thinking(tmp_path):
     assert result["writer"]["operation_types"] == {"add": 1, "update": 1, "delete": 0}
 
 
+def test_writer_audit_parses_current_operations_array_contract(tmp_path):
+    row = {
+        "step": 1, "episode_id": "ep", "writer_idx": 0,
+        "writer_response": json.dumps({"operations": [
+            {"op": "add", "text": "a", "source_span_ids": ["s1:1"]},
+            {"op": "update", "id": "m1", "text": "b", "source_span_ids": ["s1:2"]},
+            {"op": "delete", "id": "m2"},
+        ]}),
+        "writer_contract_valid": True, "writer_reward": 0.5,
+        "solver_policy_reward": 1.0, "qtype": "single_hop",
+    }
+    _write_jsonl(tmp_path / "trajectories" / "step_0001.jsonl", [row])
+
+    result = summarize_trajectories(tmp_path)
+    assert result["writer"]["operation_types"] == {
+        "add": 1, "update": 1, "delete": 1,
+    }
+
+
 def test_memory_snapshot_audit_tracks_loss_and_reacquisition(tmp_path):
     rows = [
         (0, [

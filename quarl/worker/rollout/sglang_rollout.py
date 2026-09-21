@@ -647,13 +647,45 @@ class QuarkSGLangRollout(SGLangRollout):
                             tool_call.function.arguments["data_source"] = data_source
                     # Track tool execution time
                     tool_start = time.time()
+                    # 2026-09-17: a row this project never binds a tool for
+                    # (e.g. fixed-memory-mode solver rows, which have no
+                    # "search" entry in tools_kwargs at all -- the tag-based
+                    # QuarkSearchDetector finds a <search> tag purely from
+                    # the model's own free text, with no offered-tools gate
+                    # to have stopped it writing one) used to crash this
+                    # whole distributed rollout with an unhandled KeyError
+                    # on `_req.tools_kwargs[name]`, killing a real training
+                    # run over one contract-violating generation. Matches
+                    # this project's established "a bad generation gets a
+                    # bad score, never a crash" precedent (drop_invalid_
+                    # target_ops, per-op writer error handling, etc.):
+                    # synthesize an error tool response instead of
+                    # executing (there is no episode/tool state to execute
+                    # against for an unbound row anyway) and let the
+                    # existing answer/format checks judge the result.
+                    from quarl.tool.memory_tool import ToolResponse as _QuarkToolResponse
+
+                    async def _execute_or_report_unavailable(tool_call):
+                        if tool_call.function.name not in _req.tools_kwargs:
+                            return (
+                                _QuarkToolResponse(text=json.dumps({
+                                    "result": (
+                                        f"Error: tool '{tool_call.function.name}' is not "
+                                        "available for this task."
+                                    ),
+                                })),
+                                0.0,
+                                {},
+                            )
+                        return await self._tool_map[tool_call.function.name].execute(
+                            _req.request_id,
+                            tool_call.function.arguments,
+                            **_req.tools_kwargs[tool_call.function.name].get("execute_kwargs", {}),
+                        )
+
                     tool_call_results = await asyncio.gather(
                         *[
-                            self._tool_map[tool_call.function.name].execute(
-                                _req.request_id,
-                                tool_call.function.arguments,
-                                **_req.tools_kwargs[tool_call.function.name].get("execute_kwargs", {}),
-                            )
+                            _execute_or_report_unavailable(tool_call)
                             for tool_call in parsed_tool_calls
                         ]
                     )

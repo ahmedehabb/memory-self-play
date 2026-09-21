@@ -14,6 +14,7 @@ tokenizer.batch_decode (the reward code never inspects token ids directly,
 only the decoded text), so no real tokenizer/model load is needed.
 """
 
+import random
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,11 +22,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from quarl.memsp.live_proposer import allocate_stage4_qtypes, feasible_stage4_qtypes
 from quarl.trainer.ppo.memsp_ray_trainer import (
     _answer_tokens_in_observations,
     _has_near_duplicate_query,
     _useful_search_calls,
     _wasted_search_calls,
+    qproposer_update_indices,
 )
 
 
@@ -709,12 +712,24 @@ def test_solver_temporal_reward_uses_the_same_token_f1_as_other_types(answer, go
 
 # ------------------------------------------------------------- qproposer reward
 
-def _qprop_reward(cands, per_cand_scores, slotted_ks, reward_type="intermediate_difficulty"):
+def _qprop_reward(
+    cands, per_cand_scores, slotted_ks, reward_type="intermediate_difficulty",
+    invalid_penalty=0.0,
+):
     """cands: list of candidate dicts (valid/reject_stage). per_cand_scores:
     {k: [solver F1 scores]} for scored (judge-passing) candidates. slotted_ks:
     set of k's that got a live solver slot at all (valid ones not in here are
-    the 'never reached a slot' case)."""
-    stub = _trainer_stub(reward_type=reward_type)
+    the 'never reached a slot' case).
+
+    invalid_penalty defaults to 0.0, matching the real production default
+    (quarl/config/rl_config.yaml's memsp.m7.invalid_penalty, CHANGED
+    2026-08-03 from -1.0 -- see that config's own comment for why -1.0
+    dominated the gradient toward "avoid the format gates" over the actual
+    minimax objective). A -1.0 default here would silently test a penalty
+    the running system no longer uses; tests that specifically exercise a
+    negative penalty pass invalid_penalty=-1.0 explicitly.
+    """
+    stub = _trainer_stub(reward_type=reward_type, invalid_penalty=invalid_penalty)
     n = len(cands)
     questions_per_mem = [[
         {"_prop_k": k} for k in slotted_ks
@@ -734,12 +749,16 @@ def test_qprop_invalid_candidate_gets_flat_penalty_regardless_of_stage():
     # gate_D removed from this case 2026-09-15 -- see the dedicated
     # neutral-exclusion test below. Every OTHER invalid reason (parse
     # failure, any content gate testing the rollout's OWN output) keeps the
-    # flat penalty unchanged.
+    # flat penalty unchanged. invalid_penalty=-1.0 requested explicitly:
+    # this test exercises the MECHANISM (any invalid reason gets the exact
+    # configured penalty, uniformly), not today's production value (0.0,
+    # see _qprop_reward's docstring) -- a nonzero value makes the assertion
+    # meaningful instead of vacuously true at the current default.
     cands = [
         {"valid": False, "reject_stage": "parse"},
         {"valid": False, "reject_stage": "gate_A"},
     ]
-    rewards, _ = _qprop_reward(cands, {}, slotted_ks=[])
+    rewards, _ = _qprop_reward(cands, {}, slotted_ks=[], invalid_penalty=-1.0)
     assert rewards == [-1.0, -1.0]
     assert all(cand["proposer_reward"] == -1.0 for cand in cands)
     assert all(cand["proposer_reward_components"]["trainable"] for cand in cands)
@@ -765,6 +784,133 @@ def test_qprop_gate_d_duplicate_is_neutral_and_not_trainable():
     assert cands[0]["proposer_trainable"] is False
     assert cands[0]["proposer_reward_reason"] == (
         "excluded_gate_d_duplicate:semantic_duplicate"
+    )
+
+
+def test_qprop_scheduled_abstention_is_always_trainable():
+    # 2026-09-19: every abstention that reaches this branch was drawn from
+    # feasible_stage4_qtypes -- allocate_stage4_qtypes restricts the
+    # schedule to feasible types and is never substituted afterwards, so a
+    # real candidate's qtype can never appear in its own infeasible_qtypes.
+    # An earlier version of this code branched on exactly that condition
+    # ("infeasible_qtypes") and was dead in production; this test pins the
+    # honest behavior instead -- every scheduled abstention is trainable,
+    # full stop, regardless of what infeasible_qtypes happens to say
+    # (including this adversarial case where it's set, to prove the field
+    # is no longer consulted).
+    cands = [{
+        "valid": False,
+        "reject_stage": None,
+        "selection_stage": "abstained_no_valid_question",
+        "qtype": "multi_hop",
+        "infeasible_qtypes": ["multi_hop"],
+    }]
+    _, metrics = _qprop_reward(cands, {}, slotted_ks=[])
+    assert cands[0]["proposer_trainable"] is True
+    assert cands[0]["proposer_reward_reason"] == "abstained_scheduled"
+    assert metrics["qprop/abstained_scheduled_count"] == 1
+
+
+def test_qprop_scheduled_abstention_reward_tracks_invalid_penalty_not_hardcoded():
+    # 2026-09-19: abstention reward is self.qprop_invalid_penalty, not an
+    # independently hardcoded literal that merely happens to equal today's
+    # production default (0.0). Requesting a nonzero invalid_penalty here
+    # and asserting the abstention reward MATCHES it (rather than reading
+    # 0.0 regardless) is what actually distinguishes "tied to the knob"
+    # from "hardcoded to a number that currently matches the knob" -- the
+    # two are indistinguishable at invalid_penalty=0.0.
+    cands = [{
+        "valid": False, "reject_stage": None,
+        "selection_stage": "abstained_no_valid_question",
+    }]
+    rewards, _ = _qprop_reward(cands, {}, slotted_ks=[], invalid_penalty=-1.0)
+    assert rewards == [-1.0]
+    assert cands[0]["proposer_trainable"] is True
+    # And it can never be a cheaper escape than an attempted-but-rejected
+    # question: both land on the exact same floor.
+    rejected = [{"valid": False, "reject_stage": "parse"}]
+    rejected_rewards, _ = _qprop_reward(
+        rejected, {}, slotted_ks=[], invalid_penalty=-1.0
+    )
+    assert rewards == rejected_rewards
+
+
+def test_qprop_scheduled_abstention_reaches_optimizer_batch_under_reinforce_plus_plus():
+    """End-to-end: allocate_stage4_qtypes -> candidate -> reward -> indices.
+
+    Confirms the fix actually changes what enters the optimizer, not just
+    what a reward dict says in isolation -- the concern that motivated the
+    "entered vs eligible" distinction on qprop/reward_mean_trainable, and
+    the gap this fix closes for REINFORCE++ specifically (GRPO already
+    included these rows via a filled group-mean).
+    """
+    feasible = feasible_stage4_qtypes([], [], [], multi_hop_available=False)
+    assert feasible == set()  # no current turns -> nothing schedulable
+    # A dialog WITH current turns, so single_hop/temporal are feasible and a
+    # model abstaining on one of them is the scenario under test.
+    feasible = feasible_stage4_qtypes(
+        [], [{"session_id": "s1", "timestamp": "t", "turns": [
+            {"speaker": "A", "text": "hello"}
+        ]}], [], multi_hop_available=False,
+    )
+    assert feasible == {"single_hop", "temporal"}
+    schedule = allocate_stage4_qtypes(
+        {"single_hop": 1.0, "temporal": 1.0}, feasible, 4, random.Random(0)
+    )
+    assert set(schedule) <= feasible
+
+    cands = [
+        {  # a real success, so the group/batch has a nonzero mean to beat
+            "valid": True, "reject_stage": None, "qtype": schedule[0],
+        },
+        {  # the abstention under test
+            "valid": False, "reject_stage": None,
+            "selection_stage": "abstained_no_valid_question",
+            "qtype": schedule[1],
+            "infeasible_qtypes": sorted(set(["single_hop", "temporal"]) - feasible),
+        },
+    ]
+    vals, _ = _qprop_reward(
+        cands, per_cand_scores={0: [1.0]}, slotted_ks=[0]
+    )
+    assert cands[1]["proposer_trainable"] is True
+    selected = qproposer_update_indices(
+        cands, qprop_n=1, world_size=1, adv_estimator="reinforce_plus_plus"
+    )
+    assert 1 in selected, "abstention did not reach the optimizer batch"
+
+
+def test_qprop_reward_mean_trainable_excludes_neutral_filled_rows():
+    # A mixed batch: one scored success (s=0.5 -> difficulty 1.0), one
+    # trainable invalid-penalty row (NOT part of scored_vals), and one
+    # neutral-excluded gate_D duplicate (filled at mean(scored_vals)=1.0 for
+    # logging only, not trainable). invalid_penalty=-1.0 requested
+    # explicitly -- at production's current 0.0 default the invalid row
+    # would coincidentally equal the scored row's difficulty (also 0 at the
+    # extremes) often enough to make this assertion flaky/uninformative; a
+    # distinct nonzero value makes the divergence unambiguous. If
+    # reward_mean_trainable silently fell back to averaging every row like
+    # reward_mean does, the two would be identical; because the invalid-
+    # penalty row pulls the trainable-only mean down while the neutral fill
+    # (pinned to the scored-only mean) keeps reward_mean anchored higher,
+    # they must differ.
+    cands = [
+        {"valid": True, "reject_stage": None},
+        {"valid": False, "reject_stage": "parse"},
+        {
+            "valid": False,
+            "reject_stage": "gate_D",
+            "gates": {"D_novelty": {"passed": False, "reason": "dup"}},
+        },
+    ]
+    _, metrics = _qprop_reward(
+        cands, per_cand_scores={0: [0.5]}, slotted_ks=[0], invalid_penalty=-1.0
+    )
+    assert [c["proposer_trainable"] for c in cands] == [True, True, False]
+    assert metrics["qprop/reward_mean"] == pytest.approx((1.0 + -1.0 + 1.0) / 3)
+    assert metrics["qprop/reward_mean_trainable"] == pytest.approx((1.0 + -1.0) / 2)
+    assert metrics["qprop/reward_mean"] != pytest.approx(
+        metrics["qprop/reward_mean_trainable"]
     )
 
 
@@ -1065,3 +1211,58 @@ def test_solver_branch_filter_solvable_handles_empty_accumulator():
     extra = _solver_extra([(0, 0, 1), (0, 0, 1)])
     assert _FilterOnly("solvable").select(extra, {}) == []
     assert _FilterOnly("solvable").select(extra, None) == []
+
+
+def test_llm_judge_metric_falls_back_to_token_f1_for_non_solver_callers():
+    from quarl.memsp.scoring import answer_reward_score, best_token_f1
+
+    assert answer_reward_score("blue car", ["a blue car"], "llm_judge") == (
+        best_token_f1("blue car", ["a blue car"])
+    )
+
+
+def test_llm_judge_module_scores_and_reports_failures(monkeypatch):
+    import quarl.memsp.llm_judge as lj
+
+    class _Msg:
+        def __init__(self, c): self.message = type("M", (), {"content": c})()
+
+    class _Client:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw):
+                    text = kw["messages"][0]["content"]
+                    if "boom" in text:
+                        raise RuntimeError("api down")
+                    word = "CORRECT" if "Model answer: yes" in text else "PARTIAL."
+                    return type("R", (), {"choices": [_Msg(word)]})()
+
+    lj._cache.clear()
+    monkeypatch.setattr("openai.OpenAI", lambda: _Client())
+    out = lj.judge_scores([("q", "yes", "yes"), ("q", "a, b", "a"), ("q", "x", "boom")])
+    assert out == [1.0, 0.5, None]
+
+
+def test_qprop_parse_failure_penalty_hits_unterminated_output_not_abstention():
+    """S2 multi-hop collapsed to endless never-closing list loops at the same 0.0
+    reward as an honest gate rejection. Unterminated parse failures now cost
+    parse_failure_penalty; a well-formed abstention and a gate rejection do not."""
+    cands = [
+        {"valid": False, "reject_stage": "parse",
+         "raw_response": "<search>x</search> a, b, c, d, e, f, g"},
+        {"valid": False, "reject_stage": "parse",
+         "raw_response": '{"question":"","answer":"","evidence_ids":[]}'},
+        {"valid": False, "reject_stage": "gate_A", "raw_response": '{"question":"Q?"}'},
+    ]
+    stub = _trainer_stub()
+    stub.qprop_invalid_penalty = 0.0  # production value
+    stub.qprop_parse_failure_penalty = -0.3
+    questions_per_mem = [[]]
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, _dp((3, 4)), cands, questions_per_mem, [[]], {}
+    )
+    assert float(vals[0, 3]) == pytest.approx(-0.3)
+    assert cands[0]["proposer_reward_reason"] == "parse_failure_unterminated"
+    assert float(vals[1, 3]) == pytest.approx(0.0)
+    assert float(vals[2, 3]) == pytest.approx(0.0)

@@ -661,7 +661,6 @@ def test_proposer_reward_contract_is_never_model_visible():
     trainer.qprop_reward_type = "one_minus_acc"
     trainer.qprop_invalid_penalty = 0.0
     trainer.qprop_coverage_gap_enable = False
-    trainer.qprop_enable_gate_q = False
     trainer.qprop_enable_gate_mh = False
     trainer.qprop_gate_t_hard_reject = False
     trainer.qprop_gate_a_hard_reject = False
@@ -692,8 +691,14 @@ def test_writer_schema_forces_repetition_loops_to_close_with_safe_margins():
     operations, diagnostics = parse_ops(
         json.dumps(too_many_adds), return_diagnostics=True
     )
-    assert operations == []
-    assert diagnostics["error"] == "too_many_add_operations"
+    # 2026-09-17: per-op independent validation (see parse_ops's own
+    # docstring) keeps valid siblings instead of voiding the whole envelope --
+    # only the operation that pushes this kind's count past its ceiling is
+    # rejected, so exactly WRITER_MAX_ADD_OPS survive.
+    assert len(operations) == WRITER_MAX_ADD_OPS
+    assert diagnostics["envelope_valid"] is True
+    assert diagnostics["contract_valid"] is False
+    assert diagnostics["error"] == f"operation_{WRITER_MAX_ADD_OPS}_too_many_add_operations"
 
 
 def test_valid_unslotted_proposer_does_not_recycle_gate_a_f1_as_reward():

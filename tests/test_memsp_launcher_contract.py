@@ -127,34 +127,15 @@ def test_writer_temperature_is_independent_from_proposer_temperature():
     assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}" in ladder
 
 
-def test_prefix_refresh_review_passes_is_independently_overridable():
-    """2026-09-05: writer review was removed from the main writer training
-    path entirely (not defaulted off), so there is no writer-side review
-    knob left to configure -- prefix_refresh_review_passes/_temperature
-    is the only review knob, controlling prefix refresh only (never
-    PPO-trained). It defaults to 0 so validation measures a one-pass-built
-    memory rather than silently replacing the optimized writer's action; a
-    prior version of this pair inherited from a now-removed
-    writer_review_passes/_temperature, which was a confusing vestige once
-    the writer itself stopped reviewing."""
+def test_prefix_refresh_has_no_review_or_recovery_knob():
+    """Prefix candidates must come from the ordinary one-pass writer policy."""
     train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
+        encoding="utf-8"
+    )
 
-    assert (
-        "PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-0}"
-        in train_launcher
-    )
-    assert (
-        "PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-0.0}"
-        in train_launcher
-    )
-    assert (
-        "memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES}"
-        in train_launcher
-    )
-    assert (
-        "memsp.prefix_refresh_review_temperature="
-        "${PREFIX_REFRESH_REVIEW_TEMPERATURE}" in train_launcher
-    )
+    assert "PREFIX_REFRESH_REVIEW" not in train_launcher
+    assert "prefix_refresh_review" not in config
     assert "WRITER_REVIEW_PASSES" not in train_launcher
     assert "WRITER_REVIEW_TEMPERATURE" not in train_launcher
 
@@ -304,7 +285,8 @@ def test_zero_shot_eval_reuses_current_role_protocols():
     assert "SOLVER_SEARCH_TEMPLATE = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE" in evaluator
     assert "solver_search_messages(" in evaluator
     assert "parse_and_validate_writer_operations(" in evaluator
-    assert "writer_review_messages(" in evaluator
+    assert "writer_review_messages(" not in evaluator
+    assert 'draft_ops, draft_diagnostics, "normal_policy"' in evaluator
     assert 'p.add_argument("--source-ledger-topk", type=int, default=4' in evaluator
     assert 'include_bound_question_query=True' in evaluator
 

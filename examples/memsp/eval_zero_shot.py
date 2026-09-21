@@ -33,9 +33,10 @@ import sys
 sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE, apply_ops_locally,
-    attach_provenance, charged_text, render_memory, render_sessions,
-    render_writer_review_memory, retrieve_entries_multiquery, session_turn_queries,
-    writer_ops_messages, writer_output_contract_text, writer_review_messages,
+    attach_provenance, charged_text, drop_invalid_provenance_ops,
+    drop_invalid_target_ops, render_memory, render_sessions,
+    retrieve_entries_multiquery, session_turn_queries,
+    writer_ops_messages, writer_output_contract_text,
     writer_update_guidance_text,
 )
 from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
@@ -138,11 +139,14 @@ def load_locomo(path, limit):
 
 class Runner:
     def __init__(self, base_url, model, api_key="none", timeout=120, tokenizer=None, memory_url=None,
-                 writer_dense_retriever=None):
+                 writer_dense_retriever=None, writer_temperature=0.8,
+                 writer_native_thinking=True):
         self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=2)
         self.model = model
         self.tokenizer = tokenizer
         self.memory_url = memory_url
+        self.writer_temperature = float(writer_temperature)
+        self.writer_native_thinking = bool(writer_native_thinking)
         # 2026-09-01: default None keeps the writer's own working-set
         # retrieval on BM25 (unchanged); pass a WriterMemoryDenseRetriever
         # (see quarl/memsp/stage2_prompts.py) to A/B it against dense.
@@ -241,10 +245,10 @@ class Runner:
                 draft_raw = self.chat_messages(
                     writer_ops_messages(
                         prompt,
-                        native_thinking=True,
+                        native_thinking=self.writer_native_thinking,
                         system_prompt=system_prompt,
                     ),
-                    temperature=0.0,
+                    temperature=self.writer_temperature,
                     max_tokens=6144,
                 )
             except Exception:
@@ -259,104 +263,20 @@ class Runner:
             audit["draft_contract_valid"] += int(
                 bool(draft_diagnostics.get("contract_valid"))
             )
-            cited_spans = {
-                str(span_id)
-                for operation in draft_ops
-                for span_id in (operation.get("source_span_ids") or [])
-            }
-            draft_for_review = draft
-            if not draft_diagnostics.get("contract_valid", False):
-                draft_for_review = "(invalid draft omitted; reconstruct from the evidence)"
-            elif len(draft_for_review) > 12000:
-                draft_for_review = (
-                    "(oversized draft omitted; reconstruct from the evidence while "
-                    "preserving all durable facts)"
-                )
-            review_messages = writer_review_messages(
-                memory=render_writer_review_memory(working),
-                sessions=session_text,
-                draft=draft_for_review,
-                diagnostic=json.dumps(
-                    draft_diagnostics, ensure_ascii=False, sort_keys=True
-                ),
-                unreferenced_spans=sorted(set(source_span_ids) - cited_spans),
-                native_thinking=True,
-                budget=budget,
-                bank_tokens=bank_tokens,
-                bank_entries=len(entries),
+            ops, diagnostics, selected_source = (
+                draft_ops, draft_diagnostics, "normal_policy"
             )
-            try:
-                review_raw = self.chat_messages(
-                    review_messages, temperature=0.0, max_tokens=6144,
-                )
-            except Exception:
-                review_raw = ""
-            review = strip_leading_think(review_raw)
-            review_ops, review_diagnostics = parse_and_validate_writer_operations(
-                review,
-                allowed_source_span_ids=source_span_ids,
-                addressable_memory_ids=addressable_ids,
-            )
-            review_valid = bool(review_diagnostics.get("contract_valid"))
-            draft_valid = bool(draft_diagnostics.get("contract_valid"))
-            audit["review_contract_valid"] += int(review_valid)
-            audit["review_rescues"] += int(review_valid and not draft_valid)
-            audit["review_damages"] += int(draft_valid and not review_valid)
-
-            if review_valid:
-                ops, diagnostics, selected_source = (
-                    review_ops, review_diagnostics, "review"
-                )
-            elif draft_valid:
-                ops, diagnostics, selected_source = (
-                    draft_ops, draft_diagnostics, "draft_contract_fallback"
-                )
-            else:
-                recovery_messages = writer_review_messages(
-                    memory=render_writer_review_memory(working),
-                    sessions=session_text,
-                    draft=(
-                        "(both prior transactions were invalid; reconstruct a "
-                        "complete transaction from the literal evidence)"
-                    ),
-                    diagnostic=json.dumps({
-                        "first_pass": draft_diagnostics,
-                        "review": review_diagnostics,
-                    }, ensure_ascii=False, sort_keys=True),
-                    unreferenced_spans=source_span_ids,
-                    native_thinking=True,
-                    budget=budget,
-                    bank_tokens=bank_tokens,
-                    bank_entries=len(entries),
-                )
-                try:
-                    recovery_raw = self.chat_messages(
-                        recovery_messages, temperature=0.0, max_tokens=6144,
-                    )
-                except Exception:
-                    recovery_raw = ""
-                recovery_ops, recovery_diagnostics = (
-                    parse_and_validate_writer_operations(
-                        strip_leading_think(recovery_raw),
-                        allowed_source_span_ids=source_span_ids,
-                        addressable_memory_ids=addressable_ids,
-                    )
-                )
-                if recovery_diagnostics.get("contract_valid", False):
-                    ops, diagnostics, selected_source = (
-                        recovery_ops, recovery_diagnostics, "contract_recovery"
-                    )
-                    audit["contract_recoveries"] += 1
-                else:
-                    ops, diagnostics, selected_source = [], recovery_diagnostics, "invalid"
-
             audit[f"selected_{selected_source}"] += 1
             if not diagnostics.get("contract_valid", False):
                 audit["contract_rejections"] += 1
+            else:
+                audit["contract_valid"] += 1
+            if not diagnostics.get("envelope_valid", False):
                 continue
-            audit["contract_valid"] += 1
             ops, dropped = deduplicate_exact_writer_operations(ops)
             audit["exact_duplicate_operations_dropped"] += dropped
+            ops, dropped_provenance = drop_invalid_provenance_ops(ops, [sess])
+            audit["provenance_rejections"] += len(dropped_provenance)
             if not ops:
                 audit["valid_zero_op"] += 1
                 continue
@@ -370,12 +290,18 @@ class Runner:
             # here only set it on "add", which silently wiped an updated
             # entry's timestamp -- merge_structured_entry replaces
             # source_sessions wholesale rather than merging with the prior
-            # entry's provenance). Any invalid op rejects the whole batch,
-            # matching memsp_ray_trainer.py's own handling of this exact call.
+            # entry's provenance). Invalid items are rejected independently;
+            # valid siblings continue through the same path as the trainer.
             try:
                 wire_entries = [attach_provenance(op, [sess]) for op in ops]
             except (TypeError, ValueError):
                 audit["provenance_rejections"] += 1
+                continue
+            wire_entries, dropped_targets = drop_invalid_target_ops(
+                wire_entries, (entry.get("id") for entry in entries)
+            )
+            audit["target_rejections"] += len(dropped_targets)
+            if not wire_entries:
                 continue
             counter = None if self.tokenizer is None else (
                 lambda text: len(self.tokenizer.encode(text, add_special_tokens=False))
@@ -383,35 +309,6 @@ class Runner:
             next_entries, candidate_next_id, apply_stats = apply_ops_locally(
                 entries, wire_entries, budget, next_memory_id, count_tokens=counter
             )
-            # Match validation/prefix selection: a budget-bloated review must
-            # not erase a feasible independently valid draft.
-            if (
-                apply_stats.get("transaction_rejected", 0)
-                and selected_source == "review"
-                and draft_valid
-            ):
-                fallback_ops, _ = deduplicate_exact_writer_operations(draft_ops)
-                try:
-                    fallback_wire = [
-                        attach_provenance(operation, [sess])
-                        for operation in fallback_ops
-                    ]
-                    fallback_entries, fallback_next_id, fallback_stats = (
-                        apply_ops_locally(
-                            entries, fallback_wire, budget, next_memory_id,
-                            count_tokens=counter,
-                        )
-                    )
-                except (TypeError, ValueError):
-                    fallback_stats = {"transaction_rejected": 1}
-                if not fallback_stats.get("transaction_rejected", 0):
-                    wire_entries = fallback_wire
-                    next_entries = fallback_entries
-                    candidate_next_id = fallback_next_id
-                    apply_stats = fallback_stats
-                    selected_source = "draft_budget_fallback"
-                    audit["selected_review"] -= 1
-                    audit["selected_draft_budget_fallback"] += 1
             if apply_stats.get("transaction_rejected", 0):
                 audit["local_transaction_rejections"] += 1
                 continue
@@ -642,6 +539,11 @@ def main():
                         "for an A/B comparison.")
     p.add_argument("--writer-retrieval-embedding-model", default="BAAI/bge-small-en-v1.5")
     p.add_argument("--writer-retrieval-embedding-device", default="cpu")
+    p.add_argument("--writer-temperature", type=float, default=0.8,
+                   help="match memsp.writer_temperature used by trainable/prefix writer samples")
+    p.add_argument("--no-writer-native-thinking", action="store_false",
+                   dest="writer_native_thinking",
+                   help="match memsp.writer_native_thinking=false when evaluating that arm")
     p.add_argument("--search-topk", type=int, default=8,
                    help="hits returned per search; default matches TOOL_TOPK in training")
     p.add_argument("--max-search-rounds", type=int, default=3,
@@ -682,6 +584,8 @@ def main():
         p.error("--source-ledger-topk must be non-negative")
     if not 0.0 <= args.dense_weight <= 1.0:
         p.error("--dense-weight must be in [0, 1]")
+    if not 0.0 <= args.writer_temperature <= 2.0:
+        p.error("--writer-temperature must be in [0, 2]")
 
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True, trust_remote_code=True)
@@ -692,7 +596,9 @@ def main():
             args.writer_retrieval_embedding_model, args.writer_retrieval_embedding_device,
         )
     runner = Runner(args.base_url, args.model, tokenizer=tokenizer, memory_url=args.memory_url,
-                     writer_dense_retriever=writer_dense_retriever)
+                     writer_dense_retriever=writer_dense_retriever,
+                     writer_temperature=args.writer_temperature,
+                     writer_native_thinking=args.writer_native_thinking)
     judge = Runner(args.judge_url or args.base_url, args.judge_model or args.model)
 
     if args.benchmark == "longmemeval":
@@ -792,9 +698,6 @@ def main():
         writer_summary = {
             **dict(totals),
             "draft_contract_valid_rate": totals["draft_contract_valid"] / sessions,
-            "review_contract_valid_rate": totals["review_contract_valid"] / sessions,
-            "review_rescue_rate": totals["review_rescues"] / sessions,
-            "review_damage_rate": totals["review_damages"] / sessions,
             "contract_valid_rate": totals["contract_valid"] / sessions,
             "write_accepted_rate": totals["writes_accepted"] / sessions,
             "valid_zero_op_rate": totals["valid_zero_op"] / sessions,

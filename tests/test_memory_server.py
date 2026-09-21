@@ -1,5 +1,6 @@
 """M2 acceptance tests for the per-episode memory server (plan M2)."""
 
+import json
 import sys
 import threading
 import time
@@ -196,6 +197,43 @@ def test_dense_encoder_groups_all_overflow_chunks_by_source_document():
     assert enc.encode_documents(["long first", "second"]) == [
         [[1.0, 0.0], [0.5, 0.5]], [[0.0, 1.0]]
     ]
+
+
+def test_dense_encoder_reads_checkpoint_pooling_contract(tmp_path):
+    pooling_dir = tmp_path / "1_Pooling"
+    pooling_dir.mkdir()
+    (pooling_dir / "config.json").write_text(json.dumps({
+        "pooling_mode_cls_token": True,
+        "pooling_mode_max_tokens": False,
+        "pooling_mode_mean_tokens": False,
+        "pooling_mode_mean_sqrt_len_tokens": False,
+    }))
+
+    assert memory_server.DenseEncoder._load_pooling_modes(str(tmp_path)) == ("cls",)
+
+
+def test_dense_encoder_cls_pooling_uses_first_token():
+    torch = pytest.importorskip("torch")
+    enc = memory_server.DenseEncoder.__new__(memory_server.DenseEncoder)
+    enc.torch = torch
+    enc.device = "cpu"
+    enc.max_positions = 512
+    enc.pooling_modes = ("cls",)
+
+    class _FakeModel:
+        def __call__(self, **kwargs):
+            return type("Output", (), {
+                "last_hidden_state": torch.tensor([
+                    [[3.0, 4.0], [100.0, 0.0], [0.0, 100.0]],
+                ])
+            })()
+
+    enc.model = _FakeModel()
+    result = enc._encode_from_tokenized({
+        "input_ids": torch.tensor([[1, 2, 3]]),
+        "attention_mask": torch.tensor([[1, 1, 1]]),
+    })
+    assert result.tolist()[0] == pytest.approx([0.6, 0.8])
 
 
 def test_budget_enforced(client):
@@ -1009,16 +1047,15 @@ def test_conflicting_content_fields_still_rejects_atomically(client):
     assert client.post("/dump", json={"episode_id": "conflicting-content"}).json()["entries"] == []
 
 
-def test_repeated_target_skips_only_the_conflicting_op(client):
-    # Changed 2026-09-02: a repeated/conflicting target id used to reject
-    # the WHOLE transaction; it now drops only the later, conflicting op.
-    # The id-conflict check (validate_operation_targets) is purely
-    # reference-based -- any op targeting "m1" twice conflicts regardless
-    # of whether the UPDATE is later applied in place or preserved as a
-    # fresh ADD -- so "m1" still counts as touched by the UPDATE, and the
-    # sibling DELETE of "m1" is the one skipped as conflicting. UPDATE
-    # content is always trusted (2026-09-16), so the UPDATE applies to m1
-    # in place rather than landing as a second entry.
+def test_update_then_delete_of_the_same_still_live_id_both_apply(client):
+    # 2026-09-17: touching "m1" twice while it stays live is not inherently
+    # broken -- ops apply strictly in order against the same mutating
+    # store, so an UPDATE followed by a DELETE of the same id is just a
+    # normal sequential edit (update it, then remove it), not a conflict.
+    # Removed the old whole-op-skip ("conflicting_target_id") per explicit
+    # user direction against a hand-crafted rule with no real consequence
+    # behind it -- a hard-crafted rejection with no technical grounding,
+    # since this sequence was never actually ambiguous or unsafe.
     assert client.post("/write", json={
         "episode_id": "repeated-target", "entries": ["original"],
     }).json()["ok"]
@@ -1030,12 +1067,32 @@ def test_repeated_target_skips_only_the_conflicting_op(client):
         ],
     }).json()
     assert repeated["ok"] is True
-    assert repeated["bad_target_ids_skipped"] == [
-        {"op": "delete", "id": "m1", "reason": "conflicting_target_id"}
-    ]
+    assert repeated["bad_target_ids_skipped"] == []
     dump = client.post("/dump", json={"episode_id": "repeated-target"}).json()
-    assert {entry["fact"] for entry in dump["entries"]} == {"first update"}
-    assert [h["fact"] for h in dump["entries"][0]["history"]] == ["original"]
+    assert dump["entries"] == []
+
+
+def test_op_targeting_an_already_deleted_id_is_skipped_not_crashed(client):
+    # The one genuinely unaddressable case: a LATER op naming an id THIS
+    # same transaction already deleted. That id is now truly gone -- skip
+    # only that op (same "unknown_id" reason as an invented id), never
+    # crash the whole write.
+    assert client.post("/write", json={
+        "episode_id": "delete-then-touch", "entries": ["original"],
+    }).json()["ok"]
+    result = client.post("/write", json={
+        "episode_id": "delete-then-touch",
+        "entries": [
+            {"op": "delete", "id": "m1"},
+            {"op": "update", "id": "m1", "text": "too late, m1 is gone"},
+        ],
+    }).json()
+    assert result["ok"] is True
+    assert result["bad_target_ids_skipped"] == [
+        {"op": "update", "id": "m1", "reason": "unknown_id"}
+    ]
+    dump = client.post("/dump", json={"episode_id": "delete-then-touch"}).json()
+    assert dump["entries"] == []
 
 
 @pytest.mark.parametrize("field,value", [

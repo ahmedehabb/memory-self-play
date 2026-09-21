@@ -181,7 +181,7 @@ def test_precomputed_gate_b_and_gate_c_bypass_the_judge_call():
 
     contradicted = gate_candidate(
         _WouldAlwaysRejectIfCalledFactory(), sessions=[], stream_id="stream",
-        q="What improved the school?", a="crumbling infrastructure",
+        q="What improved Ann's school?", a="crumbling infrastructure",
         spans=spans, qtype="single_hop", rng=random.Random(1), skip_dedup=True,
         gate_a_hard_reject=False, gate_b_hard_reject=False,
         gate_ab_joint_contradiction_hard_reject=True,
@@ -202,7 +202,7 @@ def test_precomputed_gate_b_and_gate_c_bypass_the_judge_call():
 
     shadowed_contradiction = gate_candidate(
         _WouldAlwaysRejectIfCalledFactory(), sessions=[], stream_id="stream",
-        q="What improved the school?", a="2022-12-16",
+        q="What improved Ann's school?", a="2022-12-16",
         spans=spans, qtype="single_hop", rng=random.Random(1), skip_dedup=True,
         gate_a_hard_reject=False, gate_b_hard_reject=False,
         precomputed_gate_a={"passed": False, "empirical_f1": 0.0},
@@ -222,7 +222,7 @@ def test_precomputed_gate_b_and_gate_c_bypass_the_judge_call():
 
     inconclusive = gate_candidate(
         _WouldAlwaysRejectIfCalledFactory(), sessions=[], stream_id="stream",
-        q="What improved the school?", a="crumbling infrastructure",
+        q="What improved Ann's school?", a="crumbling infrastructure",
         spans=spans, qtype="single_hop", rng=random.Random(1), skip_dedup=True,
         gate_a_hard_reject=False, gate_b_hard_reject=False,
         precomputed_gate_a={
@@ -253,9 +253,6 @@ class _PassingAuditFactory(Factory):
     def __init__(self):
         self.distractors = 0
         self.dedup_threshold = 0.7
-
-    def gate_q_details(self, q, a, spans, qtype=None):
-        return {"passed": True, "votes": [True], "details": ['{"verdict":"accept"}']}
 
     def gate_a_details(self, q, a, spans, distractor_spans, rng):
         return {
@@ -324,9 +321,8 @@ def test_live_candidate_retains_detailed_gate_audit():
         {"span_id": "s1:1", "text": "Alice adopted a cat.", "timestamp": "2023-01-01"},
         {"span_id": "s2:1", "text": "Alice adopted a dog.", "timestamp": "2023-01-02"},
     ]
-    # gate_Q/gate_MH default to disabled (2026-08-04); explicitly enable both
-    # here since this test's purpose is verifying the FULL audit trail's
-    # detail retention when every gate does run, not the on/off toggle itself.
+    # gate_MH defaults to disabled; enable it here since this test verifies the
+    # FULL audit trail's detail retention when every gate does run.
     rec = gate_candidate(
         _PassingAuditFactory(),
         sessions=[],
@@ -337,13 +333,11 @@ def test_live_candidate_retains_detailed_gate_audit():
         qtype="multi_hop",
         rng=random.Random(1),
         skip_dedup=True,
-        enable_gate_q=True,
         enable_gate_mh=True,
     )
 
     assert rec["valid"] is True
     assert rec["evidence_span_ids"] == ["s1:1", "s2:1"]
-    assert rec["gates"]["Q_solver_view"]["votes"] == [True]
     assert rec["gates"]["A_grounding"]["supporting_span_ids"] == ["s1:1", "s2:1"]
     assert rec["gates"]["MH_necessity"]["reason"] == "all_spans_necessary"
     assert rec["gates"]["B_uniqueness"]["verdict"] == "unique"
@@ -351,17 +345,8 @@ def test_live_candidate_retains_detailed_gate_audit():
     assert rec["gates"]["D_novelty"]["deferred"] is True
 
 
-def test_gate_q_and_gate_mh_are_skipped_by_default():
-    # Dropped 2026-08-04 per user direction: LLM-taste/labeling audits, not
-    # sufficiency or correctness checks (see live_proposer.py's gate_candidate
-    # docstring for the full rationale, grounded in Skill-Self-Play's own
-    # zero-judge-gate validity mechanism). A factory whose gate_q/gate_mh
-    # would themselves reject anything confirms the candidate still passes
-    # when those two are left at their new defaults -- they're never called.
+def test_gate_mh_is_skipped_by_default():
     class _WouldAlwaysRejectFactory(_PassingAuditFactory):
-        def gate_q_details(self, q, a, spans, qtype=None):
-            raise AssertionError("gate_Q must not be called when disabled")
-
         def gate_mh_necessity_details(self, q, a, spans, distractor_spans, rng):
             raise AssertionError("gate_MH must not be called when disabled")
 
@@ -381,9 +366,6 @@ def test_gate_q_and_gate_mh_are_skipped_by_default():
         skip_dedup=True,
     )
     assert rec["valid"] is True
-    assert rec["gates"]["Q_solver_view"] == {
-        "passed": None, "skipped": True, "reason": "disabled_by_config"
-    }
     assert rec["gates"]["MH_necessity"] == {
         "passed": None, "skipped": True, "reason": "disabled_by_config"
     }
@@ -392,8 +374,7 @@ def test_gate_q_and_gate_mh_are_skipped_by_default():
 class _MalformedChatFactory(Factory):
     """Real Factory whose judge always returns malformed/off-schema JSON.
 
-    Regression test for the 2026-07-31 next-4-batch incident: gate_q_details,
-    gate_a_details, gate_mh_necessity_details, and gate_b_details called
+    Regression test for the 2026-07-31 next-4-batch incident: gate_a_details, gate_mh_necessity_details, and gate_b_details called
     json.loads() on judge output with no error handling, unlike
     generate_details a few lines above them, so a single truncated or
     off-schema judge response (observed live as both a JSONDecodeError and a
@@ -410,14 +391,6 @@ class _MalformedChatFactory(Factory):
 
     def chat(self, messages, temperature=0.7, max_tokens=200):
         return self._out
-
-
-@pytest.mark.parametrize("bad_out", ["not json at all", '{"verdict": "accept"}extra', '{"unterminated'])
-def test_gate_q_details_survives_malformed_judge_json(bad_out):
-    spans = [{"span_id": "s1:1", "text": "Alice adopted a cat.", "timestamp": "2023-01-01"}]
-    result = _MalformedChatFactory(bad_out).gate_q_details("q?", "a", spans, qtype="single_hop")
-    assert result["passed"] is False
-    assert len(result["votes"]) == 2
 
 
 @pytest.mark.parametrize("bad_out", ["not json at all", '{"verdict": "supported"}'])

@@ -283,25 +283,39 @@ def summarize_validation(run_dir: Path) -> dict[str, Any]:
                     bool(record["first_pass_parse_diagnostics"].get("contract_valid"))
                     for record in drafts
                 ),
-                "review_contract_valid_rate": mean(
-                    bool(record.get("review_parse_diagnostics", {}).get("contract_valid"))
-                    for record in drafts
-                ),
-                "review_rescue_rate": mean(
-                    not bool(record["first_pass_parse_diagnostics"].get("contract_valid"))
-                    and bool(record.get("review_parse_diagnostics", {}).get("contract_valid"))
-                    for record in drafts
-                ),
-                "review_damage_rate": mean(
-                    bool(record["first_pass_parse_diagnostics"].get("contract_valid"))
-                    and not bool(record.get("review_parse_diagnostics", {}).get("contract_valid"))
-                    for record in drafts
-                ),
                 "selected_response_sources": dict(Counter(
                     str(record.get("selected_response_source") or "missing")
                     for record in drafts
                 )),
             })
+            # Prefix refresh/validation no longer run a review pass (see
+            # memsp_ray_trainer.py's 2026-09-17 removal of
+            # _review_writer_trajectories from this path); every record's
+            # "review_parse_diagnostics" is now unconditionally None. Only
+            # report review rescue/damage stats when a record actually has
+            # one, so a fully review-free run reports plainly instead of
+            # crashing on None.get(...) or printing misleading 0% rates.
+            reviewed = [
+                record for record in drafts
+                if record.get("review_parse_diagnostics")
+            ]
+            if reviewed:
+                writer_summary.update({
+                    "review_contract_valid_rate": mean(
+                        bool(record["review_parse_diagnostics"].get("contract_valid"))
+                        for record in reviewed
+                    ),
+                    "review_rescue_rate": mean(
+                        not bool(record["first_pass_parse_diagnostics"].get("contract_valid"))
+                        and bool(record["review_parse_diagnostics"].get("contract_valid"))
+                        for record in reviewed
+                    ),
+                    "review_damage_rate": mean(
+                        bool(record["first_pass_parse_diagnostics"].get("contract_valid"))
+                        and not bool(record["review_parse_diagnostics"].get("contract_valid"))
+                        for record in reviewed
+                    ),
+                })
         result["writer"] = writer_summary
     return result
 

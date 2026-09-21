@@ -19,7 +19,6 @@ export TEST_FREQ=0
 # Keep the production writer envelope explicit. Gate 021's temporary 1536
 # override must never leak into inference tuning or the next training run.
 export WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-6144}
-export PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-6144}
 # The ordinary smoke gate keeps the expensive multi-hop necessity verifier off.
 # A full inference audit must exercise it: otherwise graph candidates can be
 # counted as accepted without testing whether every semantic node is needed.

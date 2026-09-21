@@ -113,7 +113,7 @@ memsp:
   # Training-only answer reward. `exact_match` is standard normalized EM and
   # is an explicit sparse-reward ablation; neither option changes canonical
   # validation token-F1 or the token-F1 gate comparator.
-  answer_reward_metric: token_f1  # token_f1 | exact_match
+  answer_reward_metric: token_f1  # token_f1 | exact_match | llm_judge (OPENAI_API_KEY; solver train reward only)
   # Independent scopes: ladder training may stop after session N while
   # validation rebuilds the complete conversation. Null means no cutoff.
   training_session_cutoff: null
@@ -162,32 +162,20 @@ memsp:
   # launchers can lower only the writer temperature when exact JSON is the
   # bottleneck without collapsing proposer diversity.
   writer_temperature: null
-  # 2026-09-05: controls ONLY the prefix-refresh candidate rebuild (used
-  # for both online prefix refresh during training and validation's
-  # memory rebuild -- neither PPO-trained). The main per-step writer training
-  # path no longer calls review at all -- it used to discard the sampled
-  # draft's own tokens/log-probs and train PPO only on a greedy reviewed
-  # rewrite, associated (in a live 4-arm comparison, not a causal proof --
-  # all 4 arms used review) with writer policy entropy collapsing; that
-  # call was removed entirely, not defaulted off, so there is no separate
-  # writer-side review knob left to configure. Set to 0 for a genuinely
-  # one-pass pipeline end-to-end (validation then measures exactly what
-  # the trainable one-pass writer would produce, not a reviewed rewrite
-  # it never has to earn). This is now the default: the reviewed historical
-  # prefix replaced 94-96% of first-pass actions while the trainable writer
-  # is one-pass. Set >0 only for an explicit historical-reproduction or
-  # review ablation.
-  prefix_refresh_review_passes: 0
-  prefix_refresh_review_temperature: 0.0
-  # parse_ops() is atomic and fail-closed: malformed JSON, obsolete XML
-  # wrappers, a wrong top-level schema, or one malformed child operation
-  # invalidates the complete response and executes zero operations. No sibling
-  # salvage, suffix repair, coercion, or graduated partial-operation reward.
-  # Production uses post-write utility.
-  # Optional inference/ablation bank of previously accepted, machine-generated
-  # questions. Questions are hidden from the writer and filtered by exact
-  # stream/evidence-session eligibility. Zero keeps production behavior
-  # unchanged until hidden-bank ranking is empirically validated.
+  # Prefix refresh uses the same ordinary one-pass, unconstrained writer as
+  # training and inference. Reliability comes from independent normal-policy
+  # candidates, never a review/rewrite/no-think recovery distribution.
+  # parse_ops() remains atomic for an unreadable outer JSON envelope. Once the
+  # envelope parses, malformed child operations are rejected individually and
+  # valid siblings are applied; the sampled response remains contract-invalid
+  # and receives the existing contract consequence without a new reward term.
+  # Optional bank of previously accepted SELF-PLAY-generated questions.
+  # Provenance is fail-closed: official/labeled dataset QA and legacy banks
+  # without explicit self-play origin are rejected. The builder also requires
+  # a successful post-write memory solver branch, not merely a gate-valid
+  # proposal. Questions stay hidden from the writer and are filtered by exact
+  # stream/evidence-session eligibility. Zero disables cross-run replay; the
+  # in-run reservoir follows the same empirical-solvability contract.
   writer_hidden_replay_path: null
   writer_hidden_replay_max_per_dialog: 0
   writer_adv_estimator: grpo
@@ -282,6 +270,11 @@ memsp:
   role_optimizer_steps_writer: 4
   role_optimizer_steps_solver: 8
   role_optimizer_steps_qproposer: 4
+  # Standing hill-climb decision (2026-09-20): do not raise writer or
+  # qproposer to 8 again under the current rollout geometry. Those axes were
+  # already tested and only split their relatively small retained batches into
+  # noisier minibatches without a reliable validation gain. Keep both at 4;
+  # solver=8 remains intentional because its retained batch is much larger.
   # All roles share one policy, so put the solver last. This makes the policy
   # evaluated at the next rollout/validation closest to the solver objective
   # instead of allowing the final proposer update to overwrite it every step.
@@ -387,10 +380,9 @@ memsp:
     # project-wide user direction ("i dont want any enforcing across the
     # whole project!!") -- being inference-only did not exempt it. See
     # memsp_ray_trainer.py's _generate_role_trajectories 2026-09-16 comment.
-    # Zero inherits rollout response_length. Native thinking and exhaustive
-    # atomic JSON share one generation envelope, so production launchers may
-    # reserve a larger inference-only cap while trainable roles stay fixed.
-    max_new_tokens: 0
+    # Prefix candidates use the same writer_temperature and
+    # writer_max_new_tokens as trainable/inference writer generations. Only
+    # independent candidate count differs for bootstrap reliability.
     max_age_steps: 5              # hard bound; never rely on KL alone
     kl_threshold: 0.02            # refresh earlier when any role drifts this far
     # 2026-09-02: replaced a single `n_candidates` (best-of-N by final token
@@ -424,7 +416,6 @@ memsp:
     # constraint, not a reward to maximize -- maximizing it would recreate
     # the same hoarding incentive the old token-count ranking had.
     coverage_tolerance: 0.03
-    temperature: 0.7
     contract_valid_floor: 0.7
     # Real intake measurements (locomo_sessions.parquet, policy tokenizer) show
     # the old base=1024/ratio=0.25 floor was binding almost immediately (by
@@ -457,9 +448,11 @@ memsp:
   # not to the 40 a prior real attempt (round-6 R3) crashed at
   # (sequence_length=9295 > the then-max_length=9216) -- see
   # train_s4_scratch.sh's MAX_PROMPT_LENGTH comment for the incident. That
-  # ceiling is now 14336 (raised alongside this change) to keep real margin
-  # as the memory bank grows over a run, not just at the early step that
-  # crash was measured against.
+  # ceiling was raised alongside this change and is now 16384 after a real
+  # late-run solver-verification prompt reached 14365 tokens at Arm M step
+  # 15.  The combined prompt/response envelope remains below the model's
+  # native 40960-token context; overlong inputs still fail rather than being
+  # silently truncated.
   writer_retrieval_topk: 32        # bounded edit working set; full bank stays external
   proposer_retrieval_topk: 24
   judge_retrieval_topk: 32         # high-recall writer oracle; solver search is evaluated separately
@@ -525,6 +518,7 @@ memsp:
                                   # query-linked current/history bundle for multi-hop.
                                   # Failed raw multi-hop pairs are filtered in a generation-only
                                   # semantic prepass before final candidate allocation.
+    parse_failure_penalty: 0.0    # extra (negative) reward for unterminated/unparseable proposer output that is not a well-formed abstention; 0 = off
     invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
                                   # CHANGED 2026-08-03 from -1.0. Skill-Self-Play
                                   # GATES the difficulty reward on validity
@@ -548,16 +542,7 @@ memsp:
                                   # the same 0-support case
     writer_gap_lambda: 0.5        # max bonus/floor when no valid writer supports the question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
-    enable_gate_q: false           # LLM-taste audit (atomic/unambiguous/lexical-
-                                  # anchors), not a sufficiency/correctness check.
-                                  # Dropped 2026-08-04: dominant rejection reason,
-                                  # major driver of judge compute cost, and absent
-                                  # from Skill-Self-Play's own validity gate (which
-                                  # uses zero LLM-judge audits -- schema/contract
-                                  # checks plus empirical solver-rollout
-                                  # consistency instead). See gate_candidate's
-                                  # docstring (live_proposer.py) for the full
-                                  # rationale. True = restore a pre-2026-08-04 recipe.
+    format_quality_rules: true     # handcrafted length/anchor/joined/temporal/list format checks; false = rely on policy gates only
     enable_gate_mh: true           # Enforce current-solver leave-one-out necessity for
                                   # multi-hop. The literal semantic planner now handles
                                   # coherence; MH supplies the complementary requirement

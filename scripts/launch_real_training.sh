@@ -159,26 +159,20 @@ export OUTPUT_ROOT=$CANONICAL_REPO/outputs
 export ACTOR_PATH
 export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
-# Train/val split (2026-08-30, expanded 2026-09-01): the full 8-train/2-val
-# split used almost the entire 10-conversation corpus for training, leaving
-# no genuinely held-out conversations for a final, never-model-selected-on
-# test set -- val=conv-26,49 (44 rows, same val streams as every historical
-# baseline in this repo, kept fixed here on purpose so every result stays
-# comparable against B2 and everything since) was fixed then, and train
-# shrunk all the way down to conv-30,43 (48 rows) rather than partially.
-# 2026-09-01: only 2 training conversations turned out to be a real cause
-# of overfitting (B2's own diagnosis: val F1 flat across 20 steps because
-# training saw only conv-30/43 recombined). Expanded train to 5
-# conversations (conv-30,41,43,44,50 -- 138 rows, locomo_5train_conv30_
-# 41_43_44_50_full.parquet, the "_full" variant because it's the one that
-# actually covers every session-start window with no gaps, satisfying this
-# trainer's own hard check) while deliberately still keeping conv-42,47,48
-# genuinely locked and untouched (stage4_small_writer_test.parquet /
-# locomo_3test_conv42_47_48_locked.parquet) for a real, never-trained-on
-# final evaluation -- do not fold those three in too, that's exactly the
-# problem the original 8-train/2-val split had. Every arm must use the same
-# train/val files for results to be comparable; do not override per-arm.
-export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/locomo_5train_conv30_41_43_44_50_full.parquet}
+# Canonical split (2026-09-20; enforced by quarl/memsp/split_contract.py via
+# examples/memsp/check_split_contract.py inside train_s4_scratch.sh, so no
+# per-arm override can silently break it):
+#   validation  conv-26, conv-49 (44 rows) -- identical for every arm so
+#               validation numbers stay comparable; never trained on.
+#   train       conv-30, conv-43 (official) + the 25 unlabeled historical
+#               conversations locomo_hist-* (445 sessions, no QA); 493 rows.
+#   locked test conv-41, 42, 44, 47, 48, 50 -- never trained on by any arm
+#               following this contract. (Earlier 2026-09-01 arms trained on
+#               conv-41/44/50 and are not comparable on those streams.)
+# Rebuild the train file with examples/memsp/build_hist25_training_data.py.
+# Rationale and audit: docs/locomo_data_provenance_and_replay.md.
+export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/locomo_train_conv30_43_hist25.parquet}
+export SESSIONS_PARQUET=${SESSIONS_PARQUET:-$CANONICAL_REPO/data/streams/locomo_sessions_with_hist25.parquet}
 export VAL_FILE=${VAL_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_val.parquet}
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST

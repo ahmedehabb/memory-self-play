@@ -74,6 +74,12 @@ TEST_FILES_STR="[$VAL_FILE]" # stream-disjoint: conv-26/49
 # instead of through scripts/launch_overfit_ladder.sh.
 python3 "$CODE_ROOT/examples/memsp/check_train_val_stream_overlap.py" \
     --train "$TRAIN_FILE" --val "$VAL_FILE"
+# Canonical split (quarl/memsp/split_contract.py): fixed validation, no locked
+# test conversation in training. Smoke gates and overfit ladders must opt out
+# explicitly with SPLIT_CONTRACT=diagnostic; a real arm never should.
+python3 "$CODE_ROOT/examples/memsp/check_split_contract.py" \
+    --train "$TRAIN_FILE" --val "$VAL_FILE" --profile "${SPLIT_CONTRACT:-strict}"
+SESSIONS_PARQUET=${SESSIONS_PARQUET:-null}
 
 RUN_NAME=${RUN_NAME:-train_s4_scratch_control}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-${RUN_NAME#train_}}
@@ -152,6 +158,8 @@ JUDGE_VOTES=${JUDGE_VOTES:-3}
 JUDGE_WORKERS=${JUDGE_WORKERS:-8}
 VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (both LoCoMo conversations)
 VALIDATION_POST_RETRIEVAL_SYNTHESIS=${VALIDATION_POST_RETRIEVAL_SYNTHESIS:-false}
+VALIDATION_EVIDENCE_MODE=${VALIDATION_EVIDENCE_MODE:-writer_search}
+ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
 # Optionally re-render the complete native chat after each tool result instead
 # of using Quark's incremental token path. Both paths append a verified
 # assistant marker; this switch is an inference-format arm, not a contract fix.
@@ -482,7 +490,6 @@ PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
 PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS:-3}
 PREFIX_REFRESH_CHALLENGER_ATTEMPTS=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS:-1}
 PREFIX_REFRESH_COVERAGE_TOLERANCE=${PREFIX_REFRESH_COVERAGE_TOLERANCE:-0.03}
-PREFIX_REFRESH_TEMPERATURE=${PREFIX_REFRESH_TEMPERATURE:-0.7}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 # Held-out conv42/47/48 replays showed that 0.45 atomically rejected 1/2/2
@@ -615,7 +622,14 @@ RAY_NUM_CPUS=${RAY_NUM_CPUS:-null}
 # already overflowed once at the previous ceiling. This is a conservative
 # margin, not a re-verified safe value; watch prompt/max_length_utilization
 # on the next real run before pushing topk any further.
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-14336}
+# 2026-09-20: Arm M reached sequence_length=14365 at step 15, only 29 tokens
+# above that ceiling, in a solver-verification branch.  The run correctly
+# failed instead of truncating, but this proves 14336 is no longer real
+# headroom at the current bank sizes.  Raise the input envelope to 16384;
+# with the 6144 response envelope the combined 22528 remains well inside
+# Qwen3-8B's native max_position_embeddings=40960.  This is capacity, not a
+# request to truncate or silently discard an overlong example.
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-16384}
 # Qwen3 native thinking shares this pooled budget with the final JSON/tool
 # output. Live w8 still truncated most writer JSON at 4096, so the engine
 # reserves 6144 while per-role caps below keep solver/proposer at 4096.
@@ -639,7 +653,6 @@ WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
 # matching comment for the real bank-size measurement and the topk=40
 # crash history that's why this is a conservative step, not 40 itself.
 WRITER_RETRIEVAL_TOPK=${WRITER_RETRIEVAL_TOPK:-32}
-PREFIX_MAX_NEW_TOKENS=${PREFIX_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
 ROLLOUT_TP=${ROLLOUT_TP:-2}
 SGLANG_MAX_RUNNING_REQUESTS=${SGLANG_MAX_RUNNING_REQUESTS:-null}
@@ -692,6 +705,17 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.01}
 # shared dashboard with no per-run setup. Override to 'console,tensorboard'
 # to disable for a specific run without editing this script.
 LOGGER=${LOGGER:-console,tensorboard,wandb}
+# 2026-09-19: solver has no dedicated per-role override the way writer
+# (WRITER_ADV_ESTIMATOR) and qproposer (memsp.m7.adv_estimator) do -- it
+# reads this same top-level `algorithm.adv_estimator` value directly (see
+# memsp_ray_trainer.py's own logging line, the only reference to
+# `self.config.algorithm.adv_estimator` in that file). Exposed as its own
+# override for the same reason WRITER_ADV_ESTIMATOR is: real evidence
+# (2026-09-18, writer_adv_estimator=reinforce_plus_plus real-training arm)
+# showed GRPO's zero-advantage-on-uniform-reward-groups blind spot was
+# silently discarding gradient signal; solver's own contract-valid rate
+# is well below 100%, so the same blind spot plausibly applies there too.
+ALGORITHM_ADV_ESTIMATOR=${ALGORITHM_ADV_ESTIMATOR:-grpo}
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
 WRITER_HIDDEN_REPLAY_PATH=${WRITER_HIDDEN_REPLAY_PATH:-null}
 WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG:-0}
@@ -702,15 +726,10 @@ WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--0.5}
 WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--0.5}
 WRITER_QUALITY_PENALTY_CAP=${WRITER_QUALITY_PENALTY_CAP:-0.1}
 WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
-# 2026-09-05: controls ONLY prefix-refresh's candidate rebuild (training-
-# time refresh + validation's memory rebuild, neither PPO-trained). The
-# main per-step writer training path no longer calls review at all --
-# that call was removed entirely, not defaulted off, so there is no
-# separate writer-side review knob left to set here. One-pass is the default
-# so prefix construction, validation, and the optimized writer policy stay
-# aligned. Set >0 only for an explicit historical-reproduction/review arm.
-PREFIX_REFRESH_REVIEW_PASSES=${PREFIX_REFRESH_REVIEW_PASSES:-0}
-PREFIX_REFRESH_REVIEW_TEMPERATURE=${PREFIX_REFRESH_REVIEW_TEMPERATURE:-0.0}
+# Writer training, validation, standalone inference, and prefix construction
+# all use the same ordinary one-pass prompt/generation path. Prefix bootstrap
+# may draw several independent candidates, but it has no review or recovery
+# distribution and no launcher knob that can silently enable one.
 WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
 WRITER_GROUNDING_GATED_F1=${WRITER_GROUNDING_GATED_F1:-true}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
@@ -823,7 +842,7 @@ FSDP_MODEL_DTYPE=${FSDP_MODEL_DTYPE:-null}
 python3 -m quarl.main_rl \
     ray_init.num_cpus=${RAY_NUM_CPUS} \
     quark.task_type=quark_deep_search \
-    algorithm.adv_estimator=grpo \
+    algorithm.adv_estimator=${ALGORITHM_ADV_ESTIMATOR} \
     +data.seed=${DATA_SEED} \
     data.train_files=${TRAIN_FILES_STR} \
     data.val_files=${TEST_FILES_STR} \
@@ -966,6 +985,7 @@ python3 -m quarl.main_rl \
     memsp.stage=4 \
     memsp.inference_only=${INFERENCE_ONLY} \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
+    memsp.m7.sessions_parquet=${SESSIONS_PARQUET} \
     memsp.writer_hidden_replay_path=${WRITER_HIDDEN_REPLAY_PATH} \
     memsp.writer_hidden_replay_max_per_dialog=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
@@ -977,8 +997,6 @@ python3 -m quarl.main_rl \
     memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
     memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
-    memsp.prefix_refresh_review_passes=${PREFIX_REFRESH_REVIEW_PASSES} \
-    memsp.prefix_refresh_review_temperature=${PREFIX_REFRESH_REVIEW_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
     memsp.writer_grounding_gated_f1=${WRITER_GROUNDING_GATED_F1} \
     memsp.writer_type_balanced_reward=${WRITER_TYPE_BALANCED_REWARD} \
@@ -994,14 +1012,14 @@ python3 -m quarl.main_rl \
     memsp.gradient_alignment_samples=${GRADIENT_ALIGNMENT_SAMPLES} \
     memsp.validation_fixed_memory_path=${VALIDATION_FIXED_MEMORY_PATH} \
     memsp.validation_post_retrieval_synthesis=${VALIDATION_POST_RETRIEVAL_SYNTHESIS} \
+    memsp.validation_evidence_mode=${VALIDATION_EVIDENCE_MODE} \
+    memsp.answer_reward_metric=${ANSWER_REWARD_METRIC} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.bootstrap_max_attempts=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS} \
     memsp.prefix_refresh.challenger_attempts=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS} \
     memsp.prefix_refresh.coverage_tolerance=${PREFIX_REFRESH_COVERAGE_TOLERANCE} \
-    memsp.prefix_refresh.temperature=${PREFIX_REFRESH_TEMPERATURE} \
     memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
-    memsp.prefix_refresh.max_new_tokens=${PREFIX_MAX_NEW_TOKENS} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
     memsp.m7.multi_hop.raw_session_embedding_model=${RAW_SESSION_EMBEDDING_MODEL} \

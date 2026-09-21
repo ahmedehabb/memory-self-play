@@ -51,6 +51,8 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     prefix_challenger_passes_promotion_gate,
     prefix_challenger_qa_pass_rate,
     prefix_question_provenance_pass_rate,
+    prefix_history_cited_source_spans,
+    prefix_history_retained_source_span_count,
     prefix_retained_source_span_counts,
     prefix_retained_source_span_coverage,
     _latest_snapshot_entries,
@@ -537,26 +539,13 @@ def test_parse_ops_delete_has_only_op_and_id():
     assert diagnostics2["error"] == "operation_0_invalid_fields"
 
 
-def test_validate_operation_targets_rejects_absorbed_into_unknown_or_co_deleted():
-    unknown = [{"op": "delete", "id": "m40", "absorbed_into": "m9"}]
-    assert validate_operation_targets(unknown, ["m40"]) == "unknown_target_id:m9"
-
-    co_deleted = [
-        {"op": "delete", "id": "m40", "absorbed_into": "m9"},
-        {"op": "delete", "id": "m9"},
-    ]
-    assert (
-        validate_operation_targets(co_deleted, ["m9", "m40"])
-        == "conflicting_target_id:m9"
-    )
-
-    # Two deletes absorbing into the same surviving id is fine -- consolidating
-    # three entries down to one, not a conflict over a single target.
-    two_into_one = [
-        {"op": "delete", "id": "m40", "absorbed_into": "m9"},
-        {"op": "delete", "id": "m41", "absorbed_into": "m9"},
-    ]
-    assert validate_operation_targets(two_into_one, ["m9", "m40", "m41"]) is None
+# 2026-09-17: the absorbed_into-specific validate_operation_targets checks
+# this test covered were removed along with the function's own handling of
+# that field -- absorbed_into is retired from the writer's wire schema
+# (parse_ops rejects it as an extra field on delete), so no live op reaching
+# this function can carry it anymore. See
+# test_writer_target_validation_rejects_unknown_and_conflicting_edits for
+# this function's current (narrower) contract.
 
 
 def test_local_ops_delete_absorbed_into_preserves_content_in_survivor_history():
@@ -1504,18 +1493,30 @@ def test_solver_search_demo_is_chat_history_not_injected_generation():
     assert "Never reuse its person" in system
     assert json.loads(SOLVER_SEARCH_DEMO_TOOL)["result"][0]["id"] == "demo-m1"
     assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["id"] == "demo-m2"
+    assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["fact"] == (
+        "Nia learned violin"
+    )
     assert "<search>Nia instruments learned</search>" in (
         SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP
     )
     synthesis = SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER
-    assert synthesis.split("<answer>", 1)[0].strip().startswith("Evidence synthesis:")
-    assert "<think>" not in synthesis
+    # 2026-09-18: restored real post-search reflection to every demo turn
+    # (query, follow-up, and final answer) -- the prior bare-tags-only demo
+    # (no <think> content anywhere) was found to be exactly what the model
+    # was imitating in real failures: an empty <think> block immediately
+    # followed by the next tag, including a missing </think> before the
+    # final <answer> when force-redirected by the search-budget-exhausted
+    # path. Each demo turn now shows a real, closed think block ending in
+    # "no further search needed" before answering.
+    assert synthesis.startswith("<think>")
+    assert "</think>\n<answer>" in synthesis
     assert (
         "<answer>the Friday before 17 December 2022; piano and violin</answer>"
         in synthesis
     )
-    # The demo's own content lives in the system message now, not a
-    # trailing chat-history message before the live task.
+    # The demo's own content (including the restored reflection text) lives
+    # in the system message now, not a trailing chat-history message before
+    # the live task.
     assert "Evidence synthesis:" in system
     assert "ACTUAL SEARCH TASK" not in system
 
@@ -2429,16 +2430,23 @@ def test_hidden_writer_replay_is_writer_independent_and_temporally_eligible():
         {"stream_id": "conv", "k": 4, "j": 1},
     ]
     bank = {"conv": [
-        {"q": "old?", "a": "yes", "qtype": "retention", "evidence_ids": ["s2:1"]},
-        {"q": "future?", "a": "no", "qtype": "retention", "evidence_ids": ["s6:1"]},
-        {"q": "uncited?", "a": "no", "qtype": "single_hop", "evidence_ids": []},
+        {"q": "old?", "a": "yes", "qtype": "retention", "evidence_ids": ["s2:1"],
+         "origin": "self_play_generated", "replay_eligible": True,
+         "verified_solver_f1": 1.0},
+        {"q": "future?", "a": "no", "qtype": "retention", "evidence_ids": ["s6:1"],
+         "origin": "self_play_generated", "replay_eligible": True,
+         "verified_solver_f1": 1.0},
+        {"q": "uncited?", "a": "no", "qtype": "single_hop", "evidence_ids": [],
+         "origin": "self_play_generated", "replay_eligible": True,
+         "verified_solver_f1": 1.0},
     ]}
     selected = select_hidden_writer_replay(
         bank, extras, writer_n=2, max_per_dialog=4, seed=7,
     )
     assert selected == [[{
         "q": "old?", "a": "yes", "qtype": "retention",
-        "evidence_ids": ["s2:1"], "distance": 3,
+        "evidence_ids": ["s2:1"], "origin": "self_play_generated",
+        "replay_eligible": True, "verified_solver_f1": 1.0, "distance": 3,
         "kind": "hidden_replay_reward",
     }]]
     assert evidence_session_number("s12:9") == 12
@@ -2462,10 +2470,34 @@ def test_hidden_writer_replay_bank_loader_groups_valid_jsonl(tmp_path):
     path.write_text(json.dumps({
         "stream_id": "conv", "q": "q", "a": "a",
         "qtype": "retention", "evidence_ids": ["s1:1"],
+        "origin": "self_play_generated", "replay_eligible": True,
+        "verified_solver_f1": 0.75,
     }) + "\n", encoding="utf-8")
     bank = load_hidden_writer_replay_bank(str(path))
     assert list(bank) == ["conv"]
     assert bank["conv"][0]["q"] == "q"
+
+
+def test_hidden_writer_replay_bank_loader_rejects_official_or_unverified_rows(tmp_path):
+    official = tmp_path / "official.jsonl"
+    official.write_text(json.dumps({
+        "stream_id": "conv", "q": "official question", "a": "answer",
+        "qtype": "single_hop", "evidence_ids": ["s1:1"],
+        "origin": "official_locomo", "replay_eligible": True,
+        "verified_solver_f1": 1.0,
+    }) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="self_play_generated"):
+        load_hidden_writer_replay_bank(str(official))
+
+    unverified = tmp_path / "unverified.jsonl"
+    unverified.write_text(json.dumps({
+        "stream_id": "conv", "q": "generated question", "a": "answer",
+        "qtype": "single_hop", "evidence_ids": ["s1:1"],
+        "origin": "self_play_generated", "replay_eligible": False,
+        "verified_solver_f1": 0.0,
+    }) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="replay_eligible"):
+        load_hidden_writer_replay_bank(str(unverified))
 
 
 def test_selfplay_dialog_selection_never_depends_on_legacy_question_pool():
@@ -2719,24 +2751,31 @@ def test_drop_invalid_target_ops_drops_unknown_id_keeps_siblings():
     assert dropped == [ops[1]]
 
 
-def test_drop_invalid_target_ops_drops_second_conflicting_target_keeps_first():
+def test_drop_invalid_target_ops_keeps_both_updates_of_a_still_live_id():
+    # 2026-09-17: touching one id twice while it stays live (two UPDATEs, or
+    # an UPDATE then a DELETE) is not inherently broken -- ops apply
+    # sequentially against a mutating store, so the second op just sees the
+    # first op's result. Only a LATER op naming an id THIS transaction
+    # already DELETED is unaddressable. Per explicit user direction against
+    # a hand-crafted rule with no real consequence behind it.
     ops = [
         {"op": "update", "id": "m1", "text": "first edit"},
         {"op": "update", "id": "m1", "text": "second edit, same id again"},
     ]
     kept, dropped = drop_invalid_target_ops(ops, {"m1"})
-    assert kept == [ops[0]]
-    assert dropped == [ops[1]]
+    assert kept == ops
+    assert dropped == []
 
 
-def test_drop_invalid_target_ops_drops_delete_with_bad_absorbed_into():
+def test_drop_invalid_target_ops_drops_op_targeting_an_already_deleted_id():
     ops = [
         {"op": "add", "text": "keep me"},
-        {"op": "delete", "id": "m1", "absorbed_into": "m99"},
+        {"op": "delete", "id": "m1"},
+        {"op": "update", "id": "m1", "text": "too late, m1 is already gone"},
     ]
     kept, dropped = drop_invalid_target_ops(ops, {"m1"})
-    assert kept == [ops[0]]
-    assert dropped == [ops[1]]
+    assert kept == [ops[0], ops[1]]
+    assert dropped == [ops[2]]
 
 
 def test_local_ops_applies_valid_update_and_add_when_a_different_op_has_a_bad_id():
@@ -2782,13 +2821,23 @@ def test_local_ops_check_final_budget_after_delete_and_add_atomically():
     assert stats["skipped_budget"] == 0
 
 
-def test_writer_target_validation_rejects_unknown_and_conflicting_edits():
+def test_writer_target_validation_rejects_unknown_and_already_deleted_edits():
     assert validate_operation_targets(
         [{"op": "update", "id": "m2"}], {"m1"}
     ) == "unknown_target_id:m2"
+    # 2026-09-17: touching one still-live id twice is fine now -- see
+    # validate_operation_targets's own docstring. UPDATE-then-DELETE of the
+    # same id is a normal, well-defined sequential edit.
     assert validate_operation_targets(
         [{"op": "update", "id": "m1"}, {"op": "delete", "id": "m1"}], {"m1"}
-    ) == "conflicting_target_id:m1"
+    ) is None
+    # But a later op naming an id THIS transaction already deleted is
+    # genuinely unaddressable -- reuses unknown_target_id, not a separate
+    # "conflicting" label, since the id is now functionally just as gone as
+    # one that was never real.
+    assert validate_operation_targets(
+        [{"op": "delete", "id": "m1"}, {"op": "update", "id": "m1"}], {"m1"}
+    ) == "unknown_target_id:m1"
     assert validate_operation_targets(
         [{"op": "add", "text": "new"}, {"op": "delete", "id": "m1"}], {"m1"}
     ) is None
@@ -3105,9 +3154,12 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     # exact boundary condition unambiguously instead of tolerating/wrapping
     # the previously-observed stray-trailing-character failure -- see
     # writer_output_contract_text's docstring.
-    assert "must be `{`" in rendered
-    assert "must be `}`" in rendered
-    assert "Do not wrap the entire JSON" in rendered
+    # 2026-09-18: simplified to one plain sentence (no repeated brace
+    # spelling-out) per explicit user direction -- see that same docstring's
+    # later update.
+    assert "output exactly one valid JSON object matching the" in rendered
+    assert "no text before or after it" in rendered
+    assert "no outer string wrapper" in rendered
     example_lines = re.findall(r'^(\{"operations":.*\})$', WRITER_OPS_INCONTEXT_EXAMPLES, re.MULTILINE)
     # 2026-09-17: a 5th example demonstrates update_kind:"correction" with a
     # real grounded scenario -- previously "correction" appeared nowhere in
@@ -3129,8 +3181,15 @@ def test_writer_prompt_and_schema_define_only_bare_json():
 
 def test_writer_output_contract_text():
     base = writer_output_contract_text()
-    assert "must be `{`" in base
-    assert "must be `}`" in base
+    # 2026-09-18: per explicit user direction, stopped repeatedly spelling
+    # out "closing brace" / "final character `}`" / "second closing brace"
+    # in-context right before generation -- heavily repeating a specific
+    # token immediately before asking the model to generate can make that
+    # exact token MORE salient as a plausible next output. Reduced to one
+    # plain sentence instead.
+    assert "output exactly one valid JSON object matching the" in base
+    assert "no text before or after it" in base
+    assert "closing brace" not in base
     assert "derive" not in base
     assert "consolidate" not in base
     # 2026-09-17: absorbed_into retired from the contract entirely (0%
@@ -3149,9 +3208,13 @@ def test_writer_few_shot_teaches_boundary_without_repair_or_think_tags():
     assert "EXAMPLE 1 — ADD" in system
     assert "EXAMPLE 2 — UPDATE" in system
     assert "EXAMPLE 3 — DELETE" in system
-    assert "EXAMPLE 4 — MIXED TRANSACTION" in system
+    assert "EXAMPLE 4 — MULTIPLE INDEPENDENT OPERATIONS" in system
     assert "Final reminder: do not repeat" in system
-    assert "Final reminder: end your response immediately" in system
+    # 2026-09-18: the second "final reminder" (which repeated brace-closing
+    # language several times) was removed entirely, not just shortened --
+    # see writer_output_contract_text's docstring.
+    assert "Final reminder: end your response immediately" not in system
+    assert "closing brace" not in system
     assert "Final reminder:" not in messages[-1]["content"]
     assert WRITER_OPS_DEMO_ASSISTANT.startswith("{")
     assert WRITER_OPS_DEMO_ASSISTANT.endswith("}")
@@ -3500,20 +3563,24 @@ def test_writer_ops_parser_rejects_truncated_json_atomically():
     assert ops == []
 
 
-def test_writer_ops_parser_rejects_one_bad_operation_atomically():
+def test_writer_ops_parser_rejects_one_bad_item_but_keeps_valid_sibling():
     text = json.dumps({"operations": [
         {"op": "add", "text": "Alice moved to Munich.", "source_span_ids": ["s1:1"]},
         {"op": "update", "id": "", "update_kind": "progression",
          "text": "Bob adopted a dog.", "source_span_ids": ["s1:2"]},
     ]})
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
-    assert ops == []
+    assert ops == [
+        {"op": "add", "text": "Alice moved to Munich.",
+         "source_span_ids": ["s1:1"]},
+    ]
     assert diagnostics["contract_valid"] is False
+    assert diagnostics["envelope_valid"] is True
     assert diagnostics["partial"] is True
     assert diagnostics["raw_operations"] == 2
-    assert diagnostics["valid_operations"] == 0
+    assert diagnostics["valid_operations"] == 1
     assert diagnostics["invalid_operations"] == 1
-    assert diagnostics["valid_operation_frac"] == 0.0
+    assert diagnostics["valid_operation_frac"] == 0.5
     assert diagnostics["error"] == "operation_1_invalid_id"
     assert diagnostics["operation_errors"] == ["operation_1_invalid_id"]
 
@@ -3546,6 +3613,7 @@ def test_writer_ops_parser_envelope_failures_still_reject_atomically():
     ops, diagnostics = parse_ops(truncated, return_diagnostics=True)
     assert ops == []
     assert diagnostics["contract_valid"] is False
+    assert diagnostics["envelope_valid"] is False
     assert diagnostics["partial"] is True
 
 
@@ -3576,7 +3644,7 @@ def test_writer_ops_parser_accepts_all_memory_operations():
     ]
 
 
-def test_writer_ops_parser_rejects_a_single_malformed_operation_atomically():
+def test_writer_ops_parser_rejects_a_single_malformed_operation():
     text = json.dumps({"operations": [
         {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"], "id": "m2"},
     ]})
@@ -3593,7 +3661,11 @@ def test_writer_ops_parser_allows_many_operations_and_leaves_capacity_to_environ
         for i in range(33)
     ]})
     assert len(parse_ops(text)) == 33
-    assert parse_ops(text, max_ops=32) == []
+    ops, diagnostics = parse_ops(text, max_ops=32, return_diagnostics=True)
+    assert len(ops) == 32
+    assert diagnostics["contract_valid"] is False
+    assert diagnostics["envelope_valid"] is True
+    assert diagnostics["invalid_operations"] == 1
 
 
 def test_writer_ops_parser_rejects_xml_operations():
@@ -3798,57 +3870,6 @@ class _AuditFactory(Factory):
     def gate_a(self, q, a, spans, distractor_spans, rng):
         self.revalidated = (q, a, [s["span_id"] for s in spans])
         return True
-
-
-class _GateQRejectingFactory(Factory):
-    """Always fails gate_q, always passes gate_a -- isolates the toggle."""
-
-    def __init__(self):
-        self.distractors = 0
-
-    def gate_q(self, q, a, spans, qtype=None):
-        return False
-
-    def gate_a_details(self, q, a, spans, distractor_spans, rng):
-        return {"passed": True, "supporting_span_ids": [s["span_id"] for s in spans]}
-
-    def gate_b_details(self, q, a, spans, sessions, rng):
-        return {
-            "verdict": "unique",
-            "question": q,
-            "answer": a,
-            "reason": "supported",
-        }
-
-    def gate_c_details(self, q, a):
-        return {"passed": True}
-
-
-def test_gate_q_toggle_bypasses_the_subjective_audit_when_disabled():
-    """Regression for the 2026-07-27 gate_Q experiment. enable_gate_q defaults
-    to False as of 2026-08-04 (dropped -- LLM-taste audit, not a sufficiency/
-    correctness check, per gate_candidate's own docstring): a candidate
-    gate_q would reject must reach the functional gates (gate_A etc.)
-    instead, unaffected, under the new default. enable_gate_q=True still
-    restores the old behavior for anyone reproducing a pre-2026-08-04 recipe."""
-    factory = _GateQRejectingFactory()
-    sessions = [{"session_id": "s1", "timestamp": "", "turns": [
-        {"speaker": "Alice", "text": "I live in Berlin."}]}]
-    spans = [{"session_id": "s1", "timestamp": "", "span_id": "s1:0", "text": "irrelevant"}]
-    rng = random.Random(1)
-
-    default_rec = gate_candidate(
-        factory, sessions, "stream", "Where does Alice live?", "Berlin",
-        spans, "single_hop", rng, skip_dedup=True,
-    )
-    assert default_rec["reject_stage"] != "gate_Q"
-
-    restored_rec = gate_candidate(
-        factory, sessions, "stream", "Where does Alice live?", "Berlin",
-        spans, "single_hop", rng, skip_dedup=True, enable_gate_q=True,
-    )
-    assert restored_rec["valid"] is False
-    assert restored_rec["reject_stage"] == "gate_Q"
 
 
 def test_full_dialog_audit_revalidates_correction():
@@ -4057,3 +4078,103 @@ def test_solver_search_evidence_gate_is_shared_and_not_vacuously_true():
         "<search>Alice city</search><search>dangling<answer>Berlin</answer>",
         search_mode=1,
     ) is False
+
+
+def test_history_eviction_is_counted_only_for_spans_truly_lost():
+    # MAX_ENTRY_HISTORY=1: the second UPDATE pushes the first-superseded
+    # version (span s1:3) out for good. The first UPDATE evicts nothing.
+    old = [{
+        "id": "m1", "fact": "Omar has 2 dogs", "source_sessions": [],
+        "source_span_ids": ["s1:3"], "history": [],
+    }]
+    ops = [
+        {"op": "update", "id": "m1", "fact": "Omar has 3 dogs",
+         "source_span_ids": ["s5:4"]},
+        {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
+         "source_span_ids": ["s9:2"]},
+    ]
+    new, _, stats = apply_ops_locally(old, ops, budget_tokens=200, next_id_start=1)
+    assert new[0]["source_span_ids"] == ["s9:2"]
+    assert [h["source_span_ids"] for h in new[0]["history"]] == [["s5:4"]]
+    assert stats["history_evicted_versions"] == 1
+    assert stats["history_evicted_source_spans"] == 1
+
+    # A span re-cited by the new version is a re-citation, not a loss.
+    _, _, stats = apply_ops_locally(old, [
+        {"op": "update", "id": "m1", "fact": "Omar has 3 dogs",
+         "source_span_ids": ["s5:4"]},
+        {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
+         "source_span_ids": ["s1:3"]},
+    ], budget_tokens=200, next_id_start=1)
+    assert stats["history_evicted_versions"] == 1
+    assert stats["history_evicted_source_spans"] == 0
+
+
+def test_history_inclusive_retained_coverage_counts_history_spans():
+    sessions = [{"session_id": "s1", "turns": [{}, {}, {}]}]
+    entries = [{
+        "id": "m1", "fact": "Omar has 3 dogs", "source_span_ids": ["s1:2"],
+        "history": [{"fact": "Omar had 2 dogs", "source_span_ids": ["s1:1"],
+                     "status": "superseded"}],
+    }]
+    assert prefix_retained_source_span_counts(entries, sessions) == (1, 3)
+    assert prefix_history_retained_source_span_count(entries, sessions) == 2
+
+
+def test_history_evicted_span_ids_are_recorded_and_bank_wide_loss_is_separable():
+    # Cap 1: the second UPDATE evicts the first-superseded version (s1:3).
+    old = [
+        {"id": "m1", "fact": "Omar has 2 dogs", "source_sessions": [],
+         "source_span_ids": ["s1:3"], "history": []},
+        # another live entry that independently cites s1:3
+        {"id": "m2", "fact": "Omar walks dogs", "source_sessions": [],
+         "source_span_ids": ["s1:3"], "history": []},
+    ]
+    ops = [
+        {"op": "update", "id": "m1", "fact": "Omar has 3 dogs",
+         "source_span_ids": ["s5:4"]},
+        {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
+         "source_span_ids": ["s9:2"]},
+    ]
+    new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=2)
+    # Entry-local view says s1:3 was evicted from m1 ...
+    assert stats["history_evicted_span_ids"] == ["s1:3"]
+    assert stats["history_evicted_source_spans"] == 1
+    # ... but the final bank still cites it via m2, so it is NOT genuinely lost.
+    sessions = [
+        {"session_id": "s1", "turns": [{}, {}, {}]},
+        {"session_id": "s5", "turns": [{}, {}, {}, {}]},
+        {"session_id": "s9", "turns": [{}, {}]},
+    ]
+    cited = prefix_history_cited_source_spans(new, sessions)
+    assert {"s1:3", "s5:4", "s9:2"} <= cited
+    assert set(stats["history_evicted_span_ids"]) - cited == set()
+    # Remove m2 from the bank: now the same span is genuinely lost.
+    bank_without_m2 = [e for e in new if e["id"] != "m2"]
+    cited2 = prefix_history_cited_source_spans(bank_without_m2, sessions)
+    assert set(stats["history_evicted_span_ids"]) - cited2 == {"s1:3"}
+
+
+def test_rejected_transaction_reports_no_committed_history_eviction():
+    old = [{
+        "id": "m1", "fact": "Omar has 3 dogs", "source_sessions": [],
+        "source_span_ids": ["s5:4"],
+        "history": [{
+            "fact": "Omar has 2 dogs", "source_sessions": [],
+            "source_span_ids": ["s1:3"], "status": "superseded",
+        }],
+    }]
+    # This update would evict s1:3 under MAX_ENTRY_HISTORY=1, but the tiny
+    # budget rejects the complete staged transaction. The original bank and
+    # its history therefore survive, and committed-eviction diagnostics must
+    # remain zero.
+    new, _, stats = apply_ops_locally(old, [{
+        "op": "update", "id": "m1", "update_kind": "progression",
+        "text": "Omar now has 4 dogs and adopted another dog yesterday",
+        "source_span_ids": ["s9:2"],
+    }], budget_tokens=1, next_id_start=1)
+    assert new == old
+    assert stats["transaction_rejected"] == 1
+    assert stats["history_evicted_versions"] == 0
+    assert stats["history_evicted_source_spans"] == 0
+    assert stats["history_evicted_span_ids"] == []

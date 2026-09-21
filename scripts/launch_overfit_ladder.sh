@@ -152,6 +152,8 @@ export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
 export TRAIN_FILE=$TRAIN_DATA_FILE
 export VAL_FILE=$VAL_DATA_FILE
+# Deliberate single-conversation overfit diagnostic, never an arm.
+export SPLIT_CONTRACT=diagnostic
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST
 # Many cheap steps: the point is watching reward/F1 saturate under repeated

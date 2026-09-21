@@ -21,6 +21,8 @@ The count must match what the trainer uses for the size penalty; keep them in sy
 """
 
 import argparse
+import json
+import os
 import re
 import threading
 import uuid
@@ -30,8 +32,8 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from quarl.memsp.stage2_prompts import (
-    charged_text, merge_structured_entry, normalize_entry, solver_view,
-    validate_memory_state, validate_update,
+    charged_text, history_evicted_by_merge, merge_structured_entry,
+    normalize_entry, solver_view, validate_memory_state, validate_update,
 )
 
 _WORD_RE = re.compile(r"\S+")
@@ -259,6 +261,13 @@ class DenseEncoder:
         self.tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True, trust_remote_code=True)
         self.model = AutoModel.from_pretrained(model_path, trust_remote_code=True).to(device).eval()
         self.max_positions = int(getattr(self.model.config, "max_position_embeddings", 0) or 0)
+        # AutoModel exposes transformer hidden states but does not apply the
+        # sentence-transformers pooling module shipped beside many embedding
+        # checkpoints. Honor that checkpoint-owned contract instead of
+        # imposing one pooling rule on every model. BGE's 1_Pooling config,
+        # for example, explicitly selects CLS pooling; mean-pooling it changes
+        # the embedding function and therefore every retrieval ranking.
+        self.pooling_modes = self._load_pooling_modes(model_path)
         # Long memory entries include environment-owned UPDATE history. Blaming
         # the writer when that rendered document crosses the encoder limit is
         # incorrect; embed every token in bounded overlapping chunks instead.
@@ -284,6 +293,67 @@ class DenseEncoder:
         # (slow, dominant-cost) forward passes overlap across requests while
         # still making "Already borrowed" structurally impossible.
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _load_pooling_modes(model_path: str) -> tuple[str, ...]:
+        """Read sentence-transformers pooling metadata when it is available.
+
+        Plain transformer checkpoints have no ``1_Pooling/config.json``; mean
+        pooling remains the backwards-compatible default for those models.
+        A present pooling config is authoritative and fails loudly if it asks
+        for a mode this lightweight encoder cannot reproduce.
+        """
+        pooling_path = os.path.join(str(model_path), "1_Pooling", "config.json")
+        if not os.path.isfile(pooling_path):
+            # A repo id may already be present in the local HF cache even when
+            # model_path is not a filesystem directory. Do not introduce a
+            # new network dependency merely to discover optional metadata.
+            try:
+                from transformers.utils.hub import cached_file
+
+                pooling_path = cached_file(
+                    model_path,
+                    "1_Pooling/config.json",
+                    local_files_only=True,
+                    _raise_exceptions_for_gated_repo=False,
+                    _raise_exceptions_for_missing_entries=False,
+                    _raise_exceptions_for_connection_errors=False,
+                )
+            except Exception:
+                pooling_path = None
+        if not pooling_path:
+            return ("mean",)
+        try:
+            with open(pooling_path, encoding="utf-8") as handle:
+                config = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"could not read embedding pooling config {pooling_path!r}"
+            ) from exc
+        mode_fields = (
+            ("cls", "pooling_mode_cls_token"),
+            ("max", "pooling_mode_max_tokens"),
+            ("mean", "pooling_mode_mean_tokens"),
+            ("mean_sqrt_len", "pooling_mode_mean_sqrt_len_tokens"),
+        )
+        modes = tuple(mode for mode, field in mode_fields if bool(config.get(field)))
+        unsupported = [
+            field for field in (
+                "pooling_mode_weightedmean_tokens",
+                "pooling_mode_lasttoken",
+            )
+            if bool(config.get(field))
+        ]
+        if unsupported:
+            raise ValueError(
+                "embedding checkpoint requests unsupported pooling modes: "
+                + ", ".join(unsupported)
+            )
+        if not modes:
+            raise ValueError(
+                f"embedding pooling config {pooling_path!r} enables no supported mode"
+            )
+        return modes
 
     def token_length(self, text: str) -> int:
         """Exact token count this encoder would assign `text` -- a different
@@ -335,7 +405,26 @@ class DenseEncoder:
         with torch.no_grad():
             hidden = self.model(**inp).last_hidden_state
             mask = inp["attention_mask"].unsqueeze(-1)
-            emb = (hidden * mask).sum(1) / mask.sum(1).clamp_min(1)
+            modes = getattr(self, "pooling_modes", ("mean",))
+            pooled = []
+            if "cls" in modes:
+                pooled.append(hidden[:, 0])
+            if "max" in modes:
+                pooled.append(
+                    hidden.masked_fill(mask == 0, -1e9).max(dim=1).values
+                )
+            if "mean" in modes:
+                pooled.append(
+                    (hidden * mask).sum(1) / mask.sum(1).clamp_min(1)
+                )
+            if "mean_sqrt_len" in modes:
+                pooled.append(
+                    (hidden * mask).sum(1)
+                    / mask.sum(1).clamp_min(1).sqrt()
+                )
+            if not pooled:
+                raise ValueError("dense encoder has no active pooling mode")
+            emb = pooled[0] if len(pooled) == 1 else torch.cat(pooled, dim=-1)
             emb = torch.nn.functional.normalize(emb, dim=-1)
         return emb.cpu()
 
@@ -474,11 +563,26 @@ def write(req: WriteRequest):
             return payload
         results = []
         touched_ids = []
-        edited_ids = set()
+        # 2026-09-17: this used to be `edited_ids`, tracking every id ANY
+        # update/delete touched, and rejecting a second op on that id
+        # ("conflicting_target_id") even when the id was still perfectly
+        # live -- a hand-crafted rule with no real consequence behind it,
+        # since ops apply strictly in order against this same mutating
+        # `staged` dict: a second UPDATE, or a DELETE after an UPDATE, of
+        # one id just sees that id's post-first-op state, same as any other
+        # sequential edit. Only a delete genuinely removes the id, so only
+        # a LATER op naming an id THIS transaction already deleted is
+        # unaddressable -- narrowed to that, per explicit user direction
+        # against rejecting a double-update that was never actually broken.
+        deleted_ids: set = set()
         skipped_bad_target_ids = []
+        # Permanent provenance loss from MAX_ENTRY_HISTORY's cap, counted
+        # when it happens (see history_evicted_by_merge).
+        history_evicted_versions = 0
+        history_evicted_source_spans = 0
         # absorbed_into must name a survivor, not another id also being
         # deleted in this same transaction (order-independent: computed once
-        # up front, not as edited_ids accumulates during the loop below).
+        # up front, not as deleted_ids accumulates during the loop below).
         delete_ids_in_transaction = {
             raw.id for raw in req.entries
             if not isinstance(raw, str) and raw.op == "delete"
@@ -542,14 +646,9 @@ def write(req: WriteRequest):
                 # same individual-skip precedent already used for a
                 # near-duplicate ADD a few lines above: drop only this one
                 # op, apply every other op in the transaction normally.
-                if e.id not in addressable_ids:
+                if e.id not in addressable_ids or e.id in deleted_ids:
                     skipped_bad_target_ids.append({
                         "op": "update", "id": e.id, "reason": "unknown_id",
-                    })
-                    continue
-                if e.id in edited_ids:
-                    skipped_bad_target_ids.append({
-                        "op": "update", "id": e.id, "reason": "conflicting_target_id",
                     })
                     continue
                 fact = str(e.fact).strip() if e.fact is not None else ""
@@ -574,8 +673,11 @@ def write(req: WriteRequest):
                 # of whether it was labeled correction or progression.
                 preserve_as_add = not valid_update
                 if not preserve_as_add:
-                    staged[e.id] = merge_structured_entry(staged[e.id], operation)
-                    edited_ids.add(e.id)
+                    merged = merge_structured_entry(staged[e.id], operation)
+                    n_versions, n_spans = history_evicted_by_merge(staged[e.id], merged)
+                    history_evicted_versions += n_versions
+                    history_evicted_source_spans += n_spans
+                    staged[e.id] = merged
                     results.append({"op": "update", "id": e.id})
                     touched_ids.append(e.id)
                 else:
@@ -590,11 +692,6 @@ def write(req: WriteRequest):
                         "preserved_from_update_id": e.id,
                         "reason": update_reason,
                     })
-                    # The target participated in this transaction even though
-                    # its old value was preserved. A sibling UPDATE/DELETE of
-                    # the same id must still reject atomically rather than
-                    # bypassing the repeated-target invariant.
-                    edited_ids.add(e.id)
                     touched_ids.append(new_id)
             elif op == "delete":
                 if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
@@ -604,14 +701,9 @@ def write(req: WriteRequest):
                 # stage2_prompts.py -- an unknown/conflicting target id (the
                 # delete's own id, or a bad absorbed_into reference) now
                 # drops only this one delete, never the whole transaction.
-                if e.id not in addressable_ids:
+                if e.id not in addressable_ids or e.id in deleted_ids:
                     skipped_bad_target_ids.append({
                         "op": "delete", "id": e.id, "reason": "unknown_id",
-                    })
-                    continue
-                if e.id in edited_ids:
-                    skipped_bad_target_ids.append({
-                        "op": "delete", "id": e.id, "reason": "conflicting_target_id",
                     })
                     continue
                 if (
@@ -668,7 +760,7 @@ def write(req: WriteRequest):
                     staged[e.absorbed_into] = survivor
                     touched_ids.append(e.absorbed_into)
                 del staged[e.id]
-                edited_ids.add(e.id)
+                deleted_ids.add(e.id)
                 results.append({
                     "op": "delete", "id": e.id,
                     **({"absorbed_into": e.absorbed_into} if e.absorbed_into else {}),
@@ -720,6 +812,8 @@ def write(req: WriteRequest):
             "results": results,
             "total_tokens": total,
             "bad_target_ids_skipped": skipped_bad_target_ids,
+            "history_evicted_versions": history_evicted_versions,
+            "history_evicted_source_spans": history_evicted_source_spans,
             **_store_metadata(store),
         }
 
@@ -1031,6 +1125,9 @@ def status():
         # so the two stay correct if the configured embedding model changes.
         "dense_max_position_tokens": getattr(_dense_encoder, "max_positions", None),
         "dense_encoder_model_path": getattr(_dense_encoder, "model_path", None),
+        "dense_encoder_pooling_modes": list(getattr(
+            _dense_encoder, "pooling_modes", ()
+        )),
         "dense_document_chunking_enabled": bool(getattr(
             _dense_encoder, "supports_document_chunking", False
         )),

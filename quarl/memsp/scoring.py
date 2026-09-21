@@ -199,8 +199,13 @@ def answer_reward_score(
         return best_token_f1(prediction, truths)
     if metric == "exact_match":
         return best_exact_match(prediction, truths)
+    if metric == "llm_judge":
+        # The judge needs the question and is applied in batch by the trainer
+        # to the solver training reward only; every other caller (gates,
+        # sufficiency checks) keeps the deterministic token-F1 comparator.
+        return best_token_f1(prediction, truths)
     raise ValueError(
-        "answer reward metric must be 'token_f1' or 'exact_match'; "
+        "answer reward metric must be 'token_f1', 'exact_match' or 'llm_judge'; "
         f"got {metric!r}"
     )
 

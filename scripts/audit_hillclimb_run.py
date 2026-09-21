@@ -492,11 +492,24 @@ def summarize_trajectories(run_dir: Path) -> dict[str, Any]:
             writer["transaction_json_unparsed"] += 1
             writer_by_step[step]["transaction_json_unparsed"] += 1
         else:
-            for operation in ("add", "update", "delete"):
-                items = transaction.get(operation)
-                if isinstance(items, list):
-                    writer_operation_types[operation] += len(items)
-                    writer_by_step[step][f"ops:{operation}"] += len(items)
+            # Current writer contract is one ordered operations array.  Keep
+            # reading the historical per-op arrays as well so old and new runs
+            # remain comparable in the same audit.
+            operations = transaction.get("operations")
+            if isinstance(operations, list):
+                for item in operations:
+                    if not isinstance(item, dict):
+                        continue
+                    operation = str(item.get("op") or "").lower()
+                    if operation in {"add", "update", "delete"}:
+                        writer_operation_types[operation] += 1
+                        writer_by_step[step][f"ops:{operation}"] += 1
+            else:
+                for operation in ("add", "update", "delete"):
+                    items = transaction.get(operation)
+                    if isinstance(items, list):
+                        writer_operation_types[operation] += len(items)
+                        writer_by_step[step][f"ops:{operation}"] += len(items)
         wreward = number(row.get("writer_reward"))
         if wreward is not None:
             writer_rewards.append(wreward)

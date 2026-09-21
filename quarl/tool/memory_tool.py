@@ -350,8 +350,8 @@ class MemorySearchTool(_MemoryToolBase):
         if call_number > self.max_search_calls:
             text = json.dumps({
                 "result": (
-                    "search budget exhausted; answer now using the information "
-                    "already returned. Do not issue another search."
+                    "search budget exhausted; close </think>, then answer now using "
+                    "the information already returned. Do not issue another search."
                 ),
                 "search_calls_used": self.max_search_calls,
                 "search_calls_limit": self.max_search_calls,
@@ -460,7 +460,7 @@ class MemorySearchTool(_MemoryToolBase):
                 result = (
                     "query too long; use a short, focused query (a few keywords), not a long passage."
                     if remaining
-                    else "search budget exhausted; answer now using the information already returned."
+                    else "search budget exhausted; answer now using the information already returned. If you write <think>, you must close it with </think> before <answer>."
                 )
             elif duplicates:
                 result = (
@@ -468,14 +468,14 @@ class MemorySearchTool(_MemoryToolBase):
                     + (
                         "use a genuinely different query."
                         if remaining
-                        else "search budget exhausted; answer now using the information already returned."
+                        else "search budget exhausted; answer now using the information already returned. If you write <think>, you must close it with </think> before <answer>."
                     )
                 )
             else:
                 result = (
                     "invalid search query; use people plus event keywords."
                     if remaining
-                    else "search budget exhausted; answer now using the information already returned."
+                    else "search budget exhausted; answer now using the information already returned. If you write <think>, you must close it with </think> before <answer>."
                 )
             text = json.dumps({
                 "result": result,
@@ -583,7 +583,7 @@ class MemorySearchTool(_MemoryToolBase):
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
                 **({
-                    "instruction": "answer now using the information already returned; do not search again"
+                    "instruction": "answer now using the information already returned; do not search again. If you write <think>, close it with </think> before <answer>"
                 } if remaining == 0 else {}),
             }, ensure_ascii=False)
             state["reward"].append(text.strip())

@@ -147,7 +147,7 @@ NEW SESSION(S):
 Output:
 {"operations":[{"op":"delete","id":"m14"}]}
 
-EXAMPLE 4 — MIXED TRANSACTION, EXECUTED IN THE ORDER LISTED
+EXAMPLE 4 — MULTIPLE INDEPENDENT OPERATIONS
 Input:
 CURRENT BANK STATUS: 26 of 500 tokens already used (3 entries total; 3 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
@@ -184,10 +184,15 @@ _WRITER_ANTI_REPETITION_REMINDER = (
     "Final reminder: do not repeat an ADD/UPDATE/DELETE once drafted -- each distinct fact "
     "appears in the transaction exactly once."
 )
-_WRITER_OUTPUT_PURITY_REMINDER = (
-    "Final reminder: end your response immediately after the JSON object's final closing "
-    "brace -- no quote mark, backtick, bracket, or any other character after it."
-)
+# 2026-09-18: this used to be a second, separate "final reminder" that
+# repeated "closing brace" / "second closing brace" / "final brace" several
+# times right before generation starts -- explicit user direction against
+# that: heavily repeating a specific character/token in-context immediately
+# before asking the model to generate can make that exact token MORE
+# salient as a plausible next output, the opposite of the intended effect.
+# The single-sentence contract in writer_output_contract_text() now carries
+# the same "nothing before or after the object" requirement without the
+# repeated brace-callouts; nothing else needs to say it again here.
 
 # Compatibility exports for utilities that inspect the original one-example
 # assets. They are no longer emitted as user/assistant messages.
@@ -223,7 +228,6 @@ def writer_ops_messages(
         system_prompt
         + "\n\n" + WRITER_OPS_INCONTEXT_EXAMPLES
         + "\n\n" + _WRITER_ANTI_REPETITION_REMINDER
-        + "\n" + _WRITER_OUTPUT_PURITY_REMINDER
     )
     if not native_thinking:
         full_system += "\n\n/no_think"
@@ -263,10 +267,10 @@ DRAFT TRANSACTION:
 # a real inconsistency with the main writer path once that restriction was
 # lifted there. That restriction has since been removed entirely, not just
 # defaulted off (see writer_update_guidance_text's docstring), so this
-# review path (currently dormant by default, prefix_refresh_review_passes:
-# 0) now shares the exact same UPDATE guidance text as the main writer
-# path via writer_update_guidance_text -- no separate restricted mode
-# exists anywhere for it to silently fall back to if ever enabled.
+# legacy review utility now shares the exact same UPDATE guidance text as the
+# main writer path via writer_update_guidance_text. Production training,
+# validation, prefix refresh, and standalone inference do not call this
+# utility; they all use the ordinary one-pass writer distribution.
 WRITER_REVIEW_RULES_TEMPLATE = """Review a draft memory transaction against the live evidence and emit one COMPLETE REPLACEMENT transaction. The draft is untrusted: it may be truncated, malformed, omit durable facts, lose exact answer-bearing details, use a wrong operation, or cite a wrong span.
 
 Perform a literal span-by-span coverage audit. Resolve short follow-ups, pronouns, demonstratives, confirmed question premises, exact list members, names, relationships, reasons, quantities, places, and temporal wording. Preserve qualifiers, modality, negation, and distinct independently answerable facts. Do not invent information merely to cite every span.
@@ -275,7 +279,7 @@ Keep correct draft operations. Remove or fix unsupported, duplicate, destructive
 {update_guidance}
 DELETE only a true duplicate whose content survives elsewhere or an explicit retraction; to consolidate two redundant entries, list an UPDATE of the survivor followed by a DELETE of the other. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
 
-Use the live bank status to remain within budget. Return the `operations` array, even when empty, executed strictly in the order listed. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation."""
+Use the live bank status to remain within budget. Return the `operations` array, even when empty. Every operation must be independently valid against the displayed pre-write bank; never make one operation depend on a sibling. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation."""
 
 
 def writer_review_messages(
@@ -335,8 +339,19 @@ def writer_output_contract_text() -> str:
     of fixing it: (1) a post-hoc parser that tolerated and stripped the
     stray character, (2) asking the model to wrap the object in an actual
     JSON string literal to match what it seemed to already be reaching
-    for. The boundary condition is now stated as unambiguously as possible
-    (first/final character rules below) with no parser tolerance at all.
+    for. The boundary condition is stated with no parser tolerance at all.
+
+    2026-09-18: an earlier version of this text (and a second "final
+    reminder" elsewhere in the system message) stated the boundary rule by
+    repeatedly spelling out "closing brace" / "final character `}`" /
+    "second closing brace" several times, on the theory that spelling it
+    out precisely would help. Per explicit user direction: repeating a
+    specific character/token heavily in-context, immediately before asking
+    the model to generate, can make that exact token MORE salient as a
+    plausible next output -- the opposite of the intended effect. Reduced
+    to one plain sentence ("output exactly one valid JSON object... with no
+    text before or after it") and the schema/example do the rest; the
+    second reminder was removed entirely rather than shortened.
 
     Separately, per explicit user direction/design discussion, the wire
     schema itself switched from three separately-bucketed arrays (add/
@@ -349,19 +364,17 @@ def writer_output_contract_text() -> str:
     measured at 0% real usage repeatedly across this project's history.
     """
     return (
-        "- OUTPUT CONTRACT: after any native reasoning, return exactly one valid JSON object using standard JSON\n"
-        "  syntax: double quotes for every key and string value, never single quotes. Do not wrap the entire JSON\n"
-        "  object in an outer string or quotes. Do not use Markdown code fences or any other wrapper. The first\n"
-        "  character of your output (after any reasoning) must be `{`, and the absolute final character of your\n"
-        "  entire response must be `}` -- output nothing at all, not even one character (no quote mark, backtick,\n"
-        "  bracket, whitespace, or anything else), after that closing brace. The object has exactly one key,\n"
-        "  `operations`, whose value is a single flat array of operation items -- never separate arrays per kind.\n"
-        "  Each item has its own `op` field (`add`, `update`, or `delete`) and is executed strictly in the order\n"
-        "  you list it, so put operations that logically depend on each other in the order they should happen.\n"
-        "  ADD items contain exactly `op,text,source_span_ids`; UPDATE items contain exactly\n"
-        "  `op,id,update_kind,text,source_span_ids`; DELETE items contain exactly `op,id`. Use `[]` for\n"
-        "  `operations` when there is nothing to record. Follow the realistic fictional examples in this system\n"
-        "  prompt."
+        "- OUTPUT CONTRACT: after any native reasoning, output exactly one valid JSON object matching the\n"
+        "  schema below, with no text before or after it -- no Markdown fences, no outer string wrapper,\n"
+        "  nothing else. Use standard JSON syntax: double quotes for every key and string value, never single\n"
+        "  quotes. The object has exactly one key, `operations`, whose value is a single flat array of\n"
+        "  operation items -- never separate arrays per kind. Each item has its own `op` field (`add`,\n"
+        "  `update`, or `delete`). Every item must be independently valid against the displayed pre-write\n"
+        "  bank: never make one operation depend on another operation in the same response. The environment\n"
+        "  rejects an invalid item while retaining valid sibling items. ADD items contain exactly\n"
+        "  `op,text,source_span_ids`; UPDATE items contain exactly `op,id,update_kind,text,source_span_ids`;\n"
+        "  DELETE items contain exactly `op,id`. Use `[]` for `operations` when there is nothing to record.\n"
+        "  Follow the realistic fictional examples in this system prompt."
     )
 
 
@@ -390,9 +403,8 @@ def writer_update_guidance_text() -> str:
         "  person's or a different event's entry. The environment preserves the old fact in the entry's own\n"
         "  history rather than discarding it, so use UPDATE whenever the new text is really about the same\n"
         "  evolving state; use ADD only for a genuinely new, independent fact. When two retrieved entries are\n"
-        "  partial versions of the same evolving fact, list an UPDATE that makes the survivor contain the\n"
-        "  complete fact, then a DELETE of the redundant entry right after it -- operations execute in the\n"
-        "  order listed, so the survivor already holds the complete fact by the time the duplicate is removed.\n"
+        "  partial versions of the same evolving fact, UPDATE the survivor with the complete fact and DELETE\n"
+        "  the redundant entry. Both operations must independently target ids from the displayed pre-write bank.\n"
         "  Never consolidate independently answer-bearing episodes.\n"
         "- CHOOSING update_kind: use `progression` when the OLD fact was genuinely true and has since\n"
         "  changed, advanced, or gained detail -- the normal case for any evolving state. Use `correction`\n"
@@ -421,16 +433,10 @@ Rules:
   Never replace a specific detail with a broader category (for example, do not rewrite
   "psychology and a counseling certificate" as "mental-health studies"). A fact may exceed
   40 words when that is necessary to remain faithful to its cited spans.
-- Do NOT write one summary of the session. This is not "extract everything" versus the memory
-  budget as opposing goals: every entry you add is charged against that budget, so only account
-  for a durable fact when it is actually likely to matter for answering a future question about
-  this person -- a fact's own specificity and consequence for them, not merely that it was
-  explicitly stated, is what makes it worth an entry. Emit exactly one ADD/UPDATE for a fact that
-  clears that bar and is not already fully represented, or deliberately emit no operation when a
-  retrieved entry already states the complete unchanged fact, or when a stated detail is trivial
-  and unlikely to ever be asked about. The `operations` list is intended to hold many items when the
-  session genuinely contains that many memory-worthy facts, not as a target to fill. Choose that
-  operation by
+- Do NOT write one summary of the session. Account for every independent durable fact in the new
+  evidence: emit exactly one ADD/UPDATE when it is not already fully represented, or deliberately
+  emit no operation when a retrieved entry already states the complete unchanged fact. The
+  `operations` list is intended to hold many items. Choose that operation by
   checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
   the fact, UPDATE when one covers the same person and the exact same state/event, and DELETE only
   under the narrow retraction/duplicate rule below. Do not ADD a fact a retrieved entry already states.
@@ -503,15 +509,14 @@ Rules:
   change or contradiction still uses a new ADD so the old dated state survives. "Same broad topic,"
   "old," and "less detailed" are never sufficient on their own. Never mass-delete. A `delete`
   operation has exactly `op,id`.
-- Keep the final memory state under {budget} model tokens. The complete response is one atomic
-  transaction: either every operation applies and the final state fits, or none apply. Listing
-  operations in a different order does not create temporary capacity. Never target one id more
-  than once in a response.
+- Keep the final memory state under {budget} model tokens. The outer JSON object must be complete
+  and parseable or no operation can be read. Once it parses, each operation is checked independently:
+  a valid operation remains usable when a sibling operation is invalid. Every operation must target
+  only the displayed pre-write bank and must not depend on another operation in the same response.
 - ANTI-REPETITION CEILINGS: at most 40 `add` operations, 24 `update` operations, and 8 `delete`
-  operations in one response. These are safety ceilings, never goals. A repeated ADD or a second
-  UPDATE/DELETE of an id is fatal because the complete transaction is rejected. Once an operation
-  is drafted, do not revisit it later in the list; merge any missing same-fact detail into that
-  one item.
+  operations in one response. These are safety ceilings, never goals. Once an operation is drafted,
+  do not revisit it later in the list; merge any missing same-fact detail into that one item instead
+  of drafting a second operation for the same id.
 - Before output, perform a turn-by-turn coverage check over NEW SESSION(S): (1) every durable
   event/state/detail has an operation, (2) its exact names, numbers, relations, reasons, and
   time expressions survive, (3) every entry has an explicit subject, (4) every UPDATE targets the
@@ -1065,6 +1070,42 @@ def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
             "source_span_ids": new["source_span_ids"], "history": history}
 
 
+def history_evicted_span_ids(old_entry: dict, merged_entry: dict) -> set:
+    """Source span ids permanently dropped from one entry by a merge.
+
+    A span is counted only if it no longer appears anywhere on that entry
+    (current version or remaining history): re-citing it in the new version
+    is not a loss. This is entry-local; whether the span survives on
+    ANOTHER live entry is decided by the caller against the final bank.
+    """
+    pre = list(old_entry.get("history") or [])
+    post = list(merged_entry.get("history") or [])
+    evicted = [v for v in pre if v not in post]
+    if not evicted:
+        return set()
+    still_cited = {str(s) for s in merged_entry.get("source_span_ids") or []}
+    for version in post:
+        still_cited.update(str(s) for s in version.get("source_span_ids") or [])
+    return {
+        str(s) for version in evicted
+        for s in version.get("source_span_ids") or []
+    } - still_cited
+
+
+def history_evicted_by_merge(old_entry: dict, merged_entry: dict) -> Tuple[int, int]:
+    """(versions, entry-local source_spans) permanently dropped by a merge.
+
+    merge_structured_entry only appends the just-superseded version then
+    slices from the end, so any pre-merge history version absent afterwards
+    was pushed out by MAX_ENTRY_HISTORY. The span count is an UPPER BOUND on
+    real loss (see history_evicted_span_ids).
+    """
+    pre = list(old_entry.get("history") or [])
+    post = list(merged_entry.get("history") or [])
+    versions = len([v for v in pre if v not in post])
+    return versions, len(history_evicted_span_ids(old_entry, merged_entry))
+
+
 _UPDATE_STOP = {
     "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for",
     "from", "had", "has", "have", "he", "her", "his", "in", "is", "it", "of",
@@ -1193,28 +1234,24 @@ class WriterMemoryDenseRetriever:
         self.device = str(device)
         self.min_score = float(min_score)
         self.encoder = DenseEncoder(self.model_path, self.device)
-        self._cache: dict[str, list] = {}
+        self._cache: dict[str, list[list[float]]] = {}
         self._lock = threading.Lock()
 
-    def _encode_cached(self, texts: List[str]) -> List[list]:
+    def _encode_cached(self, texts: List[str]) -> List[list[list[float]]]:
         missing = list(dict.fromkeys(text for text in texts if text not in self._cache))
         for start in range(0, len(missing), 128):
             chunk = missing[start : start + 128]
             encoded_groups = self.encoder.encode_documents(chunk)
             for text, embeddings in zip(chunk, encoded_groups):
-                # solver_view renders one bounded entry; a single chunk is
-                # expected, but average multiple chunks defensively rather
-                # than silently dropping tail content on an unusually long
-                # entry.
-                if len(embeddings) == 1:
-                    vector = list(map(float, embeddings[0]))
-                else:
-                    dims = len(embeddings[0])
-                    vector = [
-                        sum(chunk_vec[d] for chunk_vec in embeddings) / len(embeddings)
-                        for d in range(dims)
-                    ]
-                self._cache[text] = vector
+                # Retain every normalized passage vector. Averaging chunks
+                # dilutes a locally relevant fact with unrelated history and,
+                # without re-normalization, makes the fixed similarity floor
+                # depend on document length/content diversity. The query must
+                # be allowed to select the matching region, exactly as in the
+                # solver and raw-session retrievers.
+                self._cache[text] = [
+                    list(map(float, embedding)) for embedding in embeddings
+                ]
         return [self._cache[text] for text in texts]
 
     def rank(self, entries: List[dict], query: str) -> List[int]:
@@ -1229,11 +1266,17 @@ class WriterMemoryDenseRetriever:
             return []
         texts = [solver_view(e) for e in entries]
         with self._lock:
-            doc_vectors = self._encode_cached(texts)
-            query_vector = self._encode_cached([f"{self.QUERY_PREFIX}{query}"])[0]
+            document_chunks = self._encode_cached(texts)
+            query_chunks = self._encode_cached([
+                f"{self.QUERY_PREFIX}{query}"
+            ])[0]
         scores = [
-            sum(left * right for left, right in zip(query_vector, doc_vector))
-            for doc_vector in doc_vectors
+            max(
+                sum(left * right for left, right in zip(query_vector, document_vector))
+                for query_vector in query_chunks
+                for document_vector in chunks
+            )
+            for chunks in document_chunks
         ]
         eligible = [i for i in range(len(entries)) if scores[i] >= self.min_score]
         return sorted(eligible, key=lambda i: scores[i], reverse=True)
@@ -1378,13 +1421,17 @@ def session_turn_queries(sessions: List[dict]) -> List[str]:
 
 def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
               return_diagnostics: bool = False):
-    """Parse the prompted writer protocol exactly and atomically.
+    """Parse the strict outer envelope and validate each operation independently.
 
-    The prompt defines one JSON schema. A response outside that schema (not
-    valid JSON, wrong top-level shape, truncation, Markdown, XML, line
-    commands, or double serialization) is a contract failure and executes zero
-    operations. One malformed operation invalidates the complete response;
-    valid siblings are never extracted from an invalid model output.
+    A response whose outer envelope is not valid JSON with exactly one
+    ``operations`` list (including truncation, Markdown/XML wrappers, or double
+    serialization) is unreadable and executes zero operations. Once that
+    envelope parses, list items are independent: malformed items are reported
+    and omitted while schema-valid siblings are returned in their original
+    order. ``contract_valid`` remains false when any item is malformed so the
+    sampled writer trajectory receives the existing invalid-contract training
+    signal; ``envelope_valid`` distinguishes that case from an unreadable outer
+    response so the environment can still apply the valid siblings.
 
     2026-08-31: this used to also gate two additional arrays, ``derive`` and
     ``consolidate`` (a MERGE op combining >=2 existing entries into one,
@@ -1406,6 +1453,7 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     diagnostics = {
         "partial": False,
         "contract_valid": False,
+        "envelope_valid": False,
         "raw_operations": 0,
         "invalid_operations": 0,
         "error": None,
@@ -1457,33 +1505,24 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         return reject("invalid_top_level_schema")
     if not isinstance(payload["operations"], list):
         return reject("operations_not_list")
+    diagnostics["envelope_valid"] = True
     raw_count = len(payload["operations"])
-    raw_operations = [raw for raw in payload["operations"] if isinstance(raw, dict)]
-    if len(raw_operations) != raw_count:
-        return reject("operation_not_object", raw_count)
-    diagnostics["raw_operations"] = len(raw_operations)
-    kind_counts = Counter(raw.get("op") for raw in raw_operations)
+    raw_operations = payload["operations"]
+    diagnostics["raw_operations"] = raw_count
     per_kind_limits = {
         "add": WRITER_MAX_ADD_OPS,
         "update": WRITER_MAX_UPDATE_OPS,
         "delete": WRITER_MAX_DELETE_OPS,
     }
-    for kind, limit in per_kind_limits.items():
-        if kind_counts.get(kind, 0) > limit:
-            return reject(
-                f"too_many_{kind}_operations",
-                raw_count,
-                kind_counts[kind] - limit,
-            )
-    # Optional caller-owned guard for hostile external inputs in addition to
-    # the authoritative per-kind contract above.
-    if max_ops > 0 and len(raw_operations) > max_ops:
-        return reject("too_many_operations", len(raw_operations), len(raw_operations) - max_ops)
 
     parsed = []
     op_errors = []
+    accepted_kind_counts = Counter()
     span_re = re.compile(r"^s\d+:\d+$")
     for index, raw in enumerate(raw_operations):
+        if not isinstance(raw, dict):
+            op_errors.append(f"operation_{index}_not_object")
+            continue
         kind = raw.get("op")
         error = None
         required = None
@@ -1516,14 +1555,35 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
                     "progression", "correction"
                 }:
                     error = f"operation_{index}_invalid_update_kind"
+        if error is None:
+            accepted_kind_counts[kind] += 1
+            if accepted_kind_counts[kind] > per_kind_limits[kind]:
+                error = f"operation_{index}_too_many_{kind}_operations"
+        # Optional caller-owned guard for hostile external inputs. Like the
+        # prompted per-kind ceilings, it rejects only excess items after a
+        # readable envelope rather than discarding valid earlier siblings.
+        if error is None and max_ops > 0 and len(parsed) >= max_ops:
+            error = f"operation_{index}_too_many_operations"
         if error is not None:
             op_errors.append(error)
         else:
             parsed.append(dict(raw))
 
     if op_errors:
-        diagnostics["operation_errors"] = op_errors
-        return reject(op_errors[0], len(raw_operations), len(op_errors))
+        diagnostics.update({
+            "partial": True,
+            "contract_valid": False,
+            "valid_operations": len(parsed),
+            "invalid_operations": len(op_errors),
+            "valid_operation_frac": (
+                len(parsed) / raw_count if raw_count else 1.0
+            ),
+            "error": op_errors[0],
+            "operation_errors": op_errors,
+        })
+        if return_diagnostics:
+            return parsed, diagnostics
+        return (parsed, True) if return_status else parsed
 
     diagnostics["contract_valid"] = True
     diagnostics["valid_operations"] = len(parsed)
@@ -1584,21 +1644,26 @@ def drop_invalid_target_ops(
     addressable = {str(value) for value in addressable_ids}
     kept: List[dict] = []
     dropped: List[dict] = []
-    targeted: set = set()
-    deleted_ids = {str(op["id"]) for op in ops if op.get("op") == "delete"}
+    # 2026-09-17: only track ids this same response has already DELETED, not
+    # every id any op has touched. Touching one id twice (two UPDATEs, or an
+    # UPDATE then a DELETE, of the same still-live id) is not inherently
+    # broken -- ops apply sequentially against a mutating store, so the
+    # second op just sees the first op's result, same as any other
+    # sequential edit. The only genuinely unaddressable case is a LATER op
+    # naming an id an EARLIER op in this same response already deleted --
+    # that id is truly gone, functionally identical to an invented id the
+    # model never saw, so it gets the same treatment.
+    deleted_so_far: set = set()
     for op in ops:
         if op.get("op") not in ("update", "delete"):
             kept.append(op)
             continue
         target = str(op.get("id", ""))
-        bad = target not in addressable or target in targeted
-        if not bad and op.get("op") == "delete" and op.get("absorbed_into"):
-            absorbed_into = str(op["absorbed_into"])
-            bad = absorbed_into not in addressable or absorbed_into in deleted_ids
-        if bad:
+        if target not in addressable or target in deleted_so_far:
             dropped.append(op)
             continue
-        targeted.add(target)
+        if op["op"] == "delete":
+            deleted_so_far.add(target)
         kept.append(op)
     return kept, dropped
 
@@ -1606,32 +1671,38 @@ def drop_invalid_target_ops(
 def validate_operation_targets(ops: List[dict], addressable_ids) -> str | None:
     """Validate edit targets against the bank shown before this transaction.
 
-    A response cannot address an ADD it creates itself, invent an unseen id, or
-    apply multiple order-dependent edits to one id. Returns a stable error code
-    so callers can reject the complete response before changing memory.
+    A response cannot address an ADD it creates itself, invent an unseen id,
+    or act on an id it already deleted earlier in this same response (that
+    id is now truly gone, functionally identical to one it never saw --
+    reuses the same unknown_target_id error rather than a separate label).
+    Returns a stable error code so callers can reject the complete response
+    before changing memory.
+
+    2026-09-17: this used to also reject a transaction for touching the
+    same STILL-LIVE id twice (two UPDATEs, or an UPDATE then a DELETE, of
+    one id) via a separate "conflicting_target_id" error -- a hand-crafted
+    rule with no technical grounding: apply_ops_locally already applies ops
+    strictly in list order against a mutable staged dict, so a second op
+    touching an id an earlier op edited (but did not delete) is not
+    ambiguous or unsafe, it just sees that id's post-first-op state, same
+    as any other sequential edit. Real bootstrap data showed this rule
+    rejecting otherwise-good, fully-grounded transactions outright (4 of 28
+    invalid windows in one 264-window sample). Removed per explicit user
+    direction against hand-crafted rejection rules with no real
+    consequence behind them -- but a delete really does make an id
+    unaddressable, so a later op naming it is a genuine, visible contract
+    violation, not a silently absorbed one.
     """
     addressable = {str(value) for value in addressable_ids}
-    targeted = set()
-    # A delete's optional absorbed_into must name a ready survivor: shown in
-    # the pre-write bank, and not itself being deleted in this same
-    # transaction (that would silently drop the absorbed content -- nothing
-    # would remain to hold it).
-    deleted_ids = {str(op["id"]) for op in ops if op.get("op") == "delete"}
+    deleted_so_far: set = set()
     for op in ops:
         if op.get("op") not in ("update", "delete"):
             continue
         target = str(op.get("id", ""))
-        if target not in addressable:
+        if target not in addressable or target in deleted_so_far:
             return f"unknown_target_id:{target}"
-        if target in targeted:
-            return f"conflicting_target_id:{target}"
-        targeted.add(target)
-        if op["op"] == "delete" and op.get("absorbed_into"):
-            absorbed_into = str(op["absorbed_into"])
-            if absorbed_into not in addressable:
-                return f"unknown_target_id:{absorbed_into}"
-            if absorbed_into in deleted_ids:
-                return f"conflicting_target_id:{absorbed_into}"
+        if op["op"] == "delete":
+            deleted_so_far.add(target)
     return None
 
 
@@ -1663,7 +1734,23 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
         "applied": 0, "skipped_unknown_id": 0, "skipped_conflicting_id": 0,
         "skipped_budget": 0, "skipped_entry_limit": 0, "transaction_rejected": 0,
         "updates_preserved_as_adds": 0, "absorbed_via_delete": 0,
+        # 2026-09-19: distinct from every metric above -- these count real,
+        # permanent provenance loss caused by MAX_ENTRY_HISTORY's cap
+        # (stage2_prompts.py), not a measurement gap. A version pushed out
+        # of an entry's own `history` list is gone from that entry for
+        # good; no downstream metric can recover it after the fact, so it
+        # must be counted at the moment it happens.
+        "history_evicted_versions": 0, "history_evicted_source_spans": 0,
+        # Entry-local evicted span ids, so a caller holding the FINAL bank can
+        # separate genuinely lost spans from ones still cited elsewhere.
+        "history_evicted_span_ids": [],
     }
+    # Stage history-eviction diagnostics alongside the staged memory state.
+    # A later whole-transaction budget/entry-limit rejection returns the
+    # original bank, so it must also return zero committed evictions.
+    staged_history_evicted_versions = 0
+    staged_history_evicted_source_spans = 0
+    staged_history_evicted_span_ids = []
 
     if count_tokens is None:
         count_tokens = lambda text: len(text.split())
@@ -1697,6 +1784,10 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
             staged[new_id] = normalize_entry({**op, "id": new_id})
             touched_ids.add(new_id)
         elif op["op"] in ("update", "delete"):
+            # drop_invalid_target_ops already removed any op naming an id
+            # this same transaction deleted earlier (or an id that was never
+            # addressable), so every op reaching this loop has a real,
+            # currently-live target -- no existence guard needed here.
             if op["op"] == "update":
                 valid_update, update_reason = validate_update(staged[op["id"]], op)
                 # update_kind is proposer-controlled metadata, not proof that
@@ -1705,7 +1796,16 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
                 # safeguard by relabeling itself "progression" or "refinement".
                 preserve_as_add = not valid_update
                 if not preserve_as_add:
-                    staged[op["id"]] = merge_structured_entry(staged[op["id"]], op)
+                    merged = merge_structured_entry(staged[op["id"]], op)
+                    n_versions, n_spans = history_evicted_by_merge(
+                        staged[op["id"]], merged,
+                    )
+                    staged_history_evicted_versions += n_versions
+                    staged_history_evicted_source_spans += n_spans
+                    staged_history_evicted_span_ids.extend(sorted(
+                        history_evicted_span_ids(staged[op["id"]], merged)
+                    ))
+                    staged[op["id"]] = merged
                     touched_ids.add(op["id"])
                 else:
                     # Preserve both claims instead of destructively replacing
@@ -1784,5 +1884,8 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     store = staged
     next_id = staged_next_id
     stats["applied"] = len(ops)
+    stats["history_evicted_versions"] = staged_history_evicted_versions
+    stats["history_evicted_source_spans"] = staged_history_evicted_source_spans
+    stats["history_evicted_span_ids"] = staged_history_evicted_span_ids
 
     return [dict(v, id=k) for k, v in store.items()], next_id, stats

@@ -168,7 +168,7 @@ def test_writer_dense_retriever_similarity_floor_drops_weak_matches():
         "strong match": [1.0, 0.0],
         "weak match": [0.3, 0.9539392],
     }
-    retriever._encode_cached = lambda texts: [fixed_vectors[t] for t in texts]
+    retriever._encode_cached = lambda texts: [[fixed_vectors[t]] for t in texts]
 
     entries = [{"id": "m1", "fact": "weak match"}, {"id": "m2", "fact": "strong match"}]
     orig_solver_view = stage2_prompts.solver_view
@@ -178,6 +178,42 @@ def test_writer_dense_retriever_similarity_floor_drops_weak_matches():
     finally:
         stage2_prompts.solver_view = orig_solver_view
     assert [entries[i]["id"] for i in ranked] == ["m2"]
+
+
+def test_writer_dense_retriever_uses_best_chunk_for_long_entries():
+    """A relevant passage must not be diluted by an unrelated passage.
+
+    The former implementation averaged every chunk of an entry into one
+    vector.  Besides mixing unrelated regions, that average was not
+    normalized, so a perfectly matching passage could fall below the fixed
+    similarity floor solely because the entry was long.
+    """
+    from quarl.memsp.stage2_prompts import WriterMemoryDenseRetriever
+    import quarl.memsp.stage2_prompts as stage2_prompts
+
+    retriever = WriterMemoryDenseRetriever.__new__(WriterMemoryDenseRetriever)
+    retriever.min_score = 0.42
+    retriever.QUERY_PREFIX = ""
+    retriever._lock = __import__("threading").Lock()
+    fixed_chunks = {
+        "query": [[1.0, 0.0]],
+        # Averaging these chunks produces [0, 0] and loses the exact match.
+        "long local match": [[1.0, 0.0], [-1.0, 0.0]],
+        "unrelated": [[0.0, 1.0]],
+    }
+    retriever._encode_cached = lambda texts: [fixed_chunks[t] for t in texts]
+
+    entries = [
+        {"id": "m1", "fact": "long local match"},
+        {"id": "m2", "fact": "unrelated"},
+    ]
+    orig_solver_view = stage2_prompts.solver_view
+    stage2_prompts.solver_view = lambda e: e["fact"]
+    try:
+        ranked = retriever.rank(entries, "query")
+    finally:
+        stage2_prompts.solver_view = orig_solver_view
+    assert [entries[i]["id"] for i in ranked] == ["m1"]
 
 
 def test_unique_question_selection_never_cycle_pads_or_rewrites():

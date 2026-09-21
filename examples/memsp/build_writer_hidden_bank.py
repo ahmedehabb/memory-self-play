@@ -1,9 +1,13 @@
 """Build an immutable writer-reward replay bank from accepted proposer logs.
 
-Only questions that cleared the run's real gates and role-eligibility checks are
-included.  Exact question/answer pairs are deduplicated per stream.  The bank
-retains evidence ids so the trainer can exclude questions whose evidence lies
-after a candidate memory's session cutoff.  No memory content participates in
+Only self-generated questions that cleared the run's real gates, role-
+eligibility checks, and at least one successful post-write memory solver branch
+are included.  This last requirement is important: "gate-valid" alone does not
+show that the question was actually solvable through the trained pipeline.
+Official or other human-authored dataset QA is not an accepted input schema.
+Exact question/answer pairs are deduplicated per stream.  The bank retains
+evidence ids so the trainer can exclude questions whose evidence lies after a
+candidate memory's session cutoff.  No memory content participates in
 selection.
 """
 
@@ -21,7 +25,24 @@ def normalize(value: object) -> str:
     return " ".join(str(value or "").lower().split())
 
 
-def build(patterns: list[str], excluded_runs: set[str]) -> tuple[list[dict], dict]:
+def _successful_downstream_f1(record: dict, threshold: float) -> float | None:
+    successful = []
+    for branch in record.get("downstream_branches") or []:
+        if branch.get("judge_memory_sufficient") != 1:
+            continue
+        if branch.get("answer_contract_valid") is not True:
+            continue
+        score = branch.get("answer_reward", branch.get("token_f1"))
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            continue
+        if float(score) >= threshold:
+            successful.append(float(score))
+    return max(successful) if successful else None
+
+
+def build(
+    patterns: list[str], excluded_runs: set[str], *, solver_f1_threshold: float = 0.5,
+) -> tuple[list[dict], dict]:
     files = sorted({path for pattern in patterns for path in glob.glob(pattern)})
     rows, seen = [], set()
     rejected = Counter()
@@ -37,6 +58,16 @@ def build(patterns: list[str], excluded_runs: set[str]) -> tuple[list[dict], dic
                     continue
                 if not record.get("eligible_for_role_training", False):
                     rejected["ineligible"] += 1
+                    continue
+                gates = record.get("gates") or {}
+                if (gates.get("A_grounding") or {}).get("passed") is not True:
+                    rejected["not_direct_evidence_verified"] += 1
+                    continue
+                verified_solver_f1 = _successful_downstream_f1(
+                    record, solver_f1_threshold
+                )
+                if verified_solver_f1 is None:
+                    rejected["no_successful_post_write_solver_branch"] += 1
                     continue
                 question = record.get("question") or record.get("q")
                 answer = record.get("proposed_answer") or record.get("a")
@@ -61,6 +92,10 @@ def build(patterns: list[str], excluded_runs: set[str]) -> tuple[list[dict], dic
                     "qtype": str(record.get("qtype", "unknown")),
                     "evidence_ids": [str(value) for value in evidence],
                     "kind": "hidden_replay",
+                    "origin": "self_play_generated",
+                    "replay_eligible": True,
+                    "verification_stage": "post_write_memory_solver_success",
+                    "verified_solver_f1": verified_solver_f1,
                     "source_run": str(record.get("run", "")),
                     "source_step": int(record.get("step", 0)),
                     "split": "reward" if int(stable_id, 16) % 2 == 0 else "evaluation",
@@ -89,6 +124,7 @@ def build(patterns: list[str], excluded_runs: set[str]) -> tuple[list[dict], dic
         "splits": dict(Counter(row["split"] for row in rows)),
         "rejected": dict(rejected),
         "excluded_runs": sorted(excluded_runs),
+        "solver_f1_threshold": solver_f1_threshold,
     }
 
 
@@ -96,9 +132,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("paths", nargs="+")
     parser.add_argument("--exclude-run", action="append", default=[])
+    parser.add_argument("--solver-f1-threshold", type=float, default=0.5)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
-    rows, summary = build(args.paths, set(args.exclude_run))
+    if not 0.0 <= args.solver_f1_threshold <= 1.0:
+        parser.error("--solver-f1-threshold must be in [0, 1]")
+    rows, summary = build(
+        args.paths,
+        set(args.exclude_run),
+        solver_f1_threshold=args.solver_f1_threshold,
+    )
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", encoding="utf-8") as handle:

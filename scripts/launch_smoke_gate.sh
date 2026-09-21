@@ -36,6 +36,39 @@ MEMORY_PORT=${MEMORY_PORT:-18199}
 NODE_HOST=$(hostname -s)
 SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_smoke_memory_server.log
 
+# 2026-09-19: WANDB_API_KEY/HF_TOKEN live in the repo .env, not the caller's
+# environment (same reason launch_real_training.sh sources it); needed now
+# that this gate logs to wandb by default.
+if [[ -f "$CANONICAL_REPO/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$CANONICAL_REPO/.env"
+    set +a
+fi
+
+# 2026-09-19: mirror launch_real_training.sh's Ray setup. Without it every
+# smoke attempt today (cn34/cn20, 6 runs) died at engine/worker init with
+# "CUDA error: out of memory" on idle GPUs; with it (private short RAY_TMPDIR,
+# RAY_ADDRESS unset, explicit CPU budget) the same gate on cn07 completed
+# val@0, 1 training step, val@1 and a checkpoint. Cause not proven beyond that
+# A/B -- keep in sync with launch_real_training.sh.
+RAY_TMPDIR=${TMPDIR:-/tmp}/sr$$
+export RAY_TMPDIR
+unset RAY_ADDRESS
+mkdir -p "$RAY_TMPDIR"
+if [[ -z "${RAY_NUM_CPUS:-}" ]]; then
+    AVAILABLE_CPUS=$(python3 -c 'import os; print(len(os.sched_getaffinity(0)))')
+    if (( AVAILABLE_CPUS < 6 )); then
+        echo "FATAL: Ray needs at least 6 CPUs in the Slurm step; affinity exposes $AVAILABLE_CPUS" >&2
+        exit 2
+    fi
+    if (( AVAILABLE_CPUS < 16 )); then
+        export RAY_NUM_CPUS=$AVAILABLE_CPUS
+    else
+        export RAY_NUM_CPUS=16
+    fi
+fi
+
 export PYTHONPATH="$SSP_VERL_ROOT:$STAGED_REPO"
 # 2026-09-07: matches launch_real_training.sh's own fix for the same issue --
 # the pinned protobuf build's C++ extension rejects tensorboard's older
@@ -93,8 +126,10 @@ export OUTPUT_ROOT=$CANONICAL_REPO/outputs
 export ACTOR_PATH
 export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
-export TRAIN_FILE=$CANONICAL_REPO/data/streams/smoke_conv30_train.parquet
+export TRAIN_FILE=${TRAIN_FILE_OVERRIDE:-$CANONICAL_REPO/data/streams/smoke_conv30_train.parquet}
 export VAL_FILE=$CANONICAL_REPO/data/streams/smoke_conv49_val.parquet
+# Single-conversation plumbing check, never an arm: opt out of the canonical split.
+export SPLIT_CONTRACT=diagnostic
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST
 export TOTAL_STEPS=${TOTAL_STEPS:-1}
@@ -113,7 +148,9 @@ export MAX_SEARCH_CALLS=3
 # arm uses now, so this smoke gate needs no override to stay meaningful.
 export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
 export SOLVER_REASON_ONLY_AFTER_SEARCH=1
-export LOGGER=${LOGGER:-console}
+# 2026-09-19: was console-only; wandb on by default so smoke runs are tracked
+# alongside real arms (project memsp). Override LOGGER=console to disable.
+export LOGGER=${LOGGER:-console,tensorboard,wandb}
 
 cd "$STAGED_REPO"
 set +e
@@ -124,10 +161,12 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_b_hard_reject=false \
     memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \
+    memsp.m7.parse_failure_penalty="${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}" \
+    memsp.m7.format_quality_rules="${FORMAT_QUALITY_RULES:-true}" \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
     memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \
-    memsp.validation_max_batches=4
+    memsp.validation_max_batches="${VALIDATION_MAX_BATCHES:-4}"
 status=$?
 set -e
 echo "SMOKE_GATE_RESULT status=$status run=$RUN_NAME staged_repo=$STAGED_REPO"

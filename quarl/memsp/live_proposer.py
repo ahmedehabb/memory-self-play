@@ -6,8 +6,8 @@ A-D verify them in-loop, and the proposer is rewarded by the intermediate diffic
 of its accepted questions measured on the SAME step's solver outcomes — SSP's
 minimax surrogate r = 4*s*(1-s), zero at s=0 and s=1, maximal at s=0.5.
 
-Gates come from question_factory, so the live proposer and the offline factory
-apply the same verification. Prompts no longer do: atomic/temporal questions see
+Gates A/B/C/MH are run by the CURRENT policy in one batched pass in the
+trainer and passed in as precomputed results; there is no external judge. Prompts: atomic/temporal questions see
 the current session, and cross-time multi-hop sees a small query-linked
 current/history bundle. Every live prompt has the proposer cite the turns it
 used.
@@ -30,14 +30,11 @@ import json
 import random
 import re
 from datetime import timedelta
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 from dateutil import parser as date_parser
 
-from quarl.memsp.question_factory import (
-    Factory,
-    sample_distractors,
-)
+from quarl.memsp.question_factory import Factory
 from quarl.memsp.stage2_prompts import validate_memory_state
 
 PROPOSER_SYSTEM = (
@@ -443,8 +440,8 @@ WHOLE_SESSION_INSTRUCTIONS = {
 # question). _MULTIHOP_TYPE_RULES_TAIL below (the connection/answer-shape
 # bullets) is genuinely architecture-agnostic and shared by both variants.
 _MULTIHOP_TYPE_RULES_TAIL = (
-        "- The connection must be real, not just a shared topic. 'X mentioned cars in session 1 and "
-        "session 5' is not enough on its own -- there must be something genuinely worth asking about "
+        "- The connection must be real, not just a shared topic. 'X mentioned cars twice at "
+        "different times' is not enough on its own -- there must be something genuinely worth asking about "
         "the relationship between the two facts (what changed, what led to what, how they compare).\n"
         "- Do not manufacture a 'list the N things' question just to justify citing multiple turns. If "
         "the two facts don't naturally combine into one coherent question a person would actually ask, "
@@ -580,6 +577,11 @@ QTYPE_GENERATION_RULES = {
 # program.md 2026-09-11 (both entries, chronological).
 MULTIHOP_LIVE_SEARCH_TYPE_RULES = (
     "TYPE-SPECIFIC CHECKS:\n"
+    "- Ask about a COUNTABLE kind of thing the person did, visited, owned, met or read (places "
+    "camped, exercises done, books read, cities visited), so each answer item is one discrete, "
+    "named instance. Never ask about an abstract topic such as what a business \"focused on\", "
+    "\"involved\", \"was like\" or \"included\" -- those have no countable instances and are "
+    "rejected.\n"
     "- Sharing the same specific category IS the connection here -- that is the point, not "
     "something to avoid manufacturing. But each item you count must be a DIFFERENT, "
     "EXPLICITLY STATED instance (a different named place, activity, event, or person), never "
@@ -589,7 +591,9 @@ MULTIHOP_LIVE_SEARCH_TYPE_RULES = (
     "search that supplies its own genuinely distinct instance -- at least one historical id, "
     "with NO fixed maximum: cite as many as your searches actually found real, distinct "
     "instances for, never extra supporting or redundant ids for an instance already covered.\n"
-    "- Ask specifically for the instances you are citing. Format the answer as one short, "
+    "- Phrase the question as one natural information need about ONE category (\"Where has Dana "
+    "gone camping?\"), never as a request for \"the instances in the current session and earlier "
+    "ones\" and never as two joined questions (\"where X and what Y\"). Format the answer as one short, "
     "comma-separated string containing exactly those items, not a numbered restatement of the "
     "evidence and not a sentence describing the relationship between items. Do not merge two "
     "different categories into one list just because both came up in the same span -- if the "
@@ -634,6 +638,14 @@ _PROPOSER_LIVE_SEARCH_CITATION_RULE = """- Current-session turns use "cN" ids an
 - Cite by id, copied exactly as printed, every turn the answer depends on."""
 
 _PROPOSER_OUTPUT_RULES_COMMON = """- The question must be self-contained: name the people explicitly (no "he/she/they").
+- Write only in the person's world, never in the data pipeline's world. The final question must not
+  mention a session, conversation, chat, turn, evidence item, label, source span, memory entry, or
+  internal identifier. Do not say "current session", "earlier conversation", or similar provenance
+  wording. If a genuine time contrast is supported and useful, express the real-world contrast
+  naturally (for example, "before she moved" and "after she moved", or "previously" and "now")
+  without saying where the facts appeared.
+- Use the shortest natural wording that states the information need. Multi-hop describes how the
+  answer is found, not how the question should sound; never narrate the retrieval path in the question.
 - The question must have a single, unambiguous answer determined by the turns you cite.
 - When several different facts could each support a valid question, choose one and commit to it.
   Do not repeatedly compare alternative questions or answers in reasoning.
@@ -1808,15 +1820,135 @@ def candidate_is_explicit_abstention(text: str) -> bool:
     )
 
 
+MAX_QUESTION_WORDS = 20
+MAX_ANSWER_WORDS = 24
+_PROVENANCE_RE = re.compile(
+    r"\b(?:(?:current|previous|earlier|prior|past|recent|latest|same|other)\s+"
+    r"(?:sessions?|conversations?|chats?)"
+    r"|(?:across|between|in|from|during)\s+(?:the\s+|their\s+|our\s+|her\s+|his\s+)?"
+    r"(?:sessions|conversations|chats)"
+    r"|(?:in|from|during)\s+(?:the|this|that)\s+(?:conversation|chat|session))\b",
+    re.I,
+)
+_JOINED_QUESTION_RE = re.compile(
+    r"\band\s+(?:what|where|which|who|whom|when|how|why)\b", re.I
+)
+_ITEM_STOPWORDS = frozenset(
+    "a an the of to in on at for and or with by from is was were be been "
+    "his her their its my our your he she they it as that this".split()
+)
+
+
+def _content_tokens(text: str) -> list:
+    return [
+        t for t in re.findall(r"[a-z0-9']+", str(text).lower())
+        if t not in _ITEM_STOPWORDS
+    ]
+
+
+_CLOCK_TIME_RE = re.compile(r"\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(?:am|pm)\b", re.I)
+_DMY_RE = re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})\b")
+_MDY_RE = re.compile(r"\b([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})\b")
+_SAME_DAY_CUE_RE = re.compile(
+    r"\b(?:today|tonight|this\s+(?:morning|afternoon|evening)|earlier\s+today|"
+    r"right\s+now|just\s+(?:now|got|finished|came|left|had|did|started|took|made|"
+    r"returned|back|saw|heard|found|bought|signed|joined|adopted))\b",
+    re.I,
+)
+_EXPLICIT_TIME_EXPR_RE = re.compile(
+    r"\b(?:yesterday|tomorrow|ago|last|next|ago|week|weekend|month|year|monday|"
+    r"tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|"
+    r"april|may|june|july|august|september|october|november|december|"
+    r"(?:19|20)\d\d)\b",
+    re.I,
+)
+
+
+def _dates_in(text: str) -> set:
+    out = set()
+    for d, m, y in _DMY_RE.findall(str(text)):
+        out.add((int(d), m.lower()[:3], int(y)))
+    for m, d, y in _MDY_RE.findall(str(text)):
+        out.add((int(d), m.lower()[:3], int(y)))
+    return out
+
+
+_SPEECH_EVENT_RE = re.compile(
+    r"\b(?:share[sd]?|sen[dt]s?|post(?:ed|s)?|message[sd]?|text(?:ed|s)?|"
+    r"told|say|said|ask(?:ed)?|mention(?:ed)?)\b",
+    re.I,
+)
+
+
+def temporal_recording_time_default_violation(
+    answer: str, spans: Sequence[dict], question: str = ""
+) -> Optional[str]:
+    """Reject temporal answers that merely echo the message's recording time.
+
+    A turn's timestamp says when it was written, not when the event happened.
+    The proposer is told this, but Gate A's temporal rescue (support-verdict
+    correct) still accepted "When did Alice create her garden? -> 5:51 pm on 12
+    June, 2022" when the turn had no time expression at all. Decidable without a
+    model: the answer equals the cited turn's recording date, and that turn has
+    neither a same-day cue ("today", "just got") nor any explicit time phrase.
+    A clock time absent from the cited text is never event time.
+    """
+    text = str(answer or "")
+    evidence = "\n".join(str(sp.get("text", "")) for sp in spans)
+    if _CLOCK_TIME_RE.search(text) and not _CLOCK_TIME_RE.search(evidence):
+        return "temporal_clock_time_answer"
+    answer_dates = _dates_in(text)
+    if not answer_dates:
+        return None
+    if _SPEECH_EVENT_RE.search(str(question or "")):
+        # Sharing/sending/saying IS the recorded moment; its date is the turn's.
+        return None
+    for sp in spans:
+        if not (answer_dates & _dates_in(sp.get("timestamp", ""))):
+            continue
+        body = str(sp.get("text", ""))
+        if not _SAME_DAY_CUE_RE.search(body) and not _EXPLICIT_TIME_EXPR_RE.search(body):
+            return "temporal_recording_date_default"
+    return None
+
+
+def multihop_answer_item_violation(
+    answer: str, spans: Sequence[dict]
+) -> Optional[str]:
+    """Deterministic list-answer checks for multi-hop (aggregate) questions.
+
+    The proposer contract is one distinct item per cited span, joined by
+    commas. Audits of gate-selected multi-hop questions found repeated items
+    ("coastal town, coastal town") and items absent from every cited span
+    ("painting studio", "mountains") that the policy-based Gate A accepted on
+    partial token-F1. Both are decidable without a model.
+    """
+    items = [i.strip() for i in re.split(r"[,;]", str(answer)) if i.strip()]
+    if len(items) < 2:
+        return None
+    normalized = [" ".join(_content_tokens(i)) for i in items]
+    if len(set(normalized)) < len(normalized):
+        return "multihop_duplicate_items"
+    evidence = set()
+    for sp in spans:
+        evidence.update(_content_tokens(sp.get("text", "")))
+    for item in items:
+        toks = _content_tokens(item)
+        if toks and sum(t in evidence for t in toks) / len(toks) < 0.5:
+            return "multihop_item_not_in_evidence"
+    return None
+
+
 def proposer_format_contract_violation(
     question: str, answer: str, candidate_labels: Optional[Iterable[str]] = None,
+    quality_rules: bool = True,
 ) -> Optional[str]:
-    """Return only literal leaks of prompt-local protocol identifiers.
+    """Return only violations of the user-facing question interface.
 
-    Semantic wording such as references to conversations or speech acts is not
-    rejected here. Historical generations contain legitimate and illegitimate
-    instances of both, so deciding from a regex would introduce an unaudited
-    lexical gate rather than verify the candidate against its evidence.
+    Prompt-local identifiers and provenance language are not semantic question
+    content: the deployed solver never sees the proposer prompt, its temporary
+    labels, or its session partition. Reject those leaks deterministically and
+    leave actual factual quality to the evidence-aware gates below.
 
     ``candidate_labels``: the exact label alphabet assigned to THIS
     candidate's evidence pool (``evidence_label_map(spans).keys()``), checked
@@ -1853,6 +1985,30 @@ def proposer_format_contract_violation(
         re.I,
     ):
         return "forbidden_excerpt_reference"
+    # Provenance phrasing only. Bare "session"/"conversation" are legitimate
+    # content words ("her yoga session", "a conversation with his mother").
+    if _PROVENANCE_RE.search(question):
+        return "forbidden_provenance_reference"
+    # Handcrafted quality heuristics; switchable so the policy-run Gate Q can be
+    # A/B-tested against them (format_quality_rules=false).
+    if quality_rules:
+        # Two joined questions ("where X and what Y") are not one information need
+        # and cannot have a single graded answer.
+        if _JOINED_QUESTION_RE.search(question):
+            return "multiple_information_needs"
+        # A solver searching one person's memory needs a named anchor. "What does
+        # the shared photo depict?" / "When was the scrimmage?" name nobody, so many
+        # answers fit and none is gradable (3.4% of past accepted questions).
+        _qtoks = re.findall(r"[A-Za-z][A-Za-z'\-]*", str(question))
+        if _qtoks and not any(t[0].isupper() for t in _qtoks[1:]):
+            return "unanchored_question"
+        # Natural memory questions are short; long ones narrate the retrieval path
+        # or pack several needs. (Generated multi-hop averaged 18 words vs ~9 for
+        # real questions; answers are lists at most a couple dozen words.)
+        if len(str(question).split()) > MAX_QUESTION_WORDS:
+            return "question_too_long"
+        if len(str(answer).split()) > MAX_ANSWER_WORDS:
+            return "answer_too_long"
     if re.search(
         r"\[(?:name|person|speaker|subject|entity|pronoun)\]|"
         r"\{(?:name|person|speaker|subject|entity|pronoun)\}",
@@ -1872,6 +2028,19 @@ def parse_candidate(text: str, qtype: Optional[str] = None) -> Tuple[Optional[st
     return q, a
 
 
+def _require_precomputed_gate(name: str, result: Optional[dict]) -> dict:
+    """Gates A/B/C/MH are verified by the CURRENT policy in one batched pass
+    (memsp_ray_trainer._solver_verify_gates_abc) and handed in. There is no
+    other implementation: a missing result is a caller bug, never a reason to
+    invent a verdict or call an external model."""
+    if result is None:
+        raise ValueError(
+            f"gate_candidate requires precomputed_gate_{name.lower()} from the "
+            "policy verification pass; there is no fallback verifier"
+        )
+    return result
+
+
 def gate_candidate(
     factory: Factory,
     sessions: list,
@@ -1882,7 +2051,6 @@ def gate_candidate(
     qtype: str,
     rng: random.Random,
     skip_dedup: bool = False,
-    enable_gate_q: bool = False,
     enable_gate_mh: bool = False,
     gate_a_hard_reject: bool = True,
     gate_b_hard_reject: bool = True,
@@ -1893,28 +2061,17 @@ def gate_candidate(
     precomputed_gate_c: Optional[dict] = None,
     precomputed_gate_mh: Optional[dict] = None,
     gate_c_hard_reject: bool = True,
+    format_quality_rules: bool = True,
+    candidate_labels: Optional[Iterable[str]] = None,
 ) -> dict:
-    """Run gates A-C on a parsed candidate (gate D separately: shared buffer).
+    """Apply the format checks and gates A/B/C(/MH) to a parsed candidate.
 
-    Mirrors Factory.process_window minus generation. Returns
-    {valid, q, a, qtype, reject_stage, relabeled} with (q, a) possibly
-    relabeled to the latest state by gate B.
+    Gates A, B, C and MH are verified by the current policy (the caller's
+    batched pass, memsp_ray_trainer._solver_verify_gates_abc) and must be
+    passed as ``precomputed_gate_*``; ``ValueError`` if a required one is
+    missing. Gate D (exact-text novelty) is separate: shared buffer.
 
-    enable_gate_q (2026-07-27, user-directed experiment; disabled by default
-    2026-08-04): gate_Q is a subjective LLM-taste audit (atomic/unambiguous/
-    lexical-anchors) rather than a functional test against evidence or
-    solvability. Read the actual Skill-Self-Play paper (arXiv 2607.22529)
-    directly: its validity gate is schema_compliant AND contract_valid (both
-    deterministic/code-based) AND probe_consistent (K solver rollouts
-    converge on the proposer's claimed answer -- empirical, tracks the
-    CURRENT policy, not a frozen judge's opinion). SSP has zero LLM-judge
-    taste-audit gates. gate_Q was also the dominant rejection reason
-    (26-40% of attempts, uneven across qtypes -- crashed temporal valid_rate
-    to 9% and multi_hop to 0% in some steps) and the largest driver of
-    judge-call wall-clock cost (qproposer_gates: 40-51% of every step).
-    Default False as of 2026-08-04 (see `w3_no_gate_q_current` /
-    `w3_gate_disabled` in program.md for the evidence); set True only to
-    reproduce a pre-2026-08-04 recipe.
+    Returns {valid, q, a, qtype, reject_stage, relabeled, gates, ...}.
 
     enable_gate_mh (2026-08-04, same rationale): gate_MH tests whether the
     proposer's multi_hop LABEL is accurate (leave-one-out: is the answer
@@ -1925,17 +2082,8 @@ def gate_candidate(
     single-hop question disguised as multi_hop gets solved too easily and
     scores low). Default False as of 2026-08-04; set True to restore it.
 
-    precomputed_gate_b / precomputed_gate_c (2026-08-07, same rationale as
-    precomputed_gate_a below): empirical self-play alternatives to gate_B's
-    and gate_C's LLM-judge calls, computed alongside precomputed_gate_a in
-    one combined batched pass by the caller (memsp_ray_trainer.py's
-    `_solver_verify_gates_abc`). When provided, used INSTEAD of
-    `factory.gate_b_details`/`factory.gate_c`. Gate_B's precomputed dict is
-    treated as pass/reject only (`{"passed": bool, ...}`) -- the live path
-    already discarded the judge version's "relabeled" verdict as a
-    rejection (a judge-authored correction is not proposer output), so
-    gate_B was already effectively binary here; this preserves that exactly
-    while dropping the correction capability that was never actually used.
+    Gate_B's precomputed dict is pass/reject only (``{"passed": bool, ...}``);
+    a verifier-authored correction is not proposer output.
 
     ``gate_a_hard_reject=False`` keeps the current-policy direct-evidence
     attempt as a support audit but does not let one brittle answer-string
@@ -1961,7 +2109,17 @@ def gate_candidate(
     }
 
     format_violation = proposer_format_contract_violation(
-        q, a, candidate_labels=evidence_label_map(spans).keys(),
+        q,
+        a,
+        # Use the namespace from the ORIGINAL prompt. Recomputing labels from
+        # only the cited subset changes the deterministic salt and allowed a
+        # literal prompt label such as ``[C7585_22]`` to escape this gate.
+        candidate_labels=(
+            candidate_labels
+            if candidate_labels is not None
+            else evidence_label_map(spans).keys()
+        ),
+        quality_rules=format_quality_rules,
     )
     if format_violation is not None:
         rec["gates"]["format"] = {
@@ -1969,31 +2127,20 @@ def gate_candidate(
         }
         rec["reject_stage"] = "gate_format"
         return rec
+    if format_quality_rules and qtype == "temporal":
+        item_violation = temporal_recording_time_default_violation(a, spans, q)
+        if item_violation is not None:
+            rec["gates"]["format"] = {"passed": False, "reason": item_violation}
+            rec["reject_stage"] = "gate_format"
+            return rec
+    if format_quality_rules and qtype == "multi_hop":
+        item_violation = multihop_answer_item_violation(a, spans)
+        if item_violation is not None:
+            rec["gates"]["format"] = {"passed": False, "reason": item_violation}
+            rec["reject_stage"] = "gate_format"
+            return rec
     rec["gates"]["format"] = {"passed": True}
 
-    # Grounding gates answer "is this in the raw text?" but not "is this a
-    # well-posed, atomic, searchable task for a solver that sees only memory?"
-    if enable_gate_q:
-        # Preserve compatibility with specialized factories that override only
-        # the boolean method, while recording full production votes/rationales.
-        if type(factory).gate_q is not Factory.gate_q:
-            gate_q = {
-                "passed": bool(factory.gate_q(q, a, spans, qtype=qtype)),
-                "implementation": "boolean_override",
-            }
-        else:
-            gate_q = factory.gate_q_details(q, a, spans, qtype=qtype)
-        rec["gates"]["Q_solver_view"] = gate_q
-        if not gate_q["passed"]:
-            rec["reject_stage"] = "gate_Q"
-            return rec
-    else:
-        rec["gates"]["Q_solver_view"] = {
-            "passed": None, "skipped": True, "reason": "disabled_by_config"
-        }
-
-    evidence_ids = {sp["span_id"] for sp in spans}
-    distractor_spans = sample_distractors(sessions, evidence_ids, rng, factory.distractors)
     # Time precision is an answer contract, not a qtype privilege. A multi-hop
     # candidate can contain a temporal clause ("what ... and when ...") and
     # previously bypassed Gate T merely because its outer label was multi_hop.
@@ -2027,11 +2174,7 @@ def gate_candidate(
     # branch is used INSTEAD of the judge call; reduces judge dependency, the
     # stated goal, and directly tests "is this solvable" empirically rather
     # than via opinion.
-    gate_a = dict(
-        precomputed_gate_a
-        if precomputed_gate_a is not None
-        else factory.gate_a_details(q, a, list(spans), distractor_spans, rng)
-    )
+    gate_a = dict(_require_precomputed_gate("A", precomputed_gate_a))
     gate_a.setdefault("semantic_role", "typed_quality_and_direct_evidence_support")
     rec["gates"]["A_grounding"] = gate_a
     rec["gate_a_hard_reject_enabled"] = bool(gate_a_hard_reject)
@@ -2064,35 +2207,18 @@ def gate_candidate(
         else "proposer_citation_gate_a_inconclusive"
         if gate_a.get("candidate_verdict") == "inconclusive"
         else "solver_verification"
-        if precomputed_gate_a is not None
-        else "gate_A_verifier"
     )
 
     # Multi-hop / cross-time must genuinely need both spans (leave-one-out).
     # Do not silently turn failed hard-question attempts into easy questions;
     # that lets the proposer satisfy its quota without learning composition.
     if enable_gate_mh and qtype == "multi_hop" and len(spans) >= 2:
-        if precomputed_gate_mh is not None:
-            gate_mh = precomputed_gate_mh
-        elif type(factory).gate_mh_necessity is not Factory.gate_mh_necessity:
-            gate_mh = {
-                "passed": bool(factory.gate_mh_necessity(
-                    q, a, list(spans), distractor_spans, rng
-                )),
-                "implementation": "boolean_override",
-            }
-        else:
-            gate_mh = factory.gate_mh_necessity_details(
-                q, a, list(spans), distractor_spans, rng
-            )
+        gate_mh = _require_precomputed_gate("MH", precomputed_gate_mh)
         rec["gates"]["MH_necessity"] = gate_mh
         gate_mh.setdefault(
             "semantic_role", "leave_one_out_necessity_not_semantic_coherence"
         )
-        rec["gate_mh_source"] = (
-            "solver_verification"
-            if precomputed_gate_mh is not None else "gate_MH_verifier"
-        )
+        rec["gate_mh_source"] = "solver_verification"
         if gate_mh.get("passed") is None:
             rec["selection_stage"] = "gate_MH_verification_inconclusive"
             rec["verification_inconclusive"] = True
@@ -2110,55 +2236,29 @@ def gate_candidate(
             "passed": None, "skipped": True, "reason": "not_multi_hop"
         }
 
-    gate_b = dict(
-        precomputed_gate_b if precomputed_gate_b is not None
-        else factory.gate_b_details(q, a, spans, sessions, rng)
-    )
+    gate_b = dict(_require_precomputed_gate("B", precomputed_gate_b))
     gate_b.setdefault("semantic_role", "full_corpus_consistency")
     # Keep the historical artifact key for compatibility with existing ledgers;
     # the semantic_role above states what the repaired gate actually measures.
     rec["gates"]["B_uniqueness"] = gate_b
     rec["gate_b_hard_reject_enabled"] = bool(gate_b_hard_reject)
-    rec["gate_b_shadow_failed"] = bool(
-        not gate_b.get("passed")
-        if precomputed_gate_b is not None
-        else gate_b.get("verdict") in {"reject", "relabeled"}
-    )
+    rec["gate_b_shadow_failed"] = bool(not gate_b.get("passed"))
     rec["gate_ab_joint_contradiction_hard_reject_enabled"] = bool(
         gate_ab_joint_contradiction_hard_reject
     )
     rec["gate_ab_joint_contradiction"] = bool(
         gate_b.get("gate_ab_joint_contradiction", False)
     )
-    # Same coverage-tracking convention as evidence_source/gate_a_source
-    # below: lets qprop/gate_b_verified_frac distinguish "self-play ran"
-    # from "fell back to a configured judge" without inferring it from dict
-    # shape.
-    rec["gate_b_source"] = (
-        "solver_verification" if precomputed_gate_b is not None else "gate_B_verifier"
-    )
-    if precomputed_gate_b is not None:
-        # Empirical self-play check is pass/reject only -- see docstring.
-        if gate_b.get("passed") is None and gate_b_hard_reject:
-            rec["selection_stage"] = "gate_B_verification_inconclusive"
-            rec["verification_inconclusive"] = True
-            rec["verification_inconclusive_stage"] = "gate_B"
-            return rec
-        if gate_b.get("passed") is False and gate_b_hard_reject:
-            rec["reject_stage"] = "gate_B"
-            return rec
-    else:
-        verdict, q2, a2 = (
-            gate_b["verdict"], gate_b["question"], gate_b["answer"]
-        )
-        if verdict == "reject" and gate_b_hard_reject:
-            rec["reject_stage"] = "gate_B"
-            return rec
-        if verdict == "relabeled" and gate_b_hard_reject:
-            # A correction is evidence that the emitted candidate was wrong.  Do
-            # not train on a judge-authored replacement as if the proposer wrote it.
-            rec["reject_stage"] = "gate_B"
-            return rec
+    rec["gate_b_source"] = "solver_verification"
+    # Empirical self-play check is pass/reject only -- see docstring.
+    if gate_b.get("passed") is None and gate_b_hard_reject:
+        rec["selection_stage"] = "gate_B_verification_inconclusive"
+        rec["verification_inconclusive"] = True
+        rec["verification_inconclusive_stage"] = "gate_B"
+        return rec
+    if gate_b.get("passed") is False and gate_b_hard_reject:
+        rec["reject_stage"] = "gate_B"
+        return rec
 
     if (
         gate_ab_joint_contradiction_hard_reject
@@ -2167,21 +2267,11 @@ def gate_candidate(
         rec["reject_stage"] = "gate_AB_contradiction"
         return rec
 
-    if precomputed_gate_c is not None:
-        gate_c = precomputed_gate_c
-    elif type(factory).gate_c is not Factory.gate_c:
-        gate_c = {
-            "passed": bool(factory.gate_c(q, a)),
-            "implementation": "boolean_override",
-        }
-    else:
-        gate_c = factory.gate_c_details(q, a)
+    gate_c = _require_precomputed_gate("C", precomputed_gate_c)
     gate_c = dict(gate_c)
     gate_c.setdefault("semantic_role", "no_memory_public_prior_answerability")
     rec["gates"]["C_memory_necessity"] = gate_c
-    rec["gate_c_source"] = (
-        "solver_verification" if precomputed_gate_c is not None else "gate_C_verifier"
-    )
+    rec["gate_c_source"] = "solver_verification"
     rec["gate_c_hard_reject_enabled"] = bool(gate_c_hard_reject)
     rec["gate_c_shadow_failed"] = gate_c.get("passed") is not True
     if gate_c.get("passed") is None and gate_c_hard_reject:
