@@ -440,8 +440,8 @@ Rules:
   checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
   the fact, UPDATE when one covers the same person and the exact same state/event, and DELETE only
   under the narrow retraction/duplicate rule below. Do not ADD a fact a retrieved entry already states.
-- STATE/IDENTITY KEY: before UPDATE, name the exact key being changed (for example `Andrew.pet_count`,
-  `Dave.Mustang_restoration_status`, or `Maria.shelter_volunteering_status`). Sharing a broad theme,
+- STATE/IDENTITY KEY: before UPDATE, name the exact key being changed (for example `Soren.pet_count`,
+  `Wren.sailboat_restoration_status`, or `Odile.shelter_volunteering_status`). Sharing a broad theme,
   person, charity, job, hobby, or photo is not the same key. Concurrent roles and activities coexist:
   joining a fire brigade does not replace a job; a new community project does not replace an older
   project; a new photo/event does not refine an older photo/event. ADD those distinct facts.
@@ -457,7 +457,7 @@ Rules:
   that the speaker performed the pictured activity, is the person shown, owns/took the photo, or was
   even present. Extract only what the caption visibly describes (for example, "a photo depicting a
   person doing a squat on gym equipment was shared"); never rewrite it as a fact about the speaker
-  ("Evan did a squat at the gym") unless the surrounding dialogue text itself states that.
+  ("Marek did a squat at the gym") unless the surrounding dialogue text itself states that.
 - RESOLVE SHORT FOLLOW-UPS: audit adjacent turns together. Replies such as "They were awestruck and
   humbled", "last week", "the Pacific Northwest", or "charades and a scavenger hunt" are often the
   exact answer-bearing detail. Rewrite them as self-contained facts with the speaker/entity/event
@@ -486,9 +486,10 @@ Rules:
   paraphrase of a retrieved entry: the bank already carries entries that are word-for-word
   duplicates of each other, and each one wastes budget and displaces a distinct fact from the
   solver's bounded retrieval results. If the fact is already present and unchanged, emit no
-  operation for it; if it is present but has moved on, record the new state as a new fact. The environment does not
-  semantically deduplicate the bank for you: assume every ADD consumes memory budget and competes
-  with distinct answer-bearing facts. Omit an unchanged fact whenever it is already covered.
+  operation for it; if it is present but has moved on, that is an UPDATE of that entry, not a new
+  ADD -- see the UPDATE guidance below. The environment does not semantically deduplicate the bank
+  for you: assume every ADD consumes memory budget and competes with distinct answer-bearing facts.
+  Omit an unchanged fact whenever it is already covered.
 - INDUCTION: a real memory system also connects evidence, not just files it. When >=2 RETRIEVED
   entries are each about a different specific episode but jointly imply one fact that no single
   entry states outright, and the NEW evidence confirms or triggers that connection, ADD the implied
@@ -506,9 +507,9 @@ Rules:
   paraphrase whenever both are visible in the retrieved working set, even when the NEW SESSION does
   not mention that duplicated fact; keep one complete survivor and delete the redundant id. DELETE
   also when the speaker explicitly retracts a claim as false or never having happened. A normal state
-  change or contradiction still uses a new ADD so the old dated state survives. "Same broad topic,"
-  "old," and "less detailed" are never sufficient on their own. Never mass-delete. A `delete`
-  operation has exactly `op,id`.
+  change or contradiction is an UPDATE (which preserves the old dated state in history), never a
+  DELETE and never a new ADD. "Same broad topic," "old," and "less detailed" are never sufficient on
+  their own. Never mass-delete. A `delete` operation has exactly `op,id`.
 - Keep the final memory state under {budget} model tokens. The outer JSON object must be complete
   and parseable or no operation can be read. Once it parses, each operation is checked independently:
   a valid operation remains usable when a sibling operation is invalid. Every operation must target

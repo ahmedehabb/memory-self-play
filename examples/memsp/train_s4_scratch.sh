@@ -160,6 +160,9 @@ VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (bo
 VALIDATION_POST_RETRIEVAL_SYNTHESIS=${VALIDATION_POST_RETRIEVAL_SYNTHESIS:-false}
 VALIDATION_EVIDENCE_MODE=${VALIDATION_EVIDENCE_MODE:-writer_search}
 ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
+PROPOSER_PARSE_FAILURE_PENALTY=${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}
+GATE_A_AGREEMENT_F1=${GATE_A_AGREEMENT_F1:-}
+STAGED_GATE_VERIFICATION=${STAGED_GATE_VERIFICATION:-false}
 # Optionally re-render the complete native chat after each tool result instead
 # of using Quark's incremental token path. Both paths append a verified
 # assistant marker; this switch is an inference-format arm, not a contract fix.
@@ -1014,6 +1017,9 @@ python3 -m quarl.main_rl \
     memsp.validation_post_retrieval_synthesis=${VALIDATION_POST_RETRIEVAL_SYNTHESIS} \
     memsp.validation_evidence_mode=${VALIDATION_EVIDENCE_MODE} \
     memsp.answer_reward_metric=${ANSWER_REWARD_METRIC} \
+    memsp.m7.parse_failure_penalty=${PROPOSER_PARSE_FAILURE_PENALTY} \
+    ${GATE_A_AGREEMENT_F1:+memsp.m7.gate_a_agreement_f1=${GATE_A_AGREEMENT_F1}} \
+    memsp.m7.staged_gate_verification=${STAGED_GATE_VERIFICATION} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.bootstrap_max_attempts=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS} \

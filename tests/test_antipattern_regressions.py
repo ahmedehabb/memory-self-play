@@ -439,13 +439,15 @@ def test_multihop_live_task_self_selects_current_fact_and_requires_minimal_pair(
     assert "no id is pre-assigned" in full
     assert live_task.startswith("CURRENT SESSION:\n")
     assert "Reminder:" not in live_task
-    assert "Reminder: your first action" in row["prompt"][0]["content"]
+    assert "Reminder: after a brief think, your first action" in row["prompt"][0]["content"]
     assert "choose exactly ONE concrete, answer-bearing fact" not in live_task
     assert "Choose a turn that states a specific fact" in row["prompt"][0]["content"]
     assert "assigned fact is" not in full
-    assert "Silently choose the exact current id" in full
-    assert row["prompt"][0]["content"].endswith("/no_think")
-    assert "<think>" not in row["prompt"][0]["content"]
+    assert "name it in your thinking" in full
+    # 2026-09-21 (user): thinking mode is always ON; nothing turns it off and the
+    # in-context examples show real pre-search and post-search thinking.
+    assert "/no_think" not in row["prompt"][0]["content"]
+    assert row["prompt"][0]["content"].count("<think>\n") >= 4
     assert row["prompt"][0]["content"].count(
         "You now have a real search result"
     ) == 1

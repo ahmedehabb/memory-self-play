@@ -165,55 +165,157 @@ SEMANTIC_DUPLICATE_JUDGE_QUESTION = (
 )
 
 
-SOLVER_SEARCH_DEMO_USER = (
+# 2026-09-21: rebuilt to match LIVE solver transcripts. Measured on 3423 real
+# solver search trajectories: 89% make ONE search (the old example made two),
+# the first search returns 18 hits on average (9-26; the old example returned 1
+# and 2), and ~93% of <think> blocks -- before the search and before the answer
+# -- were EMPTY, always in the skeleton "<think>\n</think>" that the old
+# example used. The model copied the skeleton but not the content. Thinking is
+# ON (user direction; nothing enforces it -- no grammar, no reward term); the
+# example now shows real reasoning over a realistic hit list where only a few
+# hits qualify. The people and facts are INVENTED and appear in no dataset.
+SOLVER_SEARCH_DEMO_A_USER = (
+    "Demonstration question: What is the name of Soren's dog? Search the memory "
+    "store before answering."
+)
+SOLVER_SEARCH_DEMO_A_THINK_BEFORE = (
+    "I need the name of Soren's dog, so I will search for it."
+)
+SOLVER_SEARCH_DEMO_A_QUERY = "<search>Soren dog name</search>"
+SOLVER_SEARCH_DEMO_A_ROWS = [
+    ("m190", "Soren bought a new leash for the dog", "19 June 2023", []),
+    ("m301", "Soren took his dog Juniper to the park on Saturday", "12 May 2023", []),
+    ("m212", "Soren's cousin has a dog named Bramble", "21 March 2023", []),
+    ("m45", "Soren says the vet visit went fine", "3 July 2023", []),
+    ("m77", "Soren wants to build a fence around the garden", "8 April 2023", []),
+    ("m88", "Soren's dog Juniper chewed through a slipper", "2 June 2023", []),
+    ("m130", "Soren is reading a book about trail running", "17 April 2023", []),
+    ("m9", "Soren is thinking about getting a second dog someday", "30 August 2023", []),
+    ("m204", "Soren's neighbour walks a large brown dog every morning", "6 May 2023", []),
+    ("m52", "Soren repainted the garden shed", "27 September 2022", []),
+    ("m19", "Soren watched a documentary about wolves", "14 November 2022", []),
+    ("m141", "Soren's sister adopted a cat", "5 March 2023", []),
+]
+SOLVER_SEARCH_DEMO_A_THINK_AFTER = (
+    "Going through the hits. m301 and m88 both name Soren's dog: Juniper. m212 is his "
+    "cousin's dog Bramble, not his; m9 is only a thought about a second dog; m204 is a "
+    "neighbour's dog. The rest are unrelated. One name is enough, so I can answer now."
+)
+SOLVER_SEARCH_DEMO_A_ANSWER = "<answer>Juniper</answer>"
+
+# Example B: the FIRST search leaves a requested part unanswered, so a second,
+# differently-worded search is genuinely needed (real solver trajectories: 11%
+# make 2-4 searches). The return date is in the first hit list; the instruments
+# are only in the second.
+SOLVER_SEARCH_DEMO_B_USER = (
     "Demonstration question: When did Nia return from her retreat, and which "
     "instruments has she learned? Search the memory store before answering."
 )
-SOLVER_SEARCH_DEMO_ASSISTANT_QUERY = (
-    "<think>\nSearch plan: retrieve the retreat return first, then the instrument history.\n</think>\n"
-    "<search>Nia retreat return</search>"
+SOLVER_SEARCH_DEMO_B_THINK_BEFORE = (
+    "The question has two parts: the retreat return date and Nia's instruments. I will "
+    "start with the retreat return and then check what the hits cover."
 )
-SOLVER_SEARCH_DEMO_TOOL = json.dumps({
-    "result": [{
-        "id": "demo-m1",
-        "fact": "Nia returned from her retreat last Friday (16 December 2022)",
-        "timestamps": ["17 December 2022"],
-        "history": [],
-    }]
-})
-SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP = (
-    "<think>\nEvidence check: the original event-time expression is 'last Friday'; the "
-    "parenthetical date is only its calendar aid and 17 December 2022 is the "
-    "recording time. Preserve the anchored weekday answer as 'the Friday before "
-    "17 December 2022'. The question also asks "
-    "about instruments, which this result does not establish -- searching again for that.\n</think>\n"
-    "<search>Nia instruments learned</search>"
+SOLVER_SEARCH_DEMO_B_QUERY_1 = "<search>Nia retreat return</search>"
+SOLVER_SEARCH_DEMO_B_ROWS_1 = [
+    ("m212", "Nia is considering volunteering for local politics", "4 March 2024", []),
+    ("m64", "Nia found a quiet cafe near the retreat centre", "17 December 2022", []),
+    ("m18", "Nia booked a place at a retreat for December", "2 November 2022", []),
+    ("m140", "Nia's sister Ilse started a pottery class", "9 February 2023", []),
+    ("m87", "Nia returned from her retreat last Friday (16 December 2022)", "17 December 2022", []),
+    ("m9", "Nia is planning a weekend hike with friends", "11 June 2023", []),
+    ("m176", "Nia's laptop needs a new battery", "20 January 2024", []),
+    ("m21", "Nia signed up for a cooking workshop in the spring", "2 March 2023", []),
+    ("m118", "Nia enjoys listening to jazz on Sunday mornings", "13 August 2023", []),
+    ("m52", "Nia repainted the spare room a light green", "27 September 2022", []),
+    ("m195", "Nia is thinking about adopting a cat", "8 February 2024", []),
+    ("m103", "Nia booked a dentist appointment for next month", "22 November 2023", []),
+]
+SOLVER_SEARCH_DEMO_B_THINK_MID = (
+    "Going through the hits. m87 answers the first part: the original event-time "
+    "expression is 'last Friday'; the parenthetical date is only its calendar aid and "
+    "17 December 2022 is the recording time, so the anchored answer is 'the Friday before "
+    "17 December 2022'. m18 is only the booking and m64 a cafe. None of the hits says "
+    "which instruments Nia has learned (m118 is just listening to jazz). The second part "
+    "is still unanswered, so I search for it specifically instead of answering from what "
+    "I have."
 )
-SOLVER_SEARCH_DEMO_TOOL_2 = json.dumps({
-    "result": [{
-        "id": "demo-m2",
-        "fact": "Nia learned violin",
-        "timestamps": ["4 March 2024"],
-        "history": [{
-            "fact": "Nia learned piano",
-            "status": "superseded",
-            "timestamps": ["2 January 2023"],
-        }],
-    }, {
-        "id": "demo-m3",
-        "fact": "Nia is considering volunteering for local politics",
-        "timestamps": ["4 March 2024"],
-        "history": [],
-    }]
-})
-SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER = (
-    "<think>\nEvidence synthesis: answer both requested parts. The first result resolves "
-    "the return as the Friday before 17 December 2022; the second names piano "
-    "and violin (current fact plus superseded history, both instruments she has learned). The "
-    "politics result is unrelated and must be excluded. Both requested facets are now "
-    "covered -- ready to answer, no further search needed.\n</think>\n"
+SOLVER_SEARCH_DEMO_B_QUERY_2 = "<search>Nia instruments learned</search>"
+SOLVER_SEARCH_DEMO_B_ROWS_2 = [
+    ("m41", "Nia attended her niece's piano recital", "10 May 2023", []),
+    ("m204", "Nia bought new headphones", "3 October 2023", []),
+    ("m160", "Nia is thinking about learning guitar someday", "18 January 2024", []),
+    ("m77", "Nia's cousin plays the drums in a band", "6 April 2023", []),
+    ("m33", "Nia learned violin", "4 March 2024", [{
+        "fact": "Nia learned piano", "status": "superseded", "timestamps": ["2 January 2023"],
+    }]),
+    ("m118", "Nia enjoys listening to jazz on Sunday mornings", "13 August 2023", []),
+    ("m150", "Nia went to a concert with her sister", "21 July 2023", []),
+    ("m91", "Nia is tidying the bookshelf this weekend", "15 February 2024", []),
+    ("m126", "Nia's phone screen cracked", "28 June 2023", []),
+    ("m58", "Nia joined a neighbourhood book club", "9 October 2022", []),
+    ("m12", "Nia is learning to bake sourdough", "23 January 2023", []),
+    ("m184", "Nia thanked her teacher after class", "14 March 2023", []),
+]
+SOLVER_SEARCH_DEMO_B_THINK_AFTER = (
+    "Going through the new hits. m33 answers the second part: current fact violin plus "
+    "superseded history piano, both instruments she has learned. m160 is only a plan to "
+    "learn guitar, m41 is watching a recital, m77 is her cousin's drums, so they are "
+    "excluded; the rest are unrelated. Both parts are now covered -- the return date "
+    "from the first search and the instruments from the second -- no further search is "
+    "needed."
+)
+SOLVER_SEARCH_DEMO_B_ANSWER = (
     "<answer>the Friday before 17 December 2022; piano and violin</answer>"
 )
+
+
+def _solver_demo_information_block(rows) -> str:
+    payload = [
+        {"id": i, "fact": fact, "timestamps": [ts], "history": hist}
+        for i, fact, ts, hist in rows
+    ]
+    return "<information>\n" + json.dumps(payload) + "\n</information>"
+
+
+def _solver_demo_think(text: str) -> str:
+    return "<think>\n" + text.strip() + "\n</think>\n"
+
+
+SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
+    "TEACHING EXAMPLES -- read this as instructional material, not as something "
+    "that already happened in this conversation or as a record you are "
+    "continuing. These two fictional demonstrations show what a real attempt "
+    "looks like: you think briefly, make a search, the search returns many hits "
+    "(often twenty or so) of which only a few bear on the question, you think "
+    "through which hits answer which part and which do not, and then you answer. "
+    "Usually one search is enough (Example 1). When the hits leave a requested "
+    "part unanswered, search again with a differently worded query for that "
+    "part, then combine what both searches found (Example 2). Your own live task "
+    "below requires you to actually call the search tool yourself; reading these "
+    "examples is not a substitute for searching. Never reuse their person names, "
+    "events, or query text; they belong only to these fictional examples.\n\n"
+    "EXAMPLE 1 -- one search covers the question:\n"
+    + SOLVER_SEARCH_DEMO_A_USER + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_A_THINK_BEFORE)
+    + SOLVER_SEARCH_DEMO_A_QUERY + "\n"
+    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_A_ROWS) + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_A_THINK_AFTER)
+    + SOLVER_SEARCH_DEMO_A_ANSWER + "\n\n"
+    "EXAMPLE 2 -- the first search leaves a part unanswered, so a second search is needed:\n"
+    + SOLVER_SEARCH_DEMO_B_USER + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_BEFORE)
+    + SOLVER_SEARCH_DEMO_B_QUERY_1 + "\n"
+    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_B_ROWS_1) + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_MID)
+    + SOLVER_SEARCH_DEMO_B_QUERY_2 + "\n"
+    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_B_ROWS_2) + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_AFTER)
+    + SOLVER_SEARCH_DEMO_B_ANSWER
+    + "\n\nEnd of teaching examples -- those were illustrations, not real "
+    "prior turns. Everything below is your own real, live task: search "
+    "first, the same way the examples above did."
+)
+
 
 SOLVER_FIXED_INCONTEXT_EXAMPLE = """FICTIONAL FIXED-MEMORY EXAMPLE
 Input memory:
@@ -224,45 +326,6 @@ When did Kira return from the conference?
 Output:
 <answer>the Friday before 17 December 2022</answer>
 This example is unrelated to the live task. Never reuse its person, event, or memory id."""
-
-
-# 2026-09-16: was 7 separate chat messages (user/assistant/tool, repeated)
-# ahead of the live task. Per explicit user direction ("and same for
-# solver please?", following the same change to the multi-hop proposer --
-# see multihop_search_proposer.py's MULTIHOP_SEARCH_INCONTEXT_EXAMPLES
-# comment), rendered as plain text inside the SYSTEM message instead,
-# cutting the live conversation to 2 messages. Exact tag syntax preserved
-# verbatim (<search>, <information>, <answer>) so the model still sees
-# precisely what shape to imitate. Framed explicitly as teaching material,
-# not something that already happened, per the same concern raised for the
-# proposer: an under-labeled example risks being read as a real prior turn,
-# or its outcome misread as discouraging rather than illustrative.
-def _solver_demo_information_block(tool_json: str) -> str:
-    payload = json.loads(tool_json).get("result", "")
-    return "<information>\n" + json.dumps(payload) + "\n</information>"
-
-
-SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
-    "TEACHING EXAMPLE -- read this as instructional material, not as something "
-    "that already happened in this conversation or as a record you are "
-    "continuing. This one fictional demonstration exists ONLY to show the "
-    "correct shape of using the search tool across multiple requested facets in one "
-    "question: search, read a real result, search again for the still-missing "
-    "part, then answer once you have everything. Your own live task below "
-    "requires the exact same behavior: you must actually call the search "
-    "tool yourself, the same way this example does -- reading it is not a "
-    "substitute for searching. Never reuse its person names, events, or "
-    "query text; they belong only to this fictional example.\n\n"
-    + SOLVER_SEARCH_DEMO_USER + "\n"
-    + SOLVER_SEARCH_DEMO_ASSISTANT_QUERY + "\n"
-    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_TOOL) + "\n"
-    + SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP + "\n"
-    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_TOOL_2) + "\n"
-    + SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER
-    + "\n\nEnd of teaching example -- that was an illustration, not a real "
-    "prior turn. Everything below is your own real, live task: search "
-    "first, the same way the example above did."
-)
 
 
 def solver_search_messages(system_prompt: str, task_prompt: str) -> List[dict]:
@@ -2019,10 +2082,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # labeling audits, not sufficiency or correctness checks --
             # dropped per user direction and the Skill-Self-Play precedent,
             # which uses zero LLM-judge gates).
-            self.qprop_format_quality_rules = bool(
-                m7.get("format_quality_rules", True)
-            )
             self.qprop_enable_gate_mh = bool(m7.get("enable_gate_mh", False))
+            # Opt-in per-qtype minimum agreement between the candidate-hidden
+            # solver's answer and the proposed answer for gate A (0 = off).
+            self.qprop_staged_gate_verification = bool(
+                m7.get("staged_gate_verification", False)
+            )
+            self.qprop_gate_a_agreement_f1 = {
+                str(k): float(v)
+                for k, v in dict(m7.get("gate_a_agreement_f1", {}) or {}).items()
+            }
             self.qprop_gate_mh_require_union_support = bool(
                 m7.get("gate_mh_require_union_support", False)
             )
@@ -9113,9 +9182,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         return DataProto.concat(final_rows), tasks
 
     def _solver_verify_gates_abc(
-        self, parsed: Dict[int, dict], timing_raw: Dict
+        self, parsed: Dict[int, dict], timing_raw: Dict,
+        labels: Optional[frozenset] = None,
+        prior_a: Optional[Dict[int, dict]] = None,
     ) -> Tuple[Dict[int, dict], Dict[int, dict], Dict[int, dict], Dict[int, dict]]:
         """Empirical self-verification for gates A/B/C and multi-hop necessity.
+
+        ``labels`` (default None = all of a/b/c/mh) restricts which gates' episodes
+        are built, and ``prior_a`` supplies gate A's already-computed results, so
+        `_solver_verify_gates_staged` can run A, then MH, then B/C on survivors.
 
         Originally three separate methods (`_solver_verify_candidates`
         2026-08-04; `_solver_verify_gate_b_candidates`/
@@ -9271,24 +9346,31 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 f"{spec['stream_id']}::"
                 f"s{self.global_steps}::k{k}"
             )
-            add_record("a", k, eid_a, combined_a, question)
+            if labels is None or "a" in labels:
+                add_record("a", k, eid_a, combined_a, question)
 
-            corpus_b = dense_audit_spans(spec)
+            corpus_b = dense_audit_spans(spec) if (labels is None or "b" in labels) else []
             eid_b = (
                 f"qpropverifyB::{getattr(self, 'memory_namespace', self.run_namespace)}::"
                 f"{spec['stream_id']}::"
                 f"s{self.global_steps}::k{k}"
             )
-            add_record("b", k, eid_b, corpus_b, question)
+            if labels is None or "b" in labels:
+                add_record("b", k, eid_b, corpus_b, question)
 
             eid_c = (
                 f"qpropverifyC::{getattr(self, 'memory_namespace', self.run_namespace)}::"
                 f"{spec['stream_id']}::"
                 f"s{self.global_steps}::k{k}"
             )
-            add_record("c", k, eid_c, [], question)
+            if labels is None or "c" in labels:
+                add_record("c", k, eid_c, [], question)
 
-            if getattr(self, "qprop_enable_gate_mh", False) and spec.get("qtype") == "multi_hop":
+            if (
+                (labels is None or "mh" in labels)
+                and getattr(self, "qprop_enable_gate_mh", False)
+                and spec.get("qtype") == "multi_hop"
+            ):
                 # 2026-09-04: the per-edge relation_kind/composition-
                 # preflight check (which only applied to the now-removed
                 # plan-based architectures) is gone -- see program.md
@@ -9312,6 +9394,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "mh", k, eid_mh, remaining, question,
                         removed_span_id=removed["span_id"],
                     )
+
+        # Per-gate episode counts for this step (accumulated across the staged
+        # passes), surfaced as qprop/verify_episodes_<gate> metrics.
+        _episode_counts = getattr(self, "_verify_episode_counts", None)
+        if _episode_counts is None:
+            _episode_counts = {}
+            self._verify_episode_counts = _episode_counts
+        for _label, _k, _removed in record_meta:
+            _episode_counts[_label] = _episode_counts.get(_label, 0) + 1
 
         sample_results: Dict[
             Tuple[str, int, Optional[str]], List[dict]
@@ -9645,6 +9736,27 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     candidate_verdict = "incorrect"
                 else:
                     candidate_verdict = "inconclusive"
+            agreement_threshold = 0.0
+            agreement_rejected = False
+            if label == "a":
+                # Optional independent-agreement requirement (opt-in, per qtype):
+                # the candidate-hidden solver's own answer must reproduce the
+                # proposed answer at least this well, in addition to the
+                # disclosed-candidate support verdict. GPT-4o audits (2026-09-21,
+                # 3 runs) found accepted multi-hop with agreement F1 < 0.6 were
+                # flagged 14/16 times and >= 0.6 only 1/5; single-hop 50% vs 7%.
+                agreement_threshold = float(
+                    getattr(self, "qprop_gate_a_agreement_f1", {}).get(
+                        str(parsed[k].get("qtype", "")), 0.0
+                    )
+                )
+                if (
+                    agreement_threshold > 0.0
+                    and candidate_verdict == "correct"
+                    and mean_f1 < agreement_threshold
+                ):
+                    candidate_verdict = "incorrect"
+                    agreement_rejected = True
             support_reasons = [
                 (
                     f"candidate_support_{verdict}"
@@ -9654,6 +9766,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for verdict in support_verdicts
             ]
             common = {
+                "gate_a_agreement_f1_threshold": agreement_threshold,
+                "gate_a_agreement_rejected": agreement_rejected,
                 "empirical_f1": mean_f1,
                 "empirical_candidate_support_score": best_support,
                 "empirical_f1_best": best_f1,
@@ -9804,7 +9918,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 entry["gold_evidence_in_prompt"] = True
             results[label][k] = entry
 
-        if getattr(self, "qprop_enable_gate_mh", False):
+        if getattr(self, "qprop_enable_gate_mh", False) and (
+            labels is None or "mh" in labels
+        ):
             for k in ks:
                 if parsed[k].get("qtype") != "multi_hop":
                     continue
@@ -9850,7 +9966,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 require_union_support = getattr(
                     self, "qprop_gate_mh_require_union_support", False
                 )
-                union_verdict = (results["a"].get(k) or {}).get("candidate_verdict")
+                union_verdict = (
+                    results["a"].get(k) or (prior_a or {}).get(k) or {}
+                ).get("candidate_verdict")
                 union_supported = union_verdict == "correct"
                 results["mh"][k] = {
                     "passed": (
@@ -9873,8 +9991,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # malformed support verdicts inconclusive. Direct support handles
         # paraphrases without turning shared date tokens into a pass.
         for k in ks:
-            gate_a = results["a"][k]
-            gate_b = results["b"][k]
+            gate_a = results["a"].get(k) or (prior_a or {}).get(k)
+            gate_b = results["b"].get(k)
+            if gate_a is None or gate_b is None:
+                continue  # staged run: B exists only for candidates that reached it
             agreement = float(
                 gate_a.get("candidate_verdict") == gate_b.get("candidate_verdict")
                 and gate_a.get("candidate_verdict") != "inconclusive"
@@ -9886,6 +10006,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # dict would be gated by the judge instead, which is exactly the
         # silent method switch this raise exists to prevent.
         for label in ("a", "b", "c"):
+            if labels is not None and label not in labels:
+                continue
             missing = sorted(set(parsed) - set(results[label]))
             if missing:
                 raise RuntimeError(
@@ -9895,6 +10017,70 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "the judge instead."
                 )
         return results["a"], results["b"], results["c"], results["mh"]
+
+    def _solver_verify_gates_staged(
+        self, parsed: Dict[int, dict], timing_raw: Dict
+    ) -> Tuple[Dict[int, dict], Dict[int, dict], Dict[int, dict], Dict[int, dict]]:
+        """Run the verification gates in the order `gate_candidate` reads them.
+
+        `gate_candidate` returns as soon as gate A (hard-reject) or gate MH
+        rejects, without ever reading B, C or MH for that candidate, yet
+        `_solver_verify_gates_abc` computes all four for every candidate.
+        Measured on W/X/Y steps 1-5: 46% of all evidence-verification episodes
+        (mostly leave-one-out MH episodes of many-span multi-hop candidates)
+        had results that were never read. This runs A on everything, MH only on
+        multi-hop A-survivors, and B/C only on survivors of both. Accept/reject
+        outcomes are identical; candidates that never reach a gate simply have
+        no entry for it, which `gate_candidate` never requests.
+        """
+        empty: Dict[int, dict] = {}
+        if not parsed or not self.qprop_enable_solver_verification:
+            return empty, empty, empty, empty
+        a_hard = bool(getattr(self, "qprop_gate_a_hard_reject", True))
+        mh_on = bool(getattr(self, "qprop_enable_gate_mh", False))
+
+        gate_a, _, _, _ = self._solver_verify_gates_abc(
+            parsed, timing_raw, labels=frozenset({"a"})
+        )
+        # gate_candidate continues past A unless a hard-reject A is False/None.
+        after_a = {
+            k: spec for k, spec in parsed.items()
+            if (gate_a[k].get("passed") is True) or not a_hard
+        }
+
+        gate_mh: Dict[int, dict] = {}
+        if mh_on:
+            mh_subset = {
+                k: spec for k, spec in after_a.items()
+                if spec.get("qtype") == "multi_hop"
+            }
+            if mh_subset:
+                _, _, _, gate_mh = self._solver_verify_gates_abc(
+                    mh_subset, timing_raw, labels=frozenset({"mh"}),
+                    prior_a=gate_a,
+                )
+
+        def clears_mh(k: int) -> bool:
+            spec = parsed[k]
+            applicable = (
+                mh_on and spec.get("qtype") == "multi_hop"
+                and len(spec["spans"]) >= 2
+            )
+            return (not applicable) or (gate_mh.get(k, {}).get("passed") is True)
+
+        after_mh = {k: spec for k, spec in after_a.items() if clears_mh(k)}
+        self._verify_candidate_counts = {
+            **getattr(self, "_verify_candidate_counts", {}),
+            "after_a": len(after_a), "after_mh": len(after_mh),
+        }
+        gate_b: Dict[int, dict] = {}
+        gate_c: Dict[int, dict] = {}
+        if after_mh:
+            _, gate_b, gate_c, _ = self._solver_verify_gates_abc(
+                after_mh, timing_raw, labels=frozenset({"b", "c"}),
+                prior_a=gate_a,
+            )
+        return gate_a, gate_b, gate_c, gate_mh
 
     def _gate_d_semantic_duplicate_check(
         self,
@@ -10229,13 +10415,32 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # coverage gap raises in `_solver_verify_gates_abc`; neither condition
         # silently changes verification methods.
         _verify_timing = timing_raw if timing_raw is not None else {}
+        self._verify_episode_counts = {}
+        self._verify_candidate_counts = {"parsed": len(parsed)}
+        # Candidates that gate_candidate will reject at the deterministic format
+        # stage never reach gate A, so do not spend verification rollouts on
+        # them (same accept/reject outcome, less generation).
+        from quarl.memsp.live_proposer import candidate_format_violation
+
+        _to_verify = {
+            k: spec for k, spec in parsed.items()
+            if candidate_format_violation(
+                spec["q"], spec["a"], spec["spans"],
+                candidate_labels=spec.get("candidate_labels"),
+            ) is None
+        }
+        self._verify_candidate_counts["verified"] = len(_to_verify)
         (
             precomputed_gate_a,
             precomputed_gate_b,
             precomputed_gate_c,
             precomputed_gate_mh,
         ) = (
-            self._solver_verify_gates_abc(parsed, _verify_timing)
+            (
+                self._solver_verify_gates_staged
+                if getattr(self, "qprop_staged_gate_verification", False)
+                else self._solver_verify_gates_abc
+            )(_to_verify, _verify_timing)
         )
 
         def finish(k):
@@ -10244,9 +10449,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             rec = gate_candidate(
                 self.factory, t_sessions, spec["stream_id"], spec["q"], spec["a"],
                 spec["spans"], spec["qtype"], spec["rng"], skip_dedup=True,
-                format_quality_rules=getattr(
-                    self, "qprop_format_quality_rules", True
-                ),
                 enable_gate_mh=self.qprop_enable_gate_mh,
                 gate_a_hard_reject=self.qprop_gate_a_hard_reject,
                 gate_b_hard_reject=self.qprop_gate_b_hard_reject,
@@ -10654,13 +10856,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     and not _is_well_formed_abstention(rec.get("raw_response"))
                 ):
                     # S2 (2026-09-21): multi-hop proposer collapsed to endless
-                    # comma-list loops that never close the JSON -- 0/64 parse
-                    # failures at step 1, 46/56 at step 30, 63/64 at step 50 --
-                    # at the SAME 0.0 reward as an honest gate rejection, so
-                    # the collapse cost nothing. A non-terminating output is a
-                    # format violation, not an attempted-and-rejected question.
+                    # list loops -- 0/64 parse failures at step 1, 46/56 at step
+                    # 30, 63/64 at step 50 -- at the SAME 0.0 reward as an honest
+                    # gate rejection, so the collapse cost nothing. Any
+                    # non-abstaining output that fails the strict output contract
+                    # is a format violation, not an attempted-and-rejected
+                    # question. In the first W/X/Y steps (2026-09-21) 84% of these
+                    # were well-formed JSON with a broken citation list
+                    # (duplicate ids, several current ids, ids search never
+                    # returned); only ~8% were unterminated loops.
                     vals[k] = min(vals[k], _pf_penalty)
-                    rec["proposer_reward_reason"] = "parse_failure_unterminated"
+                    rec["proposer_reward_reason"] = "parse_failure_contract"
                     rec["solver_success_rate"] = None
                     continue
                 if rec.get("selection_stage"):
@@ -11072,6 +11278,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # step was gated by opinion instead of measurement.
         reached_gate_a = [rec for rec in cands if rec.get("gate_a_source")]
         metrics["qprop/reached_gate_a"] = len(reached_gate_a)
+        for _label, _n in sorted(getattr(self, "_verify_episode_counts", {}).items()):
+            metrics[f"qprop/verify_episodes_{_label}"] = float(_n)
+        for _name, _n in sorted(getattr(self, "_verify_candidate_counts", {}).items()):
+            metrics[f"qprop/verify_candidates_{_name}"] = float(_n)
+        metrics["qprop/verify_staged"] = float(
+            getattr(self, "qprop_staged_gate_verification", False)
+        )
         metrics["qprop/solver_verified_frac"] = float(np.mean([
             rec["gate_a_source"] == "solver_verification" for rec in reached_gate_a
         ])) if reached_gate_a else 0.0

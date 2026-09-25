@@ -242,8 +242,6 @@ memsp:
   # largest error bucket. Re-enable only as an explicit ablation, never as a
   # default. See ANTIPATTERNS.md #3.
   solver_search_efficiency_penalty: 0.0
-  # Solver-only shaping, awarded only to already-correct post-search answers.
-  solver_post_search_reasoning_bonus: 0.0
   # All three active roles retain their complete post-filter data and target
   # the same number of optimizer steps (role_optimizer_steps below), achieved
   # by splitting each role's batch into equal-sized mini-batches, NOT by
@@ -542,7 +540,10 @@ memsp:
                                   # the same 0-support case
     writer_gap_lambda: 0.5        # max bonus/floor when no valid writer supports the question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
-    format_quality_rules: true     # handcrafted length/anchor/joined/temporal/list format checks; false = rely on policy gates only
+    staged_gate_verification: false  # run gates in gate_candidate's read order (A, MH on A-survivors, B/C on survivors); same accept/reject, ~half the verification episodes
+    gate_a_agreement_f1: {single_hop: 0.0, multi_hop: 0.0, temporal: 0.0, retention: 0.0}
+                                  # opt-in per-qtype floor on the candidate-hidden solver's F1 vs the proposed answer
+                                  # (e.g. {multi_hop:0.6,single_hop:0.6}); 0 = gate A verdict only. Keys must pre-exist for Hydra overrides.
     enable_gate_mh: true           # Enforce current-solver leave-one-out necessity for
                                   # multi-hop. The literal semantic planner now handles
                                   # coherence; MH supplies the complementary requirement

@@ -9,8 +9,7 @@ from quarl.memsp.live_proposer import (
     build_proposer_row,
     evidence_label_map,
     gate_candidate,
-    multihop_answer_item_violation,
-    temporal_recording_time_default_violation,
+    candidate_format_violation,
     proposer_format_contract_violation,
     question_requests_time,
     temporal_answer_contract_violation,
@@ -490,7 +489,7 @@ def test_atomic_proposer_requires_full_bank_retrieval_specific_anchor(qtype):
     prompt = row["prompt"][0]["content"] + row["prompt"][1]["content"]
 
     assert "long-term bank contains many photos, trips, pets, cars" in prompt
-    assert "the car he later sold to a collector" in prompt
+    assert "the boat he later sold to a collector" in prompt
     assert "recording timestamp" in prompt
 
 
@@ -511,7 +510,7 @@ def test_atomic_proposer_preserves_modality_and_personalizes_public_facts():
     )
     temporal = temporal_row["prompt"][0]["content"] + temporal_row["prompt"][1]["content"]
 
-    assert "ask whom Tim is a fan of" in single
+    assert "ask whom Ilse is a fan of" in single
     assert "Maybe" in single and "not a decision" in single
     assert "supports when it was scheduled, not when it happened" in temporal
 
@@ -1496,87 +1495,229 @@ def test_format_gate_keeps_legitimate_session_and_conversation_words(question):
 
 
 @pytest.mark.parametrize(
-    "question",
+    "q,a,qtype",
     [
-        "Where did Paul take the river photo and where was the concert he attended?",
-        "Which brands did John consider and what projects was he on?",
+        ("Where has Dana gone camping?", "lake, forest", "multi_hop"),
+        ("What changed in Ann's current session?", "x", "single_hop"),
+        ("What did [Name] say?", "x", "single_hop"),
+        ("When did Alice create her garden?", "12 June 2022", "temporal"),
     ],
 )
-def test_format_gate_rejects_joined_questions(question):
-    assert proposer_format_contract_violation(question, "x, y") == (
-        "multiple_information_needs"
+def test_prefilter_agrees_with_gate_candidate_format_stage(q, a, qtype):
+    """The trainer skips policy verification for exactly the candidates that
+    gate_candidate would reject at gate_format, so the two must never differ."""
+    spans = [{"span_id": "s1:1", "session_id": "s1", "source_kind": "current",
+              "timestamp": "5:51 pm on 12 June, 2022",
+              "text": "Alice: I recently created a garden by the lake and forest."}]
+    reason = candidate_format_violation(q, a, spans)
+    rec = gate_candidate(
+        Factory(), sessions=[], stream_id="s", q=q, a=a, spans=spans, qtype=qtype,
+        rng=random.Random(0), skip_dedup=True,
+        precomputed_gate_a={"passed": True}, precomputed_gate_b={"passed": True},
+        precomputed_gate_c={"passed": True},
     )
-
-
-def test_multihop_items_reject_duplicates_and_unsupported_items():
-    spans = [
-        {"text": "Dana: We camped by the lake last summer."},
-        {"text": "Dana: Set up camp in the forest behind my cousin's place."},
-    ]
-    assert multihop_answer_item_violation("lake, lake", spans) == (
-        "multihop_duplicate_items"
-    )
-    assert multihop_answer_item_violation("lake, mountains", spans) == (
-        "multihop_item_not_in_evidence"
-    )
-    assert multihop_answer_item_violation("lake, forest", spans) is None
-    assert multihop_answer_item_violation("lake", spans) is None
-
-
-def test_format_gate_rejects_overlong_question_and_answer():
-    long_q = "What did Ann say " + " ".join(["word"] * 18) + "?"
-    assert proposer_format_contract_violation(long_q, "x") == "question_too_long"
-    assert proposer_format_contract_violation(
-        "Where did Ann go?", " ".join(["w"] * 25)
-    ) == "answer_too_long"
-
-
-def test_temporal_recording_date_default_and_clock_time_rejected():
-    plain = [{"timestamp": "5:51 pm on 12 June, 2022",
-              "text": "Alice: I recently created a garden in my backyard."}]
-    assert temporal_recording_time_default_violation(
-        "12 June 2022", plain, "When did Alice create her garden?"
-    ) == "temporal_recording_date_default"
-    assert temporal_recording_time_default_violation(
-        "5:51 pm on 12 June, 2022", plain
-    ) == "temporal_clock_time_answer"
-
-
-def test_temporal_recording_date_allowed_with_same_day_cue_or_sharing_event():
-    cue = [{"timestamp": "5:51 pm on 12 June, 2022",
-            "text": "Alice: I just got an interview today!"}]
-    assert temporal_recording_time_default_violation("12 June 2022", cue) is None
-    plain = [{"timestamp": "5:51 pm on 12 June, 2022", "text": "Tim: my books."}]
-    assert temporal_recording_time_default_violation(
-        "12 June 2022", plain, "When did Tim share the photo of his books?"
-    ) is None
-    resolved = [{"timestamp": "17 December, 2022",
-                 "text": "Nia: I returned yesterday."}]
-    assert temporal_recording_time_default_violation("16 December 2022", resolved) is None
+    assert (reason is not None) == (rec["reject_stage"] == "gate_format")
+    if reason is not None:
+        assert rec["gates"]["format"]["reason"] == reason
 
 
 @pytest.mark.parametrize(
-    "question",
-    ["What does the shared photo depict?", "When was the scrimmage?",
-     "Where was the photo taken?"],
+    "floor,expect_pass",
+    [({}, True), ({"single_hop": 0.4}, True), ({"single_hop": 0.6}, False),
+     ({"temporal": 0.9}, True)],
 )
-def test_format_gate_rejects_questions_naming_nobody(question):
-    assert proposer_format_contract_violation(question, "x") == "unanchored_question"
+def test_gate_a_agreement_floor_uses_the_hidden_solver_answer(floor, expect_pass):
+    """The disclosed-candidate support verdict alone let a 3-item answer through
+    although the candidate-hidden solver reproduced only 1 item (F1 0.5). The
+    opt-in per-qtype floor rejects that; it is off by default and per-qtype."""
+    state = {}
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        state["phase"] = (
+            "support" if "direct_verification_candidates" in kwargs else "evidence"
+        )
+        state["n"] = len(mem_records)
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        responses = (
+            ["<verdict>Valid</verdict><answer>Rex</answer>"] * 2
+            + ["<answer>Unknown</answer>"]
+            if state["phase"] == "evidence"
+            else ["<answer>Correct</answer>"] * 2 + ["<answer>Incorrect</answer>"]
+        )
+        return SimpleNamespace(
+            batch={"responses": responses},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(3)]},
+        )
+
+    trainer = SimpleNamespace(
+        run_namespace="test", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=False,
+        qprop_verification_f1_threshold=0.5, qprop_verification_batch_size=8,
+        qprop_gate_a_agreement_f1=floor,
+        tokenizer=SimpleNamespace(
+            batch_decode=lambda responses, skip_special_tokens=True: responses
+        ),
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    span = {"span_id": "s1:1", "text": "Rex, Max and Bella are the dogs.",
+            "session_id": "s1", "timestamp": "2023-01-01"}
+    parsed = {0: {
+        "q": "What are the names of Ann's dogs?", "a": "Rex, Max, Bella",
+        "qtype": "single_hop", "spans": [span], "sessions": [],
+        "stream_id": "stream", "rng": random.Random(0),
+    }}
+    gate_a, *_ = trainer._solver_verify_gates_abc(parsed, {})
+    assert gate_a[0]["passed"] is expect_pass
+    assert gate_a[0]["gate_a_agreement_rejected"] is (not expect_pass)
+    assert gate_a[0]["empirical_f1"] == pytest.approx(0.5)
 
 
-def test_format_gate_accepts_named_anchor():
-    assert proposer_format_contract_violation(
-        "What is depicted on the concert poster shared by Paul?", "a man"
-    ) is None
+def _staged_verification_fixture():
+    """Five candidates covering every place gate_candidate stops reading results."""
+    def span(i):
+        return {"span_id": f"s{i}:1", "session_id": f"s{i}", "source_kind": "current",
+                "timestamp": "1 June 2023", "text": f"Ann: I adopted pet number {i}."}
+    parsed = {
+        0: {"q": "What pet did Ann adopt?", "a": "cat", "qtype": "single_hop", "spans": [span(0)]},
+        1: {"q": "Which pets has Ann adopted?", "a": "cat, dog", "qtype": "multi_hop",
+            "spans": [span(1), span(2)]},
+        2: {"q": "Which pets has Ann adopted?", "a": "cat, dog", "qtype": "multi_hop",
+            "spans": [span(3), span(4)]},
+        3: {"q": "What pet did Ann adopt?", "a": "cat", "qtype": "single_hop", "spans": [span(5)]},
+        4: {"q": "What pet did Ann adopt?", "a": "cat", "qtype": "single_hop", "spans": [span(6)]},
+    }
+    for k, spec in parsed.items():
+        spec.update(sessions=[], stream_id="s", rng=random.Random(k))
+    ok = {"passed": True, "candidate_verdict": "correct"}
+    table = {  # per candidate: (A, MH, B, C)
+        0: ({"passed": False, "candidate_verdict": "incorrect"}, None, ok, ok),
+        1: (ok, {"passed": False}, ok, ok),
+        2: (ok, {"passed": True}, ok, ok),
+        3: ({"passed": None, "candidate_verdict": "inconclusive"}, None, ok, ok),
+        4: (ok, None, ok, ok),
+    }
+    return parsed, table
 
 
-def test_format_quality_rules_switch_keeps_interface_leak_checks():
-    assert proposer_format_contract_violation(
-        "What does the shared photo depict?", "x", quality_rules=False
-    ) is None
-    assert proposer_format_contract_violation(
-        "What changed in Ann's current session?", "x", quality_rules=False
-    ) == "forbidden_provenance_reference"
-    assert proposer_format_contract_violation(
-        "What did [Name] say?", "x", quality_rules=False
-    ) == "unresolved_template_placeholder"
+def _run_gate_candidates(parsed, a, b, c, mh):
+    out = {}
+    for k, spec in parsed.items():
+        rec = gate_candidate(
+            Factory(), spec["sessions"], spec["stream_id"], spec["q"], spec["a"],
+            spec["spans"], spec["qtype"], spec["rng"], skip_dedup=True,
+            enable_gate_mh=True,
+            precomputed_gate_a=a.get(k), precomputed_gate_b=b.get(k),
+            precomputed_gate_c=c.get(k), precomputed_gate_mh=mh.get(k),
+        )
+        out[k] = (rec["valid"], rec["reject_stage"], rec.get("selection_stage"))
+    return out
+
+
+def test_staged_gate_verification_matches_full_pass_with_less_work():
+    parsed, table = _staged_verification_fixture()
+    calls = []
+
+    def fake_abc(self_, subset, timing, labels=None, prior_a=None):
+        calls.append((set(subset), None if labels is None else set(labels)))
+        want = labels or {"a", "b", "c", "mh"}
+        a = {k: dict(table[k][0]) for k in subset} if "a" in want else {}
+        mh = {k: dict(table[k][1]) for k in subset
+              if "mh" in want and table[k][1] is not None
+              and subset[k]["qtype"] == "multi_hop"}
+        b = {k: dict(table[k][2]) for k in subset} if "b" in want else {}
+        c = {k: dict(table[k][3]) for k in subset} if "c" in want else {}
+        return a, b, c, mh
+
+    stub = SimpleNamespace(
+        qprop_enable_solver_verification=True, qprop_gate_a_hard_reject=True,
+        qprop_enable_gate_mh=True, _solver_verify_gates_abc=None,
+    )
+    stub._solver_verify_gates_abc = lambda subset, timing, labels=None, prior_a=None: fake_abc(
+        stub, subset, timing, labels, prior_a
+    )
+    full = stub._solver_verify_gates_abc(parsed, {})
+    full_calls = list(calls); calls.clear()
+    staged = MemSPRayTrainer._solver_verify_gates_staged.__get__(stub)(parsed, {})
+
+    # Same accept/reject/inconclusive outcome for every candidate.
+    assert _run_gate_candidates(parsed, *full) == _run_gate_candidates(parsed, *staged)
+    outcome = _run_gate_candidates(parsed, *staged)
+    assert outcome[0][1] == "gate_A" and outcome[1][1] == "gate_MH"
+    assert outcome[2][0] is True and outcome[4][0] is True
+    assert outcome[3][2] is not None  # inconclusive A -> selection excluded
+
+    # Each stage only receives the survivors of the previous one.
+    assert calls == [
+        ({0, 1, 2, 3, 4}, {"a"}),      # A on everything
+        ({1, 2}, {"mh"}),              # MH only on multi-hop A-survivors
+        ({2, 4}, {"b", "c"}),          # B/C only on candidates that reach them
+    ]
+    # Less work than the full pass over all four gates.
+    def episodes(call_log):
+        n = 0
+        for subset, labels in call_log:
+            n += len(subset) * len(labels or {"a", "b", "c"})
+        return n
+    assert episodes(calls) < episodes(full_calls)
+
+
+def test_verify_pass_label_restriction_builds_only_requested_episodes():
+    seen = []
+
+    def gate_label(episode_id):
+        # evidence ids: "qpropverify<X>::...", support ids: "qpropsupport::ns::stream::sN::<x>::k..."
+        head = episode_id.split("::")
+        return head[0][-1].lower() if head[0].startswith("qpropverify") else head[4]
+
+    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
+        seen.append(sorted(gate_label(r["episode_id"]) for r in mem_records))
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        n = len(seen[-1])
+        phase_support = len(seen) % 2 == 0
+        text = "<answer>Correct</answer>" if phase_support else "<verdict>Valid</verdict><answer>Rex</answer>"
+        return SimpleNamespace(
+            batch={"responses": [text] * n},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
+        )
+
+    trainer = SimpleNamespace(
+        run_namespace="test", global_steps=1, data_seed=1,
+        qprop_enable_solver_verification=True, qprop_enable_gate_mh=False,
+        qprop_verification_f1_threshold=0.5, qprop_verification_batch_size=8,
+        tokenizer=SimpleNamespace(
+            batch_decode=lambda responses, skip_special_tokens=True: responses
+        ),
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+    )
+    trainer._solver_verify_gates_abc = (
+        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
+    )
+    span = {"span_id": "s1:1", "text": "Rex is the dog.", "session_id": "s1",
+            "timestamp": "2023-01-01"}
+    parsed = {0: {"q": "What is the dog's name?", "a": "Rex", "qtype": "single_hop",
+                  "spans": [span], "sessions": [], "stream_id": "s",
+                  "rng": random.Random(0)}}
+    a, b, c, mh = trainer._solver_verify_gates_abc(
+        parsed, {}, labels=frozenset({"a"})
+    )
+    assert set(a) == {0} and b == {} and c == {} and mh == {}
+    assert {x for batch in seen for x in batch} == {"a"}
+    assert trainer._verify_episode_counts == {"a": 1}
+    seen.clear()
+    a2, b2, c2, _ = trainer._solver_verify_gates_abc(
+        parsed, {}, labels=frozenset({"b", "c"}), prior_a=a
+    )
+    assert a2 == {} and set(b2) == {0} and set(c2) == {0}
+    assert trainer._verify_episode_counts == {"a": 1, "b": 1, "c": 1}
+    assert {x for batch in seen for x in batch} <= {"b", "c"} and seen
+    # The A/B agreement figure is computed from the earlier A verdict.
+    assert "gate_ab_prediction_f1" in b2[0] and "gate_ab_prediction_f1" in a[0]

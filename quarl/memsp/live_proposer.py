@@ -455,8 +455,8 @@ _MULTIHOP_TYPE_RULES_TAIL = (
         "value, exactly as short as a single-hop answer would be for the same value.\n"
         "- The same rule applies to the QUESTION, not only the answer: do not phrase it as one "
         "answerable clause plus a relative clause that only describes or references the second fact "
-        "(for example 'What team did John join, which he later referenced as a symbol of his "
-        "teammates' support?' -- 'What team did John join?' alone is already a complete, single-span "
+        "(for example 'What team did Rafi join, which he later referenced as a symbol of his "
+        "teammates' support?' -- 'What team did Rafi join?' alone is already a complete, single-span "
         "question; the 'which he later referenced...' clause adds no separate requested value, so "
         "this is not genuine multi-hop). Test it yourself: if deleting everything after the first "
         "clause still leaves a fully answerable question, the second fact is not load-bearing -- "
@@ -484,7 +484,7 @@ QTYPE_GENERATION_RULES = {
         "TYPE-SPECIFIC CHECKS:\n"
         "- Use one explicit declarative fact. A question, greeting, acknowledgement, or vague reaction "
         "is context, not an answer-bearing fact.\n"
-        "- Prefer a speaker-specific memory fact over public trivia. For example, ask whom Tim is a "
+        "- Prefer a speaker-specific memory fact over public trivia. For example, ask whom Ilse is a "
         "fan of, not who played a publicly known movie role.\n"
         "- Preserve status and uncertainty exactly. 'Maybe', 'considering', 'would like', or a future "
         "plan is not a decision or accomplished event. Ask what the person was considering/planning, "
@@ -493,7 +493,7 @@ QTYPE_GENERATION_RULES = {
         "do not append other true details from nearby turns.\n"
         "- Multiple citations are allowed only when they jointly resolve the same fact, such as a "
         "pronoun plus its referent or an activity plus its explicitly stated reason."
-        " A modifier in the question such as 'during the solo trip', 'with Maria', or 'because of X' "
+        " A modifier in the question such as 'during the solo trip', 'with Odile', or 'because of X' "
         "also needs its own cited support; otherwise omit that modifier. "
         "Do not turn 'we' into a named companion unless a cited clause identifies every named "
         "participant. Do not say somebody shared a photo unless the cited clause actually states "
@@ -537,8 +537,8 @@ QTYPE_GENERATION_RULES = {
         "- The event name and participant must come from the cited timed clause. 'I adopted another "
         "dog the other day' does not identify the dog's name, even if another dog is named elsewhere.\n"
         "- Make repeated events identifiable with a distinctive literal qualifier from the cited turn. "
-        "For example, ask when Dave restored the car he later sold to a collector, not generically "
-        "when Dave restored 'the car'."
+        "For example, ask when Soren restored the boat he later sold to a collector, not generically "
+        "when Soren restored 'the boat'."
     ),
 }
 
@@ -598,7 +598,9 @@ MULTIHOP_LIVE_SEARCH_TYPE_RULES = (
     "evidence and not a sentence describing the relationship between items. Do not merge two "
     "different categories into one list just because both came up in the same span -- if the "
     "question asks for activities, every item must actually be an activity, not a place, a "
-    "person, or an unrelated aside.\n"
+    "person, or an unrelated aside. Each item is a short name (usually 1-4 words) of one "
+    "instance, never a sentence or a description of a photo, and never repeated; close the "
+    "JSON as soon as every cited id has its item.\n"
     "- Never write the answer by pasting the speaker's own first-person wording verbatim ('I did "
     "X'); state the fact about them directly, the same way single-hop/temporal answers do."
 )
@@ -650,9 +652,9 @@ _PROPOSER_OUTPUT_RULES_COMMON = """- The question must be self-contained: name t
 - When several different facts could each support a valid question, choose one and commit to it.
   Do not repeatedly compare alternative questions or answers in reasoning.
 - Assume the long-term bank contains many photos, trips, pets, cars, events, and projects belonging
-  to the same person. A person's name plus a generic noun (for example, "Jon's photo" or "Dave's
-  car") is not a unique referent. Add a distinctive literal event, state, purpose, location, or
-  outcome from the cited turn's content (for example, "the car he later sold to a collector"). If
+  to the same person. A person's name plus a generic noun (for example, "Soren's photo" or "Wren's
+  boat") is not a unique referent. Add a distinctive literal event, state, purpose, location, or
+  outcome from the cited turn's content (for example, "the boat he later sold to a collector"). If
   the citable evidence supplies no retrieval-specific anchor, choose a different fact. Never use the
   recording timestamp as that anchor unless the raw text states it is the event time.
 - The distinctive anchor above always comes from a cited turn's CONTENT, never from citing the
@@ -689,10 +691,10 @@ _PROPOSER_OUTPUT_RULES_COMMON = """- The question must be self-contained: name t
 - Never mention turns, labels, excerpts, or the evidence format in the question. Ask naturally about
   the people, events, and time periods. This includes a bracket label's own text itself: never write
   a question like "What event was the trophy from that turn linked to?" -- the reader has no idea
-  what label you mean. Name the thing directly ("the trophy Jon received") instead of pointing at its
+  what label you mean. Name the thing directly ("the trophy Wren received") instead of pointing at its
   label. Writing a label's exact text after an ordinary word is the same violation as bracketing it
   -- there is no bracket requirement, any appearance of the label text itself is forbidden. Name the
-  fact directly ("Gina's store concept") instead of pointing at where it came from.
+  fact directly ("Ilse's bakery concept") instead of pointing at where it came from.
 - If no such question exists, return empty question and answer strings and an empty evidence_ids list."""
 
 PROPOSER_OUTPUT_RULES = (
@@ -1820,8 +1822,6 @@ def candidate_is_explicit_abstention(text: str) -> bool:
     )
 
 
-MAX_QUESTION_WORDS = 20
-MAX_ANSWER_WORDS = 24
 _PROVENANCE_RE = re.compile(
     r"\b(?:(?:current|previous|earlier|prior|past|recent|latest|same|other)\s+"
     r"(?:sessions?|conversations?|chats?)"
@@ -1830,118 +1830,9 @@ _PROVENANCE_RE = re.compile(
     r"|(?:in|from|during)\s+(?:the|this|that)\s+(?:conversation|chat|session))\b",
     re.I,
 )
-_JOINED_QUESTION_RE = re.compile(
-    r"\band\s+(?:what|where|which|who|whom|when|how|why)\b", re.I
-)
-_ITEM_STOPWORDS = frozenset(
-    "a an the of to in on at for and or with by from is was were be been "
-    "his her their its my our your he she they it as that this".split()
-)
-
-
-def _content_tokens(text: str) -> list:
-    return [
-        t for t in re.findall(r"[a-z0-9']+", str(text).lower())
-        if t not in _ITEM_STOPWORDS
-    ]
-
-
-_CLOCK_TIME_RE = re.compile(r"\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(?:am|pm)\b", re.I)
-_DMY_RE = re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})\b")
-_MDY_RE = re.compile(r"\b([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})\b")
-_SAME_DAY_CUE_RE = re.compile(
-    r"\b(?:today|tonight|this\s+(?:morning|afternoon|evening)|earlier\s+today|"
-    r"right\s+now|just\s+(?:now|got|finished|came|left|had|did|started|took|made|"
-    r"returned|back|saw|heard|found|bought|signed|joined|adopted))\b",
-    re.I,
-)
-_EXPLICIT_TIME_EXPR_RE = re.compile(
-    r"\b(?:yesterday|tomorrow|ago|last|next|ago|week|weekend|month|year|monday|"
-    r"tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|"
-    r"april|may|june|july|august|september|october|november|december|"
-    r"(?:19|20)\d\d)\b",
-    re.I,
-)
-
-
-def _dates_in(text: str) -> set:
-    out = set()
-    for d, m, y in _DMY_RE.findall(str(text)):
-        out.add((int(d), m.lower()[:3], int(y)))
-    for m, d, y in _MDY_RE.findall(str(text)):
-        out.add((int(d), m.lower()[:3], int(y)))
-    return out
-
-
-_SPEECH_EVENT_RE = re.compile(
-    r"\b(?:share[sd]?|sen[dt]s?|post(?:ed|s)?|message[sd]?|text(?:ed|s)?|"
-    r"told|say|said|ask(?:ed)?|mention(?:ed)?)\b",
-    re.I,
-)
-
-
-def temporal_recording_time_default_violation(
-    answer: str, spans: Sequence[dict], question: str = ""
-) -> Optional[str]:
-    """Reject temporal answers that merely echo the message's recording time.
-
-    A turn's timestamp says when it was written, not when the event happened.
-    The proposer is told this, but Gate A's temporal rescue (support-verdict
-    correct) still accepted "When did Alice create her garden? -> 5:51 pm on 12
-    June, 2022" when the turn had no time expression at all. Decidable without a
-    model: the answer equals the cited turn's recording date, and that turn has
-    neither a same-day cue ("today", "just got") nor any explicit time phrase.
-    A clock time absent from the cited text is never event time.
-    """
-    text = str(answer or "")
-    evidence = "\n".join(str(sp.get("text", "")) for sp in spans)
-    if _CLOCK_TIME_RE.search(text) and not _CLOCK_TIME_RE.search(evidence):
-        return "temporal_clock_time_answer"
-    answer_dates = _dates_in(text)
-    if not answer_dates:
-        return None
-    if _SPEECH_EVENT_RE.search(str(question or "")):
-        # Sharing/sending/saying IS the recorded moment; its date is the turn's.
-        return None
-    for sp in spans:
-        if not (answer_dates & _dates_in(sp.get("timestamp", ""))):
-            continue
-        body = str(sp.get("text", ""))
-        if not _SAME_DAY_CUE_RE.search(body) and not _EXPLICIT_TIME_EXPR_RE.search(body):
-            return "temporal_recording_date_default"
-    return None
-
-
-def multihop_answer_item_violation(
-    answer: str, spans: Sequence[dict]
-) -> Optional[str]:
-    """Deterministic list-answer checks for multi-hop (aggregate) questions.
-
-    The proposer contract is one distinct item per cited span, joined by
-    commas. Audits of gate-selected multi-hop questions found repeated items
-    ("coastal town, coastal town") and items absent from every cited span
-    ("painting studio", "mountains") that the policy-based Gate A accepted on
-    partial token-F1. Both are decidable without a model.
-    """
-    items = [i.strip() for i in re.split(r"[,;]", str(answer)) if i.strip()]
-    if len(items) < 2:
-        return None
-    normalized = [" ".join(_content_tokens(i)) for i in items]
-    if len(set(normalized)) < len(normalized):
-        return "multihop_duplicate_items"
-    evidence = set()
-    for sp in spans:
-        evidence.update(_content_tokens(sp.get("text", "")))
-    for item in items:
-        toks = _content_tokens(item)
-        if toks and sum(t in evidence for t in toks) / len(toks) < 0.5:
-            return "multihop_item_not_in_evidence"
-    return None
-
 
 def proposer_format_contract_violation(
     question: str, answer: str, candidate_labels: Optional[Iterable[str]] = None,
-    quality_rules: bool = True,
 ) -> Optional[str]:
     """Return only violations of the user-facing question interface.
 
@@ -1989,26 +1880,6 @@ def proposer_format_contract_violation(
     # content words ("her yoga session", "a conversation with his mother").
     if _PROVENANCE_RE.search(question):
         return "forbidden_provenance_reference"
-    # Handcrafted quality heuristics; switchable so the policy-run Gate Q can be
-    # A/B-tested against them (format_quality_rules=false).
-    if quality_rules:
-        # Two joined questions ("where X and what Y") are not one information need
-        # and cannot have a single graded answer.
-        if _JOINED_QUESTION_RE.search(question):
-            return "multiple_information_needs"
-        # A solver searching one person's memory needs a named anchor. "What does
-        # the shared photo depict?" / "When was the scrimmage?" name nobody, so many
-        # answers fit and none is gradable (3.4% of past accepted questions).
-        _qtoks = re.findall(r"[A-Za-z][A-Za-z'\-]*", str(question))
-        if _qtoks and not any(t[0].isupper() for t in _qtoks[1:]):
-            return "unanchored_question"
-        # Natural memory questions are short; long ones narrate the retrieval path
-        # or pack several needs. (Generated multi-hop averaged 18 words vs ~9 for
-        # real questions; answers are lists at most a couple dozen words.)
-        if len(str(question).split()) > MAX_QUESTION_WORDS:
-            return "question_too_long"
-        if len(str(answer).split()) > MAX_ANSWER_WORDS:
-            return "answer_too_long"
     if re.search(
         r"\[(?:name|person|speaker|subject|entity|pronoun)\]|"
         r"\{(?:name|person|speaker|subject|entity|pronoun)\}",
@@ -2026,6 +1897,32 @@ def proposer_format_contract_violation(
 def parse_candidate(text: str, qtype: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     q, a, _ = parse_candidate_details(text, qtype=qtype)
     return q, a
+
+
+def candidate_format_violation(
+    q: str, a: str, spans: list, *,
+    candidate_labels: Optional[Iterable[str]] = None,
+) -> Optional[str]:
+    """Deterministic user-facing-interface checks (prompt labels, provenance
+    wording, unresolved placeholders) run before any gate.
+
+    Single source of truth: gate_candidate rejects at ``gate_format`` on the
+    reason returned here, and the trainer calls it BEFORE the batched policy
+    verification so a candidate that will be format-rejected anyway never
+    consumes gate A/B/C/MH rollouts. Question QUALITY is judged only by the
+    policy gates, not by hand-written heuristics.
+    """
+    return proposer_format_contract_violation(
+        q, a,
+        # Use the namespace from the ORIGINAL prompt. Recomputing labels from
+        # only the cited subset changes the deterministic salt and allowed a
+        # literal prompt label such as ``[C7585_22]`` to escape this gate.
+        candidate_labels=(
+            candidate_labels
+            if candidate_labels is not None
+            else evidence_label_map(spans).keys()
+        ),
+    )
 
 
 def _require_precomputed_gate(name: str, result: Optional[dict]) -> dict:
@@ -2061,7 +1958,6 @@ def gate_candidate(
     precomputed_gate_c: Optional[dict] = None,
     precomputed_gate_mh: Optional[dict] = None,
     gate_c_hard_reject: bool = True,
-    format_quality_rules: bool = True,
     candidate_labels: Optional[Iterable[str]] = None,
 ) -> dict:
     """Apply the format checks and gates A/B/C(/MH) to a parsed candidate.
@@ -2108,37 +2004,13 @@ def gate_candidate(
         "gates": {},
     }
 
-    format_violation = proposer_format_contract_violation(
-        q,
-        a,
-        # Use the namespace from the ORIGINAL prompt. Recomputing labels from
-        # only the cited subset changes the deterministic salt and allowed a
-        # literal prompt label such as ``[C7585_22]`` to escape this gate.
-        candidate_labels=(
-            candidate_labels
-            if candidate_labels is not None
-            else evidence_label_map(spans).keys()
-        ),
-        quality_rules=format_quality_rules,
+    format_violation = candidate_format_violation(
+        q, a, spans, candidate_labels=candidate_labels,
     )
     if format_violation is not None:
-        rec["gates"]["format"] = {
-            "passed": False, "reason": format_violation,
-        }
+        rec["gates"]["format"] = {"passed": False, "reason": format_violation}
         rec["reject_stage"] = "gate_format"
         return rec
-    if format_quality_rules and qtype == "temporal":
-        item_violation = temporal_recording_time_default_violation(a, spans, q)
-        if item_violation is not None:
-            rec["gates"]["format"] = {"passed": False, "reason": item_violation}
-            rec["reject_stage"] = "gate_format"
-            return rec
-    if format_quality_rules and qtype == "multi_hop":
-        item_violation = multihop_answer_item_violation(a, spans)
-        if item_violation is not None:
-            rec["gates"]["format"] = {"passed": False, "reason": item_violation}
-            rec["reject_stage"] = "gate_format"
-            return rec
     rec["gates"]["format"] = {"passed": True}
 
     # Time precision is an answer contract, not a qtype privilege. A multi-hop

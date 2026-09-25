@@ -225,28 +225,28 @@ MULTIHOP_SEARCH_STATIC_RULES = (
     "reaction is context rather than an answer-bearing fact. Your final pair "
     "may use any ONE suitable current id shown in the task message; no id is "
     "pre-assigned. "
-    "Silently choose the exact current id you are using; this is the ONLY "
-    "fact your final pair's current side may cite. Commit to it before the "
-    "first search and cite that same id later, not a different one you notice "
-    "afterward. Do not explain or narrate this choice before searching.\n\n"
+    "Choose the exact current id you are using and name it in your thinking; "
+    "this is the ONLY fact your final pair's current side may cite. Commit to "
+    "it before the first search and cite that same id later, not a different "
+    "one you notice afterward.\n\n"
     "A date difference between two turns inside the CURRENT SESSION block "
     "is never a real historical connection -- that whole block is handed "
     "to you at once, not searched, no matter what timestamps its own turns "
     "carry. The ONLY source of a genuine earlier fact is a real "
     "<information> result you get back after actually searching.\n\n"
-    "Your ONLY next output is one bare <search>query</search> call with no "
-    "analysis, preamble, examples, candidate values, or question draft before it. "
-    "in your own words, naming the CATEGORY rather than today's specific "
+    "Think briefly first (a few short lines): which current id you are using and "
+    "which CATEGORY you will search for. Then your first action is one "
+    "<search>query</search> call. "
+    "Write the query in your own words, naming the CATEGORY rather than today's specific "
     "detail -- for example <search>Dana camping trip location</search>, "
     "not <search>Dana lake trip</search>. Never write a sentence like "
     "\"if the search finds...\", \"let's say the search returns...\", or "
     "name a specific plausible-sounding answer before you have read a "
     "real result back -- that is guessing, not finding, and makes the "
     "whole attempt invalid no matter how confident it sounds or how "
-    "well-known the guess is. Do not list hypothetical result examples or "
-    "possible historical values in reasoning before search. Do not draft a question yet. Do not decide "
-    "an answer yet. Your first action, right now, is the search call and "
-    "nothing else.\n\n"
+    "well-known the guess is. In your thinking before the search, do not list "
+    "hypothetical results or possible earlier facts, and do not draft a question "
+    "or decide an answer yet.\n\n"
     "If the live data lists QUESTIONS ALREADY PROPOSED THIS ROUND, ask about "
     "a genuinely different fact, time, or relation while keeping all current "
     "turns and live search results available.\n\n"
@@ -261,8 +261,8 @@ MULTIHOP_SEARCH_STATIC_RULES = (
 # but was lost when the 2026-09-16 system/task split rewrote this template
 # from scratch. Restored here for the same recency/framing-effect reason.
 _MULTIHOP_SEARCH_FIRST_REMINDER = (
-    "Reminder: your first action, right now, is one <search>query</search> call -- do not draft "
-    "a question or guess an answer before a real result comes back."
+    "Reminder: after a brief think, your first action is one <search>query</search> call -- do not "
+    "draft a question or guess an answer before a real result comes back."
 )
 MULTIHOP_SEARCH_TASK_TEMPLATE = (
     "CURRENT SESSION:\n{current_pool}\n\n{prior_attempts}"
@@ -351,8 +351,13 @@ MULTIHOP_SEARCH_TASK_TEMPLATE = (
 # choice the model makes for itself -- the same way the solver already
 # decides this every turn. See program.md 2026-09-16.
 MULTIHOP_COMPOSE_AFTER_SEARCH = (
-    "You now have a real search result. Decide for yourself what to do "
-    "next -- nothing forces either choice:\n"
+    "You now have a real search result, usually a dozen or more hits of which few "
+    "qualify. THINK it through before you act: go through the hits one by one, note "
+    "which ids state a genuinely DIFFERENT, SPECIFIC instance of your category "
+    "(id -> the short item it gives), and why each of the others does not qualify "
+    "(another speaker, a plan, gear, a photo caption, the same instance restated, "
+    "topic only). Then decide for yourself what to do next -- nothing forces "
+    "either choice:\n"
     "(a) If you genuinely think there could be another distinct instance "
     "in the same narrow category, issue one more <search>query</search> "
     "using a genuinely different angle from your last query (broaden or "
@@ -360,7 +365,7 @@ MULTIHOP_COMPOSE_AFTER_SEARCH = (
     "you actually expect it to find something new, not as a formality.\n"
     "(b) If you already have what you need -- or two real searches have "
     "already turned up nothing further -- finalize now instead.\n\n"
-    "To finalize, respond with ONLY the final JSON object -- exactly the "
+    "To finalize, after your thinking respond with ONLY the final JSON object -- exactly the "
     "three fields question, answer, and evidence_ids, no other text. Cite "
     "YOUR CURRENT-SESSION cN id (the same one you silently chose and committed to "
     "before your first search -- never a different current id, never "
@@ -394,7 +399,12 @@ MULTIHOP_COMPOSE_AFTER_SEARCH = (
     "answer item unless that exact phrase is the specific value (for "
     "example, the cited turn's real content is \"still searching for a "
     "place to open my dance studio\": the item is that search, not the bare "
-    "words \"dance studio\"). Every item in your answer must come from "
+    "words \"dance studio\"). Each item is a SHORT name of one instance "
+    "(usually 1-4 words: a place, activity, event, person or thing), never a "
+    "sentence and never a description of a photo; do not turn a "
+    "\"[shared photo: ...]\" caption into items, and never repeat an item. The "
+    "list is finished as soon as every cited id has its one item -- close the "
+    "JSON right there. Every item in your answer must come from "
     "either your chosen current fact or a historical result actually "
     "returned by search -- do not add a detail that neither of those "
     "literally contains. If you search again instead, your only action in "
@@ -473,6 +483,54 @@ def multihop_search_interface_contract() -> str:
 # real, distinct instances found across both searches, matching the real
 # LoCoMo aggregation shape noted above instead of artificially discarding
 # a genuine third instance).
+# 2026-09-21: the examples below are rebuilt to match LIVE transcripts. The old
+# ones (2026-09-09..16) differed from reality in ways measured on 768 real
+# multi-hop rollouts: (1) they showed TWO searches, the second returning
+# "no results" -- real rollouts make one search in 757/768 and dense retrieval
+# always returns the top-k, so "no results" never occurs; (2) each search
+# returned 1-2 results and the example cited ALL of them, while a real search
+# returns 12-16 results (mean 15.7) of which few qualify -- consistent with real
+# outputs that cite 15-16 ids or repeat ids in `evidence_ids`; (3) thinking: the
+# prompt ended with /no_think, so 98.7% of real trajectories had EMPTY think
+# blocks -- no reasoning about which of ~16 hits qualify before writing the
+# JSON. Thinking is now ON (user direction 2026-09-21: never /no_think); nothing
+# enforces it (no grammar, no reward term) -- the examples and the post-search
+# message invite it. The transcript shape is copied from a real raw_response
+# (think, search, <information> list, assistant turn, think, JSON).
+# The "assistant" word that appears in decoded logs after </information> is the
+# role header <|im_start|>assistant (a special token stripped at decode time); the
+# model is fed that header, but it is not text, so the example must not show it.
+_DEMO_AFTER_INFORMATION = "\n\n"
+
+
+def _demo_think(text: str) -> str:
+    return "<think>\n" + text.strip() + "\n</think>\n\n"
+
+
+def _demo_results(rows) -> str:
+    """Render search hits exactly like a live <information> block."""
+    payload = [
+        {"id": i, "fact": fact, "timestamps": [ts], "history": []}
+        for i, fact, ts in rows
+    ]
+    return "<information>\n" + json.dumps(payload) + "\n</information>"
+
+
+def _demo_transcript(
+    session: str, think_before: str, query: str, rows, think_after: str,
+    final_json: str,
+) -> str:
+    return (
+        session + "\n\n"
+        + _demo_think(think_before)
+        + "<search>" + query + "</search>"
+        + _demo_results(rows)
+        + _DEMO_AFTER_INFORMATION
+        + _demo_think(think_after)
+        + final_json
+    )
+
+
 MULTIHOP_SEARCH_DEMO_USER = (
     "CURRENT SESSION (choose one concrete current fact to investigate):\n"
     "[c1 | timestamp=19 February 2024] Dana: Just got back from another "
@@ -483,54 +541,43 @@ MULTIHOP_SEARCH_DEMO_USER = (
     "Choose one answer-bearing current fact, then search for a distinct "
     "earlier instance in the same narrow category."
 )
-MULTIHOP_SEARCH_DEMO_ASSISTANT_QUERY = (
-    "<search>Dana camping trip location</search>"
+# Twelve hits, ranked by similarity: only m58 and m61 each state a DIFFERENT
+# camping trip. The rest are the usual near-misses (same topic but no trip,
+# another speaker, gear, a plan, a photo caption of a hike, unrelated chatter).
+MULTIHOP_SEARCH_DEMO_ROWS = [
+    ("m92", "Dana: Tried a new recipe for campfire chili at home, turned out great.", "20 January 2024"),
+    ("m58", "Dana: We hiked up into the mountains this weekend and camped near the summit -- incredible views.", "3 September 2023"),
+    ("m14", "Odile: We should plan a camping weekend soon, Dana!", "2 December 2023"),
+    ("m21", "Dana: Picked up a new sleeping bag online, hoping to use it this spring.", "15 January 2024"),
+    ("m85", "Dana: Can't decide between a kayak and a canoe for the lake next summer.", "30 January 2024"),
+    ("m61", "Dana: Set up camp in the forest behind my cousin's place, way more bugs than I expected!", "11 November 2023"),
+    ("m33", "Dana: Sharing a pic from the trail. [shared photo: a wooden sign that says Riverside Trail]", "6 October 2023"),
+    ("m70", "Dana: Started a book about survival skills, super interesting so far.", "12 December 2023"),
+    ("m77", "Odile: Thanks for the trail recommendation, Dana, I'll check it out.", "7 October 2023"),
+    ("m9", "Dana: Work has been slammed this quarter, barely any time to breathe.", "8 January 2024"),
+    ("m44", "Dana: Weekend was all errands and laundry, nothing exciting.", "25 November 2023"),
+    ("m52", "Dana: My cousin's birthday dinner was so fun, the whole family came over.", "10 November 2023"),
+]
+MULTIHOP_SEARCH_DEMO_THINK_BEFORE = (
+    "I will use c1 (Dana camped by the lake). The category is the places Dana has "
+    "gone camping, so I will search for other camping trips."
 )
-# 2026-09-09: the demo's tool-result ids were originally "demo-m4"/"demo-m5"
-# -- prefixed so they could never collide with a real per-dialog id. This
-# backfired: real trajectories showed the model copying "demo-mN" LITERALLY
-# into its own evidence_ids as if that prefix were part of the citation
-# syntax, not an artifact of this one unrelated example -- 24/176 real
-# multi_hop candidates across three concurrent runs (13.6%) cited a
-# "demo-"-prefixed id. Real per-dialog ids are always freshly assigned
-# every dialog (m1..mJ, then mJ+1..) with no relationship to this demo's
-# own numbering, so an ordinary large mN (m58/m61) is exactly as
-# collision-safe and does not look like a reusable template.
-MULTIHOP_SEARCH_DEMO_TOOL = json.dumps({
-    "result": [
-        {
-            "id": "m58",
-            "fact": "Dana: We hiked up into the mountains this weekend and camped near the summit -- incredible views.",
-            "timestamps": ["3 September 2023"],
-            "history": [],
-        },
-        {
-            "id": "m61",
-            "fact": "Dana: Set up camp in the forest behind my cousin's place, way more bugs than I expected!",
-            "timestamps": ["11 November 2023"],
-            "history": [],
-        },
-    ]
-})
-MULTIHOP_SEARCH_DEMO_ASSISTANT_FOLLOWUP = (
-    "<search>Dana outdoor trip weekend getaway</search>"
+MULTIHOP_SEARCH_DEMO_THINK_AFTER = (
+    "Going through the hits. m92: campfire chili made at home, not a trip. m58: "
+    "camped near a mountain summit, a different trip -> mountains. m14: Odile "
+    "suggesting a trip, not Dana's trip. m21: a sleeping bag, gear. m85: a kayak "
+    "vs canoe plan, not a trip. m61: camped in the forest behind her cousin's "
+    "place, a different trip -> forest. m33: a photo caption of a hiking sign, "
+    "hiking not camping. m70, m77, m9, m44, m52: unrelated. Only m58 and m61 are "
+    "distinct camping trips besides c1 (lake). I will cite c1, m58 and m61 once "
+    "each and stop there."
 )
-MULTIHOP_SEARCH_DEMO_TOOL_2 = json.dumps({"result": "no results"})
+MULTIHOP_SEARCH_DEMO_ASSISTANT_QUERY = "<search>Dana camping trip location</search>"
 MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER = (
     '{"question":"Where has Dana gone camping?","answer":"lake, mountains, forest",'
     '"evidence_ids":["c1","m58","m61"]}'
 )
 
-# 2026-09-09: this whole demo, until now, showed exactly one trajectory
-# shape -- search, refine, find something good, cite it -- and NEVER once
-# showed abstention as a legitimate outcome. Written instructions describe
-# abstention repeatedly, but the model had never been SHOWN it; an
-# in-context example the model can imitate carries more behavioral weight
-# than a written rule. Real data showed the model fabricating plausible-
-# but-never-returned ids rather than abstaining after two genuinely
-# unhelpful searches -- exactly the gap a success-only demo would produce.
-# This second demo scenario shows the other legitimate ending: two real
-# searches, neither connects, so it abstains.
 MULTIHOP_SEARCH_DEMO2_USER = (
     "CURRENT SESSION (choose one concrete current fact to investigate):\n"
     "[c1 | timestamp=2 June 2023] Priya: I made a new vase this week -- "
@@ -540,81 +587,68 @@ MULTIHOP_SEARCH_DEMO2_USER = (
     "Choose one answer-bearing current fact, then search for a distinct "
     "earlier instance in the same narrow category."
 )
-MULTIHOP_SEARCH_DEMO2_ASSISTANT_QUERY = (
-    "<search>Priya hobby craft interest</search>"
+# Twelve hits and NONE is an earlier instance of making pottery: interest,
+# someone else's suggestion, a documentary, unrelated chatter. Abstaining is right.
+MULTIHOP_SEARCH_DEMO2_ROWS = [
+    ("m17", "Priya: Work's been slow this month, could use a change of pace.", "14 August 2022"),
+    ("m30", "Priya: I love the look of hand-thrown mugs, saw some beautiful ones at the market.", "3 September 2022"),
+    ("m41", "Marek: Priya, you should try a pottery class sometime!", "20 October 2022"),
+    ("m52", "Priya: Watched a documentary about ceramics last night, fascinating history.", "5 November 2022"),
+    ("m63", "Priya: Been trying to find a hobby that helps me unwind after work.", "12 December 2022"),
+    ("m74", "Priya: My sister just started painting classes, she loves them.", "9 January 2023"),
+    ("m85", "Priya: Bought a new lamp for the living room, it looks great.", "2 February 2023"),
+    ("m96", "Priya: Not much going on, just work and errands this week.", "14 March 2023"),
+    ("m108", "Priya: The garden is finally blooming, so relaxing to sit out there.", "1 April 2023"),
+    ("m119", "Marek: Sounds like you'd enjoy a craft fair, Priya.", "18 April 2023"),
+    ("m130", "Priya: Thinking about signing up for a yoga class soon.", "2 May 2023"),
+    ("m141", "Priya: Made dinner with my mom, it was a lovely evening.", "21 May 2023"),
+]
+MULTIHOP_SEARCH_DEMO2_THINK_BEFORE = (
+    "I will use c1 (Priya made a vase). The category is earlier times Priya made "
+    "pottery, so I will search for that."
 )
-MULTIHOP_SEARCH_DEMO2_TOOL = json.dumps({
-    "result": [{
-        "id": "m17",
-        "fact": "Priya: Work's been slow this month, could use a change of pace.",
-        "timestamps": ["14 August 2022"],
-        "history": [],
-    }]
-})
-MULTIHOP_SEARCH_DEMO2_ASSISTANT_FOLLOWUP = (
-    "<search>Priya painting drawing craft hobby</search>"
+MULTIHOP_SEARCH_DEMO2_THINK_AFTER = (
+    "Going through the hits. m30: she admires hand-thrown mugs, an interest and "
+    "not a time she made pottery. m41: Marek suggests a class, not her own instance. "
+    "m52: a documentary about ceramics, topic only. m74: her sister's painting. "
+    "The rest are unrelated chatter. None is a distinct earlier instance of "
+    "Priya making pottery, so there is no genuine connection and I will abstain."
 )
-MULTIHOP_SEARCH_DEMO2_TOOL_2 = json.dumps({"result": "no results"})
+MULTIHOP_SEARCH_DEMO2_ASSISTANT_QUERY = "<search>Priya pottery ceramics hobby</search>"
 MULTIHOP_SEARCH_DEMO2_ASSISTANT_ABSTAIN = (
     '{"question":"","answer":"","evidence_ids":[]}'
 )
 
-
-# 2026-09-16: the two demos below used to be rendered as 16 separate chat
-# messages (user/assistant/tool, repeated) ahead of the live task -- 18
-# messages total in the full conversation, only the last of which was the
-# model's real work. Per explicit user direction ("they should be
-# incontext examples in the system prompt!!"), both are now rendered as
-# plain text inside the SYSTEM message instead of simulated conversation
-# turns, cutting the live conversation to 2 messages (system, live task).
-# This is a genuinely different, separately-tested change from the
-# reminder/role-identity fixes above -- see this file's and
-# sglang_rollout.py's other 2026-09-16 comments for those; kept as its own
-# change so its effect on real search behavior can be measured on its own,
-# not conflated with the other two. The exact tag syntax (<think>,
-# <search>, <information>, the final JSON) is preserved verbatim so the
-# model still sees precisely what shape to imitate -- only the message
-# envelope changed, not the demonstrated content. <information> blocks
-# render just the "result" payload, matching exactly how a real tool
-# response appears in a live trajectory (QuarkChatTemplate.apply_chat_
-# template extracts the same "result" key -- see chat_template.py).
-def _demo_information_block(tool_json: str) -> str:
-    payload = json.loads(tool_json).get("result", "")
-    return "<information>\n" + json.dumps(payload) + "\n</information>"
-
-
 MULTIHOP_SEARCH_INCONTEXT_EXAMPLES = (
     "TEACHING EXAMPLES -- read this section as instructional material, not as "
     "something that already happened in this conversation or as a record you "
-    "are continuing. These two fictional, unrelated example conversations "
-    "exist ONLY to show you the correct turn-by-turn shape of using the "
-    "search tool: search, read a real result, decide whether "
-    "to search again, then respond. Both examples end successfully and both "
-    "demonstrate CORRECT behavior -- Example 1 (a real connection found) and "
-    "Example 2 (honest abstention after two real searches find nothing) are "
-    "equally good outcomes, not a right answer and a wrong one; neither is a "
-    "failure, a warning, or a reason to hesitate. Your own live task below "
-    "requires the exact same behavior: you must actually call the search "
-    "tool yourself, the same way both examples do -- reading these examples "
-    "is not a substitute for searching, and nothing here should make you "
-    "less willing to search. Never reuse their person names, events, query "
-    "text, or ids (c1, c2, m58, m61, m17, ...) in your own answer; those "
-    "belong only to these fictional examples.\n\n"
-    "EXAMPLE 1 -- a real connection found by search:\n"
-    + MULTIHOP_SEARCH_DEMO_USER + "\n"
-    + MULTIHOP_SEARCH_DEMO_ASSISTANT_QUERY + "\n"
-    + _demo_information_block(MULTIHOP_SEARCH_DEMO_TOOL) + "\n"
-    + MULTIHOP_SEARCH_DEMO_ASSISTANT_FOLLOWUP + "\n"
-    + _demo_information_block(MULTIHOP_SEARCH_DEMO_TOOL_2) + "\n"
-    + MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER + "\n\n"
-    "EXAMPLE 2 -- genuine abstention after two real searches connect to "
-    "nothing (an equally legitimate outcome, not a failure case):\n"
-    + MULTIHOP_SEARCH_DEMO2_USER + "\n"
-    + MULTIHOP_SEARCH_DEMO2_ASSISTANT_QUERY + "\n"
-    + _demo_information_block(MULTIHOP_SEARCH_DEMO2_TOOL) + "\n"
-    + MULTIHOP_SEARCH_DEMO2_ASSISTANT_FOLLOWUP + "\n"
-    + _demo_information_block(MULTIHOP_SEARCH_DEMO2_TOOL_2) + "\n"
-    + MULTIHOP_SEARCH_DEMO2_ASSISTANT_ABSTAIN
+    "are continuing. These two fictional, unrelated example transcripts show "
+    "exactly what a real attempt looks like: you receive the current session, "
+    "you think briefly and make ONE search, the search returns about a dozen or "
+    "more results, you think through which of them qualify, and you then write "
+    "the final JSON. Most returned results do NOT qualify "
+    "-- they share the topic but are not a distinct instance of it (another "
+    "speaker, a plan, gear, a photo caption, unrelated chatter) -- so you cite "
+    "only the few that genuinely qualify, each id once, never everything "
+    "returned. Both examples end successfully and both demonstrate CORRECT "
+    "behavior -- Example 1 (a real connection found) and Example 2 (honest "
+    "abstention because no result is a distinct earlier instance) are equally "
+    "good outcomes. Your own live task below requires you to actually call the "
+    "search tool yourself; reading these examples is not a substitute for "
+    "searching. Never reuse their person names, events, query text, or ids in "
+    "your own answer; those belong only to these fictional examples.\n\n"
+    "EXAMPLE 1 -- 12 results returned, 2 qualify:\n"
+    + _demo_transcript(
+        MULTIHOP_SEARCH_DEMO_USER, MULTIHOP_SEARCH_DEMO_THINK_BEFORE,
+        "Dana camping trip location", MULTIHOP_SEARCH_DEMO_ROWS,
+        MULTIHOP_SEARCH_DEMO_THINK_AFTER, MULTIHOP_SEARCH_DEMO_ASSISTANT_ANSWER,
+    ) + "\n\n"
+    "EXAMPLE 2 -- 12 results returned, none qualifies, so abstain:\n"
+    + _demo_transcript(
+        MULTIHOP_SEARCH_DEMO2_USER, MULTIHOP_SEARCH_DEMO2_THINK_BEFORE,
+        "Priya pottery ceramics hobby", MULTIHOP_SEARCH_DEMO2_ROWS,
+        MULTIHOP_SEARCH_DEMO2_THINK_AFTER, MULTIHOP_SEARCH_DEMO2_ASSISTANT_ABSTAIN,
+    )
     + "\n\nEnd of teaching examples -- those were illustrations, not real prior "
     "turns. Everything below is your own real, live task: search first, the "
     "same way the examples above did."
@@ -645,8 +679,7 @@ def multihop_search_messages(system_prompt: str, task_prompt: str) -> List[dict]
             + MULTIHOP_COMPOSE_AFTER_SEARCH
             + "\n\n" + MULTIHOP_SEARCH_INCONTEXT_EXAMPLES
             + "\n\n" + live_rules
-            + "\n\n" + _MULTIHOP_SEARCH_FIRST_REMINDER
-            + "\n\n/no_think",
+            + "\n\n" + _MULTIHOP_SEARCH_FIRST_REMINDER,
         },
         {"role": "user", "content": task_prompt},
     ]

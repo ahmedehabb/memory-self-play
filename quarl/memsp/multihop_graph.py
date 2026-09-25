@@ -476,7 +476,7 @@ semantic_category_aggregation graph, not merely as a style to avoid when a clean
 question with more than one such clause, or more than one "and" joining full clauses rather than
 joining items inside a single list, is a stapling failure regardless of how many nodes the graph has
 -- so is a technically-one-sentence question that still reads as a clause dump. When two or more
-nodes share one subject, name that subject once, not once per node ("Maria, John, and John" is a
+nodes share one subject, name that subject once, not once per node ("Odile, Rafi, and Rafi" is a
 bug, not a list). Do not collapse the graph into a generic request for
 "things", "events", or "activities", and do not invent a relationship between non-adjacent nodes.
 Recording timestamps are deliberately withheld because they are not event times. Use the graph's

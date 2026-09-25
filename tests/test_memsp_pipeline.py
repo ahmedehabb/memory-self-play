@@ -15,7 +15,7 @@ from quarl.memsp.live_proposer import (
 )
 from quarl.memsp.stage2_prompts import (
     WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA,
-    WRITER_OPS_TEMPLATE,
+    WRITER_OPS_TEMPLATE, WRITER_STATIC_RULES,
     apply_ops_locally,
     attach_provenance, canonicalize_relative_date, drop_invalid_target_ops,
     entry_to_add_seed_op,
@@ -36,10 +36,10 @@ from examples.memsp.build_stage2_dataset import valid_learning_target
 from quarl.memsp.question_factory import sample_spans
 from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
-    SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER,
-    SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP,
-    SOLVER_SEARCH_DEMO_TOOL,
-    SOLVER_SEARCH_DEMO_TOOL_2,
+    SOLVER_SEARCH_DEMO_A_ANSWER,
+    SOLVER_SEARCH_DEMO_B_ANSWER,
+    SOLVER_SEARCH_DEMO_B_ROWS_1,
+    SOLVER_SEARCH_DEMO_B_ROWS_2,
     _gate_answer_scores,
     _parse_candidate_verdict,
     _parse_question_quality_verdict,
@@ -1491,33 +1491,33 @@ def test_solver_search_demo_is_chat_history_not_injected_generation():
     assert "not as something that already happened" in system
     assert "LIVE-TASK BOUNDARY" in system
     assert "Never reuse its person" in system
-    assert json.loads(SOLVER_SEARCH_DEMO_TOOL)["result"][0]["id"] == "demo-m1"
-    assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["id"] == "demo-m2"
-    assert json.loads(SOLVER_SEARCH_DEMO_TOOL_2)["result"][0]["fact"] == (
-        "Nia learned violin"
-    )
-    assert "<search>Nia instruments learned</search>" in (
-        SOLVER_SEARCH_DEMO_ASSISTANT_FOLLOWUP
-    )
-    synthesis = SOLVER_SEARCH_DEMO_ASSISTANT_ANSWER
-    # 2026-09-18: restored real post-search reflection to every demo turn
-    # (query, follow-up, and final answer) -- the prior bare-tags-only demo
-    # (no <think> content anywhere) was found to be exactly what the model
-    # was imitating in real failures: an empty <think> block immediately
-    # followed by the next tag, including a missing </think> before the
-    # final <answer> when force-redirected by the search-budget-exhausted
-    # path. Each demo turn now shows a real, closed think block ending in
-    # "no further search needed" before answering.
-    assert synthesis.startswith("<think>")
-    assert "</think>\n<answer>" in synthesis
-    assert (
-        "<answer>the Friday before 17 December 2022; piano and violin</answer>"
-        in synthesis
-    )
+    # 2026-09-21: two examples with realistic hit lists (real solver searches
+    # return ~18 hits): (1) one search suffices; (2) the first search leaves the
+    # instruments unanswered, so a second, differently worded search is needed
+    # and the answer combines a hit from each list.
+    rows1 = {r[0]: r for r in SOLVER_SEARCH_DEMO_B_ROWS_1}
+    rows2 = {r[0]: r for r in SOLVER_SEARCH_DEMO_B_ROWS_2}
+    assert len(rows1) >= 12 and len(rows2) >= 12
+    assert "16 December 2022" in rows1["m87"][1]
+    assert not any("violin" in r[1] for r in rows1.values())  # 1st search lacks part 2
+    assert rows2["m33"][1] == "Nia learned violin"
+    assert not any("retreat" in r[1] and "Friday" in r[1] for r in rows2.values())
+    assert "EXAMPLE 1" in system and "EXAMPLE 2" in system
+    assert "assistant\n<think>" not in system  # role header is not example text
+    assert SOLVER_SEARCH_DEMO_A_ANSWER == "<answer>Juniper</answer>"
+    synthesis = SOLVER_SEARCH_DEMO_B_ANSWER
+    # 2026-09-18: every demo think block carries real reflection (bare/empty
+    # <think> skeletons were being imitated as empty thinks). The final block
+    # must be closed and directly followed by the answer.
+    assert "no further search is needed.\n</think>\n" + synthesis in system
+    assert "no further search is needed.\n</think>\n<answer>Juniper" not in system
+    assert "<answer>Juniper</answer>" in system
+    assert "<think>\n</think>" not in system  # no empty think skeletons anywhere
     # The demo's own content (including the restored reflection text) lives
     # in the system message now, not a trailing chat-history message before
     # the live task.
-    assert "Evidence synthesis:" in system
+    assert "Going through the hits." in system
+    assert "Going through the new hits." in system
     assert "ACTUAL SEARCH TASK" not in system
 
 
@@ -1534,7 +1534,8 @@ def test_live_tool_response_matches_assistant_turn_after_tool():
         {"role": "system", "content": "solver system"},
         {"role": "user", "content": "ACTUAL SEARCH TASK"},
         {"role": "assistant", "content": "<search>Nia instruments learned</search>"},
-        {"role": "tool", "content": SOLVER_SEARCH_DEMO_TOOL_2},
+        {"role": "tool", "content": json.dumps({"result": [
+            {"id": "m1", "fact": "x", "timestamps": ["t"], "history": []}]})},
     ]
     previous = QuarkChatTemplate.get_current_template()
     try:
@@ -1548,9 +1549,10 @@ def test_live_tool_response_matches_assistant_turn_after_tool():
     first_result_end = rendered.index("</information>") + len("</information>")
     continuation = rendered[first_result_end:]
     assistant_marker = QuarkChatTemplate.TEMPLATES["qwen3_think"]["assist_prefix"]
-    assert continuation.lstrip().startswith(assistant_marker)
+    # Qwen closes the tool-result user turn before opening the next assistant.
+    assert continuation == "<|im_end|>\n" + assistant_marker
     # No injected/prefilled reasoning after the real tool response.
-    assert continuation.strip() == assistant_marker.strip()
+    assert not continuation.endswith("<think>")
 
 
 def test_candidate_gate_rows_judge_meaning_without_search_or_injected_thinking():
@@ -2969,6 +2971,14 @@ def test_writer_update_guidance_text_always_trusts_content():
     assert "mechanically restricted" not in text
 
 
+def test_writer_static_rules_do_not_contradict_update_guidance():
+    rules = " ".join(WRITER_STATIC_RULES.lower().split())
+    assert "moved on, that is an update of that entry" in rules
+    assert "normal state change or contradiction is an update" in rules
+    assert "record the new state as a new fact" not in rules
+    assert "change or contradiction still uses a new add" not in rules
+
+
 def test_correction_update_no_longer_requires_same_relation():
     # 2026-09-16: the mechanical same-relation/same-event structural check
     # was removed entirely along with the restricted UPDATE mode -- content
@@ -4131,3 +4141,57 @@ def test_rejected_transaction_reports_no_committed_history_eviction():
     assert stats["history_evicted_versions"] == 0
     assert stats["history_evicted_source_spans"] == 0
     assert stats["history_evicted_span_ids"] == []
+
+
+def test_qwen3_think_uses_native_system_and_user_turn_boundaries():
+    from quarl.utils.chat_template import QuarkChatTemplate as Q
+
+    msgs = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "USR"}]
+    previous = Q.get_current_template()
+    try:
+        Q.set_template("qwen3_think")
+        rendered = Q.apply_chat_template(msgs, add_generation_prompt=True)
+    finally:
+        Q.set_template(previous)
+    assert rendered == (
+        "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\nUSR<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+def test_qwen3_think_gives_search_results_their_own_native_user_turn():
+    from quarl.utils.chat_template import QuarkChatTemplate as Q
+
+    msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "USR"},
+        {"role": "assistant", "content": "<search>q</search>"},
+        {"role": "tool", "content": json.dumps({"result": [{"id": "m1", "fact": "x"}]})},
+    ]
+    previous = Q.get_current_template()
+    try:
+        Q.set_template("qwen3_think")
+        rendered = Q.apply_chat_template(msgs, add_generation_prompt=True)
+    finally:
+        Q.set_template(previous)
+    # Every turn closed; the tool result is a user turn (native Qwen3 layout),
+    # our <search>/<information> tags kept.
+    assert rendered == (
+        "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\nUSR<|im_end|>\n"
+        "<|im_start|>assistant\n<search>q</search>"
+        "<|im_end|>\n<|im_start|>user\n<information>\n"
+        '[{"id": "m1", "fact": "x"}]</information><|im_end|>\n'
+        "<|im_start|>assistant\n"
+    )
+
+
+def test_parsers_accept_decoded_text_of_both_turn_layouts():
+    from quarl.memsp.scoring import extract_answer, extract_multihop_candidate_json
+
+    info = '[{"id": "m1", "fact": "x"}]'
+    legacy = f"<search>q</search><information>\n{info}\n</information>\n\nassistant\n<think>\n\n</think>\n\n"
+    native = f"<search>q</search>\nuser\n<information>\n{info}</information>\nassistant\n<think>\n\n</think>\n\n"
+    js = '{"question":"Q?","answer":"a","evidence_ids":["c1","m1"]}'
+    for text in (legacy, native):
+        assert extract_multihop_candidate_json(text + js) == js
+        assert extract_answer(text + "<answer>a</answer>") == "a"

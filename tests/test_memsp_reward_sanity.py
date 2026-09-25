@@ -1263,6 +1263,6 @@ def test_qprop_parse_failure_penalty_hits_unterminated_output_not_abstention():
         stub, _dp((3, 4)), cands, questions_per_mem, [[]], {}
     )
     assert float(vals[0, 3]) == pytest.approx(-0.3)
-    assert cands[0]["proposer_reward_reason"] == "parse_failure_unterminated"
+    assert cands[0]["proposer_reward_reason"] == "parse_failure_contract"
     assert float(vals[1, 3]) == pytest.approx(0.0)
     assert float(vals[2, 3]) == pytest.approx(0.0)

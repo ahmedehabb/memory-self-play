@@ -222,8 +222,6 @@ export MAX_SEARCH_CALLS=3
 # (memsp_ray_trainer.py) instead of ranking. Still open: prefix refresh
 # still decodes at temperature=0.0 when challenger_attempts==1, vs the
 # trainable writer's sampled rollouts.
-export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
-export SOLVER_REASON_ONLY_AFTER_SEARCH=1
 # train_s4_scratch.sh's own default is console,tensorboard,wandb -- unlike
 # the smoke gate (which deliberately forces console-only for throwaway
 # 1-step runs), a real training arm should keep that default so it actually

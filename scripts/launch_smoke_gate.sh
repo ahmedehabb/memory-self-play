@@ -146,8 +146,6 @@ export MAX_SEARCH_CALLS=3
 # match what a real arm uses" -- train_s4_scratch.sh's own default
 # (bootstrap_max_attempts=3, challenger_attempts=1) already is what a real
 # arm uses now, so this smoke gate needs no override to stay meaningful.
-export SOLVER_REQUIRE_POST_SEARCH_REASONING=1
-export SOLVER_REASON_ONLY_AFTER_SEARCH=1
 # 2026-09-19: was console-only; wandb on by default so smoke runs are tracked
 # alongside real arms (project memsp). Override LOGGER=console to disable.
 export LOGGER=${LOGGER:-console,tensorboard,wandb}
@@ -162,7 +160,6 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \
     memsp.m7.parse_failure_penalty="${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}" \
-    memsp.m7.format_quality_rules="${FORMAT_QUALITY_RULES:-true}" \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
     memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \

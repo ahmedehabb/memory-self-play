@@ -68,9 +68,12 @@ class QuarkChatTemplate:
             "add_think_after_tool": True,
         },
         "qwen3_think": {
-            # Qwen3 native thinking mode, matching its default template
-            # (identical structurally to "qwen2p5" below -- named separately
-            # for clarity in launch commands/logs). The resulting
+            # Qwen3 native thinking mode and native ChatML turn boundaries.
+            # Search still uses this project's <search>/<information>
+            # protocol, but the assistant search turn is closed, the masked
+            # search result is a user turn, and generation resumes in a fresh
+            # assistant turn, exactly like Qwen3's native tool-response flow.
+            # The resulting
             # <think>...reasoning...</think> preamble
             # would break parse_ops()/parse_candidate()'s strict single-JSON-
             # payload contract; callers must strip it before parsing (see
@@ -90,9 +93,10 @@ class QuarkChatTemplate:
             "search_suffix": "</search>",
             "answer_prefix": "<answer>",
             "answer_suffix": "</answer>",
-            "search_result_prefix": "\n<information>\n",
-            "search_result_suffix": "</information>\n\n",
+            "search_result_prefix": "<|im_end|>\n<|im_start|>user\n<information>\n",
+            "search_result_suffix": "</information><|im_end|>\n",
             "add_think_after_tool": True,
+            "turn_end": "<|im_end|>\n",
         },
         "R-Search": {
             "system_prefix": "<|im_start|>system\n",
@@ -164,6 +168,10 @@ class QuarkChatTemplate:
         cls.search_result_prefix = config["search_result_prefix"]
         cls.search_result_suffix = config["search_result_suffix"]
         cls.add_think_after_tool = config["add_think_after_tool"]
+        # Optional turn terminator appended after system/user content. Empty for
+        # every historical template (they never closed those turns); the
+        # "_closed" variants use Qwen3's native "<|im_end|>\n".
+        cls.turn_end = config.get("turn_end", "")
 
     @classmethod
     def get_available_templates(cls):
@@ -181,13 +189,13 @@ class QuarkChatTemplate:
         for i, msg in enumerate(messages):
 
             if msg["role"] == "system":
-                prompt += cls.system_prefix + msg["content"]
+                prompt += cls.system_prefix + msg["content"] + cls.turn_end
 
             elif msg["role"] == "function":
                 prompt += cls.tool_prefix + msg["content"]
 
             elif msg["role"] == "user":
-                prompt += cls.user_prefix + msg["content"]
+                prompt += cls.user_prefix + msg["content"] + cls.turn_end
 
             elif msg["role"] == "assistant":
                 # A tool response closes its turn. Runtime continuation starts
