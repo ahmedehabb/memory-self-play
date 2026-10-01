@@ -37,7 +37,7 @@ def test_writer_ops_reject_unknown_fields_and_server_charges_authored_text_only(
     _, status = parse_ops(extra, return_diagnostics=True)
     assert not status["contract_valid"]
     assert "event_time" not in writer_output_contract_text()
-    assert "EXAMPLE 7" not in writer_ops_messages("task")[0]["content"]
+    assert "event_time" not in writer_ops_messages("task")[0]["content"]
     memory_server._stores.clear()
     client = TestClient(memory_server.app)
     op = attach_provenance({"op": "add", "text": "Ivo ran the half-marathon last Sunday",
@@ -56,11 +56,9 @@ def test_writer_ops_reject_unknown_fields_and_server_charges_authored_text_only(
     assert expected < memory_server.count_tokens(solver_view(stored))
 
 
-def test_reasserted_update_keeps_original_dates_and_pushes_no_history():
-    """2026-09-30: an UPDATE with unchanged fact text re-mentions, it does not re-date.
-    Real case: 'took her kids to a pottery workshop last Friday' said 15 July, re-asserted
-    verbatim on 13 September -> recorded_at must stay 15 July (else 'last Friday' resolves
-    to the wrong week). New spans are kept as extra provenance; changed text still merges."""
+def test_reasserted_update_is_applied_as_written_and_keeps_old_version():
+    """2026-10-01: an UPDATE that repeats the old text is applied as written (no silent
+    date-keeping no-op); the old version and its original date stay in history."""
     from quarl.memsp.stage2_prompts import merge_structured_entry
 
     old = {"id": "m34", "fact": "Melanie took her kids to a pottery workshop last Friday",
@@ -70,28 +68,9 @@ def test_reasserted_update_keeps_original_dates_and_pushes_no_history():
             "source_sessions": [{"session_id": "s16", "timestamp": "12:09 am on 13 September, 2023"}],
             "source_span_ids": ["s16:8"]}
     merged = merge_structured_entry(old, same)
-    assert merged["source_sessions"] == old["source_sessions"]
-    assert merged["source_span_ids"] == ["s8:2", "s16:8"]
-    assert merged["history"] == []
-    changed = dict(same, fact="Melanie took her kids to a second pottery workshop last Friday")
-    merged2 = merge_structured_entry(old, changed)
-    assert merged2["source_sessions"] == changed["source_sessions"]
-    assert len(merged2["history"]) == 1 and merged2["history"][0]["fact"] == old["fact"]
+    assert merged["source_sessions"] == same["source_sessions"]
+    assert [(h["fact"], h["source_sessions"], h["status"]) for h in merged["history"]] == [
+        (old["fact"], old["source_sessions"], "superseded"),
+    ]
 
 
-def test_update_naming_only_other_people_is_a_wrong_target():
-    """2026-09-30: an UPDATE whose fact names none of the people the current fact names is
-    preserved as a separate ADD (the server path), never merged over the old fact."""
-    from quarl.memsp.stage2_prompts import validate_update
-
-    old = {"id": "m10", "fact": "Caroline felt accepted through the LGBTQ support group",
-           "source_sessions": [], "source_span_ids": ["s1:7"], "history": []}
-    ok, reason = validate_update(old, {"op": "update", "id": "m10",
-                                       "fact": "Melanie plans to swim with the kids", "source_span_ids": ["s8:34"]})
-    assert (ok, reason) == (False, "subject_mismatch")
-    ok, reason = validate_update(old, {"op": "update", "id": "m10",
-                                       "fact": "Caroline now leads the LGBTQ support group she joined", "source_span_ids": ["s9:1"]})
-    assert ok and reason == "trusted_content_update"
-    # facts without any name on one side are not judged
-    ok, _ = validate_update(old, {"op": "update", "id": "m10", "fact": "She now leads the group", "source_span_ids": ["s9:1"]})
-    assert ok

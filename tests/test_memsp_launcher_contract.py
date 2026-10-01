@@ -335,7 +335,7 @@ def test_zero_shot_eval_reuses_current_role_protocols():
     assert "writer_review_messages(" not in evaluator
     assert 'draft_ops, draft_diagnostics, "normal_policy"' in evaluator
     assert 'p.add_argument("--source-ledger-topk", type=int, default=4' in evaluator
-    assert 'include_bound_question_query=True' in evaluator
+    assert 'include_bound_question_query' not in evaluator
 
 
 def test_actor_lr_warmup_is_launch_controlled():

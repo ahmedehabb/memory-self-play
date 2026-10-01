@@ -53,7 +53,6 @@ from quarl.memsp.stage2_prompts import (
     WRITER_OPS_JSON_SCHEMA,
     WRITER_OPS_TEMPLATE,
     parse_ops,
-    validate_update,
 )
 from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
@@ -63,27 +62,6 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
 
 
 REPO = Path(__file__).resolve().parents[1]
-
-
-def test_writer_update_gate_has_no_semantic_word_tables():
-    # 2026-09-16: validate_update's old restricted mode (a hand-written
-    # numeric-frame/stopword heuristic gating which content was trusted)
-    # was removed entirely, not just defaulted off -- content is always
-    # trusted now (see its docstring). No case below is ever rejected on
-    # semantic grounds any more; this pins that no semantic word table
-    # crept back in to gate any of them.
-    assert validate_update(
-        {"id": "m1", "fact": "Alice is 34"},
-        {"op": "update", "id": "m1", "fact": "Alice is 35"},
-    ) == (True, "trusted_content_update")
-    assert validate_update(
-        {"id": "m1", "fact": "Dave opened his car maintenance shop"},
-        {"op": "update", "id": "m1", "fact": "Dave opened his car maintenance shop last week"},
-    ) == (True, "trusted_content_update")
-    assert validate_update(
-        {"id": "m1", "fact": "Jolene shared a photo of dinner"},
-        {"op": "update", "id": "m1", "fact": "Jolene shared a photo of a notepad"},
-    ) == (True, "trusted_content_update")
 
 
 def test_stage4_default_training_and_validation_conversations_are_disjoint():

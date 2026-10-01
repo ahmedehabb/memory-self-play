@@ -272,9 +272,6 @@ class MemorySearchTool(_MemoryToolBase):
         self.min_score = float(config.get("min_score", 0.0))
         self.dense_query_prefix = str(config.get("dense_query_prefix", ""))
         self.dense_weight = float(config.get("dense_weight", 0.5))
-        self.include_bound_question_query = bool(
-            config.get("include_bound_question_query", False)
-        )
         self.max_search_calls = int(config.get("max_search_calls", 3))
         if self.topk < 1:
             raise ValueError("topk must be at least 1")
@@ -392,6 +389,9 @@ class MemorySearchTool(_MemoryToolBase):
 
         cleaned, normalized_this_call = [], set()
         invalid, duplicates, too_long = 0, 0, 0
+        # 2026-10-01: every query the tool does not run is reported back to the
+        # model with its reason (never dropped silently).
+        rejected_queries = []
         for query in query_list:
             query = str(query).strip()
             normalized = self._normalize_query(query)
@@ -401,6 +401,7 @@ class MemorySearchTool(_MemoryToolBase):
             ]
             if not content:
                 invalid += 1
+                rejected_queries.append({"query": query, "reason": "no content words"})
                 continue
             # Reject (never silently truncate or re-rank around) a query that
             # would exceed the memory server's dense encoder's architectural
@@ -416,53 +417,19 @@ class MemorySearchTool(_MemoryToolBase):
                 and self._query_token_count(dense_query) > self.max_query_tokens
             ):
                 too_long += 1
+                rejected_queries.append({"query": query, "reason": "too long"})
                 continue
             if (
                 normalized in normalized_this_call
                 or normalized in state["normalized_queries"]
             ):
                 duplicates += 1
+                rejected_queries.append({"query": query, "reason": "already searched"})
                 continue
             normalized_this_call.add(normalized)
             state["normalized_queries"].add(normalized)
             state.setdefault("query_history", []).append(query)
             cleaned.append(query)
-        bound_question_added = False
-        bound_question = str(state.get("bound_question") or "").strip()
-        if (
-            call_number == 1
-            and getattr(self, "include_bound_question_query", False)
-            and bound_question
-        ):
-            normalized = self._normalize_query(bound_question)
-            content = [
-                token.lower() for token in re.findall(r"\w+", bound_question)
-                if token.lower() not in self._stopwords
-            ]
-            dense_query = f"{self.dense_query_prefix}{bound_question}"
-            within_dense_limit = (
-                self._dense_tokenizer is None
-                or self._query_token_count(dense_query) <= self.max_query_tokens
-            )
-            if (
-                content
-                and within_dense_limit
-                and normalized not in normalized_this_call
-                and normalized not in state["normalized_queries"]
-            ):
-                normalized_this_call.add(normalized)
-                state["normalized_queries"].add(normalized)
-                state.setdefault("query_history", []).append(bound_question)
-                # The environment-added full question improves first-call
-                # recall, but it must not make a later model-authored facet
-                # query look redundant.  For example, after the environment
-                # adds "What are John and James' favorite games?", focused
-                # follow-ups for John and James independently are necessary,
-                # not wasteful.  Keep exact-string suppression via
-                # normalized_queries, but reserve semantic near-duplicate
-                # suppression for queries the model itself chose.
-                cleaned.append(bound_question)
-                bound_question_added = True
         if not cleaned:
             remaining = max(0, self.max_search_calls - call_number)
             if too_long:
@@ -595,7 +562,7 @@ class MemorySearchTool(_MemoryToolBase):
                 "result": result_text,
                 "search_calls_remaining": remaining,
                 "queries_executed": cleaned,
-                "bound_question_query_added": bound_question_added,
+                **({"queries_rejected": rejected_queries} if rejected_queries else {}),
                 **({
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
@@ -606,7 +573,6 @@ class MemorySearchTool(_MemoryToolBase):
             state["reward"].append(text.strip())
             return ToolResponse(text=text), 0.0, {
                 "query_count": len(query_list), "valid_queries": len(cleaned),
-                "bound_question_queries": int(bound_question_added),
                 "retrieval_topk": retrieval_topk,
                 "source_ledger_topk": source_ledger_topk,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,

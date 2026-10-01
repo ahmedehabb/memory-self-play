@@ -11,8 +11,6 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
     _combine_gate_a_verdict,
     accumulated_information_entries,
-    deduplicate_exact_memory_entries,
-    deduplicate_exact_writer_operations,
     parse_and_validate_writer_operations,
 )
 from examples.memsp.probe_stage4_gates_bc import (
@@ -410,61 +408,6 @@ def test_temporal_proposer_prompt_allows_supported_life_stage_granularity():
 
 
 
-def test_prefix_exact_operation_dedup_is_structural_and_provenance_safe():
-    repeated = {
-        "op": "add", "text": "Alice visited Rome",
-        "source_span_ids": ["s1:2"],
-    }
-    different_provenance = {
-        **repeated, "source_span_ids": ["s2:3"],
-    }
-    unique, dropped = deduplicate_exact_writer_operations([
-        repeated, dict(repeated), different_provenance,
-    ])
-
-    assert unique == [{
-        **repeated, "source_span_ids": ["s1:2", "s2:3"],
-    }]
-    assert dropped == 2
-
-    update = {
-        "op": "update", "id": "m4", "update_kind": "progression",
-        "text": "Alice visited Rome", "source_span_ids": ["s3:1"],
-    }
-    unique, dropped = deduplicate_exact_writer_operations([
-        update, different_provenance,
-    ])
-    assert unique == [{
-        **update, "source_span_ids": ["s3:1", "s2:3"],
-    }]
-    assert dropped == 1
-
-
-def test_prefix_exact_memory_dedup_keeps_earliest_id_and_all_evidence():
-    entries = [{
-        "id": "m2", "fact": "Alice likes tea",
-        "source_span_ids": ["s1:1"], "source_sessions": [{"session_id": "s1"}],
-        "history": [],
-    }, {
-        "id": "m9", "fact": "Alice likes tea",
-        "source_span_ids": ["s2:3"], "source_sessions": [{"session_id": "s2"}],
-        "history": [{"fact": "Alice was trying tea", "status": "superseded"}],
-    }]
-
-    unique, dropped = deduplicate_exact_memory_entries(entries)
-
-    assert dropped == 1
-    assert len(unique) == 1
-    assert unique[0]["id"] == "m2"
-    assert unique[0]["source_span_ids"] == ["s1:1", "s2:3"]
-    assert unique[0]["source_sessions"] == [
-        {"session_id": "s1"}, {"session_id": "s2"},
-    ]
-    assert unique[0]["history"] == [
-        {"fact": "Alice was trying tea", "status": "superseded"}
-    ]
-
-
 def test_prefix_candidate_contract_includes_provenance_and_edit_targets():
     unknown_span = json.dumps({
         "operations": [{"op": "add", "text": "Alice likes tea", "source_span_ids": ["s9:9"]}],
@@ -479,8 +422,7 @@ def test_prefix_candidate_contract_includes_provenance_and_edit_targets():
 
     hidden_target = json.dumps({
         "operations": [{
-            "op": "update", "id": "m2", "update_kind": "progression",
-            "text": "Alice now likes coffee", "source_span_ids": ["s1:1"],
+            "op": "update", "id": "m2", "text": "Alice now likes coffee", "source_span_ids": ["s1:1"],
         }],
     })
     _ops, diagnostics = parse_and_validate_writer_operations(
@@ -505,8 +447,7 @@ def test_prefix_refresh_uses_only_normal_policy_generation():
     draft = json.dumps({
         "operations": [
             {"op": "add", "text": "Alice likes tea", "source_span_ids": ["s1:1"]},
-            {"op": "update", "id": "", "update_kind": "progression",
-             "text": "invalid sibling", "source_span_ids": ["s1:1"]},
+            {"op": "update", "id": "", "text": "invalid sibling", "source_span_ids": ["s1:1"]},
         ],
     })
 

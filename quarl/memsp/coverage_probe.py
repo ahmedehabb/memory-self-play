@@ -20,7 +20,7 @@ from typing import List, Optional, Tuple
 
 COVERAGE_PROBE_SYSTEM = """You write one recall question about a single turn of a personal conversation.
 
-Given the turn (with its speaker and the session date), write ONE question that a reader could answer only by remembering this turn, and its exact short answer taken from the turn.
+Given the turn (with its speaker and the session date), write ONE question that a reader could answer only by remembering this turn, and its exact short answer taken from the turn. The previous turn, when shown, is context only: use it to resolve what "it", "this" or "that" in the turn refers to; never ask about the previous turn itself.
 - Ask about a DURABLE fact the turn states about a person's life: an event, state, preference, plan, relationship, possession, place, count, reason, or WHEN something happened (keep the turn's own time wording, e.g. "last Sunday").
 - Never ask about the conversation itself (what someone said, asked, shared, thanked, wished, was curious about) or about a photo caption in [shared photo: ...]; those are not durable facts.
 - The question names the person (never "he", "she", "you") and is answerable without seeing the turn.
@@ -43,6 +43,7 @@ Turn (session dated 8:40 pm on 19 October, 2023): Ivo: Haha, that sounds great! 
 -> <question>none</question><answer>none</answer>"""
 
 COVERAGE_PROBE_TEMPLATE = "Turn (session dated {timestamp}): {text}"
+COVERAGE_PROBE_CONTEXT_TEMPLATE = "Previous turn (context only): {context}\n"
 
 _Q_RE = re.compile(r"<question>(.*?)</question>", re.S | re.I)
 _A_RE = re.compile(r"<answer>(.*?)</answer>", re.S | re.I)
@@ -51,10 +52,16 @@ MAX_QUESTION_WORDS = 40
 MAX_ANSWER_WORDS = 16
 
 
-def coverage_probe_messages(text: str, timestamp: str) -> List[dict]:
+def coverage_probe_messages(text: str, timestamp: str, context: Optional[str] = None) -> List[dict]:
+    """2026-10-01: ``context`` is the preceding turn. Probes saw one turn only, so ~15% of
+    c23's probe golds referred to something they could not name ("Where did Megan get it?")."""
+    prefix = (
+        COVERAGE_PROBE_CONTEXT_TEMPLATE.format(context=str(context).strip())
+        if context and str(context).strip() else ""
+    )
     return [
         {"role": "system", "content": COVERAGE_PROBE_SYSTEM},
-        {"role": "user", "content": COVERAGE_PROBE_TEMPLATE.format(
+        {"role": "user", "content": prefix + COVERAGE_PROBE_TEMPLATE.format(
             timestamp=str(timestamp or "unknown").strip(), text=str(text or "").strip(),
         )},
     ]

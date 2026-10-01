@@ -225,7 +225,6 @@ memsp:
   # Greedy Qwen3 thinking loops; >0 samples with actor_rollout_ref.rollout.top_p/top_k.
   validation_solver_temperature: 0.0
   validation_writer_temperature: 0.0  # 0 = greedy val writer (degenerates in thinking mode); set to writer_temperature to validate the sampled policy
-  writer_update_state_key: false  # UPDATE = new value of ONE state key; new event on a known topic = ADD
   solver_commit_rule: false  # 2026-09-29: default OFF -- no benefit after step 0 over 4 evals (nocommit arm); true = norules9 sentence
   writer_bad_reference_penalty: 0.05
   # 2026-09-30: writer_semantic_warning_penalty, writer_unused_add_penalty and
@@ -359,8 +358,8 @@ memsp:
   # dont need bool and its always on?"). Any UPDATE with a genuinely
   # different, non-empty new fact is now always trusted and applied -- the
   # OLD fact is still never discarded, it moves into the entry's own
-  # history, which is rendered to the solver rather than silently dropped
-  # (see validate_update's docstring in stage2_prompts.py). The removed
+  # history, which is rendered to the solver rather than silently dropped.
+  # The removed
   # restricted mode blocked UPDATE from ever firing when a real state
   # actually changed (job change, status change, etc -- only a bare-number
   # edit like "2 dogs -> 3 dogs" ever qualified), forcing every real update

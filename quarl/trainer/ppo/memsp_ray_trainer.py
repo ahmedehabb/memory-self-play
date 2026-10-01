@@ -936,12 +936,22 @@ def load_hidden_writer_replay_bank(path: Optional[str]) -> Dict[str, List[dict]]
 
 def select_hidden_writer_replay(
     bank: Dict[str, List[dict]], writer_extras: List[dict], *, writer_n: int,
-    max_per_dialog: int, seed: int,
+    max_per_dialog: int, seed: int, evaluation_split: bool = True,
+    require_prewrite_evidence: bool = False,
 ) -> List[List[dict]]:
     """Select identical, temporally eligible hidden probes per writer group.
 
     Selection never consults candidate memory content. A writer therefore
     cannot remove a fact from its own exam by omitting it from memory.
+
+    2026-10-01 (retention reservoir): ``evaluation_split=False`` spends the whole
+    quota on reward questions (reservoir questions carry no split, so the
+    reward/evaluation halving left half of every retention quota empty);
+    ``require_prewrite_evidence=True`` keeps only questions whose evidence the
+    PRE-write bank (identical for every writer of the group) still cites, applied
+    BEFORE selection so a filtered question is replaced instead of leaving its slot
+    empty. The qtype round-robin starts at a per-dialog random type (a 1-slot quota
+    always picked single_hop before).
     """
     if writer_n <= 0 or len(writer_extras) % writer_n:
         raise ValueError("writer extras must contain complete writer groups")
@@ -980,14 +990,26 @@ def select_hidden_writer_replay(
             )
             if not all(key) or key in seen:
                 continue
+            if require_prewrite_evidence and writer_grounding_hint(
+                json.loads(extras[0]["mk_entries"]), evidence,
+            )[1]:
+                continue
             seen.add(key)
             eligible.append(dict(question))
         rng = random.Random(stable_int_seed(stream_id, cutoff, seed, "writer_hidden_replay"))
         rng.shuffle(eligible)
-        reward_limit = (max_per_dialog + 1) // 2
-        evaluation_limit = max_per_dialog // 2
-        chosen = []
-        for split, limit in (("reward", reward_limit), ("evaluation", evaluation_limit)):
+        if not evaluation_split:
+            qtype_order = ["single_hop", "multi_hop", "temporal", "retention"]
+            rng.shuffle(qtype_order)
+            chosen = select_diverse_questions(eligible, max_per_dialog, qtype_order=qtype_order)
+            split_plan = ()
+        else:
+            chosen = []
+            split_plan = (
+                ("reward", (max_per_dialog + 1) // 2),
+                ("evaluation", max_per_dialog // 2),
+            )
+        for split, limit in split_plan:
             split_questions = [
                 question for question in eligible
                 if str(question.get("split", "reward")) == split
@@ -1469,56 +1491,6 @@ def prefix_challenger_passes_promotion_gate(challenger_stats: dict) -> Tuple[boo
     return True, "promoted"
 
 
-def deduplicate_exact_writer_operations(
-    operations: List[dict],
-) -> Tuple[List[dict], int]:
-    """Collapse exact same-action ops for inference bank rebuilds.
-
-    This intentionally does not perform semantic or near-duplicate matching.
-    ADDs must have identical text; UPDATEs identical target, kind, and text;
-    DELETEs identical targets. Repeated ADD/UPDATE provenance is unioned in
-    first-seen order. An ADD whose exact text is already produced by exactly one
-    UPDATE in the same transaction is folded into that UPDATE with provenance
-    unioned. Thus no evidence or temporal source can be lost. The sampled model
-    response remains available in artifacts and PPO trajectories are untouched.
-    """
-    unique: List[dict] = []
-    seen: Dict[str, int] = {}
-    for operation in operations:
-        operation = dict(operation)
-        source_span_ids = list(operation.pop("source_span_ids", []) or [])
-        key = json.dumps(
-            operation, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
-        if key in seen:
-            prior = unique[seen[key]]
-            prior_spans = list(prior.get("source_span_ids", []) or [])
-            prior["source_span_ids"] = list(dict.fromkeys(
-                [*prior_spans, *source_span_ids]
-            ))
-            continue
-        if source_span_ids:
-            operation["source_span_ids"] = source_span_ids
-        seen[key] = len(unique)
-        unique.append(operation)
-    update_by_text: Dict[str, List[int]] = {}
-    for index, operation in enumerate(unique):
-        if operation.get("op") == "update":
-            update_by_text.setdefault(str(operation.get("text", "")), []).append(index)
-    collapsed: List[dict] = []
-    for operation in unique:
-        matching_updates = update_by_text.get(str(operation.get("text", "")), [])
-        if operation.get("op") == "add" and len(matching_updates) == 1:
-            update = unique[matching_updates[0]]
-            update["source_span_ids"] = list(dict.fromkeys([
-                *(update.get("source_span_ids", []) or []),
-                *(operation.get("source_span_ids", []) or []),
-            ]))
-            continue
-        collapsed.append(operation)
-    return collapsed, len(operations) - len(collapsed)
-
-
 def parse_and_validate_writer_operations(
     response: str,
     *,
@@ -1562,43 +1534,6 @@ def parse_and_validate_writer_operations(
             "error": target_error,
         })
     return operations, diagnostics
-
-
-def deduplicate_exact_memory_entries(entries: List[dict]) -> Tuple[List[dict], int]:
-    """Merge exact current-fact duplicates while preserving all provenance/history.
-
-    The earliest identity wins so later writer prompts never see an arbitrary id
-    swap. This is exact-string identity only; paraphrases remain independent.
-    """
-    unique: List[dict] = []
-    by_fact: Dict[str, int] = {}
-    for raw_entry in entries:
-        entry = copy.deepcopy(raw_entry)
-        fact = str(entry.get("fact", ""))
-        if fact not in by_fact:
-            by_fact[fact] = len(unique)
-            unique.append(entry)
-            continue
-        winner = unique[by_fact[fact]]
-        winner["source_span_ids"] = list(dict.fromkeys([
-            *(winner.get("source_span_ids", []) or []),
-            *(entry.get("source_span_ids", []) or []),
-        ]))
-        winner["source_sessions"] = list({
-            json.dumps(source, ensure_ascii=False, sort_keys=True): source
-            for source in [
-                *(winner.get("source_sessions", []) or []),
-                *(entry.get("source_sessions", []) or []),
-            ]
-        }.values())
-        winner["history"] = list({
-            json.dumps(item, ensure_ascii=False, sort_keys=True): item
-            for item in [
-                *(winner.get("history", []) or []),
-                *(entry.get("history", []) or []),
-            ]
-        }.values())
-    return unique, len(entries) - len(unique)
 
 
 def role_update_order_for_step(
@@ -1713,10 +1648,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # a small, capped, real consequence so the writer has a gradient
         # against hallucinating a reference at all, not just protection from
         # the old catastrophic whole-transaction penalty for doing it.
-        from quarl.memsp import stage2_prompts as _stage2_prompts
-        _stage2_prompts.UPDATE_GUIDANCE_STATE_KEY = bool(
-            mcfg.get("writer_update_state_key", False)
-        )
         if not bool(mcfg.get("solver_commit_rule", False)):
             self.SOLVER_SYSTEM = self.SOLVER_SYSTEM.replace(" " + self.SOLVER_COMMIT_RULE, "")
             assert self.SOLVER_COMMIT_RULE not in self.SOLVER_SYSTEM
@@ -3116,6 +3047,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "build prefix memories with an unenforced entry limit"
             ) from exc
         self.dense_entry_max_tokens = int(limit)
+        from quarl.memsp import stage2_prompts as _stage2_prompts
+        _stage2_prompts.WRITER_ENTRY_TOKEN_LIMIT = self.dense_entry_max_tokens
 
     def _dense_entry_token_count(self, text: str) -> int:
         if self._dense_entry_tokenizer is None:
@@ -3913,9 +3846,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 raw_operation_count = int(
                     diagnostics.get("raw_operations", len(parsed_ops))
                 )
-                parsed_ops, exact_duplicate_operations_dropped = (
-                    deduplicate_exact_writer_operations(parsed_ops)
-                )
+                # 2026-10-01: no silent dedup here. Identical operations and identical
+                # entries stay exactly as the writer produced them (the live path never
+                # merged them either); DELETE is the writer's own tool for duplicates.
                 # A malformed/truncated outer response has no readable action.
                 # Once the envelope parses, parse_ops returns only individually
                 # valid items; keep those siblings even when another item made
@@ -3995,9 +3928,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 )
                 candidate_state[sid] = next_state
                 candidate_next_ids[sid] = next_id
-                candidate_state[sid], exact_memory_entries_merged = (
-                    deduplicate_exact_memory_entries(candidate_state[sid])
-                )
                 session_span_ids = [
                     f"{session['session_id']}:{turn_index}"
                     for turn_index, _turn in enumerate(session.get("turns", []), 1)
@@ -4011,12 +3941,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 })
                 candidate_totals = totals[candidate_idx]
                 candidate_totals[f"{sid}::emitted"] += len(ops)
-                candidate_totals[
-                    f"{sid}::exact_duplicate_operations_dropped"
-                ] += exact_duplicate_operations_dropped
-                candidate_totals[
-                    f"{sid}::exact_duplicate_memory_entries_merged"
-                ] += exact_memory_entries_merged
                 candidate_totals[f"{sid}::source_spans"] += len(session_span_ids)
                 candidate_totals[f"{sid}::source_spans_emitted"] += len(
                     emitted_source_span_ids
@@ -4062,12 +3986,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "leading_think_closed": "</think>" in selected_raw_response,
                     "operations_emitted": len(ops),
                     "operations_emitted_raw": raw_operation_count,
-                    "exact_duplicate_operations_dropped": (
-                        exact_duplicate_operations_dropped
-                    ),
-                    "exact_duplicate_memory_entries_merged": (
-                        exact_memory_entries_merged
-                    ),
                     "new_source_span_ids": session_span_ids,
                     "emitted_source_span_ids": emitted_source_span_ids,
                     "unreferenced_source_span_ids": sorted(
@@ -4221,7 +4139,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         from quarl.memsp.stage2_prompts import (
             attach_provenance, drop_invalid_provenance_ops, drop_invalid_target_ops,
             entry_to_add_seed_op, parse_ops, update_retention_score,
-            validate_operation_targets, validate_update,
+            validate_operation_targets,
         )
 
         responses = self.tokenizer.batch_decode(writer_batch.batch["responses"], skip_special_tokens=True)
@@ -4330,18 +4248,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 partial_parse = True
                 invalid_ops = max(1, len(parsed_ops))
                 valid_op_frac = 0.0
-            # Shadow diagnostic for credit assignment.  The actual store path
-            # independently prevents a structurally unrelated UPDATE from
-            # destructively replacing its target: it preserves the proposed
-            # fact as a separate ADD for every update_kind.  This diagnostic is
-            # still logged here rather than changing the parsed action.
             # update_retention_score is a recall-oriented diagnostic for the
             # future frozen semantic update audit. It divides by the OLD
             # content-word count, so silent compression shows up directly.
-            # Diagnostic only, same shadow status as the
-            # warnings above -- logged per this cycle's writer-reward
-            # investigation (2026-08-04), not yet gated or reward-weighted.
-            semantic_update_warnings = []
             update_retention_scores = []
             old_by_id = {
                 str(entry.get("id")): entry for entry in mk
@@ -4350,9 +4259,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             for op in ops:
                 if op.get("op") != "update" or op.get("id") not in old_by_id:
                     continue
-                valid_update, reason = validate_update(old_by_id[op["id"]], op)
-                if not valid_update:
-                    semantic_update_warnings.append({"id": op["id"], "reason": reason})
                 update_retention_scores.append(
                     update_retention_score(old_by_id[op["id"]], op)
                 )
@@ -4549,7 +4455,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # transactions return zero because they never changed memory.
                 "history_evicted_versions": history_evicted_versions,
                 "history_evicted_source_spans": history_evicted_source_spans,
-                "semantic_update_warnings": semantic_update_warnings,
                 "update_retention_scores": update_retention_scores,
                 "memory_text": "\n".join(f"- {solver_view(e)}" for e in mem_entries),
             })
@@ -5083,9 +4988,25 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "entries state most directly and write it; do not re-debate completeness or wording."
     )
     SEARCH_CONTRACT_STATEMENT = SEARCH_CONTRACT_STATEMENT + SOLVER_COMMIT_RULE
+    # 2026-10-01: a definition of every field the solver can be shown (user: nothing may
+    # appear to the model that it does not know). Before this, the history list and its
+    # status label, the text rendering, and the search-result keys were never explained.
+    MEMORY_INTERFACE_DEFINITION = (
+        "Memory format: every memory entry has an id, a fact (the CURRENT, latest stored value), "
+        "recorded_at (when that fact was said in conversation, not automatically when the event "
+        "happened) and history (earlier versions of the same entry, oldest first, each with its own "
+        "fact and recorded_at and status superseded). A superseded version was the stored value until a "
+        "later version replaced it; it remains true for its own time, while the CURRENT fact is the "
+        "latest complete state. Shown as text, an entry reads 'SUPERSEDED: <earlier fact> [recorded: "
+        "...] | CURRENT: <latest fact> [recorded: ...]'. A search result lists the entries found "
+        "('result'), the queries run exactly as you wrote them ('queries_executed'), any query not run "
+        "with its reason ('queries_rejected'), the ids of entries already returned by an earlier search "
+        "for this question, which are not repeated ('previously_returned_ids_omitted'), and your "
+        "remaining searches ('search_calls_remaining'). "
+    )
     SOLVER_SYSTEM = (
-        SOLVER_SYSTEM + "\n\n" + AGGREGATION_RULE + INFERENCE_RULE + TIME_ANSWER_RULE
-        + ANSWER_SPAN_RULE + SEARCH_CONTRACT_STATEMENT
+        SOLVER_SYSTEM + "\n\n" + MEMORY_INTERFACE_DEFINITION + AGGREGATION_RULE + INFERENCE_RULE
+        + TIME_ANSWER_RULE + ANSWER_SPAN_RULE + SEARCH_CONTRACT_STATEMENT
     )
     # 2026-09-17: added the same unconditional "no search tool, do not emit
     # <search>" statement SOLVER_VERIFICATION_TEMPLATE already uses for its
@@ -5865,6 +5786,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             k, j = int(ei["k"]), int(ei["j"])
             new = sessions[k:k + j][-1:]
             spans = exact_turn_spans(new, "current")
+            previous_text = {
+                str(spans[i]["span_id"]): str(spans[i - 1]["text"]) for i in range(1, len(spans))
+            }
             # 2026-10-01: sample fact-bearing turns (same mechanical length
             # filter as the focus windows); c23 s1 declared "none" on 22/32
             # probes when one-line reactions were sampled like any other turn.
@@ -5877,7 +5801,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             for span in rng.sample(spans, min(n_probes, len(spans))):
                 rows.append({
                     "data_source": "memsp_coverage_probe",
-                    "prompt": coverage_probe_messages(span["text"], span["timestamp"]),
+                    "prompt": coverage_probe_messages(
+                        span["text"], span["timestamp"],
+                        context=previous_text.get(str(span["span_id"])),
+                    ),
                     "ability": "question-writing",
                     "reward_model": {"style": "rule", "ground_truth": {"target": ["<coverage probe>"]}},
                     "extra_info": {"probe_index": len(meta), "search_mode": 0},
@@ -5920,8 +5847,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         Self-play counterpart of quarl/memsp/llm_judge.py (memsp.answer_reward_metric=
         self_judge): one focused grading prompt per solver answer, generated by the same
         policy with native thinking, verdict inside <answer>. A verdict that does not
-        parse returns None and the caller falls back to token F1 for that row (counted in
-        memsp/solver_llm_judge_fallbacks, exactly like the external judge). Identical
+        parse returns None; the caller re-judges it once and stops loudly if it still has
+        no verdict (counted in memsp/solver_llm_judge_fallbacks). Identical
         triples are graded once. Judge rows are never added to any role's update.
         """
         from quarl.memsp.self_judge import parse_self_judge_verdict, self_judge_messages
@@ -6005,15 +5932,26 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for k in rows
             ]
             if _metric == "self_judge":
-                judged = self._self_judge_scores(items)
+                judge_fn = self._self_judge_scores
             else:
-                from quarl.memsp.llm_judge import judge_scores
-                judged = judge_scores(items)
+                from quarl.memsp.llm_judge import judge_scores as judge_fn
+            judged = list(judge_fn(items))
+            # 2026-10-01: no silent metric switch. A row whose judge gave no parsable
+            # verdict used to fall back to token F1 for that row only; it is now judged
+            # once more, and a row still without a verdict stops the run loudly.
+            failed = [i for i, score in enumerate(judged) if score is None]
+            if failed:
+                judge_fallbacks = len(failed)
+                for i, score in zip(failed, judge_fn([items[i] for i in failed])):
+                    judged[i] = score
+                still_failed = sum(score is None for score in judged)
+                if still_failed:
+                    raise RuntimeError(
+                        f"answer judge returned no parsable verdict for {still_failed} "
+                        f"solver rows after a retry; refusing to substitute another metric"
+                    )
             for k, score in zip(rows, judged):
-                if score is None:
-                    judge_fallbacks += 1
-                else:
-                    judge_by_row[k] = float(score)
+                judge_by_row[k] = float(score)
         for k in range(n_solver):
             prediction = extract_answer(responses[k])
             lexical_solver_scores[k] = (
@@ -6561,12 +6499,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics["memsp/writer_invalid_ops_mean"] = float(np.mean([
                 r.get("invalid_ops", 0) for r in mem_records
             ]))
-            metrics["memsp/writer_semantic_update_warning_rate"] = float(np.mean([
-                bool(r.get("semantic_update_warnings")) for r in mem_records
-            ]))
-            metrics["memsp/writer_semantic_update_warnings_mean"] = float(np.mean([
-                len(r.get("semantic_update_warnings") or []) for r in mem_records
-            ]))
             # Shadow diagnostics added 2026-08-04 alongside update_retention_score:
             # separates the writer_reward_mean trend into its two conflated
             # drivers (contract-format compliance vs actual content quality),
@@ -6752,9 +6684,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "writer_parse_error": mem_records[i].get("parse_error"),
                     "writer_invalid_ops": mem_records[i].get("invalid_ops", 0),
                     "operation_failures": mem_records[i].get("op_failures", {}),
-                    "semantic_update_warnings": mem_records[i].get(
-                        "semantic_update_warnings", []
-                    ),
                     "update_retention_scores": mem_records[i].get(
                         "update_retention_scores", []
                     ),
@@ -7180,6 +7109,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         writer_n=self.writer_n,
                         max_per_dialog=retention_target,
                         seed=self.data_seed,
+                        evaluation_split=False,
+                        require_prewrite_evidence=True,
                     )
                     reservoir_replay_per_dialog = [
                         [
@@ -7194,12 +7125,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             # were solved under the wrong instruction.
                             {**q, "kind": "reservoir_retention"}
                             for q in candidates
-                            if not writer_grounding_hint(
-                                json.loads(writer_extras[d * self.writer_n]["mk_entries"]),
-                                q.get("evidence_ids") or q.get("selected_evidence_ids") or [],
-                            )[1]
                         ]
-                        for d, candidates in enumerate(reservoir_replay_per_dialog)
+                        for candidates in reservoir_replay_per_dialog
                     ]
                     with marked_timer("coverage_probes", timing_raw):
                         coverage_per_dialog = self._coverage_probes(list(writer_extras))
@@ -7361,6 +7288,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         ] = sum(
                             q.get("qtype") == qtype for q in selected_once
                         ) / max(1, len(selected_once))
+                    # 2026-10-01: how many sessions back each question's evidence is
+                    # (validation: 2% last session / 14% 1-3 / 22% 4-10 / 63% >10) and
+                    # which source supplied it, so the training mix is visible per step.
+                    def _age_bucket(distance) -> str:
+                        d = int(distance or 0)
+                        return "0" if d == 0 else ("1_3" if d <= 3 else ("4_10" if d <= 10 else "gt10"))
+                    for bucket in ("0", "1_3", "4_10", "gt10"):
+                        question_mix_metrics[f"memsp/questions_age_frac_{bucket}"] = sum(
+                            _age_bucket(q.get("distance")) == bucket for q in selected_once
+                        ) / max(1, len(selected_once))
+                    for kind in ("live", "coverage", "reservoir_retention"):
+                        question_mix_metrics[f"memsp/questions_kind_frac_{kind}"] = sum(
+                            q.get("kind") == kind for q in selected_once
+                        ) / max(1, len(selected_once))
                     evidence_keys = [
                         tuple(sorted(map(str, q.get("evidence_ids") or [])))
                         for q in selected_once if q.get("evidence_ids")
@@ -7450,19 +7391,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                                 identity = (stream_id, *key)
                                 reservoir_live_observations += 1
                                 reservoir_live_identities.add(identity)
-                                if c[wi][qj] != 1:
-                                    continue
-                                reservoir_grounded_observations += 1
-                                reservoir_grounded_identities.add(identity)
+                                # 2026-10-01: every gate-passed live question of every
+                                # type is harvested. Requiring the writer to have stored it
+                                # AND the solver to have solved it kept only easy questions
+                                # (c23's retention was single-hop only), so hard temporal
+                                # and multi-hop facts were never asked again. The two
+                                # checks remain as counters only.
                                 verified_solver_f1 = float(np.mean(
                                     acc.get((wi, qj), [0.0])
                                 ))
-                                if verified_solver_f1 < (
-                                    self.qprop_verification_f1_threshold
-                                ):
-                                    continue
-                                reservoir_verified_observations += 1
-                                reservoir_verified_identities.add(identity)
+                                if c[wi][qj] == 1:
+                                    reservoir_grounded_observations += 1
+                                    reservoir_grounded_identities.add(identity)
+                                    if verified_solver_f1 >= self.qprop_verification_f1_threshold:
+                                        reservoir_verified_observations += 1
+                                        reservoir_verified_identities.add(identity)
                                 # Dedup by (question, answer, evidence) identity
                                 # rather than appending once per supporting
                                 # writer candidate -- up to writer_n duplicates
@@ -7498,9 +7441,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                                     "evidence_ids": list(q.get("evidence_ids") or []),
                                     "origin": "self_play_generated",
                                     "replay_eligible": True,
-                                    "verification_stage": (
-                                        "post_write_memory_solver_success"
-                                    ),
+                                    "verification_stage": "proposer_gates_passed",
                                     "verified_solver_f1": verified_solver_f1,
                                     "support_count": 1,
                                 })
@@ -8694,10 +8635,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ]),
             "val/writer_rebuild_transaction_rejected_rate": _mean_or_zero([
                 float(bool(record.get("apply_stats", {}).get("transaction_rejected", 0)))
-                for record in validation_writer_records
-            ]),
-            "val/writer_delete_absorbed_rate": _mean_or_zero([
-                float(int(record.get("apply_stats", {}).get("absorbed_via_delete", 0)) > 0)
                 for record in validation_writer_records
             ]),
             # Backward-compatible alias for the historical statistic. This

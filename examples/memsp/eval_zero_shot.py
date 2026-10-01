@@ -43,7 +43,6 @@ from quarl.memsp.locomo import apply_locomo_qa_repairs  # noqa: E402
 from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
     MemSPRayTrainer,
     SOLVER_FIXED_INCONTEXT_EXAMPLE,
-    deduplicate_exact_writer_operations,
     parse_and_validate_writer_operations,
     solver_search_messages,
 )
@@ -297,8 +296,6 @@ class Runner:
                 audit["contract_valid"] += 1
             if not diagnostics.get("envelope_valid", False):
                 continue
-            ops, dropped = deduplicate_exact_writer_operations(ops)
-            audit["exact_duplicate_operations_dropped"] += dropped
             ops, dropped_provenance = drop_invalid_provenance_ops(ops, [sess])
             audit["provenance_rejections"] += len(dropped_provenance)
             if not ops:
@@ -395,7 +392,6 @@ class Runner:
         self, episode_id, question, qtype="single_hop", topk=8,
         source_ledger_topk=4, max_rounds=3, backend="dense",
         dense_query_prefix="", dense_weight=0.5,
-        include_bound_question_query=True,
     ):
         """M6.4 protocol: solver searches the memory (<search>q</search> ->
         <information>top entries</information> loop), mirroring training.
@@ -441,16 +437,6 @@ class Runner:
             if normalized_query and normalized_query not in normalized_queries:
                 queries.append(query)
                 normalized_queries.add(normalized_query)
-            if round_index == 0 and include_bound_question_query:
-                normalized_question = " ".join(
-                    re.findall(r"\w+", question.casefold())
-                )
-                if (
-                    normalized_question
-                    and normalized_question not in normalized_queries
-                ):
-                    queries.append(question)
-                    normalized_queries.add(normalized_question)
             try:
                 searched = memory_call(self.memory_url, "search", {
                     "episode_id": episode_id,
@@ -574,9 +560,6 @@ def main():
     p.add_argument("--dense-query-prefix", default="",
                    help="encoder-only query prefix; empty matches the production baseline")
     p.add_argument("--dense-weight", type=float, default=0.5)
-    p.add_argument("--no-bound-question-query", action="store_false",
-                   dest="include_bound_question_query",
-                   help="disable production's first-call environment-bound full-question query")
     p.add_argument("--benchmark", default="locomo", choices=["locomo", "longmemeval"])
     p.add_argument("--locomo-path", default=str(REPO / "data/raw/locomo10.json"))
     p.add_argument("--longmemeval-path", default=str(REPO / "data/raw/longmemeval/longmemeval_s"))
@@ -681,7 +664,6 @@ def main():
                     backend=args.retrieval_backend,
                     dense_query_prefix=args.dense_query_prefix,
                     dense_weight=args.dense_weight,
-                    include_bound_question_query=args.include_bound_question_query,
                 )
             else:
                 pred = runner.solve(memory_text, q["question"], qtype=qtype)

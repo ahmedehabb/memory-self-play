@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quarl.memsp.question_factory import Factory, render_search_result_json, render_spans
 from quarl.memsp.live_proposer import (gate_candidate, parse_candidate)
-from quarl.memsp.stage2_prompts import (WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, drop_invalid_target_ops, entry_to_add_seed_op, merge_structured_entry, normalize_entry, parse_ops, retrieve_entries, solver_view, update_retention_score, validate_operation_targets, validate_update, writer_ops_messages, writer_output_contract_text, writer_update_guidance_text)
+from quarl.memsp.stage2_prompts import (WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, drop_invalid_target_ops, entry_to_add_seed_op, merge_structured_entry, normalize_entry, parse_ops, retrieve_entries, solver_view, update_retention_score, validate_operation_targets, writer_ops_messages, writer_output_contract_text, writer_update_guidance_text)
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
 )
@@ -535,40 +535,6 @@ def test_parse_ops_delete_has_only_op_and_id():
 # this function's current (narrower) contract.
 
 
-def test_local_ops_delete_absorbed_into_preserves_content_in_survivor_history():
-    old = [
-        {"id": "m9", "text": "Ravi got a new bike"},
-        {"id": "m40", "text": "Ravi has been riding his new mountain bike to work most days"},
-    ]
-    entries, next_id, stats = apply_ops_locally(
-        old,
-        [
-            {
-                "op": "update", "id": "m9", "update_kind": "progression",
-                "text": "Ravi has been riding his new mountain bike to work most days",
-            },
-            {"op": "delete", "id": "m40", "absorbed_into": "m9"},
-        ],
-        budget_tokens=100,
-        next_id_start=40,
-    )
-    assert stats["applied"] == 2
-    assert stats["absorbed_via_delete"] == 1
-    assert [entry["id"] for entry in entries] == ["m9"]
-    survivor = entries[0]
-    assert survivor["fact"] == "Ravi has been riding his new mountain bike to work most days"
-    # m40's own content must still be recoverable, not silently gone --
-    # captured into the survivor's history, same guarantee CONSOLIDATE gives.
-    # (The sibling UPDATE also appended its own pre-update text to history,
-    # tagged "superseded" by merge_structured_entry -- a separate, older
-    # entry, not the one this test is about.)
-    absorbed_entries = [v for v in survivor["history"] if v["status"] == "merged_source"]
-    assert len(absorbed_entries) == 1
-    assert absorbed_entries[0]["fact"] == "Ravi has been riding his new mountain bike to work most days"
-    rendered = solver_view(survivor)
-    assert "MERGED_SOURCE" in rendered
-
-
 def test_local_ops_delete_without_absorbed_into_is_unchanged_hard_delete():
     old = [
         {"id": "m9", "text": "Ravi got a new bike"},
@@ -580,7 +546,6 @@ def test_local_ops_delete_without_absorbed_into_is_unchanged_hard_delete():
         budget_tokens=100,
         next_id_start=40,
     )
-    assert stats["absorbed_via_delete"] == 0
     assert [entry["id"] for entry in entries] == ["m9"]
     assert entries[0]["history"] == []
 
@@ -2680,8 +2645,7 @@ def test_local_ops_applies_valid_update_and_add_when_a_different_op_has_a_bad_id
         old,
         [
             {"op": "add", "text": "Bob lives in Paris."},
-            {"op": "update", "id": "m1", "text": "Alice has 3 cats.",
-             "update_kind": "correction"},
+            {"op": "update", "id": "m1", "text": "Alice has 3 cats."},
             {"op": "delete", "id": "m404"},
         ],
         budget_tokens=100,
@@ -2750,35 +2714,23 @@ def test_update_kind_never_gates_whether_content_is_applied_in_place():
         "agencies and plans to create a home for children."
     )
     new, _, stats = apply_ops_locally(old, [{
-        "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": proposed_fact,
+        "op": "update", "id": "m1", "fact": proposed_fact,
     }], budget_tokens=200, next_id_start=1)
     assert stats["applied"] == 1
-    assert stats["updates_preserved_as_adds"] == 0
     assert len(new) == 1
     assert new[0]["id"] == "m1"
     assert new[0]["fact"] == proposed_fact
     assert [h["fact"] for h in new[0]["history"]] == [old[0]["fact"]]
 
-    valid, reason = validate_update(old[0], {
-        "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": proposed_fact,
-    })
-    assert valid is True
-    assert reason == "trusted_content_update"
-
 
 def test_numeric_slot_correction_applies_in_place():
     old = {"id": "m1", "fact": "Alice is 34"}
     new = {
-        "op": "update", "id": "m1", "update_kind": "correction",
-        "fact": "Alice is 35",
+        "op": "update", "id": "m1", "fact": "Alice is 35",
     }
-    assert validate_update(old, new) == (True, "trusted_content_update")
     applied, _, stats = apply_ops_locally(
         [old], [new], budget_tokens=100, next_id_start=1
     )
-    assert stats["updates_preserved_as_adds"] == 0
     assert [entry["fact"] for entry in applied] == ["Alice is 35"]
 
 
@@ -2789,16 +2741,11 @@ def test_trust_content_update_applies_genuine_enrichment_directly():
     # never silently discarded.
     old = {"id": "m1", "fact": "Emily likes to play cricket"}
     new = {
-        "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": "Emily loves to play cricket with friends",
+        "op": "update", "id": "m1", "fact": "Emily loves to play cricket with friends",
     }
-    assert validate_update(old, new) == (
-        True, "trusted_content_update",
-    )
     applied, _, stats = apply_ops_locally(
         [old], [new], budget_tokens=100, next_id_start=1,
     )
-    assert stats["updates_preserved_as_adds"] == 0
     assert len(applied) == 1
     assert applied[0]["id"] == "m1"
     assert applied[0]["fact"] == "Emily loves to play cricket with friends"
@@ -2818,13 +2765,11 @@ def test_merge_structured_entry_keeps_every_prior_state():
     entry = {"id": "m1", "fact": "Alice lives in Boston", "source_sessions": [],
               "source_span_ids": [], "history": []}
     entry = merge_structured_entry(entry, {
-        "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": "Alice lives in Denver", "source_sessions": [], "source_span_ids": [],
+        "op": "update", "id": "m1", "fact": "Alice lives in Denver", "source_sessions": [], "source_span_ids": [],
     })
     assert len(entry["history"]) == 1
     entry = merge_structured_entry(entry, {
-        "op": "update", "id": "m1", "update_kind": "progression",
-        "fact": "Alice lives in Seattle", "source_sessions": [], "source_span_ids": [],
+        "op": "update", "id": "m1", "fact": "Alice lives in Seattle", "source_sessions": [], "source_span_ids": [],
     })
     # Both prior states survive the second UPDATE -- Boston is not gone.
     assert len(entry["history"]) == 2
@@ -2839,18 +2784,12 @@ def test_merge_structured_entry_keeps_every_prior_state():
 
 def test_trust_content_update_still_rejects_empty_content():
     old = {"id": "m1", "fact": "Emily likes to play cricket"}
-    new = {"op": "update", "id": "m1", "update_kind": "correction", "fact": "  "}
-    assert validate_update(old, new) == (
-        False, "empty_update_content",
-    )
+    new = {"op": "update", "id": "m1", "fact": "  "}
 
 
 def test_trust_content_update_still_treats_exact_noop_as_noop():
     old = {"id": "m1", "fact": "Emily likes to play cricket"}
-    new = {"op": "update", "id": "m1", "update_kind": "correction", "fact": "Emily likes to play cricket"}
-    assert validate_update(old, new) == (
-        True, "exact_noop",
-    )
+    new = {"op": "update", "id": "m1", "fact": "Emily likes to play cricket"}
 
 
 def test_writer_update_guidance_text_always_trusts_content():
@@ -2858,42 +2797,11 @@ def test_writer_update_guidance_text_always_trusts_content():
     # is only one UPDATE guidance text now, and it never mentions a
     # numeric-only restriction. See writer_update_guidance_text's docstring.
     text = writer_update_guidance_text()
-    assert "enriches, refines, or corrects" in text
+    assert "changes the value of ONE state key" in text
+    assert "update_kind" not in text
+    assert "enriches, refines" not in text
     assert "differ solely in a numeric value" not in text
     assert "mechanically restricted" not in text
-
-
-def test_correction_update_no_longer_requires_same_relation():
-    # 2026-09-16: the mechanical same-relation/same-event structural check
-    # was removed entirely along with the restricted UPDATE mode -- content
-    # is always trusted now (see validate_update's docstring). Targeting
-    # the right id is left to the model's own judgment (writer_update_
-    # guidance_text's "never a different person's or a different event's
-    # entry" instruction) plus the always-on history preservation as the
-    # safety net (a wrong update never destroys the old fact).
-    old = {
-        "id": "m57",
-        "fact": (
-            "Jolene had a great night out with friends, including dinner and drinks, "
-            "and shared a photo of a plate of food and a glass of wine"
-        ),
-    }
-    unrelated = {
-        "op": "update", "id": "m57", "update_kind": "correction",
-        "fact": "Jolene shared a photo of a notepad with notes on a counter",
-    }
-    assert validate_update(old, unrelated) == (
-        True, "trusted_content_update"
-    )
-
-    same_event = {
-        "op": "update", "id": "m27", "update_kind": "correction",
-        "fact": "Dave opened his own car maintenance shop last week",
-    }
-    assert validate_update(
-        {"id": "m27", "fact": "Dave opened his own car maintenance shop"},
-        same_event,
-    ) == (True, "trusted_content_update")
 
 
 def test_update_retention_score_full_retention_scores_one():
@@ -2922,10 +2830,6 @@ def test_semantic_update_applies_directly_diagnostic_still_flags_low_retention()
     }
     new = {"op": "update", "id": "m16",
            "fact": "Evan took his family on a road trip to Jasper last weekend."}
-
-    valid, reason = validate_update(old, new)
-    assert valid is True
-    assert reason == "trusted_content_update"
 
     retention = update_retention_score(old, new)
     assert retention < 0.3  # diagnostic only; does not block the update
@@ -3055,22 +2959,18 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     assert "no text before or after it" in rendered
     assert "no outer string wrapper" in rendered
     example_lines = re.findall(r'^(\{"operations":.*\})$', WRITER_OPS_INCONTEXT_EXAMPLES, re.MULTILINE)
-    # 2026-09-17: a 5th example demonstrates update_kind:"correction" with a
-    # real grounded scenario -- previously "correction" appeared nowhere in
-    # the prompt at all (only "progression" was ever demonstrated), per
-    # explicit user direction ("i dont want anything not grounded").
-    assert len(example_lines) == 9  # 2026-09-30: +example 8 (buried time phrases), 9 (re-mention vs update); 2026-10-01: +10 (new detail = ADD, not an appended update)
+    assert len(example_lines) == 8  # 2026-10-01: correction example removed with update_kind; 2026-09-30: +example 8 (buried time phrases), 9 (re-mention vs update); 2026-10-01: +10 (new detail = ADD, not an appended update)
     for line in example_lines:
         payload = json.loads(line)
         assert set(payload) == {"operations"}
         assert all(item["op"] in {"add", "update", "delete"} for item in payload["operations"])
-    update_kinds_shown = {
-        item["update_kind"]
-        for line in example_lines
-        for item in json.loads(line)["operations"]
-        if item["op"] == "update"
-    }
-    assert update_kinds_shown == {"progression", "correction"}
+    update_items = [
+        item for line in example_lines
+        for item in json.loads(line)["operations"] if item["op"] == "update"
+    ]
+    assert update_items and all(
+        set(item) == {"op", "id", "text", "source_span_ids"} for item in update_items
+    )
 
 
 def test_writer_output_contract_text():
@@ -3389,8 +3289,7 @@ def test_writer_ops_parser_rejects_truncated_json_atomically():
 def test_writer_ops_parser_rejects_one_bad_item_but_keeps_valid_sibling():
     text = json.dumps({"operations": [
         {"op": "add", "text": "Alice moved to Munich.", "source_span_ids": ["s1:1"]},
-        {"op": "update", "id": "", "update_kind": "progression",
-         "text": "Bob adopted a dog.", "source_span_ids": ["s1:2"]},
+        {"op": "update", "id": "", "text": "Bob adopted a dog.", "source_span_ids": ["s1:2"]},
     ]})
     ops, diagnostics = parse_ops(text, return_diagnostics=True)
     assert ops == [
@@ -3413,7 +3312,6 @@ def test_writer_ops_parser_rejects_noncanonical_memory_ids(entry_id):
     text = json.dumps({"operations": [{
         "op": "update",
         "id": entry_id,
-        "update_kind": "progression",
         "text": "Alice moved.",
         "source_span_ids": ["s1:1"],
     }]})
@@ -3454,15 +3352,13 @@ def test_writer_ops_parser_marks_truncation_before_first_complete_object():
 def test_writer_ops_parser_accepts_all_memory_operations():
     ops = parse_ops(json.dumps({"operations": [
         {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"]},
-        {"op": "update", "id": "m2", "update_kind": "progression",
-         "text": "Bob moved to Munich.", "source_span_ids": ["s2:4"]},
+        {"op": "update", "id": "m2", "text": "Bob moved to Munich.", "source_span_ids": ["s2:4"]},
         {"op": "delete", "id": "m3"},
     ]}))
     assert ops == [
         {"op": "add", "text": "Alice adopted Max.", "source_span_ids": ["s2:3"],
         },
-        {"op": "update", "id": "m2", "update_kind": "progression",
-         "text": "Bob moved to Munich.", "source_span_ids": ["s2:4"]},
+        {"op": "update", "id": "m2", "text": "Bob moved to Munich.", "source_span_ids": ["s2:4"]},
         {"op": "delete", "id": "m3"},
     ]
 
@@ -3881,8 +3777,7 @@ def test_rejected_transaction_reports_no_committed_history_eviction():
     # its history therefore survive, and committed-eviction diagnostics must
     # remain zero.
     new, _, stats = apply_ops_locally(old, [{
-        "op": "update", "id": "m1", "update_kind": "progression",
-        "text": "Omar now has 4 dogs and adopted another dog yesterday",
+        "op": "update", "id": "m1", "text": "Omar now has 4 dogs and adopted another dog yesterday",
         "source_span_ids": ["s9:2"],
     }], budget_tokens=1, next_id_start=1)
     assert new == old

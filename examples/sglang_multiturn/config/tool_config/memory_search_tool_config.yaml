@@ -25,11 +25,9 @@ tools:
       dense_query_prefix: ""
       # Retained for request-schema compatibility; ignored by dense ranking.
       dense_weight: 0.5
-      # On the first call, rank the environment-bound original question beside
-      # the model's focused query and deduplicate their result union. Existing
-      # Stage-4 failures almost always stopped after one focused query even
-      # when the gold-backed entry ranked outside its top-k.
-      include_bound_question_query: true
+      # 2026-10-01: the environment no longer adds the original question as an
+      # extra query (include_bound_question_query deleted): the model's own
+      # queries are executed exactly as written.
       type: native
     tool_schema:
       type: function

@@ -1032,7 +1032,6 @@ python3 -m quarl.main_rl \
     memsp.coverage_probes_per_dialog=${COVERAGE_PROBES_PER_DIALOG:-0} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.solver_commit_rule=${SOLVER_COMMIT_RULE:-false} \
-    memsp.writer_update_state_key=${WRITER_UPDATE_STATE_KEY:-false} \
     memsp.validation_writer_temperature=${VALIDATION_WRITER_TEMPERATURE:-0.0} \
     memsp.validation_solver_temperature=${VALIDATION_SOLVER_TEMPERATURE} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \

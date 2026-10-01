@@ -10,7 +10,7 @@ import json
 import re
 import threading
 from collections import Counter
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 WRITER_OPS_SYSTEM = (
     "You are the writer: a careful long-term memory maintainer for a specific person's "
@@ -83,14 +83,10 @@ WRITER_OPS_JSON_SCHEMA = {
                     },
                     {
                         "type": "object", "additionalProperties": False,
-                        "required": ["op", "id", "update_kind", "text", "source_span_ids"],
+                        "required": ["op", "id", "text", "source_span_ids"],
                         "properties": {
                             "op": {"const": "update"},
                             "id": {"type": "string", "pattern": r"^m[1-9]\d*$"},
-                            "update_kind": {
-                                "type": "string",
-                                "enum": ["progression", "correction"],
-                            },
                             "text": {"type": "string", "minLength": 1},
                             "source_span_ids": {
                                 "type": "array", "minItems": 1,
@@ -133,19 +129,20 @@ EXAMPLE 2 — UPDATE
 Input:
 CURRENT BANK STATUS: 8 of 500 tokens already used (1 entry total; 1 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
-[m7] Omar has 2 dogs.
+- [m7] SUPERSEDED: Omar has 1 dog [recorded: 9:00 am on 14 January, 2023] | CURRENT: Omar has 2 dogs [recorded: 5:30 pm on 3 April, 2023]
 NEW SESSION(S):
 [Session s901 — 6:00 pm on 2 June, 2023]
 [span_id=s901:1] Omar: I have 3 dogs now.
 Output:
-{"operations":[{"op":"update","id":"m7","update_kind":"progression","text":"Omar has 3 dogs","source_span_ids":["s901:1"]}]}
+{"operations":[{"op":"update","id":"m7","text":"Omar has 3 dogs","source_span_ids":["s901:1"]}]}
+The CURRENT value changes from 2 to 3 dogs; the environment moves "Omar has 2 dogs" into m7's history as an earlier version, after "Omar has 1 dog".
 
 EXAMPLE 3 — DELETE A RETRIEVED DUPLICATE
 Input:
 CURRENT BANK STATUS: 18 of 500 tokens already used (2 entries total; 2 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
-[m11] Lina's favorite walking route is Cedar Loop.
-[m14] Lina's favorite walking route is Cedar Loop.
+- [m11] CURRENT: Lina's favorite walking route is Cedar Loop [recorded: 8:15 am on 2 May, 2023]
+- [m14] CURRENT: Lina's favorite walking route is Cedar Loop [recorded: 7:40 pm on 19 June, 2023]
 NEW SESSION(S):
 [Session s902 — 9:00 am on 4 July, 2023]
 [span_id=s902:1] Lina: Good morning!
@@ -156,31 +153,17 @@ EXAMPLE 4 — MULTIPLE INDEPENDENT OPERATIONS
 Input:
 CURRENT BANK STATUS: 26 of 500 tokens already used (3 entries total; 3 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
-[m20] Noor has 2 cats.
-[m21] Noor's favorite trail is Pine Ridge.
-[m25] Noor's favorite trail is Pine Ridge.
+- [m20] CURRENT: Noor has 2 cats [recorded: 6:00 pm on 11 March, 2023]
+- [m21] CURRENT: Noor's favorite trail is Pine Ridge [recorded: 6:00 pm on 11 March, 2023]
+- [m25] CURRENT: Noor's favorite trail is Pine Ridge [recorded: 1:20 pm on 30 May, 2023]
 NEW SESSION(S):
 [Session s903 — 7:30 pm on 9 August, 2023]
 [span_id=s903:1] Noor: I have 3 cats now.
 [span_id=s903:2] Noor: I started volunteering at the food bank last month.
 Output:
-{"operations":[{"op":"update","id":"m20","update_kind":"progression","text":"Noor has 3 cats","source_span_ids":["s903:1"]},{"op":"delete","id":"m25"},{"op":"add","text":"Noor started volunteering at the food bank last month","source_span_ids":["s903:2"]}]}
+{"operations":[{"op":"update","id":"m20","text":"Noor has 3 cats","source_span_ids":["s903:1"]},{"op":"delete","id":"m25"},{"op":"add","text":"Noor started volunteering at the food bank last month","source_span_ids":["s903:2"]}]}
 
-EXAMPLE 5 — CORRECTION (the old fact was WRONG, not just outdated)
-Input:
-CURRENT BANK STATUS: 34 of 500 tokens already used (4 entries total; 4 shown).
-RETRIEVED EXISTING MEMORY WORKING SET:
-[m30] Dana's flight leaves on Thursday.
-NEW SESSION(S):
-[Session s904 — 8:00 am on 12 September, 2023]
-[span_id=s904:1] Dana: Actually I got the day wrong earlier -- my flight is Friday, not Thursday.
-Output:
-{"operations":[{"op":"update","id":"m30","update_kind":"correction","text":"Dana's flight leaves on Friday","source_span_ids":["s904:1"]}]}
-Use `update_kind:"correction"` only for this exact shape: the speaker states the OLD fact was never
-true (a mistake, misremembering, or false premise), never for a state that was genuinely true and
-has since changed -- that is `update_kind:"progression"`, shown in the earlier examples.
-
-EXAMPLE 6 — CONTENT, NOT CONVERSATION
+EXAMPLE 5 — CONTENT, NOT CONVERSATION
 Input:
 CURRENT BANK STATUS: 0 of 500 tokens already used (0 entries total; 0 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
@@ -195,7 +178,7 @@ Output:
 {"operations":[{"op":"add","text":"Rhea went to the harbor lantern festival yesterday","source_span_ids":["s905:1"]},{"op":"add","text":"The banners at the harbor lantern festival Rhea attended said 'Light the Way Home'","source_span_ids":["s905:1"]},{"op":"add","text":"The best part of the harbor lantern festival for Rhea was releasing a paper lantern with her sister Mira","source_span_ids":["s905:2","s905:3"]}]}
 Ivo's question and thanks add no entry of their own; the quoted banner text is kept word for word.
 
-EXAMPLE 8 — LONG CHATTY TURN: EVERY TIME PHRASE SURVIVES
+EXAMPLE 6 — LONG CHATTY TURN: EVERY TIME PHRASE SURVIVES
 Input:
 CURRENT BANK STATUS: 0 of 500 tokens already used (0 entries total; 0 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
@@ -207,24 +190,24 @@ Output:
 {"operations":[{"op":"add","text":"Sanne applied to three nursing programs this week","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne's brother Teun made her a ceramic mug for her 21st birthday ten years ago; she still uses it every morning and it reminds her of home","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne ran 10 km without stopping yesterday","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne shared a photo of a white mug with a blue rim","source_span_ids":["s907:1"]}]}
 "this week", "ten years ago" and "yesterday" are answer-bearing and stay in the facts exactly as said; a later question "How long ago was Sanne's 21st birthday?" is answerable only because "ten years ago" was kept. Never replace them with the session date.
 
-EXAMPLE 9 — A REPEATED MENTION IS NOT AN UPDATE; NEW INFORMATION WITH ITS OWN TIME IS
+EXAMPLE 7 — A REPEATED MENTION IS NOT AN UPDATE; NEW INFORMATION WITH ITS OWN TIME IS
 Input:
 CURRENT BANK STATUS: 60 of 500 tokens already used (2 entries total; 2 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
-[m40] CURRENT: Bram took his kids to a climbing gym last Friday [recorded: 2:10 pm on 9 August, 2023]
-[m41] CURRENT: Bram is training for a half-marathon in October [recorded: 2:10 pm on 9 August, 2023]
+- [m40] CURRENT: Bram took his kids to a climbing gym last Friday [recorded: 2:10 pm on 9 August, 2023]
+- [m41] CURRENT: Bram is training for a half-marathon in October [recorded: 2:10 pm on 9 August, 2023]
 NEW SESSION(S):
 [Session s908 — 11:00 am on 30 September, 2023]
 [span_id=s908:1] Bram: Remember that climbing gym trip with the kids? Still talking about it. Anyway, I finished the half-marathon last Sunday, 1h58!
 Output:
-{"operations":[{"op":"update","id":"m41","update_kind":"progression","text":"Bram finished the half-marathon last Sunday in 1h58","source_span_ids":["s908:1"]}]}
+{"operations":[{"op":"update","id":"m41","text":"Bram finished the half-marathon last Sunday in 1h58","source_span_ids":["s908:1"]}]}
 The climbing trip is only mentioned again, so m40 keeps its original date and gets no operation (re-emitting it as an update would wrongly move "last Friday" to 30 September). The half-marathon result is new information with its own time, so it updates m41 and carries "last Sunday" from this session.
 
-EXAMPLE 10 — A NEW DETAIL ON A KNOWN TOPIC IS A NEW ENTRY, NOT AN APPENDED ONE
+EXAMPLE 8 — A NEW DETAIL ON A KNOWN TOPIC IS A NEW ENTRY, NOT AN APPENDED ONE
 Input:
 CURRENT BANK STATUS: 40 of 500 tokens already used (1 entry total; 1 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
-[m12] CURRENT: Wren adopted a greyhound named Pip last Sunday [recorded: 4:00 pm on 3 March, 2024]
+- [m12] CURRENT: Wren adopted a greyhound named Pip last Sunday [recorded: 4:00 pm on 3 March, 2024]
 NEW SESSION(S):
 [Session s909 — 6:30 pm on 21 March, 2024]
 [span_id=s909:1] Wren: Pip had her first vet visit yesterday, all healthy. She is terrified of the stairs though, we carry her up every night.
@@ -290,6 +273,12 @@ def writer_ops_messages(
     ]
 
 
+# 2026-10-01: the retrieval encoder's per-entry limit, set by the trainer from the memory
+# server's status (the same value its write-time check enforces). Stated in the writer
+# contract so an enforced limit is never hidden from the writer; None = no fixed limit.
+WRITER_ENTRY_TOKEN_LIMIT: Optional[int] = None
+
+
 def writer_output_contract_text() -> str:
     """Render schema/output rules; demonstrations live in the system examples.
 
@@ -337,73 +326,46 @@ def writer_output_contract_text() -> str:
         "  `update`, or `delete`). Every item must be independently valid against the displayed pre-write\n"
         "  bank: never make one operation depend on another operation in the same response. The environment\n"
         "  rejects an invalid item while retaining valid sibling items. ADD items contain exactly\n"
-        "  `op,text,source_span_ids`; UPDATE items contain exactly `op,id,update_kind,text,source_span_ids`;\n"
+        "  `op,text,source_span_ids`; UPDATE items contain exactly `op,id,text,source_span_ids`;\n"
         "  DELETE items contain exactly `op,id`. Use `[]` for `operations` when there is nothing to record.\n"
         "  Follow the realistic fictional examples in this system prompt."
+        + (
+            "\n- ENTRY SIZE: one entry's text together with all of its earlier versions must stay under "
+            f"{WRITER_ENTRY_TOKEN_LIMIT} retrieval-encoder tokens (roughly "
+            f"{int(WRITER_ENTRY_TOKEN_LIMIT * 0.7)} words); an ADD or UPDATE that would exceed it makes "
+            "the environment reject the whole transaction."
+            if WRITER_ENTRY_TOKEN_LIMIT else ""
+        )
     )
-
-
-# memsp.writer_update_state_key (default False): the trainer sets this module
-# flag once at init so every render site shares one wording. True selects the
-# state-key UPDATE wording below (2026-09-29): canonv2 s25 showed a new event
-# folded into a general topic entry by UPDATE ("enriches ... adds detail to"),
-# while arms whose changes discourage ADD had rising writer omissions.
-UPDATE_GUIDANCE_STATE_KEY = False
 
 
 def writer_update_guidance_text() -> str:
     """Render the UPDATE bullet.
 
-    2026-09-16: the old restricted mode (UPDATE mechanically limited to a
-    pure numeric-slot change, everything else forced through ADD) was
-    removed entirely, not just defaulted off -- per explicit user direction
-    ("why trust content update is bool? we should never have the option of
-    only like numbers update!! we need real update? so we dont need bool
-    and its always on?"). Keeping it as a togglable flag left exactly the
-    kind of dead hard-restriction branch this project avoids on principle:
-    a live path back to the behavior that was found to make UPDATE nearly
-    useless for any real state change. UPDATE now always enriches, refines,
-    or corrects an existing entry directly; the old fact is never actually
-    discarded even so -- the environment preserves it in the entry's own
-    history (visible to the solver as a prior state), so a wrong or overly
-    bold update still keeps the old answer-bearing fact retrievable.
+    2026-10-01: one UPDATE definition only (the state-key wording, formerly behind
+    memsp.writer_update_state_key). The other wording ("UPDATE enriches, refines, or
+    corrects ... use UPDATE whenever the new text is really about the same evolving
+    state") was deleted: on validation banks 49-74% of its updates only added detail to
+    one unchanged fact and 7-25% merged two different events. update_kind was deleted in
+    the same change: 'correction' was chosen for 75 history versions across the c14-c28
+    banks, every distinct case a different real event marked as never having happened,
+    while the raw data holds ~3 genuine self-corrections in 15k turns. An UPDATE always
+    keeps the old text in the entry's history as an earlier version (status superseded),
+    which stays true even when the writer links the wrong pair.
     """
-    if UPDATE_GUIDANCE_STATE_KEY:
-        return (
-            "- UPDATE changes the value of ONE state key of an existing entry (see STATE/IDENTITY KEY): the\n"
-            "  same person's same attribute or status now has a new value, or the speaker corrects it. The new\n"
-            "  text supersedes the old one and the environment keeps the old value in the entry's history, so\n"
-            "  the old dated state stays answerable. An `update` operation has exactly\n"
-            "  `op,id,update_kind,text,source_span_ids`. Target the id that holds this key -- never a different\n"
-            "  person's, event's, or key's entry. A new event, activity, item, trip, photo, or project on a\n"
-            "  known topic is a NEW fact: ADD it, even when an entry about the same hobby or theme exists\n"
-            "  (Wren's first glassblowing class is an ADD next to her entry about bookbinding, not an UPDATE of\n"
-            "  it; Wren's sailboat going from 'being repaired' to 'back on the water' is an UPDATE). When two\n"
-            "  retrieved entries are partial versions of the same key, UPDATE the survivor with the complete\n"
-            "  fact and DELETE the redundant entry. Both operations must independently target ids from the\n"
-            "  displayed pre-write bank. Never consolidate independently answer-bearing episodes.\n"
-            "- CHOOSING update_kind: use `progression` when the OLD fact was genuinely true and has since\n"
-            "  changed, advanced, or gained detail -- the normal case for any evolving state. Use `correction`\n"
-            "  only when the speaker states the OLD fact was never true at all: a mistake, misremembering, or a\n"
-            "  premise now stated as false -- not merely outdated. When unsure which applies, use `progression`;\n"
-            "  it is the default and the far more common real case."
-        )
     return (
-        "- UPDATE enriches, refines, or corrects an existing entry: the fact refers to the SAME entity or\n"
-        "  event as the targeted id and its new text supersedes the old one, without needing to differ only\n"
-        "  in a number. An `update` operation has exactly `op,id,update_kind,text,source_span_ids`. Target the\n"
-        "  id whose CURRENT state this genuinely continues, corrects, or adds detail to -- never a different\n"
-        "  person's or a different event's entry. The environment preserves the old fact in the entry's own\n"
-        "  history rather than discarding it, so use UPDATE whenever the new text is really about the same\n"
-        "  evolving state; use ADD only for a genuinely new, independent fact. When two retrieved entries are\n"
-        "  partial versions of the same evolving fact, UPDATE the survivor with the complete fact and DELETE\n"
-        "  the redundant entry. Both operations must independently target ids from the displayed pre-write bank.\n"
-        "  Never consolidate independently answer-bearing episodes.\n"
-        "- CHOOSING update_kind: use `progression` when the OLD fact was genuinely true and has since\n"
-        "  changed, advanced, or gained detail -- the normal case for any evolving state. Use `correction`\n"
-        "  only when the speaker states the OLD fact was never true at all: a mistake, misremembering, or a\n"
-        "  premise now stated as false -- not merely outdated. When unsure which applies, use `progression`;\n"
-        "  it is the default and the far more common real case."
+        "- UPDATE changes the value of ONE state key of an existing entry (see STATE/IDENTITY KEY): the\n"
+        "  same person's same attribute or status now has a new value, or the speaker corrects it. The new\n"
+        "  text states the complete new value and supersedes the old one; the environment keeps the old text\n"
+        "  in the entry's history as an earlier version with its own recording date, so the old dated state\n"
+        "  stays answerable. An `update` operation has exactly `op,id,text,source_span_ids`. Target the id\n"
+        "  that holds this key -- never a different person's, event's, or key's entry. A new event, activity,\n"
+        "  item, trip, photo, or project on a known topic is a NEW fact: ADD it, even when an entry about the\n"
+        "  same hobby or theme exists (Wren's first glassblowing class is an ADD next to her entry about\n"
+        "  bookbinding, not an UPDATE of it; Wren's sailboat going from 'being repaired' to 'back on the\n"
+        "  water' is an UPDATE). When two retrieved entries are partial versions of the same key, UPDATE the\n"
+        "  survivor with the complete fact and DELETE the redundant entry. Both operations must independently\n"
+        "  target ids from the displayed pre-write bank. Never consolidate independently answer-bearing episodes."
     )
 
 
@@ -419,6 +381,11 @@ def writer_update_guidance_text() -> str:
 WRITER_STATIC_RULES = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
 Rules:
+- MEMORY FORMAT: each retrieved entry is shown as `- [id] CURRENT: <latest fact> [recorded: <when it
+  was said>]`, preceded by `SUPERSEDED: <earlier fact> [recorded: ...] |` for every earlier version the
+  environment keeps in that entry's history (oldest first). An UPDATE replaces only the CURRENT text;
+  the replaced text becomes the newest earlier version. recorded_at is when the fact was said, not
+  automatically when the event happened.
 - LOSSLESS ATOMICITY: each entry represents exactly one durable fact, event, preference,
   intention, personal attribute, or one coherent state progression. Never bundle unrelated
   facts. Be concise only after preserving every answer-bearing detail: exact people, places,
@@ -486,7 +453,7 @@ Rules:
   mechanically attaches the trusted session timestamp; do not invent or separately list dates.
 - Separate a past event, a current state, and a future intention into different entries.
 - ADD a genuinely new durable fact. An `add` operation has exactly `op,text,source_span_ids`;
-  it never has `id` or `update_kind`. Never ADD a restatement or
+  it never has `id`. Never ADD a restatement or
   paraphrase of a retrieved entry: the bank already carries entries that are word-for-word
   duplicates of each other, and each one wastes budget and displaces a distinct fact from the
   solver's bounded retrieval results. If the fact is already present and unchanged, emit no
@@ -509,10 +476,9 @@ Rules:
 - A real long-term memory does not just grow: it also retires what has become redundant, so the
   budget keeps holding distinct facts instead of restatements. DELETE an exact duplicate or clear
   paraphrase whenever both are visible in the retrieved working set, even when the NEW SESSION does
-  not mention that duplicated fact; keep one complete survivor and delete the redundant id. DELETE
-  also when the speaker explicitly retracts a claim as false or never having happened. A normal state
-  change or contradiction is an UPDATE (which preserves the old dated state in history), never a
-  DELETE and never a new ADD. "Same broad topic," "old," and "less detailed" are never sufficient on
+  not mention that duplicated fact; keep one complete survivor and delete the redundant id. A
+  state change, contradiction or correction is an UPDATE (which preserves the old dated state in
+  history), never a DELETE and never a new ADD. "Same broad topic," "old," and "less detailed" are never sufficient on
   their own. Never mass-delete. A `delete` operation has exactly `op,id`.
 - Keep the final memory state under {budget} model tokens. The outer JSON object must be complete
   and parseable or no operation can be read. Once it parses, each operation is checked independently:
@@ -808,7 +774,7 @@ def validate_memory_state(entries: List[dict]) -> Tuple[Dict[str, dict], int]:
             if not isinstance(version, dict) or not str(version.get("fact") or "").strip():
                 raise ValueError(f"memory entry {entry_id!r} has malformed history")
             if version.get("status", "superseded") not in {
-                "superseded", "retracted", "merged_source",
+                "superseded",
             }:
                 raise ValueError(f"memory entry {entry_id!r} has invalid history status")
             if not isinstance(version.get("source_sessions", []), list) or any(
@@ -934,34 +900,14 @@ def merge_entry_lineage(old_text: str, new_text: str) -> str:
 # charged_text already prices every stored version, so an UPDATE that would
 # exceed the budget is rejected atomically like an ADD; only the silent
 # destruction is gone.
-def _same_fact_text(a: str, b: str) -> bool:
-    """Mechanical equality of two facts: case, whitespace and trailing punctuation aside."""
-    def _norm(t: str) -> str:
-        return re.sub(r"\s+", " ", str(t or "").strip().lower()).rstrip(".!")
-    return _norm(a) == _norm(b) and bool(_norm(a))
-
-
 def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
-    # 2026-09-30 re-assertion guard: an UPDATE whose fact text is unchanged states no
-    # new information -- it merely re-mentions the fact in a later session. Re-stamping
-    # it with the new session moved the event's recorded_at (real case: "took her kids
-    # to a pottery workshop last Friday", said 15 July, re-asserted verbatim on 13
-    # September -> "last Friday" then resolved to the wrong week). Keep the original
-    # dates, record the new spans as extra provenance, push no history.
-    if _same_fact_text(old["fact"], new["fact"]):
-        merged = dict(normalize_entry(old_entry))
-        merged["source_span_ids"] = list(old["source_span_ids"]) + [
-            s for s in new["source_span_ids"] if s not in old["source_span_ids"]
-        ]
-        return merged
-    kind = str(new_op.get("update_kind", "progression")).lower()
-    if kind not in ("progression", "correction"):
-        kind = "progression"
-    status = "retracted" if kind == "correction" else "superseded"
+    # 2026-10-01: applied exactly as written, including an UPDATE that repeats the old
+    # text (the old version and its date stay in history). The 2026-09-30 re-assertion
+    # guard that silently turned such an UPDATE into a date-keeping no-op was deleted.
     old_version = {
         "fact": old["fact"], "source_sessions": old["source_sessions"],
-        "source_span_ids": old["source_span_ids"], "status": status,
+        "source_span_ids": old["source_span_ids"], "status": "superseded",
     }
     history = list(old.get("history", []))
     if not history or history[-1] != old_version:
@@ -1015,92 +961,17 @@ _UPDATE_STOP = {
     "with", "now", "new",
 }
 
-_NAME_STOPWORDS = {
-    "i", "the", "a", "an", "in", "on", "at", "she", "he", "they", "it", "her", "his", "their",
-    "this", "that", "these", "those", "since", "after", "before", "when", "while", "during",
-    "last", "next", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-    "january", "february", "march", "april", "may", "june", "july", "august", "september",
-    "october", "november", "december", "dr", "mr", "ms", "mrs", "new", "one", "two", "three",
-    "current", "now", "yes", "no",
-}
-
-
-def _fact_person_names(fact: str) -> set:
-    """Capitalized name tokens in a fact (mechanical; possessives stripped)."""
-    names = set()
-    for token in re.findall(r"\b[A-Z][a-z]+(?:'s)?\b", str(fact or "")):
-        base = token[:-2] if token.endswith("'s") else token
-        if base.lower() not in _NAME_STOPWORDS:
-            names.add(base)
-    return names
-
-
-def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
-    """Trust any genuinely new, non-empty UPDATE content.
-
-    2026-09-16: the old restricted mode (only an exact no-op or a pure
-    numeric-slot change was mechanically provable enough to merge; anything
-    else -- a genuine progression, correction, or refinement -- was
-    rejected and preserved as a disconnected fresh ADD instead) was removed
-    entirely, not just defaulted off, per explicit user direction ("why
-    trust content update is bool? we should never have the option of only
-    like numbers update!! we need real update? so we dont need bool and its
-    always on?"). That restriction made UPDATE nearly useless for any real
-    state change (a job change, a status change, etc all had to go through
-    ADD alongside the now-stale old fact), and keeping it as a togglable
-    flag left a live path back to that behavior.
-
-    This trusts the ``id`` the writer already had to get right (it must be
-    an addressable, existing entry -- validated by the caller before this
-    function ever runs) plus the writer's own new content, exactly as in
-    the reference "UPDATE enriches/refines/corrects an existing memory_id
-    without removing prior factual information" design this project's own
-    writer prompt already asks for. The "without removing prior
-    information" half of that contract is enforced by every caller: an
-    accepted update is applied via ``merge_structured_entry``, which
-    appends the OLD fact into the entry's own ``history`` (rendered to the
-    solver, never silently dropped) rather than discarding it -- so
-    trusting the content here does not reopen a destructive-overwrite risk.
-
-    An external judge model and trusting the writer's own ``update_kind``
-    label (tried before this function existed -- a destructive write could
-    relabel itself "progression" to bypass the safeguard) were both ruled
-    out for this project; ``update_kind`` is still never consulted here.
-    """
-    old, new = normalize_entry(old_entry), normalize_entry(new_op)
-    old_fact, new_fact = old["fact"].strip(), new["fact"].strip()
-    old_norm = re.sub(r"\W+", " ", old_fact.lower()).strip()
-    new_norm = re.sub(r"\W+", " ", new_fact.lower()).strip()
-    if old_norm == new_norm:
-        return True, "exact_noop"
-    if not new_norm:
-        return False, "empty_update_content"
-    # 2026-09-30 wrong-target guard (mechanical): both facts name people and the
-    # name sets are disjoint. Real case: entry about Caroline's support group
-    # UPDATEd with "Melanie plans to swim with the kids", burying Caroline's
-    # fact in history. On two real banks this flagged 4/150 transitions, all
-    # that one wrong target, no false positives. The caller preserves the old
-    # entry and stores the new fact as a separate ADD.
-    old_names, new_names = _fact_person_names(old_fact), _fact_person_names(new_fact)
-    if old_names and new_names and not (old_names & new_names):
-        return False, "subject_mismatch"
-    return True, "trusted_content_update"
-
-
 def update_retention_score(old_entry: dict, new_op: dict) -> float:
     """Fraction of the OLD entry's content words that survive into the new text.
 
-    ``validate_update`` no longer uses lexical overlap to approve semantic
-    replacement. This remains a recall-oriented diagnostic for the future
+    A recall-oriented diagnostic for the future
     frozen semantic audit: it divides shared content by the OLD content-word
     count, so a short new fact that keeps only a fraction of the old fact's
     specifics scores low. 1.0 means every old content word remains somewhere in
     the new text; 0.0 means none survived.
 
-    Diagnostic only -- correction-kind updates legitimately replace wrong
-    information and are expected to score low; this function does not know
-    the update_kind and callers should interpret the score in that context
-    rather than gate on it directly.
+    Diagnostic only -- an update that corrects wrong information is expected
+    to score low; never gate on it.
     """
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
     old_norm = re.sub(r"\W+", " ", old["fact"].strip().lower()).strip()
@@ -1460,7 +1331,7 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
         if kind == "add":
             required = {"op", "text", "source_span_ids"}
         elif kind == "update":
-            required = {"op", "id", "update_kind", "text", "source_span_ids"}
+            required = {"op", "id", "text", "source_span_ids"}
         elif kind == "delete":
             required = {"op", "id"}
         else:
@@ -1482,10 +1353,6 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
                     for value in spans
                 ):
                     error = f"operation_{index}_invalid_spans"
-                elif kind == "update" and raw["update_kind"] not in {
-                    "progression", "correction"
-                }:
-                    error = f"operation_{index}_invalid_update_kind"
         if error is None:
             accepted_kind_counts[kind] += 1
             if accepted_kind_counts[kind] > per_kind_limits[kind]:
@@ -1661,7 +1528,6 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
     stats = {
         "applied": 0, "skipped_unknown_id": 0, "skipped_conflicting_id": 0,
         "skipped_budget": 0, "skipped_entry_limit": 0, "transaction_rejected": 0,
-        "updates_preserved_as_adds": 0, "absorbed_via_delete": 0,
         # 2026-09-19: distinct from every metric above -- these count real,
         # permanent provenance loss caused by MAX_ENTRY_HISTORY's cap
         # (stage2_prompts.py), not a measurement gap. A version pushed out
@@ -1717,70 +1583,20 @@ def apply_ops_locally(entries: List[dict], ops: List[dict], budget_tokens: int,
             # addressable), so every op reaching this loop has a real,
             # currently-live target -- no existence guard needed here.
             if op["op"] == "update":
-                valid_update, update_reason = validate_update(staged[op["id"]], op)
-                # update_kind is proposer-controlled metadata, not proof that
-                # two facts describe the same state/event.  Applying this only
-                # to "correction" let an identical destructive write bypass the
-                # safeguard by relabeling itself "progression" or "refinement".
-                preserve_as_add = not valid_update
-                if not preserve_as_add:
-                    merged = merge_structured_entry(staged[op["id"]], op)
-                    n_versions, n_spans = history_evicted_by_merge(
-                        staged[op["id"]], merged,
-                    )
-                    staged_history_evicted_versions += n_versions
-                    staged_history_evicted_source_spans += n_spans
-                    staged_history_evicted_span_ids.extend(sorted(
-                        history_evicted_span_ids(staged[op["id"]], merged)
-                    ))
-                    staged[op["id"]] = merged
-                    touched_ids.add(op["id"])
-                else:
-                    # Preserve both claims instead of destructively replacing
-                    # an unrelated event. This is not an information veto: the
-                    # proposed new fact is stored under a fresh id and the old
-                    # answer-bearing fact remains independently retrievable.
-                    while True:
-                        staged_next_id += 1
-                        new_id = f"m{staged_next_id}"
-                        if new_id not in staged:
-                            break
-                    staged[new_id] = normalize_entry({**op, "id": new_id})
-                    touched_ids.add(new_id)
-                    stats["updates_preserved_as_adds"] += 1
-                    # Keep values numeric so trainer aggregation remains valid,
-                    # while making the local replay as attributable as the
-                    # server response's preserved_from_update_id record.
-                    stats[
-                        f"preserved_update::{op['id']}->{new_id}::{update_reason}"
-                    ] = 1
+                # 2026-10-01: applied as written (see memory_server: the silent
+                # person-name UPDATE->ADD conversion was deleted).
+                merged = merge_structured_entry(staged[op["id"]], op)
+                n_versions, n_spans = history_evicted_by_merge(
+                    staged[op["id"]], merged,
+                )
+                staged_history_evicted_versions += n_versions
+                staged_history_evicted_source_spans += n_spans
+                staged_history_evicted_span_ids.extend(sorted(
+                    history_evicted_span_ids(staged[op["id"]], merged)
+                ))
+                staged[op["id"]] = merged
+                touched_ids.add(op["id"])
             else:
-                absorbed_into = op.get("absorbed_into")
-                if absorbed_into:
-                    # Manual consolidation via UPDATE + DELETE, the two ops
-                    # that already have real, validated usage (a dedicated
-                    # CONSOLIDATE op was removed after landing at 0 usage
-                    # twice, see parse_ops's docstring): this content is
-                    # judged fully redundant with (or just folded into, by a
-                    # sibling UPDATE) the survivor, so capture it into the
-                    # survivor's own history before removing the id -- never
-                    # a bare, unrecoverable delete.
-                    # Trusting the writer's own id-targeting for the same
-                    # reason UPDATE's trust_content_update does: no external
-                    # judge, no frame-matching. If the judgment is wrong the
-                    # content still survives, just retitled "absorbed"
-                    # rather than independently retrievable under its own id.
-                    source = normalize_entry(staged[op["id"]])
-                    survivor = normalize_entry(staged[absorbed_into])
-                    survivor["history"] = survivor["history"] + [{
-                        "fact": source["fact"],
-                        "source_sessions": source["source_sessions"],
-                        "source_span_ids": source["source_span_ids"],
-                        "status": "merged_source",
-                    }]
-                    staged[absorbed_into] = survivor
-                    touched_ids.add(absorbed_into)
-                    stats["absorbed_via_delete"] += 1
                 del staged[op["id"]]
 
     # Prefix refresh applies transactions locally instead of through the

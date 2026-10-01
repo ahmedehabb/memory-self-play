@@ -593,8 +593,7 @@ The example is unrelated to the live task; never reuse its person, facts, or lab
 }
 
 # 2026-09-29: flag-gated single-hop variant (memsp.m7.single_hop_clause_answers,
-# set on this module by the trainer at init, like stage2_prompts.
-# UPDATE_GUIDANCE_STATE_KEY). Measured motivation: LoCoMo single-hop golds are
+# set on this module by the trainer at init). Measured motivation: LoCoMo single-hop golds are
 # 47% verbatim substrings of the evidence turn and frequently clause-shaped
 # (reasons, advice, descriptions), while self-play single-hop answers average
 # 3.8 tokens (names, places, objects). The writer is only ever penalised for

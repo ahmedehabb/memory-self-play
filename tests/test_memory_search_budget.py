@@ -59,7 +59,6 @@ def test_real_init_sets_every_attribute_execute_depends_on(monkeypatch):
     assert tool._dense_tokenizer is not None
     assert tool.dense_query_prefix == ""
     assert tool.dense_weight == 0.5
-    assert tool.include_bound_question_query is False
     assert tool.topk_by_qtype == {}
     assert tool.source_ledger_topk_by_qtype == {}
 
@@ -152,45 +151,6 @@ def test_multihop_proposer_search_uses_its_own_recall_budget():
     tool._instance_dict["request"]["multihop_proposer_search"] = False
     _execute(tool, ["Alice employment"])
     assert calls[0][1]["topk"] == tool.topk
-
-
-def test_first_search_fuses_model_query_with_bound_original_question():
-    tool, calls = _tool([[
-        [{"id": "m1", "fact": "Maria has friends from church."}],
-        [{"id": "m2", "fact": "Maria met friends at the gym."}],
-    ]])
-    tool.include_bound_question_query = True
-    tool._instance_dict["request"]["bound_question"] = "Where has Maria made friends?"
-
-    response, metrics = _execute(tool, ["Maria friends location"])
-
-    assert calls[0][1]["queries"] == [
-        "Maria friends location",
-        "Where has Maria made friends?",
-    ]
-    assert [item["id"] for item in response["result"]] == ["m1", "m2"]
-    assert response["bound_question_query_added"] is True
-    assert metrics["bound_question_queries"] == 1
-
-
-def test_bound_question_does_not_block_distinct_model_facet_followup():
-    tool, calls = _tool([
-        [
-            [{"id": "m1", "fact": "John likes strategy games."}],
-            [{"id": "m2", "fact": "James likes role-playing games."}],
-        ],
-        [[{"id": "m3", "fact": "James also likes chess."}]],
-    ])
-    tool.include_bound_question_query = True
-    tool._instance_dict["request"]["bound_question"] = (
-        "What are John and James' favorite games?"
-    )
-
-    _execute(tool, ["John favorite games"])
-    response, metrics = _execute(tool, ["James favorite games"])
-
-    assert calls[1][1]["queries"] == ["James favorite games"]
-    assert [item["id"] for item in response["result"]] == ["m3"]
 
 
 def test_first_multihop_observation_does_not_force_a_second_search():

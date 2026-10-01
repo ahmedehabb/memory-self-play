@@ -33,7 +33,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from quarl.memsp.stage2_prompts import (
     charged_text, history_evicted_by_merge, merge_structured_entry,
-    normalize_entry, solver_view, validate_memory_state, validate_update,
+    normalize_entry, solver_view, validate_memory_state,
 )
 
 _WORD_RE = re.compile(r"\S+")
@@ -140,21 +140,6 @@ class WriteEntry(BaseModel):
     source_span_ids: List[str] = Field(default_factory=list)
     history: List[dict] = Field(default_factory=list)
     storage_kind: Optional[Literal["semantic", "lossless_source_ledger"]] = None
-    # 2026-09-17: "refinement" retired -- it was never demonstrated anywhere
-    # in the writer's own prompt (only "progression" ever appeared in
-    # examples) and was behaviorally identical to "progression" downstream
-    # (merge_structured_entry only branches on "correction" vs everything
-    # else) -- pure undemonstrated choice surface, per explicit user
-    # direction ("i dont want anything not grounded").
-    update_kind: Literal["progression", "correction"] = "progression"
-    # delete-only, optional: names a surviving id this entry's content is
-    # fully covered by (typically because a sibling UPDATE in the same
-    # transaction just rewrote that entry to include it). Lets the writer
-    # manually consolidate two partial, overlapping entries with only
-    # UPDATE+DELETE -- no dedicated CONSOLIDATE op required. When set, the
-    # deleted entry's content is captured into the survivor's own history
-    # before removal, exactly like CONSOLIDATE does for its combined ids.
-    absorbed_into: Optional[str] = None
 
 
 class WriteRequest(BaseModel):
@@ -198,7 +183,7 @@ class WriteRequest(BaseModel):
     # fact is now always trusted and applied via merge_structured_entry,
     # which always preserves the OLD fact in the entry's own history
     # (rendered to the solver, never silently dropped) rather than
-    # discarding it -- see validate_update's docstring in stage2_prompts.py.
+    # discarding it.
 
 
 class EpisodeRequest(BaseModel):
@@ -580,13 +565,6 @@ def write(req: WriteRequest):
         # when it happens (see history_evicted_by_merge).
         history_evicted_versions = 0
         history_evicted_source_spans = 0
-        # absorbed_into must name a survivor, not another id also being
-        # deleted in this same transaction (order-independent: computed once
-        # up front, not as deleted_ids accumulates during the loop below).
-        delete_ids_in_transaction = {
-            raw.id for raw in req.entries
-            if not isinstance(raw, str) and raw.op == "delete"
-        }
         for raw in req.entries:
             e = WriteEntry(text=raw) if isinstance(raw, str) else raw
             op = e.op
@@ -666,40 +644,24 @@ def write(req: WriteRequest):
                         "error": "update history is server-owned",
                     })
                 operation = e.model_dump()
-                valid_update, update_reason = validate_update(staged[e.id], operation)
-                # The writer chooses update_kind, so it cannot be a security
-                # boundary for destructive replacement.  Preserve every update
-                # that fails the same-event/state structural check, regardless
-                # of whether it was labeled correction or progression.
-                preserve_as_add = not valid_update
-                if not preserve_as_add:
-                    merged = merge_structured_entry(staged[e.id], operation)
-                    n_versions, n_spans = history_evicted_by_merge(staged[e.id], merged)
-                    history_evicted_versions += n_versions
-                    history_evicted_source_spans += n_spans
-                    staged[e.id] = merged
-                    results.append({"op": "update", "id": e.id})
-                    touched_ids.append(e.id)
-                else:
-                    # A semantically unrelated UPDATE is almost always a wrong
-                    # target id. Preserve the old fact and store the supported
-                    # new fact separately rather than losing either one.
-                    new_id = store.new_id(staged)
-                    staged[new_id] = normalize_entry({**operation, "id": new_id})
-                    results.append({
-                        "op": "add",
-                        "id": new_id,
-                        "preserved_from_update_id": e.id,
-                        "reason": update_reason,
-                    })
-                    touched_ids.append(new_id)
+                # 2026-10-01: every UPDATE is applied as written; the old text moves to
+                # the entry's history (status superseded). The mechanical person-name
+                # guard that silently stored a disjoint-name UPDATE as a new ADD (and
+                # never told the writer) was deleted.
+                merged = merge_structured_entry(staged[e.id], operation)
+                n_versions, n_spans = history_evicted_by_merge(staged[e.id], merged)
+                history_evicted_versions += n_versions
+                history_evicted_source_spans += n_spans
+                staged[e.id] = merged
+                results.append({"op": "update", "id": e.id})
+                touched_ids.append(e.id)
             elif op == "delete":
                 if not e.id or not _CANONICAL_MEMORY_ID_RE.fullmatch(e.id):
                     return reject({"ok": False, "error": f"delete: invalid id {e.id!r}"})
                 # 2026-09-02: see the matching comment in the update branch
                 # above and drop_invalid_target_ops's docstring in
                 # stage2_prompts.py -- an unknown/conflicting target id (the
-                # delete's own id, or a bad absorbed_into reference) now
+                # delete's own id) now
                 # drops only this one delete, never the whole transaction.
                 if e.id not in addressable_ids or e.id in deleted_ids:
                     skipped_bad_target_ids.append({
@@ -714,57 +676,9 @@ def write(req: WriteRequest):
                         "ok": False,
                         "error": "delete contains ignored content fields",
                     })
-                if e.absorbed_into is not None:
-                    if not _CANONICAL_MEMORY_ID_RE.fullmatch(e.absorbed_into):
-                        return reject({
-                            "ok": False,
-                            "error": f"delete: invalid absorbed_into {e.absorbed_into!r}",
-                        })
-                    if e.absorbed_into == e.id:
-                        return reject({
-                            "ok": False,
-                            "error": f"delete: absorbed_into cannot equal id {e.id!r}",
-                        })
-                    # A bad absorbed_into reference cannot be silently
-                    # dropped in favor of a bare delete -- that would lose
-                    # this entry's content instead of merging it, the exact
-                    # outcome absorbed_into exists to prevent. Skip the
-                    # whole delete op instead, same as an unknown/
-                    # conflicting id above.
-                    if e.absorbed_into not in addressable_ids:
-                        skipped_bad_target_ids.append({
-                            "op": "delete", "id": e.id,
-                            "reason": "unknown_absorbed_into_id",
-                        })
-                        continue
-                    if e.absorbed_into in delete_ids_in_transaction:
-                        skipped_bad_target_ids.append({
-                            "op": "delete", "id": e.id,
-                            "reason": "conflicting_absorbed_into_id",
-                        })
-                        continue
-                    # Manual UPDATE+DELETE consolidation: this entry's content
-                    # is judged fully redundant with (or just folded into, by
-                    # a sibling UPDATE) the survivor. Capture it into the
-                    # survivor's own history before removing the id, exactly
-                    # like CONSOLIDATE does for its combined ids -- never a
-                    # bare, unrecoverable delete.
-                    source = normalize_entry(staged[e.id])
-                    survivor = normalize_entry(staged[e.absorbed_into])
-                    survivor["history"] = survivor["history"] + [{
-                        "fact": source["fact"],
-                        "source_sessions": source["source_sessions"],
-                        "source_span_ids": source["source_span_ids"],
-                        "status": "merged_source",
-                    }]
-                    staged[e.absorbed_into] = survivor
-                    touched_ids.append(e.absorbed_into)
                 del staged[e.id]
                 deleted_ids.add(e.id)
-                results.append({
-                    "op": "delete", "id": e.id,
-                    **({"absorbed_into": e.absorbed_into} if e.absorbed_into else {}),
-                })
+                results.append({"op": "delete", "id": e.id})
 
         # Reject (never truncate) an add/update whose rendered document text
         # would exceed the dense encoder's own architectural limit -- the
