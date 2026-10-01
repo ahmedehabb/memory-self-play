@@ -456,13 +456,14 @@ class MemorySearchTool(_MemoryToolBase):
             text = json.dumps({
                 "result": result,
                 "search_calls_remaining": remaining,
+                "queries_rejected": rejected_queries,
                 "queries_already_searched": list(state.get("query_history", [])),
                 **({
                     "instruction": "do not repeat those queries; answer now from prior evidence"
                 } if remaining == 0 else {}),
             })
             state["reward"].append(text.strip())
-            return ToolResponse(text=text), -0.1, {
+            return ToolResponse(text=text), 0.0, {  # memsp computes all rewards itself; no per-call tool reward
                 "query_count": len(query_list), "valid_queries": 0,
                 "invalid_queries": invalid, "duplicate_queries": duplicates,
                 "too_long_queries": too_long,

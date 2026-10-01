@@ -47,9 +47,6 @@ from quarl.memsp.multihop_literal import (
 )
 from quarl.memsp.question_factory import render_search_result_json, retrieve_audit_spans
 from quarl.memsp.stage2_prompts import (
-    WRITER_MAX_ADD_OPS,
-    WRITER_MAX_DELETE_OPS,
-    WRITER_MAX_UPDATE_OPS,
     WRITER_OPS_JSON_SCHEMA,
     WRITER_OPS_TEMPLATE,
     parse_ops,
@@ -630,31 +627,22 @@ def test_proposer_reward_contract_is_never_model_visible():
     assert contract == ""
 
 
-def test_writer_schema_forces_repetition_loops_to_close_with_safe_margins():
-    assert WRITER_MAX_ADD_OPS == 40
-    assert WRITER_MAX_UPDATE_OPS == 24
-    assert WRITER_MAX_DELETE_OPS == 8
-    assert "ANTI-REPETITION CEILINGS" in WRITER_OPS_TEMPLATE
+def test_writer_has_no_per_kind_operation_ceilings():
+    """2026-10-01: the hand-set 40/24/8 per-kind ceilings were deleted; every valid
+    operation is accepted (the response-length cap and memory budget bound a transaction)."""
+    assert "ANTI-REPETITION CEILINGS" not in WRITER_OPS_TEMPLATE
+    assert "NO REPEATED OPERATIONS" in WRITER_OPS_TEMPLATE
     assert "CONFIRMED QUESTION PREMISES" in WRITER_OPS_TEMPLATE
     assert "citing all three spans" in WRITER_OPS_TEMPLATE
     assert "allergic to most reptiles" in WRITER_OPS_TEMPLATE
     assert "contemplated or scheduled event" in WRITER_OPS_TEMPLATE
-
-    too_many_adds = {"operations": [
+    many_adds = {"operations": [
         {"op": "add", "text": f"fact {index}", "source_span_ids": ["s1:1"]}
-        for index in range(WRITER_MAX_ADD_OPS + 1)
+        for index in range(60)
     ]}
-    operations, diagnostics = parse_ops(
-        json.dumps(too_many_adds), return_diagnostics=True
-    )
-    # 2026-09-17: per-op independent validation (see parse_ops's own
-    # docstring) keeps valid siblings instead of voiding the whole envelope --
-    # only the operation that pushes this kind's count past its ceiling is
-    # rejected, so exactly WRITER_MAX_ADD_OPS survive.
-    assert len(operations) == WRITER_MAX_ADD_OPS
-    assert diagnostics["envelope_valid"] is True
-    assert diagnostics["contract_valid"] is False
-    assert diagnostics["error"] == f"operation_{WRITER_MAX_ADD_OPS}_too_many_add_operations"
+    operations, diagnostics = parse_ops(json.dumps(many_adds), return_diagnostics=True)
+    assert len(operations) == 60
+    assert diagnostics["contract_valid"] is True
 
 
 def test_valid_unslotted_proposer_does_not_recycle_gate_a_f1_as_reward():

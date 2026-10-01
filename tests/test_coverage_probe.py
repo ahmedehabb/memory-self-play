@@ -13,19 +13,31 @@ from quarl.memsp.coverage_probe import (  # noqa: E402
 from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer  # noqa: E402
 
 
-def test_parse_takes_last_pair_and_rejects_none_long_or_multi_question():
+def test_parse_takes_last_tags_and_rejects_none_long_multi_question_or_untyped():
     assert parse_coverage_probe(
-        "<think>x</think><question>When did Ivo run?</question><answer>last Sunday</answer>"
-    ) == ("When did Ivo run?", "last Sunday")
-    assert parse_coverage_probe("<question>none</question><answer>none</answer>") is None
+        "<think>x</think><type>temporal</type><question>When did Ivo run?</question>"
+        "<answer>the Sunday before 12 June 2023</answer>"
+    ) == ("When did Ivo run?", "the Sunday before 12 June 2023", "temporal")
+    assert parse_coverage_probe(
+        "<type>none</type><question>none</question><answer>none</answer>") is None
     assert parse_coverage_probe("no tags at all") is None
-    assert parse_coverage_probe("<question>a? b?</question><answer>x</answer>") is None
-    assert parse_coverage_probe("<question>q</question><answer>" + "w " * 20 + "</answer>") is None
-    assert parse_coverage_probe("<question>q</question><answer>why?</answer>") is None
-    # last pair wins when the model restates the format first
+    assert parse_coverage_probe("<question>q</question><answer>x</answer>") is None  # no type
     assert parse_coverage_probe(
-        "<question>...</question><answer>...</answer> then <question>Where did Nell move?</question><answer>Sweden</answer>"
-    ) == ("Where did Nell move?", "Sweden")
+        "<type>multi_hop</type><question>q</question><answer>x</answer>") is None
+    assert parse_coverage_probe("<type>single_hop</type><question>a? b?</question><answer>x</answer>") is None
+    assert parse_coverage_probe(
+        "<type>single_hop</type><question>q</question><answer>" + "w " * 20 + "</answer>") is None
+    assert parse_coverage_probe("<type>single_hop</type><question>q</question><answer>why?</answer>") is None
+    # last tags win when the model restates the format first
+    assert parse_coverage_probe(
+        "<type>...</type><question>...</question><answer>...</answer> then <type>single_hop</type>"
+        "<question>Where did Nell move?</question><answer>Sweden</answer>"
+    ) == ("Where did Nell move?", "Sweden", "single_hop")
+
+
+def test_probe_prompt_teaches_anchored_time_answers():
+    assert "the Sunday before 12 June 2023" in COVERAGE_PROBE_SYSTEM
+    assert "<answer>last Sunday</answer>" not in COVERAGE_PROBE_SYSTEM
 
 
 def test_prompt_carries_turn_and_date_and_only_invented_names():
@@ -52,8 +64,8 @@ def test_coverage_probes_sample_new_session_turns_and_join_as_live_shaped_questi
             idx = row["extra_info"]["probe_index"]
             text = row["prompt"][1]["content"]
             responses.append(
-                "<question>none</question><answer>none</answer>" if "fact 0" in text
-                else f"<question>What is {text[-6:]}?</question><answer>{text[-6:]}</answer>"
+                "<type>none</type><question>none</question><answer>none</answer>" if "fact 0" in text
+                else f"<type>temporal</type><question>When was {text[-6:]}?</question><answer>{text[-6:]}</answer>"
             )
             extra.append({"probe_index": idx})
         return SimpleNamespace(batch={"responses": responses},
@@ -73,7 +85,7 @@ def test_coverage_probes_sample_new_session_turns_and_join_as_live_shaped_questi
     assert calls["phase"] == "coverage_probe"
     assert len(probes) == 1 and 2 <= len(probes[0]) <= 3
     for p in probes[0]:
-        assert p["kind"] == "coverage" and p["qtype"] == "single_hop"
+        assert p["kind"] == "coverage" and p["qtype"] == "temporal"  # the probe's declared type
         assert p["evidence_ids"][0].startswith("s2:") and p["source_spans"][0]["span_id"] == p["evidence_ids"][0]
         assert p["q"].endswith("?") and p["a"]
     assert stub._coverage_probe_counts["requested"] == 3

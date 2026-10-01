@@ -21,30 +21,33 @@ from typing import List, Optional, Tuple
 COVERAGE_PROBE_SYSTEM = """You write one recall question about a single turn of a personal conversation.
 
 Given the turn (with its speaker and the session date), write ONE question that a reader could answer only by remembering this turn, and its exact short answer taken from the turn. The previous turn, when shown, is context only: use it to resolve what "it", "this" or "that" in the turn refers to; never ask about the previous turn itself.
-- Ask about a DURABLE fact the turn states about a person's life: an event, state, preference, plan, relationship, possession, place, count, reason, or WHEN something happened (keep the turn's own time wording, e.g. "last Sunday").
+- Ask about a DURABLE fact the turn states about a person's life: an event, state, preference, plan, relationship, possession, place, count, reason, or WHEN something happened.
+- A WHEN answer is resolved against the session date shown with the turn, at the turn's own precision: 'yesterday' said on 12 June 2023 is '11 June 2023'; 'last month' is 'May 2023'; 'last Sunday' is 'the Sunday before 12 June 2023'; 'last week' is 'the week before 12 June 2023'. Never answer with a bare relative phrase such as 'last Sunday'. Ask a WHEN question only when the turn states a time.
 - Never ask about the conversation itself (what someone said, asked, shared, thanked, wished, was curious about) or about a photo caption in [shared photo: ...]; those are not durable facts.
 - The question names the person (never "he", "she", "you") and is answerable without seeing the turn.
 - The answer is a short phrase in the third person ("her sister", not "my sister"), copied or minimally normalized from the turn, not a sentence.
-- If the turn contains no durable fact (greetings, reactions, encouragement, questions to the other speaker, a bare photo), reply <question>none</question><answer>none</answer>.
+- If the turn contains no durable fact (greetings, reactions, encouragement, questions to the other speaker, a bare photo), reply <type>none</type><question>none</question><answer>none</answer>.
 
-Reply with exactly: <question>...</question><answer>...</answer>
+Reply with exactly: <type>...</type><question>...</question><answer>...</answer>
+<type> is temporal when the question asks when something happened (or how long ago or for how long), otherwise single_hop.
 
 Examples:
 Turn (session dated 3:00 pm on 12 June, 2023): Ivo: I finally ran the harbor half-marathon last Sunday, 1h58!
--> <question>When did Ivo run the harbor half-marathon?</question><answer>last Sunday</answer>
+-> <type>temporal</type><question>When did Ivo run the harbor half-marathon?</question><answer>the Sunday before 12 June 2023</answer>
 
 Turn (session dated 10:15 am on 2 March, 2022): Nell: My brother Teun gave me a ceramic mug with a fox on it for my birthday.
--> <question>What did Nell's brother Teun give her for her birthday?</question><answer>a ceramic mug with a fox on it</answer>
+-> <type>single_hop</type><question>What did Nell's brother Teun give her for her birthday?</question><answer>a ceramic mug with a fox on it</answer>
 
 Turn (session dated 4:20 pm on 9 August, 2022): Nell: I told my parents about my job offer in Tromso and they were thrilled. [shared photo: a photo of a harbor at sunset]
--> <question>Where is Nell's job offer?</question><answer>Tromso</answer>
+-> <type>single_hop</type><question>Where is Nell's job offer?</question><answer>Tromso</answer>
 
 Turn (session dated 8:40 pm on 19 October, 2023): Ivo: Haha, that sounds great! How was your week? [shared photo: a photo of a dog on a couch]
--> <question>none</question><answer>none</answer>"""
+-> <type>none</type><question>none</question><answer>none</answer>"""
 
 COVERAGE_PROBE_TEMPLATE = "Turn (session dated {timestamp}): {text}"
 COVERAGE_PROBE_CONTEXT_TEMPLATE = "Previous turn (context only): {context}\n"
 
+_T_RE = re.compile(r"<type>(.*?)</type>", re.S | re.I)
 _Q_RE = re.compile(r"<question>(.*?)</question>", re.S | re.I)
 _A_RE = re.compile(r"<answer>(.*?)</answer>", re.S | re.I)
 
@@ -76,13 +79,17 @@ def classify_coverage_probe(response: Optional[str]) -> str:
     return "valid" if parse_coverage_probe(text) is not None else "unparsed"
 
 
-def parse_coverage_probe(response: Optional[str]) -> Optional[Tuple[str, str]]:
-    """(question, answer) from the LAST tag pair, or None (no tags, 'none', empty,
-    an over-long answer, a multi-question string, or an answer that is itself a
-    question). Mechanical checks only."""
+def parse_coverage_probe(response: Optional[str]) -> Optional[Tuple[str, str, str]]:
+    """(question, answer, qtype) from the LAST tags, or None (no tags, 'none', empty,
+    a type other than temporal/single_hop, an over-long answer, a multi-question
+    string, or an answer that is itself a question). Mechanical checks only; the
+    qtype is the one the probe itself declares (2026-10-01; was hard-coded single_hop)."""
     text = str(response or "")
-    qs, ans = _Q_RE.findall(text), _A_RE.findall(text)
-    if not qs or not ans:
+    qs, ans, types = _Q_RE.findall(text), _A_RE.findall(text), _T_RE.findall(text)
+    if not qs or not ans or not types:
+        return None
+    qtype = types[-1].strip().lower()
+    if qtype not in ("temporal", "single_hop"):
         return None
     q = " ".join(qs[-1].split())
     a = " ".join(ans[-1].split())
@@ -92,4 +99,4 @@ def parse_coverage_probe(response: Optional[str]) -> Optional[Tuple[str, str]]:
         return None
     if len(q.split()) > MAX_QUESTION_WORDS or len(a.split()) > MAX_ANSWER_WORDS:
         return None
-    return q, a
+    return q, a, qtype

@@ -235,6 +235,16 @@ MULTIHOP_SEARCH_STATIC_RULES = (
     "to you at once, not searched, no matter what timestamps its own turns "
     "carry. The ONLY source of a genuine earlier fact is a real "
     "<information> result you get back after actually searching.\n\n"
+    "A search returns one JSON object inside <information>: 'result' (the hits, each "
+    "with id, fact, recorded_at -- when it was said -- and history, or a short message "
+    "when nothing new could be returned), 'queries_executed' (the queries run exactly as "
+    "you wrote them), 'queries_rejected' (any query not run, with its reason), "
+    "'previously_returned_ids_omitted' (hits an earlier search already returned, not "
+    "repeated), 'search_calls_remaining' (or 'search_calls_used'/'search_calls_limit' "
+    "once the budget is spent), 'queries_already_searched' (when none of your queries "
+    "could run) and 'instruction' (when no searches remain). Each query returns only a "
+    "limited number of the best-matching hits, not every relevant one, and every search call "
+    "uses one of your searches even when all of its queries are rejected.\n\n"
     "Think briefly first (a few short lines): which current id you are using and "
     "which CATEGORY you will search for. Then your first action is one "
     "<search>query</search> call. "
@@ -505,13 +515,17 @@ def _demo_think(text: str) -> str:
     return "<think>\n" + text.strip() + "\n</think>\n\n"
 
 
-def _demo_results(rows) -> str:
-    """Render search hits exactly like a live <information> block."""
-    payload = [
-        {"id": i, "fact": fact, "recorded_at": [ts], "history": []}
-        for i, fact, ts in rows
-    ]
-    return "<information>\n" + json.dumps(payload) + "\n</information>"
+def _demo_results(rows, query: str) -> str:
+    """Render a demo search exactly like a live <information> block (the whole tool object)."""
+    payload = {
+        "result": [
+            {"id": i, "fact": fact, "recorded_at": [ts], "history": []}
+            for i, fact, ts in rows
+        ],
+        "search_calls_remaining": 2,
+        "queries_executed": [query],
+    }
+    return "<information>\n" + json.dumps(payload) + "</information>"
 
 
 def _demo_transcript(
@@ -522,7 +536,7 @@ def _demo_transcript(
         session + "\n\n"
         + _demo_think(think_before)
         + "<search>" + query + "</search>"
-        + _demo_results(rows)
+        + _demo_results(rows, query)
         + _DEMO_AFTER_INFORMATION
         + _demo_think(think_after)
         + final_json

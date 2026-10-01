@@ -754,7 +754,6 @@ MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
 # in quarl/config/rl_config.yaml for the measured GRPO-group-contamination fix).
 WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--0.5}
 WRITER_TRANSACTION_REJECTED_PENALTY=${WRITER_TRANSACTION_REJECTED_PENALTY:--0.5}
-WRITER_QUALITY_PENALTY_CAP=${WRITER_QUALITY_PENALTY_CAP:-0.1}
 WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
 # Writer training, validation, standalone inference, and prefix construction
 # all use the same ordinary one-pass prompt/generation path. Prefix bootstrap
@@ -1036,7 +1035,6 @@ python3 -m quarl.main_rl \
     memsp.validation_solver_temperature=${VALIDATION_SOLVER_TEMPERATURE} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
     memsp.writer_transaction_rejected_penalty=${WRITER_TRANSACTION_REJECTED_PENALTY} \
-    memsp.writer_quality_penalty_cap=${WRITER_QUALITY_PENALTY_CAP} \
     memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
     memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \

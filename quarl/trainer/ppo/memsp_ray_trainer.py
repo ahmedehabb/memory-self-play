@@ -122,6 +122,11 @@ def accumulated_information_entries(response: str) -> List[dict]:
             payload = json.loads(observation.strip())
         except (TypeError, json.JSONDecodeError):
             continue
+        # 2026-10-01: the tool turn now carries the whole tool object
+        # ({"result": [...], "queries_executed": ...}); the hits are its "result" list.
+        # A bare list is the pre-v28 shape.
+        if isinstance(payload, dict):
+            payload = payload.get("result")
         if not isinstance(payload, list):
             continue
         for item in payload:
@@ -304,12 +309,23 @@ SOLVER_SEARCH_DEMO_C_THINK_AFTER = (
 SOLVER_SEARCH_DEMO_C_ANSWER = "<answer>10 July 2023</answer>"
 
 
-def _solver_demo_information_block(rows) -> str:
-    payload = [
-        {"id": i, "fact": fact, "recorded_at": [ts], "history": hist}
-        for i, fact, ts, hist in rows
-    ]
-    return "<information>\n" + json.dumps(payload) + "\n</information>"
+def _solver_demo_information_block(rows, query: str, remaining: int, omitted=()) -> str:
+    """Render a demo search result exactly like a live tool turn (the whole tool object)."""
+    payload = {
+        "result": [
+            {"id": i, "fact": fact, "recorded_at": [ts], "history": hist}
+            for i, fact, ts, hist in rows
+        ],
+        "search_calls_remaining": remaining,
+        "queries_executed": [query],
+    }
+    if omitted:
+        payload["previously_returned_ids_omitted"] = list(omitted)
+    return "<information>\n" + json.dumps(payload) + "</information>"
+
+
+def _demo_query(tagged: str) -> str:
+    return tagged.removeprefix("<search>").removesuffix("</search>")
 
 
 def _solver_demo_think(text: str) -> str:
@@ -333,24 +349,29 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     + SOLVER_SEARCH_DEMO_A_USER + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_A_THINK_BEFORE)
     + SOLVER_SEARCH_DEMO_A_QUERY + "\n"
-    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_A_ROWS) + "\n"
+    + _solver_demo_information_block(
+        SOLVER_SEARCH_DEMO_A_ROWS, _demo_query(SOLVER_SEARCH_DEMO_A_QUERY), 2) + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_A_THINK_AFTER)
     + SOLVER_SEARCH_DEMO_A_ANSWER + "\n\n"
     "EXAMPLE 2 -- the first search leaves a part unanswered, so a second search is needed:\n"
     + SOLVER_SEARCH_DEMO_B_USER + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_BEFORE)
     + SOLVER_SEARCH_DEMO_B_QUERY_1 + "\n"
-    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_B_ROWS_1) + "\n"
+    + _solver_demo_information_block(
+        SOLVER_SEARCH_DEMO_B_ROWS_1, _demo_query(SOLVER_SEARCH_DEMO_B_QUERY_1), 2) + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_MID)
     + SOLVER_SEARCH_DEMO_B_QUERY_2 + "\n"
-    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_B_ROWS_2) + "\n"
+    + _solver_demo_information_block(
+        [row for row in SOLVER_SEARCH_DEMO_B_ROWS_2 if row[0] != "m118"],
+        _demo_query(SOLVER_SEARCH_DEMO_B_QUERY_2), 1, omitted=["m118"]) + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_AFTER)
     + SOLVER_SEARCH_DEMO_B_ANSWER + "\n\n"
     "EXAMPLE 3 -- resolve a relative time by arithmetic from the version that states it:\n"
     + SOLVER_SEARCH_DEMO_C_USER + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_C_THINK_BEFORE)
     + SOLVER_SEARCH_DEMO_C_QUERY + "\n"
-    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_C_ROWS) + "\n"
+    + _solver_demo_information_block(
+        SOLVER_SEARCH_DEMO_C_ROWS, _demo_query(SOLVER_SEARCH_DEMO_C_QUERY), 2) + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_C_THINK_AFTER)
     + SOLVER_SEARCH_DEMO_C_ANSWER
     + "\n\nEnd of teaching examples -- those were illustrations, not real "
@@ -361,13 +382,13 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
 
 SOLVER_FIXED_INCONTEXT_EXAMPLE = """FICTIONAL FIXED-MEMORY EXAMPLE
 Input memory:
-[demo-m1] Kira returned from a conference last Friday (16 December 2022) [recorded: 17 December 2022].
+- SUPERSEDED: Kira is planning to attend a conference in December [recorded: 2 November 2022] | CURRENT: Kira returned from the conference last Friday (16 December 2022) [recorded: 17 December 2022]
 Input question:
 <question_type>temporal</question_type>
 When did Kira return from the conference?
 Output:
 <answer>the Friday before 17 December 2022</answer>
-This example is unrelated to the live task. Never reuse its person, event, or memory id."""
+This example is unrelated to the live task. Never reuse its person or event."""
 
 
 def solver_search_messages(system_prompt: str, task_prompt: str) -> List[dict]:
@@ -1629,37 +1650,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_grounding_gated_f1 = bool(
             mcfg.get("writer_grounding_gated_f1", False)
         )
-        self.writer_exact_duplicate_penalty = float(
-            mcfg.get("writer_exact_duplicate_penalty", 0.1)
-        )
-        # One response can contain many redundant operations.  Bound their
-        # combined exact-duplicate and semantic-warning charge once per
-        # response so a mechanical quality signal cannot dominate the
-        # downstream task reward merely because the writer emitted a long
-        # operation list.
-        self.writer_quality_penalty_cap = float(
-            mcfg.get("writer_quality_penalty_cap", 0.1)
-        )
-        # 2026-09-08: drop_invalid_provenance_ops/drop_invalid_target_ops
-        # already salvage a transaction instead of zeroing it for one
-        # invented citation or wrong-target id, applying every other op
-        # normally -- but without this charge the salvaged op is completely
-        # invisible to the reward, identical to one never attempted. This is
-        # a small, capped, real consequence so the writer has a gradient
-        # against hallucinating a reference at all, not just protection from
-        # the old catastrophic whole-transaction penalty for doing it.
+        # 2026-10-01: the writer's exact-duplicate penalty and bad-reference penalty (and their
+        # shared cap) were deleted as hand-made reward terms: a duplicate already costs budget
+        # (size penalty) and DELETE exists for it; an invented span/id already makes the
+        # transaction contract-invalid and is charged by the proportional invalid penalty.
         if not bool(mcfg.get("solver_commit_rule", False)):
             self.SOLVER_SYSTEM = self.SOLVER_SYSTEM.replace(" " + self.SOLVER_COMMIT_RULE, "")
             assert self.SOLVER_COMMIT_RULE not in self.SOLVER_SYSTEM
-        self.writer_bad_reference_penalty = float(
-            mcfg.get("writer_bad_reference_penalty", 0.05)
-        )
-        if min(
-            self.writer_exact_duplicate_penalty,
-            self.writer_quality_penalty_cap,
-            self.writer_bad_reference_penalty,
-        ) < 0.0:
-            raise ValueError("memsp writer quality penalties must be non-negative")
         # 2026-09-16: writer_trust_update_content removed as a config knob
         # entirely (was a bool toggling content-trusted UPDATE vs. a
         # restricted numeric-slot-only mode) per explicit user direction
@@ -4293,6 +4290,26 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             attempted_op_kinds = Counter(str(o.get("op", "add")) for o in ops)
             ops, dropped_target_ops = drop_invalid_target_ops(ops, addressable_ids)
             bad_target_op_count = len(dropped_target_ops)
+            # 2026-10-01 (canon_v31): an operation dropped for an invented span id or an
+            # unknown target id makes the transaction contract-invalid exactly as in prefix
+            # refresh, so the existing proportional invalid penalty applies. Before this the
+            # online path only counted the drop in op_failures (diagnostics) and the
+            # transaction could stay contract_valid -- a silent drop.
+            bad_reference_count = bad_provenance_op_count + bad_target_op_count
+            if bad_reference_count:
+                total_raw = int(parse_diagnostics.get(
+                    "raw_operations", len(ops) + invalid_ops + bad_reference_count
+                ))
+                invalid_ops = invalid_ops + bad_reference_count
+                valid_op_frac = len(ops) / max(1, total_raw)
+                partial_parse = True
+                parse_diagnostics.update({
+                    "partial": True, "contract_valid": False,
+                    "invalid_operations": invalid_ops,
+                    "valid_operations": len(ops),
+                    "valid_operation_frac": valid_op_frac,
+                    "error": parse_diagnostics.get("error") or "invalid_reference",
+                })
             new_source_span_ids = [
                 f"{session['session_id']}:{turn_index}"
                 for session in source_sessions
@@ -4997,12 +5014,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "happened) and history (earlier versions of the same entry, oldest first, each with its own "
         "fact and recorded_at and status superseded). A superseded version was the stored value until a "
         "later version replaced it; it remains true for its own time, while the CURRENT fact is the "
-        "latest complete state. Shown as text, an entry reads 'SUPERSEDED: <earlier fact> [recorded: "
-        "...] | CURRENT: <latest fact> [recorded: ...]'. A search result lists the entries found "
-        "('result'), the queries run exactly as you wrote them ('queries_executed'), any query not run "
-        "with its reason ('queries_rejected'), the ids of entries already returned by an earlier search "
-        "for this question, which are not repeated ('previously_returned_ids_omitted'), and your "
-        "remaining searches ('search_calls_remaining'). "
+        "latest state. A detail stated only in an earlier version (for example when something "
+        "happened) still holds unless a later version changes it, and each version's relative times "
+        "('last week', 'yesterday') are read against that version's own recorded_at. Shown as text, an entry reads 'SUPERSEDED: <earlier fact> [recorded: "
+        "...] | CURRENT: <latest fact> [recorded: ...]'. A search returns one JSON object inside "
+        "<information>: 'result' (the entries found, or a short message when nothing new could be "
+        "returned), 'queries_executed' (the queries run exactly as you wrote them), 'queries_rejected' "
+        "(any query not run, with its reason), 'previously_returned_ids_omitted' (entries an earlier "
+        "search for this question already returned, not repeated), 'search_calls_remaining' (or "
+        "'search_calls_used'/'search_calls_limit' once the budget is spent), "
+        "'queries_already_searched' (when none of your queries could run) and 'instruction' (when no "
+        "searches remain). Each query returns only a limited number of the best-matching entries, "
+        "not every relevant one, and every search call uses one of your searches even when all of "
+        "its queries are rejected. Each question arrives with a <question_type> tag naming its type "
+        "(single_hop, multi_hop, temporal, open_domain or retention); it is metadata about the "
+        "question, not part of it. "
     )
     SOLVER_SYSTEM = (
         SOLVER_SYSTEM + "\n\n" + MEMORY_INTERFACE_DEFINITION + AGGREGATION_RULE + INFERENCE_RULE
@@ -5836,7 +5862,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             d, span = meta[idx]
             self._coverage_probe_counts["valid"] += 1
             probes[d].append({
-                "q": parsed[0], "a": parsed[1], "qtype": "single_hop", "kind": "coverage",
+                "q": parsed[0], "a": parsed[1], "qtype": parsed[2], "kind": "coverage",
                 "distance": 0, "evidence_ids": [span["span_id"]], "source_spans": [dict(span)],
             })
         return probes
@@ -6071,8 +6097,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         writer_f1_components = []
         writer_grounded_components = []
         writer_exact_duplicate_changes = []
-        writer_quality_penalties = []
-        writer_quality_penalties_uncapped = []
 
         def exact_duplicate_count(record: dict) -> int:
             facts = [
@@ -6097,8 +6121,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 writer_f1_components.append(0.0)
                 writer_grounded_components.append(0.0)
                 writer_exact_duplicate_changes.append(0)
-                writer_quality_penalties.append(0.0)
-                writer_quality_penalties_uncapped.append(0.0)
                 mem_records[i]["writer_reward_components"] = {
                     "trainable": False,
                     "reason": "no_live_probe_questions",
@@ -6154,46 +6176,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 mem_records[i].get("pre_memory_exact_duplicate_count", 0)
             )
             duplicate_change = post_duplicate_count - pre_duplicate_count
-            exact_duplicate_penalty_uncapped = (
-                getattr(self, "writer_exact_duplicate_penalty", 0.0)
-                * max(0, duplicate_change)
-            )
-            # 2026-09-08: drop_invalid_provenance_ops/drop_invalid_target_ops
-            # (stage2_prompts.py) already salvage the transaction instead of
-            # zeroing it for one invented citation or wrong-target id -- but
-            # a salvaged op is otherwise indistinguishable in the reward from
-            # one that was never attempted (op_failures is diagnostics-only
-            # everywhere else in this file, never read by any reward path).
-            # That is the same silent-signal gap the salvage itself was
-            # built to fix on the OTHER side (an all-or-nothing -1.0): the
-            # writer must see some real, capped consequence for citing a
-            # fact/target that does not exist, or it has no gradient telling
-            # it the hallucination was bad rather than merely unnecessary.
-            bad_reference_op_count = sum(
-                (mem_records[i].get("op_failures") or {}).get(reason, 0)
-                for reason in ("bad_target_id", "bad_provenance")
-            )
-            bad_reference_penalty_uncapped = (
-                getattr(self, "writer_bad_reference_penalty", 0.0)
-                * bad_reference_op_count
-            )
-            quality_penalty_uncapped = (
-                exact_duplicate_penalty_uncapped + bad_reference_penalty_uncapped
-            )
-            writer_quality_penalty = min(
-                getattr(
-                    self,
-                    "writer_quality_penalty_cap",
-                    quality_penalty_uncapped,
-                ),
-                quality_penalty_uncapped,
-            )
-            quality_scale = (
-                writer_quality_penalty / quality_penalty_uncapped
-                if quality_penalty_uncapped > 0.0 else 0.0
-            )
-            exact_duplicate_penalty = exact_duplicate_penalty_uncapped * quality_scale
-            bad_reference_penalty = bad_reference_penalty_uncapped * quality_scale
             size_pen = self.mu * charged_tokens / max(
                 1, mem_records[i].get("budget", self.memory_budget)
             )
@@ -6212,7 +6194,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 invalid_op_frac = 1.0 - float(mem_records[i].get("valid_op_frac", 0.0))
                 writer_vals[i] = max(
                     self.writer_invalid_penalty,
-                    writer_content_reward - size_pen - writer_quality_penalty
+                    writer_content_reward - size_pen
                     - abs(self.writer_invalid_penalty) * invalid_op_frac,
                 )
                 reward_reason = "partial_invalid_proportional"
@@ -6224,15 +6206,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 writer_vals[i] = self.writer_transaction_rejected_penalty
                 reward_reason = "transaction_rejected_override"
             else:
-                writer_vals[i] = (
-                    writer_content_reward - size_pen - writer_quality_penalty
-                )
+                writer_vals[i] = writer_content_reward - size_pen
                 reward_reason = "valid_causal_reward"
             writer_f1_components.append(mean_f1)
             writer_grounded_components.append(mean_grounded)
             writer_exact_duplicate_changes.append(duplicate_change)
-            writer_quality_penalties.append(writer_quality_penalty)
-            writer_quality_penalties_uncapped.append(quality_penalty_uncapped)
             mem_records[i]["writer_reward_components"] = {
                 "trainable": True,
                 "reason": reward_reason,
@@ -6253,22 +6231,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "post_memory_exact_duplicate_count": int(post_duplicate_count),
                 "pre_memory_exact_duplicate_count": int(pre_duplicate_count),
                 "exact_duplicate_count_change": int(duplicate_change),
-                "exact_duplicate_penalty": float(exact_duplicate_penalty),
-                "exact_duplicate_penalty_uncapped": float(
-                    exact_duplicate_penalty_uncapped
-                ),
-                "bad_reference_penalty": float(bad_reference_penalty),
-                "bad_reference_penalty_uncapped": float(
-                    bad_reference_penalty_uncapped
-                ),
-                "bad_reference_op_count": int(bad_reference_op_count),
-                "writer_quality_penalty_uncapped": float(
-                    quality_penalty_uncapped
-                ),
-                "writer_quality_penalty_cap": float(getattr(
-                    self, "writer_quality_penalty_cap", quality_penalty_uncapped
-                )),
-                "writer_quality_penalty": float(writer_quality_penalty),
                 "invalid_contract_penalty": float(self.writer_invalid_penalty),
                 "transaction_rejected_penalty": float(
                     self.writer_transaction_rejected_penalty
@@ -6408,18 +6370,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "memsp/writer_exact_duplicate_change_mean": float(
                 np.mean(writer_exact_duplicate_changes)
             ),
-            "memsp/writer_quality_penalty_mean": float(
-                np.mean(writer_quality_penalties)
-            ),
-            "memsp/writer_quality_penalty_uncapped_mean": float(
-                np.mean(writer_quality_penalties_uncapped)
-            ),
-            "memsp/writer_quality_penalty_cap_hit_rate": _mean_or_zero([
-                float(uncapped > applied + 1e-12)
-                for uncapped, applied in zip(
-                    writer_quality_penalties_uncapped, writer_quality_penalties
-                )
-            ]),
             "memsp/writer_positive_reward_duplicate_increase_rate": _mean_or_zero([
                 float(writer_exact_duplicate_changes[i] > 0)
                 for i in range(n_writers) if float(writer_vals[i]) > 0

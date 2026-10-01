@@ -9,7 +9,6 @@ trainer so prompts and parsing never drift apart.
 import json
 import re
 import threading
-from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
 WRITER_OPS_SYSTEM = (
@@ -20,13 +19,9 @@ WRITER_OPS_SYSTEM = (
     "the memory budget."
 )
 
-# These are anti-degeneration ceilings, not content targets. Across 704 saved
-# validation-writer sessions from Stage-4 V68/V93, the largest contract-valid
-# transaction contained 31 ADDs, 11 UPDATEs, and 1 DELETE. The failing sessions
-# instead repeated the same item or target until the generation envelope ended.
-# Keeping a margin above every observed valid response lets the JSON grammar
-# force arrays closed before a repetition loop can consume the whole response.
-WRITER_MAX_ADD_OPS = 40
+# 2026-10-01: the per-kind operation ceilings (40 ADD / 24 UPDATE / 8 DELETE per response)
+# were deleted as a hand-set limit: they fired once in 1,628 validation writer transactions.
+# The response-length cap and the memory budget already bound a transaction.
 
 # 2026-09-30: the optional per-entry `event_time` field (2026-09-29) is gone.
 # The writer filled it on 1-8% of entries and training never raised that, so
@@ -34,8 +29,6 @@ WRITER_MAX_ADD_OPS = 40
 # not use. WHEN an event happened now belongs inside the fact text itself
 # (WRITER_TIME_RULE below); the environment still attaches the recording date.
 
-WRITER_MAX_UPDATE_OPS = 24
-WRITER_MAX_DELETE_OPS = 8
 
 # One authoritative machine-readable form of the writer contract. The prompt
 # below describes this exact bare JSON object: no XML/Markdown envelope and no
@@ -66,7 +59,6 @@ WRITER_OPS_JSON_SCHEMA = {
     "properties": {
         "operations": {
             "type": "array",
-            "maxItems": WRITER_MAX_ADD_OPS + WRITER_MAX_UPDATE_OPS + WRITER_MAX_DELETE_OPS,
             "items": {
                 "oneOf": [
                     {
@@ -124,6 +116,8 @@ NEW SESSION(S):
 [span_id=s900:1] Ava: I started a pottery class last Sunday.
 Output:
 {"operations":[{"op":"add","text":"Ava started a pottery class last Sunday","source_span_ids":["s900:1"]}]}
+After this transaction the bank holds a new entry with an id the environment assigns:
+- [m1] CURRENT: Ava started a pottery class last Sunday [recorded: 10:00 am on 8 May, 2023]
 
 EXAMPLE 2 — UPDATE
 Input:
@@ -135,7 +129,8 @@ NEW SESSION(S):
 [span_id=s901:1] Omar: I have 3 dogs now.
 Output:
 {"operations":[{"op":"update","id":"m7","text":"Omar has 3 dogs","source_span_ids":["s901:1"]}]}
-The CURRENT value changes from 2 to 3 dogs; the environment moves "Omar has 2 dogs" into m7's history as an earlier version, after "Omar has 1 dog".
+The CURRENT value changes from 2 to 3 dogs. After this transaction m7 reads:
+- [m7] SUPERSEDED: Omar has 1 dog [recorded: 9:00 am on 14 January, 2023] | SUPERSEDED: Omar has 2 dogs [recorded: 5:30 pm on 3 April, 2023] | CURRENT: Omar has 3 dogs [recorded: 6:00 pm on 2 June, 2023]
 
 EXAMPLE 3 — DELETE A RETRIEVED DUPLICATE
 Input:
@@ -148,6 +143,8 @@ NEW SESSION(S):
 [span_id=s902:1] Lina: Good morning!
 Output:
 {"operations":[{"op":"delete","id":"m14"}]}
+m14 states the same fact as m11, so it is deleted. After this transaction only m11 remains; m14 and anything in its history are gone permanently, which is why DELETE is only for an entry whose content another entry already holds:
+- [m11] CURRENT: Lina's favorite walking route is Cedar Loop [recorded: 8:15 am on 2 May, 2023]
 
 EXAMPLE 4 — MULTIPLE INDEPENDENT OPERATIONS
 Input:
@@ -203,7 +200,7 @@ Output:
 {"operations":[{"op":"update","id":"m41","text":"Bram finished the half-marathon last Sunday in 1h58","source_span_ids":["s908:1"]}]}
 The climbing trip is only mentioned again, so m40 keeps its original date and gets no operation (re-emitting it as an update would wrongly move "last Friday" to 30 September). The half-marathon result is new information with its own time, so it updates m41 and carries "last Sunday" from this session.
 
-EXAMPLE 8 — A NEW DETAIL ON A KNOWN TOPIC IS A NEW ENTRY, NOT AN APPENDED ONE
+EXAMPLE 8 — A DIFFERENT EVENT ON A KNOWN TOPIC IS A NEW ENTRY, NOT AN APPENDED ONE
 Input:
 CURRENT BANK STATUS: 40 of 500 tokens already used (1 entry total; 1 shown).
 RETRIEVED EXISTING MEMORY WORKING SET:
@@ -213,7 +210,20 @@ NEW SESSION(S):
 [span_id=s909:1] Wren: Pip had her first vet visit yesterday, all healthy. She is terrified of the stairs though, we carry her up every night.
 Output:
 {"operations":[{"op":"add","text":"Wren's greyhound Pip had her first vet visit yesterday and is healthy","source_span_ids":["s909:1"]},{"op":"add","text":"Wren's greyhound Pip is terrified of the stairs; Wren carries her up every night","source_span_ids":["s909:1"]}]}
-Both facts are about Pip, but neither changes what m12 states (the adoption, dated by its own session), so m12 is left alone. Writing an UPDATE of m12 such as "Wren adopted a greyhound named Pip last Sunday; Pip had her first vet visit yesterday" would merge two events under one recording date -- "yesterday" would then read as 2 March instead of 20 March -- and would grow the entry with every later detail. UPDATE only when the SAME fact's value changed (for example, if Wren later says Pip is no longer afraid of the stairs, that updates the stairs entry).
+The vet visit and the fear of stairs are different events and states from the adoption m12 records, so each is its own entry with this session's date and m12 is left alone. Appending them to m12 would merge different events into one entry. (If Wren later says Pip is no longer afraid of the stairs, that UPDATEs the stairs entry.)
+
+EXAMPLE 9 — MORE DETAIL ABOUT THE SAME FACT IS AN UPDATE; THE OLD RELATIVE TIME IS NOT COPIED
+Input:
+CURRENT BANK STATUS: 24 of 500 tokens already used (1 entry total; 1 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+- [m30] CURRENT: Lena moved to Porto last month [recorded: 9:00 am on 10 May, 2023]
+NEW SESSION(S):
+[Session s910 — 5:15 pm on 2 July, 2023]
+[span_id=s910:1] Lena: The move to Porto was for a job at a design studio, and my partner Joao came with me.
+Output:
+{"operations":[{"op":"update","id":"m30","text":"Lena moved to Porto for a job at a design studio, together with her partner Joao","source_span_ids":["s910:1"]}]}
+This session adds detail about the same move, so m30 is enriched. The new version is recorded on 2 July 2023, so "last month" is not copied into it (it would then read as June 2023). When she moved stays answerable from the earlier version. After this transaction m30 reads:
+- [m30] SUPERSEDED: Lena moved to Porto last month [recorded: 9:00 am on 10 May, 2023] | CURRENT: Lena moved to Porto for a job at a design studio, together with her partner Joao [recorded: 5:15 pm on 2 July, 2023]
 
 End of fictional examples. Use only the live task data in the user message below."""
 
@@ -340,32 +350,38 @@ def writer_output_contract_text() -> str:
 
 
 def writer_update_guidance_text() -> str:
-    """Render the UPDATE bullet.
+    """Render the UPDATE bullets.
 
-    2026-10-01: one UPDATE definition only (the state-key wording, formerly behind
-    memsp.writer_update_state_key). The other wording ("UPDATE enriches, refines, or
-    corrects ... use UPDATE whenever the new text is really about the same evolving
-    state") was deleted: on validation banks 49-74% of its updates only added detail to
-    one unchanged fact and 7-25% merged two different events. update_kind was deleted in
-    the same change: 'correction' was chosen for 75 history versions across the c14-c28
-    banks, every distinct case a different real event marked as never having happened,
-    while the raw data holds ~3 genuine self-corrections in 15k turns. An UPDATE always
-    keeps the old text in the entry's history as an earlier version (status superseded),
-    which stays true even when the writer links the wrong pair.
+    2026-10-01 (canon_v30): UPDATE = (a) a changed state value or correction, or (b) more detail
+    about the SAME fact/event; a different event is an ADD. The measured harm of earlier
+    "enrich" updates was dates, not enrichment: on validation banks 53% of updates whose old
+    text held a relative time copied it into the new text, which is recorded at the new
+    session's time (e.g. "attended an adoption meeting last Friday" carried into a version
+    recorded 22 October -> arms answered "the Friday before 22 October" for a July event).
+    The writer was never told the new version is re-dated; it now is (DATES IN AN UPDATE,
+    Example 9: an old relative time is never copied into the new text; the earlier version keeps it
+    with its own date).
+    update_kind stays deleted; the old text is always kept as a superseded earlier version.
     """
     return (
-        "- UPDATE changes the value of ONE state key of an existing entry (see STATE/IDENTITY KEY): the\n"
-        "  same person's same attribute or status now has a new value, or the speaker corrects it. The new\n"
-        "  text states the complete new value and supersedes the old one; the environment keeps the old text\n"
-        "  in the entry's history as an earlier version with its own recording date, so the old dated state\n"
-        "  stays answerable. An `update` operation has exactly `op,id,text,source_span_ids`. Target the id\n"
-        "  that holds this key -- never a different person's, event's, or key's entry. A new event, activity,\n"
-        "  item, trip, photo, or project on a known topic is a NEW fact: ADD it, even when an entry about the\n"
-        "  same hobby or theme exists (Wren's first glassblowing class is an ADD next to her entry about\n"
-        "  bookbinding, not an UPDATE of it; Wren's sailboat going from 'being repaired' to 'back on the\n"
-        "  water' is an UPDATE). When two retrieved entries are partial versions of the same key, UPDATE the\n"
-        "  survivor with the complete fact and DELETE the redundant entry. Both operations must independently\n"
-        "  target ids from the displayed pre-write bank. Never consolidate independently answer-bearing episodes."
+        "- UPDATE rewrites ONE existing entry when the new session (a) changes the value of its state key\n"
+        "  (see STATE/IDENTITY KEY): the same person's same attribute or status now has a new value, or the\n"
+        "  speaker corrects it; or (b) adds detail about the SAME fact or event the entry already states. The\n"
+        "  new text states the complete fact; the environment keeps the old text in the entry's history as an\n"
+        "  earlier version with its own recording date. An `update` operation has exactly\n"
+        "  `op,id,text,source_span_ids`. Target the id that holds this fact -- never a different person's,\n"
+        "  event's, or key's entry. A DIFFERENT event, activity, item, trip, photo, or project on a known topic\n"
+        "  is a NEW fact: ADD it, even when an entry about the same hobby or theme exists (Wren's first\n"
+        "  glassblowing class is an ADD next to her entry about bookbinding; Wren's sailboat going from 'being\n"
+        "  repaired' to 'back on the water' is an UPDATE).\n"
+        "- DATES IN AN UPDATE: the new version is recorded at the NEW session's time, so every relative time\n"
+        "  in its text ('yesterday', 'last week', 'next month') means relative to the new session. Use only\n"
+        "  time words said in the new session. Never copy a relative time from the earlier version into the\n"
+        "  new text: the earlier version keeps it, with its own recording date, in the entry's history (see\n"
+        "  Example 9).\n"
+        "- When two retrieved entries are partial versions of the same fact, UPDATE the survivor with the\n"
+        "  complete fact and DELETE the redundant entry. Both operations must independently target ids from\n"
+        "  the displayed pre-write bank. Never consolidate independently answer-bearing episodes."
     )
 
 
@@ -383,9 +399,15 @@ WRITER_STATIC_RULES = """Below is a RETRIEVED WORKING SET from a larger long-ter
 Rules:
 - MEMORY FORMAT: each retrieved entry is shown as `- [id] CURRENT: <latest fact> [recorded: <when it
   was said>]`, preceded by `SUPERSEDED: <earlier fact> [recorded: ...] |` for every earlier version the
-  environment keeps in that entry's history (oldest first). An UPDATE replaces only the CURRENT text;
-  the replaced text becomes the newest earlier version. recorded_at is when the fact was said, not
-  automatically when the event happened.
+  environment keeps in that entry's history (oldest first). [recorded: ...] is when that text was
+  said, not automatically when the event happened.
+- WHAT EACH OPERATION DOES TO THE BANK (the environment applies your operations exactly as written):
+  ADD creates a new entry; the environment assigns its id and records it at this session's time.
+  UPDATE keeps the entry's id and its whole history: your text becomes the new CURRENT, recorded at
+  this session's time, and the text that was CURRENT moves into the history as the newest SUPERSEDED
+  version with its own original date. Nothing is overwritten or lost; every version stays visible to
+  the solver and counts toward the memory budget. DELETE removes the entry and its entire history
+  permanently; nothing of it is kept anywhere.
 - LOSSLESS ATOMICITY: each entry represents exactly one durable fact, event, preference,
   intention, personal attribute, or one coherent state progression. Never bundle unrelated
   facts. Be concise only after preserving every answer-bearing detail: exact people, places,
@@ -399,9 +421,11 @@ Rules:
   `operations` list is intended to hold many items. Choose that operation by
   checking the RETRIEVED EXISTING MEMORY WORKING SET first: ADD only when no retrieved entry covers
   the fact, UPDATE when one covers the same person and the exact same state/event, and DELETE only
-  under the narrow retraction/duplicate rule below. Do not ADD a fact a retrieved entry already states.
-- STATE/IDENTITY KEY: before UPDATE, name the exact key being changed (for example `Soren.pet_count`,
-  `Wren.sailboat_restoration_status`, or `Odile.shelter_volunteering_status`). Sharing a broad theme,
+  under the duplicate rule below. Do not ADD a fact a retrieved entry already states.
+- STATE/IDENTITY KEY: before UPDATE, name exactly what the entry holds: the state key whose value
+  changes (for example `Soren.pet_count`, `Wren.sailboat_restoration_status`, or
+  `Odile.shelter_volunteering_status`) or the one fact or event being detailed (for example
+  `Lena.move_to_Porto`). Sharing a broad theme,
   person, charity, job, hobby, or photo is not the same key. Concurrent roles and activities coexist:
   joining a fire brigade does not replace a job; a new community project does not replace an older
   project; a new photo/event does not refine an older photo/event. ADD those distinct facts.
@@ -450,7 +474,8 @@ Rules:
   stronger claim than the cited span.
 - TIME IS ANSWER-BEARING: when time is needed to interpret a fact, retain the exact time wording
   in that fact (for example, "yesterday", "last Sunday", or "two months ago"). The environment
-  mechanically attaches the trusted session timestamp; do not invent or separately list dates.
+  mechanically attaches the trusted session timestamp; do not invent or separately list dates. In an
+  UPDATE, keep only time words said in the new session (see DATES IN AN UPDATE).
 - Separate a past event, a current state, and a future intention into different entries.
 - ADD a genuinely new durable fact. An `add` operation has exactly `op,text,source_span_ids`;
   it never has `id`. Never ADD a restatement or
@@ -480,14 +505,19 @@ Rules:
   state change, contradiction or correction is an UPDATE (which preserves the old dated state in
   history), never a DELETE and never a new ADD. "Same broad topic," "old," and "less detailed" are never sufficient on
   their own. Never mass-delete. A `delete` operation has exactly `op,id`.
-- Keep the final memory state under {budget} model tokens. The outer JSON object must be complete
-  and parseable or no operation can be read. Once it parses, each operation is checked independently:
-  a valid operation remains usable when a sibling operation is invalid. Every operation must target
-  only the displayed pre-write bank and must not depend on another operation in the same response.
-- ANTI-REPETITION CEILINGS: at most 40 `add` operations, 24 `update` operations, and 8 `delete`
-  operations in one response. These are safety ceilings, never goals. Once an operation is drafted,
-  do not revisit it later in the list; merge any missing same-fact detail into that one item instead
-  of drafting a second operation for the same id.
+- Keep the final memory state under {budget} model tokens. The budget counts only text you wrote --
+  every CURRENT text and every earlier version -- never ids or recording dates. If the bank after your
+  transaction would be over the budget and not smaller than before, the environment rejects the whole
+  transaction and applies nothing (a transaction that shrinks an over-budget bank is still applied). The
+  outer JSON object must be complete and parseable or no operation can be read. Once it parses, each
+  operation is checked independently: an invalid operation (wrong fields, an id that is not displayed,
+  a span_id that is not in the NEW SESSION) is dropped and makes the response count as partly invalid,
+  while its valid siblings are still applied. Every operation must target only the displayed pre-write
+  bank and must not depend on another operation in the same response.
+- NO REPEATED OPERATIONS: once an operation is drafted, do not revisit it later in the list; merge any
+  missing same-fact detail into that one item instead of drafting a second operation for the same id.
+  Operations on the same id are all applied, in order: a second UPDATE pushes the first one into the
+  history as another earlier version, and an UPDATE followed by a DELETE removes the entry entirely.
 - Before output, perform a turn-by-turn coverage check over NEW SESSION(S): (1) every durable
   event/state/detail has an operation, (2) its exact names, numbers, relations, reasons, and
   time expressions survive, (3) every entry has an explicit subject, (4) every UPDATE targets the
@@ -512,7 +542,7 @@ Rules:
   marks inside `text`. If a literal quote is answer-bearing, escape it as `\\\"` in the string.
 - The `operations` list may contain as many items as needed. Do not write ids or source_sessions
   inside `text`; ids for ADD and all provenance metadata are assigned by the environment. The hard
-  memory-token budget determines which valid growth can apply within the anti-repetition ceilings.
+  memory-token budget determines how much valid growth can apply.
 - Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic
   fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.
 """
@@ -1311,15 +1341,9 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     raw_count = len(payload["operations"])
     raw_operations = payload["operations"]
     diagnostics["raw_operations"] = raw_count
-    per_kind_limits = {
-        "add": WRITER_MAX_ADD_OPS,
-        "update": WRITER_MAX_UPDATE_OPS,
-        "delete": WRITER_MAX_DELETE_OPS,
-    }
 
     parsed = []
     op_errors = []
-    accepted_kind_counts = Counter()
     span_re = re.compile(r"^s\d+:\d+$")
     for index, raw in enumerate(raw_operations):
         if not isinstance(raw, dict):
@@ -1353,13 +1377,8 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
                     for value in spans
                 ):
                     error = f"operation_{index}_invalid_spans"
-        if error is None:
-            accepted_kind_counts[kind] += 1
-            if accepted_kind_counts[kind] > per_kind_limits[kind]:
-                error = f"operation_{index}_too_many_{kind}_operations"
-        # Optional caller-owned guard for hostile external inputs. Like the
-        # prompted per-kind ceilings, it rejects only excess items after a
-        # readable envelope rather than discarding valid earlier siblings.
+        # Optional caller-owned guard for hostile external inputs (no MemSP caller passes it):
+        # it rejects only excess items after a readable envelope.
         if error is None and max_ops > 0 and len(parsed) >= max_ops:
             error = f"operation_{index}_too_many_operations"
         if error is not None:

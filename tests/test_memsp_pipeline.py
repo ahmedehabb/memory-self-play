@@ -2797,7 +2797,7 @@ def test_writer_update_guidance_text_always_trusts_content():
     # is only one UPDATE guidance text now, and it never mentions a
     # numeric-only restriction. See writer_update_guidance_text's docstring.
     text = writer_update_guidance_text()
-    assert "changes the value of ONE state key" in text
+    assert "adds detail about the SAME fact or event" in text and "DATES IN AN UPDATE" in text
     assert "update_kind" not in text
     assert "enriches, refines" not in text
     assert "differ solely in a numeric value" not in text
@@ -2959,7 +2959,7 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     assert "no text before or after it" in rendered
     assert "no outer string wrapper" in rendered
     example_lines = re.findall(r'^(\{"operations":.*\})$', WRITER_OPS_INCONTEXT_EXAMPLES, re.MULTILINE)
-    assert len(example_lines) == 8  # 2026-10-01: correction example removed with update_kind; 2026-09-30: +example 8 (buried time phrases), 9 (re-mention vs update); 2026-10-01: +10 (new detail = ADD, not an appended update)
+    assert len(example_lines) == 9  # 2026-10-01: +example 9 (enrichment UPDATE, anchored carried-over time); correction example removed with update_kind; 2026-09-30: +example 8 (buried time phrases), 9 (re-mention vs update); 2026-10-01: +10 (new detail = ADD, not an appended update)
     for line in example_lines:
         payload = json.loads(line)
         assert set(payload) == {"operations"}
@@ -3819,12 +3819,12 @@ def test_qwen3_think_gives_search_results_their_own_native_user_turn():
     finally:
         Q.set_template(previous)
     # Every turn closed; the tool result is a user turn (native Qwen3 layout),
-    # our <search>/<information> tags kept.
+    # our <search>/<information> tags kept; the WHOLE tool object is shown (2026-10-01).
     assert rendered == (
         "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\nUSR<|im_end|>\n"
         "<|im_start|>assistant\n<search>q</search>"
         "<|im_end|>\n<|im_start|>user\n<information>\n"
-        '[{"id": "m1", "fact": "x"}]</information><|im_end|>\n'
+        '{"result": [{"id": "m1", "fact": "x"}]}</information><|im_end|>\n'
         "<|im_start|>assistant\n"
     )
 

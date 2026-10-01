@@ -204,29 +204,14 @@ memsp:
   # duplication did not replicate (diagnosis doc Steps 16.83/16.85). Set false
   # to reproduce pre-2026-09-07 behavior or as the control in confirmation runs.
   writer_grounding_gated_f1: true
-  # Explicitly charge redundant or semantically unsafe valid transactions.
-  # These terms are small relative to answer quality and never rescue an
-  # invalid transaction; they close the positive-reward duplicate-growth path.
-  writer_exact_duplicate_penalty: 0.1
-  # Hard upper bound on the mechanical writer-quality charges in one
-  # response (exact duplicates + bad references).
-  # The budget itself remains a hard total-state constraint; this only
-  # prevents a long operation list from producing a multi-point reward
-  # penalty.
-  writer_quality_penalty_cap: 0.1
-  # 2026-09-08: charges an op that drop_invalid_provenance_ops/
-  # drop_invalid_target_ops salvaged out of the transaction (an invented
-  # source_span_id or a wrong-target UPDATE/DELETE id) instead of letting
-  # the whole response fail. Without this, a salvaged op is invisible to the
-  # reward -- identical to one never attempted -- so the writer has no
-  # gradient against hallucinating a reference, only protection from the old
-  # catastrophic all-or-nothing penalty for doing it.
+  # 2026-10-01: writer_exact_duplicate_penalty, writer_quality_penalty_cap and
+  # writer_bad_reference_penalty removed (hand-made reward terms; a duplicate costs
+  # budget, an invented reference is charged by the proportional invalid penalty).
   # 2026-09-29: validation solver sampling temperature (0 = greedy, the old hard-coded behaviour).
   # Greedy Qwen3 thinking loops; >0 samples with actor_rollout_ref.rollout.top_p/top_k.
   validation_solver_temperature: 0.0
   validation_writer_temperature: 0.0  # 0 = greedy val writer (degenerates in thinking mode); set to writer_temperature to validate the sampled policy
   solver_commit_rule: false  # 2026-09-29: default OFF -- no benefit after step 0 over 4 evals (nocommit arm); true = norules9 sentence
-  writer_bad_reference_penalty: 0.05
   # 2026-09-30: writer_semantic_warning_penalty, writer_unused_add_penalty and
   # writer_consolidation_credit removed -- measured at 0 firings over 3,264
   # writer rewards (c18); the reward is grounded * (credit + (1-credit) * solver

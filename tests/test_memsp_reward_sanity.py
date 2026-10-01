@@ -499,71 +499,6 @@ def test_writer_copy_everything_reward_hacking_is_suppressed_by_size_penalty():
     assert huge_reward < small_reward - 0.1
 
 
-def test_writer_reward_penalizes_duplicate_growth_and_bad_references_up_to_the_cap():
-    reward, metrics = _writer_reward(
-        mem_records=[{
-            "n_tokens": 0,
-            "budget": 512,
-            "entries": [{"fact": "Paris"}, {"fact": "Paris"}],
-            "overflow": False,
-            "op_failures": {"bad_target_id": 1},
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        grounded_credit=0.0,
-        exact_duplicate_penalty=0.1,
-        bad_reference_penalty=0.05,
-    )
-    # The two mechanical terms total 0.15 before capping, but one response
-    # can never lose more than 0.1 to them.
-    assert reward == pytest.approx(0.9)
-    assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.1)
-    assert metrics["memsp/writer_quality_penalty_uncapped_mean"] == pytest.approx(0.15)
-    assert metrics["memsp/writer_quality_penalty_cap_hit_rate"] == pytest.approx(1.0)
-
-
-def test_writer_exact_duplicate_penalty_is_response_capped():
-    reward, _ = _writer_reward(
-        mem_records=[{
-            "n_tokens": 0,
-            "budget": 512,
-            "entries": [{"fact": "Paris"}] * 15,
-            "overflow": False,
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        grounded_credit=0.0,
-        exact_duplicate_penalty=0.1,
-        quality_penalty_cap=0.1,
-    )
-    assert reward == pytest.approx(0.9)
-
-
-def test_writer_bad_reference_penalty_charges_a_salvaged_op():
-    """drop_invalid_provenance_ops/drop_invalid_target_ops (stage2_prompts.py)
-    salvage the transaction instead of zeroing it for one invented citation
-    or wrong-target id -- but a salvaged op must still cost the writer
-    something, or it is reward-indistinguishable from never having attempted
-    it at all (see writer_bad_reference_penalty's comment at init)."""
-    reward, metrics = _writer_reward(
-        mem_records=[{
-            "n_tokens": 0,
-            "budget": 512,
-            "entries": [{"fact": "Paris"}],
-            "overflow": False,
-            "op_failures": {"bad_provenance": 1, "bad_target_id": 1},
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        grounded_credit=0.0,
-        bad_reference_penalty=0.05,
-        quality_penalty_cap=0.5,
-    )
-    # 2 dropped ops (1 provenance + 1 target) * 0.05, well under the cap.
-    assert reward == pytest.approx(0.9)
-    assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.1)
-
-
 def test_writer_resource_charges_are_action_relative():
     reward, _ = _writer_reward(
         mem_records=[{
@@ -585,8 +520,9 @@ def test_writer_resource_charges_are_action_relative():
         quality_penalty_cap=0.1,
     )
     # Content stays raw post-write F1 (=1), while the independent resource
-    # terms charge only +50/500 tokens and +1 duplicate caused by this action.
-    assert reward == pytest.approx(1.0 - 0.05 * (50 / 500) - 0.1)
+    # term charges only the +50/500 tokens caused by this action (the duplicate penalty
+    # was deleted 2026-10-01: a duplicate costs budget; DELETE removes it).
+    assert reward == pytest.approx(1.0 - 0.05 * (50 / 500))
 
 
 def test_writer_reward_no_longer_weights_retention_over_new():

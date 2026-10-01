@@ -185,7 +185,7 @@ def test_search_results_label_recording_time_as_recorded_at():
     from quarl.trainer.ppo.memsp_ray_trainer import (
         MemSPRayTrainer, _solver_demo_information_block,
     )
-    block = _solver_demo_information_block([("m1", "Nia learned violin", "4 March 2024", [])])
+    block = _solver_demo_information_block([("m1", "Nia learned violin", "4 March 2024", [])], "Nia violin", 2)
     assert '"recorded_at": ["4 March 2024"]' in block and "timestamps" not in block
     assert "recorded_at" in MemSPRayTrainer.TIME_ANSWER_RULE
     assert "recorded_at" in MemSPRayTrainer.SOLVER_SEARCH_RULES

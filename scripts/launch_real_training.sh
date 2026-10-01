@@ -208,7 +208,12 @@ else
 fi
 export WRITER_N=${WRITER_N:-4}
 export ROLLOUT_N=${ROLLOUT_N:-4}
-export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
+# 2026-10-01: 0.25 -> 0.20. The rollout engine stays resident during the actor update
+# (free_cache_engine=False, required on this cluster), and the update OOM-crashed c19, c25,
+# c31(v29), c30(v30) and c31(v30) short by ~0.5 GB (3.6-3.8 GB requested, 2-3 GB free on GPU 0).
+# With TP=2 the engine holds ~8 GB of weights; 0.20 x 80 GB leaves ~7.5 GB of KV cache per GPU
+# (about nine 22k-token sequences) and frees ~4 GB for the update. No change to training math.
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.20}
 export MAX_SEARCH_CALLS=3
 # 2026-09-02: was PREFIX_REFRESH_N_CANDIDATES=3 (best-of-3 by final token
 # count, for both bootstrap and every later refresh alike). Split into

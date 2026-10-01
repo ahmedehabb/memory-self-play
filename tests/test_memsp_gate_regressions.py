@@ -36,6 +36,30 @@ def test_post_retrieval_synthesis_collects_unique_evidence_only():
     ]
 
 
+def test_evidence_parser_reads_the_live_whole_tool_object():
+    """2026-10-01: the tool turn renders the whole tool object; the parser must read its
+    'result' list (the bare-list-only parser made the retrieved oracle read 0.000)."""
+    import json
+    from quarl.utils.chat_template import QuarkChatTemplate as Q
+
+    tool_object = {
+        "result": [{"id": "m1", "fact": "Alice moved.", "recorded_at": ["1 May"], "history": []},
+                   {"id": "m2", "fact": "Alice works.", "recorded_at": ["2 May"], "history": []}],
+        "search_calls_remaining": 2, "queries_executed": ["Alice"],
+    }
+    previous = Q.get_current_template()
+    try:
+        Q.set_template("qwen3_think")
+        rendered = Q.apply_chat_template([
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "<search>Alice</search>"},
+            {"role": "tool", "content": json.dumps(tool_object)},
+        ], add_generation_prompt=True)
+    finally:
+        Q.set_template(previous)
+    assert [e["id"] for e in accumulated_information_entries(rendered)] == ["m1", "m2"]
+
+
 def test_all_gate_summary_counts_multihop_necessity_as_strict():
     base = {
         "qtype": "multi_hop", "question": "q", "gate_a": "pass",
