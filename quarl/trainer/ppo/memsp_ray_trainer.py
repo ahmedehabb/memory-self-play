@@ -60,9 +60,11 @@ from quarl.memsp.scoring import (
     answer_reward_score,
     best_token_bleu,
     best_token_f1,
+    best_span_token_f1,
     best_token_f1_canonical,
     containment_score,
     extract_answer,
+    extract_returned_information_ids,
     extract_search_queries,
     mask_native_thinking,
     mutual_abstention,
@@ -70,6 +72,7 @@ from quarl.memsp.scoring import (
     search_contract_valid,
     solver_search_evidence_valid,
     strict_text_equal,
+    token_recall_in_texts,
 )
 from quarl.memsp.stage2_prompts import charged_text, validate_memory_state
 
@@ -246,7 +249,7 @@ SOLVER_SEARCH_DEMO_B_ROWS_2 = [
     ("m160", "Nia is thinking about learning guitar someday", "18 January 2024", []),
     ("m77", "Nia's cousin plays the drums in a band", "6 April 2023", []),
     ("m33", "Nia learned violin", "4 March 2024", [{
-        "fact": "Nia learned piano", "status": "superseded", "timestamps": ["2 January 2023"],
+        "fact": "Nia learned piano", "status": "superseded", "recorded_at": ["2 January 2023"],
     }]),
     ("m118", "Nia enjoys listening to jazz on Sunday mornings", "13 August 2023", []),
     ("m150", "Nia went to a concert with her sister", "21 July 2023", []),
@@ -269,9 +272,41 @@ SOLVER_SEARCH_DEMO_B_ANSWER = (
 )
 
 
+# Example C (2026-10-01): relative-time ARITHMETIC and the later-restatement trap.
+# Measured on c18 s10 validation: 51% of temporal misses had the fact in hand and
+# still answered wrong ("two days ago" recorded 12 July -> "the day before 12 July";
+# a merged restatement's recording date used as the event date).
+SOLVER_SEARCH_DEMO_C_USER = (
+    "Demonstration question: When did Tomas start lifting weights? Search the memory "
+    "store before answering."
+)
+SOLVER_SEARCH_DEMO_C_THINK_BEFORE = (
+    "One event, one date to find. I will search for Tomas starting weightlifting."
+)
+SOLVER_SEARCH_DEMO_C_QUERY = "<search>Tomas started lifting weights</search>"
+SOLVER_SEARCH_DEMO_C_ROWS = [
+    ("m77", "Tomas has been lifting weights and swimming for a while now", "4:10 pm on 21 November, 2023", []),
+    ("m45", "Tomas started lifting weights two days ago", "9:00 am on 12 July, 2023", []),
+    ("m102", "Tomas's brother Ivo runs a small gym", "3 March 2023", []),
+    ("m13", "Tomas bought running shoes last Sunday", "20 May 2023", []),
+    ("m88", "Tomas plans to try rock climbing next month", "2 September 2023", []),
+    ("m61", "Tomas's knee hurt after a long hike", "17 August 2023", []),
+    ("m29", "Tomas prefers morning workouts", "9 October 2023", []),
+    ("m150", "Tomas's cousin started a yoga course", "1 February 2023", []),
+]
+SOLVER_SEARCH_DEMO_C_THINK_AFTER = (
+    "Going through the hits. m45 states the event time: 'two days ago', recorded 12 July "
+    "2023, so the start date is 12 July minus two days = 10 July 2023 -- a precise day, so I "
+    "give the date, not 'the day before'. m77 restates that he lifts weights but gives no time; "
+    "its recording date, 21 November, is when it was said, not when he started, so it does not "
+    "change the answer. m102, m13, m88, m61, m29, m150 are about other things or other people."
+)
+SOLVER_SEARCH_DEMO_C_ANSWER = "<answer>10 July 2023</answer>"
+
+
 def _solver_demo_information_block(rows) -> str:
     payload = [
-        {"id": i, "fact": fact, "timestamps": [ts], "history": hist}
+        {"id": i, "fact": fact, "recorded_at": [ts], "history": hist}
         for i, fact, ts, hist in rows
     ]
     return "<information>\n" + json.dumps(payload) + "\n</information>"
@@ -284,7 +319,7 @@ def _solver_demo_think(text: str) -> str:
 SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     "TEACHING EXAMPLES -- read this as instructional material, not as something "
     "that already happened in this conversation or as a record you are "
-    "continuing. These two fictional demonstrations show what a real attempt "
+    "continuing. These three fictional demonstrations show what a real attempt "
     "looks like: you think briefly, make a search, the search returns many hits "
     "(often twenty or so) of which only a few bear on the question, you think "
     "through which hits answer which part and which do not, and then you answer. "
@@ -310,7 +345,14 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     + SOLVER_SEARCH_DEMO_B_QUERY_2 + "\n"
     + _solver_demo_information_block(SOLVER_SEARCH_DEMO_B_ROWS_2) + "\n"
     + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_AFTER)
-    + SOLVER_SEARCH_DEMO_B_ANSWER
+    + SOLVER_SEARCH_DEMO_B_ANSWER + "\n\n"
+    "EXAMPLE 3 -- resolve a relative time by arithmetic from the version that states it:\n"
+    + SOLVER_SEARCH_DEMO_C_USER + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_C_THINK_BEFORE)
+    + SOLVER_SEARCH_DEMO_C_QUERY + "\n"
+    + _solver_demo_information_block(SOLVER_SEARCH_DEMO_C_ROWS) + "\n"
+    + _solver_demo_think(SOLVER_SEARCH_DEMO_C_THINK_AFTER)
+    + SOLVER_SEARCH_DEMO_C_ANSWER
     + "\n\nEnd of teaching examples -- those were illustrations, not real "
     "prior turns. Everything below is your own real, live task: search "
     "first, the same way the examples above did."
@@ -454,10 +496,18 @@ def _answer_tokens_in_observations(response: str, gold: str) -> float:
 
 
 def _is_well_formed_abstention(raw) -> bool:
-    """True when the final JSON is a deliberate empty abstention (allowed)."""
-    return bool(re.search(
-        r'"question"\s*:\s*""', str(raw or "")
-    ))
+    """True when the final JSON is a deliberate empty abstention (allowed).
+
+    2026-09-29: only the LAST JSON object counts. The old whole-text search
+    exempted hedged outputs -- an empty abstention object followed by a real
+    question object (20 of 139 multi-hop parse failures in norules7ctl) --
+    from the parse-failure penalty, so emitting two objects cost nothing.
+    Proposer JSON objects are flat, so the last ``{`` starts the final one.
+    """
+    text = str(raw or "")
+    start = text.rfind("{")
+    final_object = text[start:] if start >= 0 else text
+    return bool(re.search(r'"question"\s*:\s*""', final_object))
 
 
 def _gate_answer_scores(prediction: str, gold: str, qtype: str) -> Tuple[float, float, str]:
@@ -547,51 +597,22 @@ def _combine_gate_a_verdict(
     quality_verdict: Optional[str],
     support_verdict: Optional[str],
     hidden_exact: bool,
-    qtype: str,
-    temporal_contract_ok: bool,
-    temporal_mechanically_supported: bool = False,
 ) -> str:
     """Combine Gate A's independent quality read and disclosed support read.
 
-    A malformed quality protocol is not an Invalid judgment. Temporal probes
-    produced this exact state repeatedly: the hidden pass omitted its tiny
-    verdict contract, while the independent direct-evidence support pass said
-    Correct and the deterministic calendar/granularity contract found no
-    defect. Preserve those three-way agreements instead of quarantining a
-    valid temporal question because one XML label was missing.
+    An explicit Invalid quality verdict is never rescued, for any qtype.
+    (2026-09-26: the temporal-only rescue added 2026-09-16 -- a Correct
+    support verdict or a mechanical date proof overriding an explicit
+    Invalid -- was deleted after a hand audit of every temporal question it
+    admitted: ~9 of 11 were wrong -- a session timestamp used as the date
+    of an undated or ongoing event, invented day precision from "3 years
+    ago", a bare "a couple years ago", a date attached to the wrong event.
+    The hidden quality pass was right ~80% of the times it was overruled.)
 
-    2026-09-16: an explicit Invalid quality verdict for temporal IS now
-    rescued, in two stages. First, if temporal_mechanically_supported is
-    true (checked before the quality-invalid short-circuit below), since
-    that is a deterministic, non-LLM check (regex + date arithmetic, see
-    its own docstring) precisely calibrated to prove the emitted value
-    rather than merely plausible-sounding dates -- the same kind of
-    mechanical override this file already trusts elsewhere (Gate B's
-    temporal_mechanical rescue, live_proposer's contract checks).
-
-    Second, and more broadly: for temporal specifically, an explicit Invalid
-    quality verdict no longer overrides an independently Correct support
-    verdict at all. Real data kept surfacing new sub-patterns the mechanical
-    check does not cover (life-stage vague answers, calculated relative
-    dates, same-day-timing answers where the message's own timestamp IS the
-    answer, even plain directly-stated dates) where the candidate-HIDDEN
-    quality pass answers "Unknown" -- it has no candidate to anchor its own
-    reasoning against and is measurably less reliable at temporal's
-    non-trivial calendar inference than the candidate-SHOWN support pass,
-    which independently re-derives the same evidence with the calendar-
-    resolution rules spelled out in its own prompt. A dedicated false-
-    acceptance audit (not just this false-rejection investigation) found
-    zero bad temporal acceptances across 40 sampled Gate A support-verdict
-    passes, including real relative-date arithmetic -- that pass has earned
-    the trust the hidden quality pass has repeatedly failed to earn for
-    this qtype. This does not apply to non-temporal qtypes, where an
-    explicit Invalid quality verdict is still never rescued by any support
-    verdict.
+    A missing quality verdict is inconclusive for every qtype. (2026-09-27:
+    the temporal path that admitted such a question on a regex answer
+    contract was deleted with every other hand-made rule.)
     """
-    if qtype == "temporal" and (
-        temporal_mechanically_supported or support_verdict == "correct"
-    ):
-        return "correct"
     if quality_verdict == "invalid":
         return "incorrect"
     if quality_verdict == "valid" and (
@@ -600,13 +621,6 @@ def _combine_gate_a_verdict(
         return "correct"
     if quality_verdict == "valid" and support_verdict == "incorrect":
         return "incorrect"
-    if (
-        qtype == "temporal"
-        and quality_verdict is None
-        and support_verdict == "correct"
-        and temporal_contract_ok
-    ):
-        return "correct"
     return "inconclusive"
 
 
@@ -722,6 +736,72 @@ def validation_raw_turn_spans(sessions: List[dict]) -> List[dict]:
                 "text": f"{turn.get('speaker', '')}: {turn.get('text', '')}",
             })
     return spans
+
+
+def bank_answer_texts(entries: List[dict]) -> List[str]:
+    """Every answer-bearing text in a bank: current facts plus history versions.
+
+    Feeds ``best_span_token_f1`` for the validation loss decomposition. The
+    solver sees history versions too (``solver_view``), so they count.
+    """
+    texts: List[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        fact = str(entry.get("fact", entry.get("text", "")) or "")
+        if fact.strip():
+            texts.append(fact)
+        for version in entry.get("history") or []:
+            if isinstance(version, dict):
+                old = str(version.get("fact", "") or "")
+                if old.strip():
+                    texts.append(old)
+    return texts
+
+
+def bank_cited_span_ids(entries: List[dict]) -> set:
+    """All source span ids cited by a bank, current or history."""
+    cited: set = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        cited.update(str(s) for s in (entry.get("source_span_ids") or []))
+        for version in entry.get("history") or []:
+            if isinstance(version, dict):
+                cited.update(str(s) for s in (version.get("source_span_ids") or []))
+    return cited
+
+
+def entry_novel_token_rate(entries: List[dict], sessions: List[dict]) -> float:
+    """Mean fraction of an entry's tokens that do not occur in its cited raw turns.
+
+    2026-09-29 writer-fidelity diagnostic. On the best checkpoint's validation
+    bank 58% of entry tokens were absent from the cited turn and 72% of
+    entries were reported speech ("Evan attributed his interest to ..."),
+    while LoCoMo single-hop golds are near-verbatim spans of the turn (81%
+    of gold tokens occur in the evidence turn). Falls to ~0 for an extractive
+    writer. Entries citing no known span are skipped.
+    """
+    raw_by_id = {
+        span["span_id"]: span["text"]
+        for span in validation_raw_turn_spans(sessions)
+    }
+    rates: List[float] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        fact_tokens = set(normalize_text(
+            str(entry.get("fact", entry.get("text", "")) or "")
+        ).split())
+        cited = [
+            raw_by_id[str(s)] for s in (entry.get("source_span_ids") or [])
+            if str(s) in raw_by_id
+        ]
+        if not fact_tokens or not cited:
+            continue
+        raw_tokens = set(normalize_text(" ".join(cited)).split())
+        rates.append(len(fact_tokens - raw_tokens) / len(fact_tokens))
+    return float(np.mean(rates)) if rates else 0.0
 
 
 def validation_raw_memory_entries(
@@ -1048,6 +1128,69 @@ def selfplay_dialog_indices(
     return keep
 
 
+# Advantage estimators that need a real group index (verl groups by
+# ``uid``). REINFORCE++ whitens over the whole batch and ignores ``uid``.
+GROUP_BASELINE_ESTIMATORS = frozenset({
+    "grpo", "rloo", "reinforce_plus_plus_baseline", "opo", "grpo_passk",
+})
+
+
+def proposer_group_uids(
+    candidates: List[dict], qprop_n: int, tag: str
+) -> np.ndarray:
+    """One ``uid`` per (dialog, qtype) for the proposer batch.
+
+    Rows are contiguous blocks of ``qprop_n`` candidates per dialog, aligned
+    with ``candidates``.
+
+    2026-09-29: `_generate_role_trajectories` assigns a fresh uuid per
+    PROMPT row. The proposer draws ``qprop_n`` independent prompts per
+    dialog with one rollout each, so every proposer row was its own group
+    of size one and group-baseline estimators silently produced no real
+    baseline. A first fix grouped by dialog, but a dialog's 16 candidates
+    mix 8 multi-hop, 4 temporal and 4 single-hop slots whose rewards differ
+    systematically (multi-hop ~0.0-0.3 vs 0.4-0.9): in the live c8_qpropgrpo
+    arm 52/59 and 60/61 trainable multi-hop rows got a negative advantage
+    purely for their type. Grouping by (dialog, qtype) compares an attempt
+    only with attempts of the same type on the same evidence. Applied
+    unconditionally: REINFORCE++ never reads ``uid``.
+    """
+    if qprop_n <= 0 or len(candidates) % qprop_n:
+        raise ValueError("proposer rows must contain complete positive-sized groups")
+    return np.array(
+        [
+            f"{tag}::dialog{row // qprop_n}::{rec.get('qtype') or 'unknown'}"
+            for row, rec in enumerate(candidates)
+        ],
+        dtype=object,
+    )
+
+
+def apply_answer_form_hard_reject(
+    gate_a: Optional[dict], qtype: str, hard_reject_qtypes
+) -> Optional[dict]:
+    """Turn the policy-run answer-form verdict into a gate-A reject.
+
+    2026-09-29: one focused policy check per gate-A candidate of a listed
+    qtype (bare relative time, recording date as event date, duplicated
+    list items, first-person paste). Late
+    temporal training labels still include ``last year`` / ``Next month`` /
+    ``Last Halloween`` / ``last Tuesday`` (11/30 anchored validation golds
+    are lost to exactly this form). For the qtypes listed in
+    ``memsp.m7.answer_form_hard_reject_qtypes`` an ``incorrect`` verdict now
+    fails gate A; ``None``/inconclusive verdicts never reject. Same policy
+    model, no lexical rule.
+    """
+    if not gate_a or qtype not in set(hard_reject_qtypes or ()):
+        return gate_a
+    if gate_a.get("answer_form_shadow_verdict") != "incorrect":
+        return gate_a
+    rejected = dict(gate_a)
+    rejected["passed"] = False
+    rejected["answer_form_rejected"] = True
+    return rejected
+
+
 def qproposer_update_indices(
     candidates: List[dict],
     *,
@@ -1058,25 +1201,34 @@ def qproposer_update_indices(
     """Select proposer rows without corrupting estimator group semantics."""
     if qprop_n <= 0 or world_size <= 0 or len(candidates) % qprop_n:
         raise ValueError("proposer rows must contain complete positive-sized groups")
-    if adv_estimator == "grpo":
-        selected: List[int] = []
-        for start in range(0, len(candidates), qprop_n):
-            group = candidates[start:start + qprop_n]
-            # Rewards for excluded valid candidates were already filled with
-            # the scored mean. Include the whole group whenever it contains
-            # any genuinely trainable row so GRPO never sees a partial UID.
-            if any(rec.get("proposer_trainable", False) for rec in group):
-                selected.extend(range(start, start + qprop_n))
-    else:
-        selected = [
-            index for index, rec in enumerate(candidates)
-            if rec.get("proposer_trainable", False)
-        ]
+    if adv_estimator in GROUP_BASELINE_ESTIMATORS:
+        # 2026-09-29: trainable rows only, grouped exactly like
+        # proposer_group_uids (dialog, qtype). The old code included every
+        # row of a dialog, relying on excluded rows being "filled with the
+        # scored mean" -- but that fill is the BATCH mean, not the group
+        # mean, so excluded rows (duplicates, unslotted, shadow-quarantined)
+        # received real advantages (c8_qpropgrpo: 23/23 and 17/17 with
+        # |adv| > 0.25). GRPO computes its statistics over whatever rows
+        # share a uid, so a partial group is exact. A group left with ONE
+        # row is dropped: verl gives a singleton mean 0 / std 1, i.e. its raw
+        # uncentered reward as advantage.
+        groups: Dict[Tuple[int, str], List[int]] = {}
+        for index, rec in enumerate(candidates):
+            if rec.get("proposer_trainable", False):
+                key = (index // qprop_n, str(rec.get("qtype") or "unknown"))
+                groups.setdefault(key, []).append(index)
+        ordered = [rows for _, rows in sorted(groups.items()) if len(rows) >= 2]
+        while ordered and sum(len(rows) for rows in ordered) % world_size:
+            ordered[-1].pop()
+            if len(ordered[-1]) < 2:
+                ordered.pop()
+        return [index for rows in ordered for index in rows]
+    selected = [
+        index for index, rec in enumerate(candidates)
+        if rec.get("proposer_trainable", False)
+    ]
     while selected and len(selected) % world_size:
-        if adv_estimator == "grpo":
-            del selected[-qprop_n:]
-        else:
-            selected.pop()
+        selected.pop()
     return selected
 
 
@@ -1282,39 +1434,30 @@ def prefix_challenger_qa_pass_rate(
     return prefix_question_provenance_pass_rate(entries, probes)
 
 
-def prefix_challenger_passes_promotion_gate(
-    challenger_stats: dict, incumbent_coverage: Optional[float], tolerance: float,
-    *,
-    incumbent_entries: Optional[List[dict]] = None,
-    challenger_entries: Optional[List[dict]] = None,
-    reservoir_probes: Optional[List[dict]] = None,
-) -> Tuple[bool, str]:
+def prefix_challenger_passes_promotion_gate(challenger_stats: dict) -> Tuple[bool, str]:
     """Decide whether a steady-state refresh challenger replaces its incumbent.
 
-    A constraint, not a reward to maximize: passing does not mean "the best
-    possible challenger," only "not measurably worse than what's installed."
-    Ranking challengers by coverage would recreate the same hoarding
-    incentive this whole mechanism exists to remove.
-
-    `incumbent_coverage=None` means this stream has no recorded coverage yet
-    (shouldn't happen once bootstrap is tracked correctly, but fail open
-    rather than block promotion on a bookkeeping gap -- the contract-
-    validity/rejection/nonempty checks below still apply).
-
-    2026-09-05: the structural comparison is final-memory retained provenance,
-    not the fraction of spans ever mentioned by emitted operations. The
-    latter can pass even when later operations delete provenance or a malformed
-    final-session response leaves the installed snapshot stale. The
-    QA-utility check additionally reuses the retention
-    reservoir as a proposer-generated-only probe set (never external/
-    LoCoMo): if `reservoir_probes` is given (the harvesting stream's own
-    reservoir entries), compare `prefix_question_provenance_pass_rate` between
-    `incumbent_entries` and `challenger_entries` at the SAME `tolerance`
-    used for coverage -- a challenger that measurably regresses real
-    question-weighted provenance is rejected even if its global raw span
-    coverage looks fine. This is not a semantic answerability test. All
-    three QA params default to None/empty and no-op (fail open) when
-    omitted, so this is purely additive; only reject, never rank/reward.
+    2026-09-25: previously also rejected a structurally-valid challenger
+    whose coverage (or reservoir-probe question-provenance rate) regressed
+    by more than a tolerance versus the incumbent. Removed entirely, not
+    capped -- see the analysis below -- rather than kept as a
+    staleness-bounded `force_promotion` override (this file's own prior
+    version of this docstring/mechanism). That check was a one-way ratchet
+    by construction (`_online_prefix_coverage[sid]` only ever updated on
+    promotion, never on rejection), causing 25-40 step cache staleness
+    versus the nominal 5-step refresh cadence in 5/17 runs this session.
+    The original justification for the check (program.md 2026-09-02) was
+    that RANKING multiple challengers by token count recreated a hoarding
+    incentive -- but `challenger_attempts` has been hard-enforced to
+    exactly 1 since that same fix (see this function's caller's own
+    `__init__` validation), so no ranking of any kind happens anymore: an
+    unconditional refresh from the current policy cannot select for
+    verbosity when there is only ever one candidate to accept or reject.
+    The coverage check was therefore protecting nothing except an
+    ever-drifting floor set by whichever sample got lucky enough to
+    install first, not real coverage quality. Only structural validity
+    (never a rejected transaction, never an empty memory) still gates
+    promotion.
 
     Returns ``(passes, reason)``; `reason` is always populated (even on
     pass) so every promotion decision is logged, not just failures.
@@ -1323,24 +1466,6 @@ def prefix_challenger_passes_promotion_gate(
         return False, "transaction_rejected"
     if challenger_stats["final_entries"] <= 0:
         return False, "empty_memory"
-    if incumbent_coverage is not None:
-        coverage_drop = incumbent_coverage - challenger_stats["retained_source_span_coverage"]
-        if coverage_drop > tolerance:
-            # A fixed category, not `f"...{coverage_drop}"`: the exact delta
-            # is already recoverable from the refresh record's own
-            # challenger/incumbent coverage fields, and embedding it here
-            # would make this string useless as a Counter aggregation key
-            # (every distinct delta becomes its own "reason").
-            return False, "coverage_regression"
-    if reservoir_probes:
-        incumbent_qa = prefix_question_provenance_pass_rate(
-            incumbent_entries or [], reservoir_probes
-        )
-        challenger_qa = prefix_question_provenance_pass_rate(
-            challenger_entries or [], reservoir_probes
-        )
-        if (incumbent_qa - challenger_qa) > tolerance:
-            return False, "qa_regression"
     return True, "promoted"
 
 
@@ -1580,9 +1705,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_quality_penalty_cap = float(
             mcfg.get("writer_quality_penalty_cap", 0.1)
         )
-        self.writer_semantic_warning_penalty = float(
-            mcfg.get("writer_semantic_warning_penalty", 0.05)
-        )
         # 2026-09-08: drop_invalid_provenance_ops/drop_invalid_target_ops
         # already salvage a transaction instead of zeroing it for one
         # invented citation or wrong-target id, applying every other op
@@ -1591,36 +1713,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # a small, capped, real consequence so the writer has a gradient
         # against hallucinating a reference at all, not just protection from
         # the old catastrophic whole-transaction penalty for doing it.
+        from quarl.memsp import stage2_prompts as _stage2_prompts
+        _stage2_prompts.UPDATE_GUIDANCE_STATE_KEY = bool(
+            mcfg.get("writer_update_state_key", False)
+        )
+        if not bool(mcfg.get("solver_commit_rule", False)):
+            self.SOLVER_SYSTEM = self.SOLVER_SYSTEM.replace(" " + self.SOLVER_COMMIT_RULE, "")
+            assert self.SOLVER_COMMIT_RULE not in self.SOLVER_SYSTEM
         self.writer_bad_reference_penalty = float(
             mcfg.get("writer_bad_reference_penalty", 0.05)
-        )
-        # Symmetric counterpart to writer_exact_duplicate_penalty (2026-09-08):
-        # the penalty above only charges a transaction that INCREASES exact-
-        # duplicate count; a DELETE/UPDATE that consolidates redundancy the
-        # writer did not create this step used to earn nothing beyond the
-        # tiny, capped mu*token size credit -- a real asymmetry (bounded
-        # downside for a wrong delete, near-zero upside for a right one) that
-        # plausibly reinforces the append-only prior visible even at the
-        # untrained step-0 checkpoint (see drop_invalid_target_ops's docstring
-        # in stage2_prompts.py). This credit is intentionally NOT folded into
-        # writer_quality_penalty/quality_scale: that bucket exists to cap
-        # mechanical PENALTIES, and running a credit through the same
-        # `quality_penalty_uncapped > 0.0` scale gate would silently zero it
-        # out whenever the net quality term is <= 0 -- exactly the kind of
-        # silent, unreported behavior this change is meant to remove.
-        self.writer_consolidation_credit = float(
-            mcfg.get("writer_consolidation_credit", 0.1)
-        )
-        self.writer_consolidation_credit_cap = float(
-            mcfg.get("writer_consolidation_credit_cap", 0.1)
         )
         if min(
             self.writer_exact_duplicate_penalty,
             self.writer_quality_penalty_cap,
-            self.writer_semantic_warning_penalty,
             self.writer_bad_reference_penalty,
-            self.writer_consolidation_credit,
-            self.writer_consolidation_credit_cap,
         ) < 0.0:
             raise ValueError("memsp writer quality penalties must be non-negative")
         # 2026-09-16: writer_trust_update_content removed as a config knob
@@ -1757,7 +1863,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # cutoff here used to make that experiment impossible; removing it
         # outright would instead leak future sessions into training prefixes.
         self.training_session_cutoff = mcfg.get("training_session_cutoff", None)
-        self.writer_native_thinking = bool(mcfg.get("writer_native_thinking", True))
         # Prefix construction samples the same one-pass writer policy used by
         # training and inference. Reliability comes only from independent
         # unconstrained candidates selected by the outer prefix bootstrap;
@@ -1778,12 +1883,27 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             mcfg.get("answer_reward_metric", "token_f1")
         ).lower()
         if self.answer_reward_metric not in (
-            "token_f1", "exact_match", "llm_judge"
+            "token_f1", "exact_match", "llm_judge", "self_judge"
         ):
             raise ValueError(
-                "memsp.answer_reward_metric must be 'token_f1', "
-                f"'exact_match' or 'llm_judge'; got {self.answer_reward_metric!r}"
+                "memsp.answer_reward_metric must be 'token_f1', 'exact_match', "
+                f"'llm_judge' or 'self_judge'; got {self.answer_reward_metric!r}"
             )
+        # 2026-09-30: optional blend of the judged score with token F1 for llm_judge /
+        # self_judge rewards: reward = (1 - w) * judge + w * token_f1. Pure judge rewards
+        # (w = 0) raise correctness (J 0.70 -> 0.80) but leave token F1 flat (~0.44) since
+        # a correct-but-wordy answer is CORRECT; a small F1 term keeps gold-like wording.
+        self.answer_reward_f1_blend = float(mcfg.get("answer_reward_f1_blend", 0.0))
+        # self_judge only: number of sampled verdicts averaged per answer (sampling at the
+        # verification temperature makes single list/multi-hop verdicts noisy: 52% agreement
+        # with an external grader vs 87% for single-hop at 1 vote).
+        self.self_judge_votes = max(1, int(mcfg.get("self_judge_votes", 1)))
+        # Writer grounding probe scored by the policy judge (see _solver_sufficiency_check).
+        self.writer_grounding_self_judge = bool(mcfg.get("writer_grounding_self_judge", False))
+        if self.writer_grounding_self_judge and self.answer_reward_metric != "self_judge":
+            raise ValueError("memsp.writer_grounding_self_judge requires answer_reward_metric=self_judge")
+        if not 0.0 <= self.answer_reward_f1_blend <= 1.0:
+            raise ValueError("memsp.answer_reward_f1_blend must be in [0, 1]")
         if self.answer_reward_metric == "llm_judge" and not os.environ.get(
             "OPENAI_API_KEY"
         ):
@@ -1818,6 +1938,28 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             raise ValueError("memsp.writer_max_new_tokens must fit rollout response_length")
         if not 0.0 <= self.writer_temperature <= 2.0:
             raise ValueError("memsp.writer_temperature must be in [0, 2]")
+        # 2026-09-29: validation rebuilt memory with ONE greedy writer draw.
+        # Qwen3 in thinking mode degenerates under greedy decoding: the writer
+        # wrote its JSON ops inside an unclosed <think> and the whole session
+        # was dropped (val: up to 16/44 sessions at one eval, 1-3 typically;
+        # training samples at writer_temperature: 0-2/32). Those lost sessions
+        # cost 0.01-0.14 F1 per eval and drove most eval-to-eval swings.
+        # memsp.validation_writer_temperature (default 0.0 = greedy, unchanged)
+        # evaluates the writer under its own sampling distribution instead.
+        self.validation_writer_temperature = float(
+            mcfg.get("validation_writer_temperature", 0.0)
+        )
+        if not 0.0 <= self.validation_writer_temperature <= 2.0:
+            raise ValueError("memsp.validation_writer_temperature must be in [0, 2]")
+        # 2026-09-29: the validation SOLVER was hard-coded greedy. Greedy
+        # Qwen3 thinking loops (7 of 308 step-35 validation answers ran past
+        # 20k characters; 1.9% produced no answer). 0.0 keeps the old greedy
+        # behaviour; >0 samples with the rollout config's top_p/top_k.
+        self.validation_solver_temperature = float(
+            mcfg.get("validation_solver_temperature", 0.0)
+        )
+        if not 0.0 <= self.validation_solver_temperature <= 2.0:
+            raise ValueError("memsp.validation_solver_temperature must be in [0, 2]")
         self.prefix_refresh_max_age = int(refresh_cfg.get("max_age_steps", 5))
         self.prefix_refresh_kl_threshold = float(refresh_cfg.get("kl_threshold", 0.02))
         # 2026-09-02: was a single `n_candidates` used identically for both
@@ -1878,20 +2020,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "memsp.prefix_refresh.challenger_attempts must currently be "
                 "exactly 1 -- see this field's __init__ comment for why"
             )
-        # Minimal non-regression promotion gate (program.md 2026-09-02):
-        # reject a structurally-valid challenger if its per-stream LoCoMo
-        # source-span coverage would regress by more than this many absolute
-        # points versus the currently-installed cache for that stream. This
-        # is a constraint, not a reward to maximize -- deliberately not
-        # "maximize coverage," which would just recreate the hoarding
-        # incentive this whole fix is removing.
-        self.prefix_refresh_coverage_tolerance = float(
-            refresh_cfg.get("coverage_tolerance", 0.03)
-        )
-        if not 0.0 <= self.prefix_refresh_coverage_tolerance <= 1.0:
-            raise ValueError(
-                "memsp.prefix_refresh.coverage_tolerance must be in [0, 1]"
-            )
+        # 2026-09-25: the non-regression promotion gate that used to live
+        # here (program.md 2026-09-02: reject a structurally-valid
+        # challenger if its coverage regressed by more than a tolerance
+        # versus the incumbent) was removed entirely, not just capped --
+        # see prefix_challenger_passes_promotion_gate's own docstring. It
+        # was a one-way ratchet by construction (measured 25-40 step cache
+        # staleness vs the nominal 5-step cadence), and its original
+        # justification (avoiding a token-count hoarding incentive from
+        # ranking multiple challengers) no longer applies now that
+        # `challenger_attempts` is hard-enforced to exactly 1 above -- there
+        # is nothing left to rank. `coverage_tolerance`/`force_promotion_age`
+        # config knobs removed along with it (no longer read anywhere).
         self.prefix_refresh_contract_valid_floor = float(
             refresh_cfg.get("contract_valid_floor", 0.7)
         )
@@ -1956,6 +2096,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         )
         if self.writer_hidden_replay_max_per_dialog < 0:
             raise ValueError("memsp.writer_hidden_replay_max_per_dialog must be non-negative")
+        # 2026-09-30: coverage probes -- one policy-written recall question per
+        # sampled NEW-session turn, joined to the writer's question set so the
+        # writer is scored on what it kept, not only on the proposer's few
+        # difficulty-picked questions (quarl/memsp/coverage_probe.py). 0 = off.
+        self.coverage_probes_per_dialog = int(mcfg.get("coverage_probes_per_dialog", 0))
+        if self.coverage_probes_per_dialog < 0:
+            raise ValueError("memsp.coverage_probes_per_dialog must be non-negative")
         self.writer_hidden_replay_bank = load_hidden_writer_replay_bank(
             self.writer_hidden_replay_path
         )
@@ -2046,11 +2193,28 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.qprop_parse_failure_penalty = float(
                 m7.get("parse_failure_penalty", 0.0)
             )
+            # 2026-09-30: ~60% of multi-hop search-proposer trajectories never call
+            # search and then abstain or emit an unsupported question; an abstention
+            # earned the same 0.0 as a real attempt, so a group of four no-search
+            # abstentions carried no gradient toward searching. This penalizes an
+            # INVALID multi-hop candidate whose trajectory received no real
+            # <information> result (a mechanical trajectory fact, not a semantic
+            # rule; abstaining after a real search keeps invalid_penalty).
+            # 0.0 = historical behaviour.
+            self.qprop_no_search_penalty = float(m7.get("no_search_penalty", 0.0))
             # Coverage-gap credit is experimental, not part of the original
             # solver-F1 proposer objective. Keep it behind an explicit switch
             # so it can be tested as one lever against an F1-only baseline.
             self.qprop_coverage_gap_enable = bool(m7.get("coverage_gap_enable", False))
             self.qprop_coverage_gap_reward = float(m7.get("coverage_gap_reward", 0.5))
+            # 2026-09-25: exact-text-duplicate proposals within one dialog
+            # now unconditionally share their reward instead of the losers
+            # being neutrally excluded -- see the full rationale where this
+            # runs, in _compute_qproposer_rewards. No config flag: the
+            # duplicate collapse this fixes (93%->49% unique proposal text
+            # per run, confirmed via direct log measurement) is not a
+            # hypothesis, so there is deliberately no switch that could
+            # silently reintroduce it.
             # Writer-gap credit (2026-09-04, behind an explicit flag): an
             # additive, bounded correction so a question with SOME but not
             # all valid writers supporting it isn't either fully excluded
@@ -2085,9 +2249,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.qprop_enable_gate_mh = bool(m7.get("enable_gate_mh", False))
             # Opt-in per-qtype minimum agreement between the candidate-hidden
             # solver's answer and the proposed answer for gate A (0 = off).
-            self.qprop_staged_gate_verification = bool(
-                m7.get("staged_gate_verification", False)
-            )
             self.qprop_gate_a_agreement_f1 = {
                 str(k): float(v)
                 for k, v in dict(m7.get("gate_a_agreement_f1", {}) or {}).items()
@@ -2135,9 +2296,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # acceptability depends on whether the cited timestamp anchors it
             # and on the desired answer granularity. Preserve the disagreement
             # without assigning an automatic validity label by default.
-            self.qprop_gate_t_hard_reject = bool(
-                m7.get("gate_t_hard_reject", False)
-            )
             # V68/V93: Gate C produced no conclusive rejection across 5,120
             # proposals; every conclusive no-memory prediction was Unknown.
             # Keep generating and persisting the diagnostic, but do not let
@@ -2228,6 +2386,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # SSP paper: proposer = REINFORCE (global baseline), solver = GRPO
             self.qprop_adv_estimator = str(m7.get("adv_estimator", "reinforce_plus_plus"))
             self.qprop_reward_type = str(m7.get("reward_type", "one_minus_acc"))
+            # 2026-09-29: per-branch success threshold for the difficulty
+            # reward's `s` (see rl_config.yaml m7.difficulty_success_threshold
+            # for the measurement behind it). 0 = legacy mean lenient F1.
+            self.qprop_difficulty_success_threshold = float(
+                m7.get("difficulty_success_threshold", 0.0) or 0.0
+            )
+            if not 0.0 <= self.qprop_difficulty_success_threshold <= 1.0:
+                raise ValueError(
+                    "memsp.m7.difficulty_success_threshold must be in [0, 1]; got "
+                    f"{self.qprop_difficulty_success_threshold!r}"
+                )
             # Candidate sampling and writer alternatives serve different purposes.
             # Keep them independent: low gate pass rates need more proposal attempts,
             # while writer GRPO only needs enough alternatives for within-group signal.
@@ -2265,6 +2434,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # own docstring): the decision here never depends on which
             # candidate happens to be checked first, because the graph is
             # complete before anything is excluded.
+            # 2026-09-29: qtypes for which an `incorrect` answer-form verdict
+            # fails gate A (see apply_answer_form_hard_reject). 2026-09-30: the
+            # check runs only for these qtypes -- a verdict nothing reads is
+            # not computed (was `answer_form_shadow`, one policy call per
+            # gate-A candidate, recorded only).
+            self.qprop_answer_form_hard_reject_qtypes = frozenset(
+                str(q) for q in (m7.get("answer_form_hard_reject_qtypes") or [])
+            )
+            # 2026-09-29: flag-gated single-hop prompt variant asking for
+            # clause-shaped answers in the speaker's own words (see
+            # live_proposer.SINGLE_HOP_CLAUSE_ANSWERS).
+            from quarl.memsp import live_proposer as _live_proposer
+            _live_proposer.SINGLE_HOP_CLAUSE_ANSWERS = bool(
+                m7.get("single_hop_clause_answers", False)
+            )
             self.qprop_same_step_semantic_dedup = bool(
                 gates.get("same_step_semantic_dedup", False)
             )
@@ -2285,6 +2469,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # scope made absent dataset rows silently erase late raw evidence.
             train_infos: Dict[str, List[dict]] = {}
             validation_infos: Dict[str, List[dict]] = {}
+            # Held-out test files (memsp.final_test_files), evaluated once on the
+            # final in-memory model. Only the paths are recorded here; their
+            # windows, sessions and questions are read inside _final_test_memsp.
+            self._final_test_files = list(mcfg.get("final_test_files", None) or [])
+            self._sessions_path = sessions_path
             for split, data_files, destination in (
                 ("training", list(self.config.data.train_files), train_infos),
                 ("validation", list(self.config.data.val_files), validation_infos),
@@ -2328,11 +2517,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
             # stream_id -> complete ordered raw conversation
             self.stream_sessions: Dict[str, List[dict]] = {}
+            self._train_val_stream_ids = set(requested_streams)
             for r in sdf.sort_values("session_idx").itertuples():
                 sess = json.loads(r.sessions)
                 sid = str(r.stream_id)
                 if sid in requested_streams:
                     self.stream_sessions.setdefault(sid, []).extend(sess)
+
             missing_streams = requested_streams - set(self.stream_sessions)
             if missing_streams:
                 raise RuntimeError(
@@ -2580,79 +2771,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # rebuilds one cumulative policy-written memory per stream and asks
             # every official category 1/2/4 question only after the final session.
             self._validation_stream_ids = list(validation_infos)
+
             locomo_path = os.path.join(
                 os.environ.get("REPO_DIR", "."), "data/raw/locomo10.json"
             )
-            category_names = {
-                1: "multi_hop",
-                2: "temporal",
-                3: "open_domain",
-                4: "single_hop",
-                5: "adversarial",
-            }
-            self._streaming_validation_questions = {}
-            if os.path.exists(locomo_path):
-                with open(locomo_path, encoding="utf-8") as handle:
-                    samples = apply_locomo_qa_repairs(json.load(handle))
-                for sample in samples:
-                    sid = f"locomo_{sample['sample_id']}"
-                    if sid not in self._validation_stream_ids:
-                        continue
-                    questions = []
-                    n_sessions = len(self.stream_sessions.get(sid, []))
-                    for qa in sample.get("qa", []):
-                        category = qa.get("category")
-                        answer = qa.get("answer")
-                        # Evaluate all answer-bearing categories except adversarial.
-                        # Open-domain is both reported separately and included in
-                        # the primary category-1/2/3/4 overall F1.
-                        if category not in (1, 2, 3, 4) or answer is None:
-                            continue
-                        evidence_ids = [
-                            canonical_locomo_evidence_id(evidence_id)
-                            for evidence_id in qa.get("evidence", [])
-                        ]
-                        evidence_sessions = [
-                            evidence_session_number(evidence_id)
-                            for evidence_id in evidence_ids
-                        ]
-                        invalid_evidence_sessions = sorted({
-                            index for index in evidence_sessions
-                            if not 1 <= index <= n_sessions
-                        })
-                        if invalid_evidence_sessions:
-                            raise RuntimeError(
-                                f"official validation question for {sid} references "
-                                f"sessions outside its complete {n_sessions}-session "
-                                f"timeline: {invalid_evidence_sessions}"
-                            )
-                        # Overfit-ladder cutoff: a question whose evidence lies
-                        # beyond the intended session cutoff is out of scope
-                        # for this run, not invalid data -- skip it rather
-                        # than ask something unanswerable from the memory
-                        # this run is actually seeded with.
-                        if (
-                            self.validation_session_cutoff is not None
-                            and evidence_sessions
-                            and max(evidence_sessions) > self.validation_session_cutoff
-                        ):
-                            continue
-                        distance = (
-                            n_sessions - min(evidence_sessions)
-                            if evidence_sessions else 0
-                        )
-                        questions.append({
-                            "q": str(qa["question"]),
-                            "a": str(answer),
-                            "qtype": category_names[category],
-                            "kind": "final",
-                            "distance": max(0, distance),
-                            # Preserve exact official provenance for the
-                            # evidence ladder and stage-conditioned metrics.
-                            # Open-domain questions may legitimately be empty.
-                            "evidence_ids": evidence_ids,
-                        })
-                    self._streaming_validation_questions[sid] = questions
+            self._streaming_validation_questions = self._official_locomo_questions(
+                self._validation_stream_ids, self.stream_sessions
+            )
             missing_questions = set(self._validation_stream_ids) - set(
                 self._streaming_validation_questions
             )
@@ -3206,20 +3331,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             winner_idx = selector(scored, self.prefix_refresh_contract_valid_floor)
             gate_reason = None
             if winner_idx is not None and not bootstrapping:
-                # Structurally valid is necessary but not sufficient outside
-                # bootstrap: an incumbent exists and is worth protecting.
+                # 2026-09-25: only structural validity gates promotion now
+                # (transaction-rejected, empty-memory) -- the coverage/QA
+                # regression checks that used to run here were removed
+                # entirely, not capped. See
+                # prefix_challenger_passes_promotion_gate's own docstring
+                # for why: with challenger_attempts hard-enforced to
+                # exactly 1, there is no ranking of multiple candidates
+                # happening, so an unconditional refresh cannot reopen the
+                # token-count-hoarding regression those checks were
+                # originally built to prevent -- they were only protecting
+                # an ever-drifting floor set by whichever sample got lucky
+                # enough to install first.
                 challenger_stats = candidates[winner_idx][3][sid]
                 passes, gate_reason = prefix_challenger_passes_promotion_gate(
-                    challenger_stats,
-                    self._online_prefix_coverage.get(sid),
-                    self.prefix_refresh_coverage_tolerance,
-                    incumbent_entries=_latest_snapshot_entries(
-                        self._online_prefixes.get(sid)
-                    ),
-                    challenger_entries=_latest_snapshot_entries(
-                        candidates[winner_idx][0].get(sid)
-                    ),
-                    reservoir_probes=self._proposer_reservoir.get(sid, []),
+                    challenger_stats
                 )
                 promotion_reasons[gate_reason] += 1
                 if not passes:
@@ -3570,10 +3696,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         IDENTICAL checkpoint could and did produce different writer coverage
         and different F1 purely from sampling noise, confounding every
         before/after comparison that assumed "same config, same result".
-        Always greedy (temperature=0.0) here, independent of whatever
+        Greedy (temperature=0.0) by default here, independent of whatever
         temperature training itself samples at -- training should stay
         stochastic for exploration, but validation's whole purpose is a
         stable, comparable signal across runs.
+
+        2026-09-29: the temperature is `memsp.validation_writer_temperature`
+        (default 0.0 = the greedy behaviour above). Greedy Qwen3 in thinking
+        mode degenerates into unclosed reasoning on some checkpoints (whole
+        sessions emit zero operations: 16/44 at norules10 step 30, F1 .355),
+        so a run may opt into the sampled policy it actually trains. That
+        trades the determinism argued above for representativeness; judge a
+        sampled validation by repeated rebuilds, never by one draw.
         """
         original_stream_sessions = self.stream_sessions
         try:
@@ -3597,7 +3731,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     for sid, sessions in self.stream_sessions.items()
                 }
             snapshots, totals, records, stats = self._run_one_prefix_refresh_candidate(
-                0.0
+                getattr(self, "validation_writer_temperature", 0.0)
             )
         finally:
             self.stream_sessions = original_stream_sessions
@@ -3707,7 +3841,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         sessions=session_text,
                     )
                     messages = writer_ops_messages(
-                        prompt, native_thinking=self.writer_native_thinking,
+                        prompt,
                         system_prompt=system_prompt,
                     )
                     row_index = len(rows)
@@ -4068,7 +4202,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             rows.append({
                 "data_source": "memsp_stage4_online",
                 "prompt": writer_ops_messages(
-                    prompt, native_thinking=self.writer_native_thinking,
+                    prompt,
                     system_prompt=system_prompt,
                 ),
                 "ability": "memory-maintenance",
@@ -4361,6 +4495,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 and str(entry.get("fact", entry.get("text", ""))).strip()
             ]
             records.append({
+                "pre_entry_ids": [
+                    str(entry.get("id")) for entry in mk
+                    if isinstance(entry, dict) and entry.get("id") is not None
+                ],
                 "episode_id": eid,
                 "store_id": dump.get("store_id"),
                 "revision": dump.get("revision"),
@@ -4547,6 +4685,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
             extra = gen.non_tensor_batch["extra_info"]
             sample_results: Dict[int, List[Tuple[str, float]]] = {}
+            scored_rows: List[Tuple[int, str, str, str, float]] = []
             for i in range(len(responses)):
                 record_idx = extra[i].get("writer_idx")
                 if record_idx is None or record_idx >= len(mem_records_v):
@@ -4556,10 +4695,25 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         f"the {len(mem_records_v)} hint episodes"
                     )
                 pred = extract_answer(responses[i]) or ""
-                _mem, _q, a, _missing = live_tasks[record_idx]
+                _mem, q_text_i, a, _missing = live_tasks[record_idx]
                 f1 = answer_reward_score(
                     pred, [a], getattr(self, "answer_reward_metric", "token_f1")
                 )
+                scored_rows.append((record_idx, str(q_text_i), str(a), pred, float(f1)))
+            # 2026-09-30: memsp.writer_grounding_self_judge -- the writer's grounding
+            # factor was still token F1 even under a self_judge solver reward, so the
+            # writer never saw the correctness signal directly (dropped time words /
+            # details scored 0.67-0.75). Grade the probe answers with the same policy
+            # judge; an unparseable verdict keeps the token-F1 score for that row.
+            if getattr(self, "writer_grounding_self_judge", False) and scored_rows:
+                judged = self._self_judge_scores([
+                    (q, a, pred) for _, q, a, pred, _ in scored_rows
+                ])
+                scored_rows = [
+                    (idx, q, a, pred, (score if score is not None else f1))
+                    for (idx, q, a, pred, f1), score in zip(scored_rows, judged)
+                ]
+            for record_idx, _q, _a, pred, f1 in scored_rows:
                 sample_results.setdefault(record_idx, []).append((pred, f1))
 
             for episode_id in episode_ids:
@@ -4753,46 +4907,43 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     # observed temporal errors.
     TIME_ANSWER_RULE = (
         "For a question about when something happened, return only the event time. If the event "
-        "was originally stated as a standalone explicit calendar date, use it. A parenthetical "
-        "calendar date immediately following a relative expression is only the memory renderer's "
-        "mechanical resolution aid and does NOT replace that original expression's granularity, while "
-        "[recorded: ...] is only the source timestamp. Preserve the ORIGINAL expression's "
-        "granularity: for 'yesterday' use its resolved calendar day, but for 'last Friday', 'last "
-        "week', or 'the weekend after' return the anchored weekday/week/weekend form required "
-        "below rather than replacing it with the parenthetical boundary date. Resolve "
-        "mechanically precise relative expressions against "
-        "the entry's recorded timestamp at the SAME granularity: 'yesterday' recorded on 8 May 2023 "
-        "means 7 May 2023; 'last month' recorded in January 2023 means December 2022, never an "
-        "invented day in December. Preserve benchmark-supported anchored wording for named weekdays "
-        "and week periods: 'last Friday' recorded on 21 June 2023 should be answered as 'the Friday "
-        "before 21 June 2023', not silently converted to 16 June; bare 'last week' must be 'the week "
-        "before 16 May 2023', never an invented boundary day such as 9 May. Do not copy the recording "
-        "date as the event date. For an imprecise relation "
-        "that has no unique day, keep the shortest anchored form, such as "
-        "'a few days before 19 August 2023' or 'the weekend before 17 October 2023'. Never answer "
-        "with a bare relative expression such as 'yesterday' or 'last year'."
-        " Calendar arithmetic must produce a real date: verify month lengths and leap years, and "
-        "never emit impossible dates such as 30 February. If the question asks for an elapsed "
-        "duration, compute the requested unit and keep that unit in the answer."
+        "was stated as an explicit calendar date, use it. An entry's recorded_at ([recorded: ...]) is the "
+        "date the fact was said, not automatically the event date; a superseded version's own "
+        "recorded_at dates its facts. Preserve the ORIGINAL expression's granularity: 'yesterday' resolves "
+        "to a calendar day; for 'last Friday', 'last week', or 'the weekend after' keep the anchored form below. "
+        "Resolve precise relative expressions against the recorded timestamp at the SAME granularity: "
+        "'yesterday' recorded 3 February 2021 = 2 February 2021; 'last month' recorded February 2021 = January 2021, never an "
+        "invented day in December; 'N units ago' subtracts N units at that unit's precision ('two days "
+        "ago' recorded 12 July 2023 = 10 July 2023; 'one year ago' recorded 8 October 2023 = October 2022). "
+        "Take the time from the version that STATES it; a later restatement without a time expression "
+        "carries only its recording date. Named weekdays and week periods keep the anchored form: 'last "
+        "Friday' recorded 17 March 2021 = 'the Friday before 17 March 2021', not 12 March; 'last week' = "
+        "'the week before 5 October 2021', never an invented boundary day. Never copy the recording "
+        "date as the event date. An imprecise relation keeps the shortest anchored form ('a few days "
+        "before 11 August 2021'). Never answer with a bare relative expression such as 'yesterday' or "
+        "'last year', even with a date in parentheses."
+        " Calendar arithmetic must yield a real date (month lengths, leap years; never 30 February). For "
+        "an elapsed duration, compute the requested unit and keep it in the answer."
     )
     ANSWER_SPAN_RULE = (
-        "Return only the shortest answer span that directly fills the question: a person's name, "
+        "Return only the complete answer span that directly fills the question: a person's name, "
         "an activity, a place, a date, a count, or the requested short list/reason. Do not restate "
         "the question, turn the answer into a sentence, or add dates, explanations, related events, "
-        "or other true-but-unasked details. Match the noun-level granularity requested: for example, "
+        "or other true-but-unasked details. Do not truncate a specific answer to a shorter "
+        "fragment: keep full dates ('14 November 2021', not 'November 2021'), full anchored periods "
+        "('the week before 3 December 2021', not 'December 2021'). Match the noun-level granularity requested: for example, "
         "if asked for the activity, answer 'camping', not an inventory of things done while camping. "
         "Include every item, cause, consequence, or qualifier the "
-        "question actually requests, while omitting everything else. Preserve the evidence's exact "
-        "answer wording when natural. "
-        "For yes/no, normally answer only 'Yes' or 'No'. For an explicitly labeled open_domain "
-        "inference question, add one short evidence-based reason after Yes/No when that reason is "
-        "what licenses the inference; do not add unrelated biography. For a count, include the requested unit when the "
+        "question actually requests, while omitting everything else. Use the entry's own words, not "
+        "a synonym ('cycling after dinner', not 'evening rides'). "
+        "Yes/no: 'Yes' or 'No'; a would/likely yes/no inference: 'Likely yes' or 'Likely no' "
+        "plus at most eight words of reason. A which/what question gets only the option. For a count, include the requested unit when the "
         "question names one ('two weeks', 'three dogs'); use a bare number only when no unit/category "
         "is requested. For 'How many times', prefer 'once' or 'twice' for one or two, then 'N times'; "
         "never return a bare digit. Preserve each evidence category label instead of mechanically "
-        "pluralizing it: a list of venue types should be 'film contest, film festival', not 'film "
-        "contests and film festivals'. Match plural wording only when the answer itself is naturally "
-        "a plural species/category, such as 'hairless cats'."
+        "pluralizing it: a list of venue types should be 'craft fair, art market', not 'craft "
+        "fairs and art markets'. Match plural wording only when the answer itself is naturally "
+        "a plural species/category, such as 'snow leopards'."
     )
     AGGREGATION_RULE = (
         "First classify the requested answer shape. Retrieved evidence may contain several relevant "
@@ -4872,7 +5023,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "Preserve the category requested; if the evidence names an unambiguous city but the "
             "question asks for its country, return the country rather than the city. If asked for "
             "compatible examples under a retrieved constraint, use stable property/category knowledge "
-            "to name examples satisfying it (for example, a fur allergy licenses hairless pets); do "
+            "to name examples satisfying it (for example, a peanut allergy licenses peanut-free snacks); do "
             "not answer None merely because the example names were not literally stored. Likewise, "
             "when the question asks for an underlying condition, map the retrieved symptom/allergy "
             "pattern to that condition rather than echoing one surface allergy as the condition."
@@ -4892,7 +5043,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     def _solver_qtype_system_rule(cls, qtype: str) -> str:
         return cls.SOLVER_QTYPE_RULES.get(
             str(qtype or "single_hop"),
-            "GENERAL SOLVE PLAN: retrieve direct evidence and return the shortest complete answer.",
+            "GENERAL SOLVE PLAN: retrieve direct evidence and return the complete answer.",
         )
 
     INFERENCE_RULE = (
@@ -4900,8 +5051,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "question asks what 'might', 'may', 'likely', or 'probably' be true. For a question "
         "explicitly labeled open_domain, the requested classification itself authorizes the "
         "narrowest inference licensed by retrieved evidence plus stable public knowledge: for "
-        "example Boston maps to the United States, Paris maps to France, and the standard "
-        "same-color-or-number card rules identify UNO. Public knowledge may transform retrieved "
+        "example Krakow maps to Poland, Lisbon maps to Portugal, and the standard "
+        "tile-set rules of pungs, chows and kongs identify Mahjong. Public knowledge may transform retrieved "
         "evidence into the requested label, but may not fill in an unobserved private fact. If the "
         "question is yes/no, give Yes/No plus one short evidence-based reason when needed to match "
         "the inferred claim. For every other question, do not infer beyond explicit evidence. "
@@ -4922,8 +5073,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "\n\nInterface contract: if no memory evidence is visible anywhere in this prompt, "
         "you must use at least one complete, well-formed <search>...</search> call before "
         "answering; if memory evidence is already shown directly, no search call is required "
-        "or permitted. Return exactly one non-empty final answer inside <answer> and </answer>."
+        "or permitted. Return exactly one non-empty final answer inside <answer> and </answer>. "
     )
+    # norules9 (2026-09-28): targets post-reading indecision loops (empty answers).
+    # memsp.solver_commit_rule (default false since 2026-09-29) adds it when true; see handoff
+    # "norules9 (solver commit rule) vs norules7".
+    SOLVER_COMMIT_RULE = (
+        "Weigh the evidence once: when two answers or wordings seem possible, choose the one the "
+        "entries state most directly and write it; do not re-debate completeness or wording."
+    )
+    SEARCH_CONTRACT_STATEMENT = SEARCH_CONTRACT_STATEMENT + SOLVER_COMMIT_RULE
     SOLVER_SYSTEM = (
         SOLVER_SYSTEM + "\n\n" + AGGREGATION_RULE + INFERENCE_RULE + TIME_ANSWER_RULE
         + ANSWER_SPAN_RULE + SEARCH_CONTRACT_STATEMENT
@@ -4978,6 +5137,26 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     # a day).  No lexical comparator or qtype-specific rule is applied in code.
     # The prompt inserts no <think> tokens and exposes no search tool: native
     # reasoning remains model-owned.
+    SOLVER_ANSWER_FORM_TEMPLATE = (
+        "Check only the FORM and TIME GROUNDING of a proposed answer; its general support is "
+        "checked elsewhere. Evidence (each turn shows the date it was recorded):\n\n"
+        "<information>\n{information_json}\n</information>\n\n"
+        "Question type: {qtype}\nQuestion: {question}\nProposed answer: {candidate_answer}\n\n"
+        "Answer each check with yes or no, in order:\n"
+        "1. Does the answer paste the speaker's own first-person wording (I, my, me, we, near "
+        "me) instead of stating the fact about the person?\n"
+        "2. Does the answer list the same item twice, exactly or reworded?\n"
+        "3. Does the answer contain an unresolved relative time ('last Friday', 'next month', "
+        "'last week', 'recently', 'August last year', a weekday cut down from 'last Friday')? "
+        "A date anchored to a recording date ('the week before 2 September 2023') is resolved.\n"
+        "4. Does the answer give a more precise time than the evidence determines, such as an "
+        "exact day for 'last week', or a weekday or date that does not match the calendar?\n"
+        "5. Does the answer use a turn's recording date as the date of an event that the turn "
+        "does not place on that same day?\n"
+        "6. Does the answer time a different event than the one the question asks about?\n"
+        "If every check is no, end with <answer>Correct</answer>; if any check is yes, end with "
+        "<answer>Incorrect</answer>. Check once and do not repeat yourself."
+    )
     SOLVER_CANDIDATE_VERIFICATION_TEMPLATE = (
         "Memory evidence for this verification task has already been returned below. "
         "There is no search tool and you must judge using ONLY this evidence.\n\n"
@@ -5014,6 +5193,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "written, so resolve 'yesterday', 'last Friday', 'last year', and similarly precise "
         "relations against that timestamp. Accept equivalent written date formats and do not "
         "reject a correct resolved date merely because the evidence used a relative expression. "
+        "For EVERY question type, also Incorrect: a bare relative time ('last Friday', 'next month', "
+        "'August last year', or a weekday cut down from 'last Friday') anywhere in the candidate, "
+        "because the answer is read "
+        "later and must be anchored to its recording date; the speaker's first-person wording "
+        "pasted as the answer instead of a fact stated about them; a recording date given as the date of an event the evidence does not "
+        "place on that day; a claim about who is pictured, where, or what someone did that rests "
+        "only on a [shared photo: ...] caption. For a list answer, check every item on its own: "
+        "if any item is unsupported, is said about or by the other speaker, or repeats another "
+        "item (the same word twice, or the same thing reworded), the whole answer is Incorrect. "
         "Perform one concise support check and then stop. Do not repeat, reconsider, or restate the "
         "same analysis; a correct judgment without the required final tag is unusable. "
         "End with exactly <answer>Correct</answer> or "
@@ -5118,13 +5306,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "generally known public knowledge or by information leaked directly in its wording. A "
         "plausible guess about a private person's name, preference, possession, activity, plan, "
         "relationship, location, or past event is not knowledge. For such private episodic facts, "
-        "answer Unknown. Do not infer from stereotypes. Return the shortest complete answer inside "
+        "answer Unknown. Do not infer from stereotypes. Return the complete answer inside "
         "exactly one <answer>...</answer> pair. Analyze once and do not repeat or reconsider the "
         "same conclusion.\n\nQuestion: {question}"
     )
     QUESTION_QUALITY_TYPE_RULES = {
         "single_hop": (
-            "SINGLE_HOP: one explicit durable information need. Multiple citations may resolve "
+            "SINGLE_HOP: one explicit durable information need, not a time: a when/what-day "
+            "question is temporal and Invalid here. Multiple citations may resolve "
             "one referent/fact, but unrelated facts or unrequested extra answer content are invalid."
         ),
         "temporal": (
@@ -5158,7 +5347,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "not evidence; the raw evidence itself must establish them.\n"
         "0. User-facing interface: the question must stand alone in the person's world. It is Invalid "
         "if it mentions sessions, conversations, chats, turns, evidence labels, source spans, memory "
-        "entries, internal identifiers, or where a fact appeared. A supported real-world time contrast "
+        "entries, internal identifiers, or where a fact appeared, or asks when something was said or "
+        "shared rather than when it happened; asking what a named person's shared photo shows is valid. "
+        "A supported real-world time contrast "
         "such as 'before she moved' versus 'after she moved', or 'previously' versus 'now', is valid; "
         "the retrieval path used to discover that contrast is not part of the question.\n"
         "1. Determinacy: every requested slot must have a specific answer fixed by the evidence. "
@@ -5166,15 +5357,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "questions requiring an unstated name, interpretation, or visual fact. This check never "
         "overrides an answer form the TYPE_CONTRACT below explicitly permits -- for example, "
         "temporal's contract allows a coarse, evidence-supported life-stage phrase ('growing up', "
-        "'when he was younger') or a calculated relative-time resolution ('about four months "
-        "before 6 December 2023') as a specific, valid answer; do not reject either as a vague "
+        "'when he was younger') or a calculated relative-time resolution ('about seven weeks "
+        "before 9 March 2021') as a specific, valid answer; do not reject either as a vague "
         "placeholder just because it names a stage or a computed span rather than a bare date. "
         "Actively try to "
         "construct a second different slot assignment from the displayed corpus; if two distinct "
         "answers fit the wording, the question is Invalid even when one pair matches citations.\n"
         "2. Assertion fidelity: preserve subject, entity identity, negation, modality, time, and "
         "granularity. A plan is not an outcome; an emotion is not a project update; a recording "
-        "date is not automatically the event date.\n"
+        "date is not automatically the event date; dating an untimed event by it is Invalid.\n"
         "3. Scope: modifiers may apply only to citations that state them. A common person, broad "
         "topic, place, category, or verb does not identify the same event or object.\n"
         "4. Composition: identify every graph-edge operator independently before answering. "
@@ -5191,14 +5382,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "not a disconnected list: if the question asks for every instance of one specific, named "
         "category (an activity, a place, a person, an item), and each citation independently "
         "states one distinct instance of that exact category, that is semantic_category_"
-        "aggregation, a real graph edge, not a defect. Only reject an aggregation-shaped question "
-        "when its citations do not actually establish the specific requested set (see rule 5), or "
-        "when they share only an incidental topic without each stating a real instance of it.\n"
+        "aggregation, a real graph edge, not a defect. Reject one only when its citations do not "
+        "establish the requested set (rule 5) or share only an incidental topic.\n"
         "5. Completeness: plural, list, count, comparison, or aggregation wording is valid only "
         "when the evidence establishes the requested set or bound. Sampled examples do not prove "
         "completeness.\n"
-        "6. Type contract: if QUESTION begins with question_type/type_contract metadata, enforce "
-        "that contract but do not treat the metadata as evidence or natural question text.\n\n"
+        "6. Type contract: binding; violating it is Invalid even if the evidence could answer.\n"
+        "7. Photos: name the sharer and a distinctive event or time ('What does the shared "
+        "photo depict?' is Invalid); captions never show who is pictured, where, or what "
+        "someone did.\n\n"
         "If any concrete defect exists, end exactly with "
         "<verdict>Invalid</verdict><answer>Unknown</answer>. Otherwise answer every requested "
         "part independently and concisely from the evidence. "
@@ -5238,9 +5430,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "have everything it requests. Never repeat a "
         "query. When the budget is exhausted, answer from accumulated evidence. Identify who each "
         "fact is about and distinguish event time from recording time. For every temporal question, "
-        "make an event-time ledger before answering: bind the exact event clause to its entry "
-        "timestamp, resolve expressions such as yesterday/last week/the Friday before, and return "
-        "the event time at the expression's granularity—not the entry timestamp. "
+        "make an event-time ledger before answering: bind the exact event clause to the recorded_at date of the "
+        "VERSION that states it (a superseded history version has its own recorded_at; do not use the "
+        "current version's date for it); resolve expressions such as yesterday/last week/the Friday before, and return "
+        "the event time at the expression's granularity—not the recorded_at date itself. "
         "Ground private facts in retrieved evidence; do not guess an absent private fact."
     )
     SOLVER_SEARCH_TEMPLATE = (
@@ -5347,6 +5540,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         direct_question_quality_flags: Optional[List[bool]] = None,
         direct_ablation_flags: Optional[List[bool]] = None,
         direct_composition_flags: Optional[List[bool]] = None,
+        direct_answer_form_flags: Optional[List[bool]] = None,
     ) -> Tuple[Optional[DataProto], List[dict]]:
         if direct_evidence_jsons is not None and len(direct_evidence_jsons) != len(mem_records):
             raise ValueError(
@@ -5437,6 +5631,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 direct_composition_flags[i]
                 if direct_composition_flags is not None else False
             )
+            answer_form_verification = bool(
+                direct_answer_form_flags[i]
+                if direct_answer_form_flags is not None else False
+            )
             # M6.4 hybrid: small memories are read in-context (attention beats
             # retrieval when it fits); large ones must be searched via the tool.
             # Gate verification bypasses this choice below: its evidence is
@@ -5506,6 +5704,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         question=q["q"],
                     )
                     effective_search_mode = False
+                elif (
+                    direct_evidence_json is not None
+                    and verification_candidate is not None
+                    and answer_form_verification
+                ):
+                    user = self.SOLVER_ANSWER_FORM_TEMPLATE.format(
+                        information_json=direct_evidence_json,
+                        qtype=str(q.get("qtype") or rec.get("qtype") or "unspecified"),
+                        question=q["q"],
+                        candidate_answer=verification_candidate,
+                    )
+                    effective_search_mode = False
                 elif direct_evidence_json is not None and verification_candidate is not None:
                     candidate_template = (
                         self.SOLVER_ABLATION_VERIFICATION_TEMPLATE
@@ -5557,19 +5767,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             + "\n\n" + SOLVER_FIXED_INCONTEXT_EXAMPLE
                         )
                     )
-                    # Qwen3 native reasoning repeatedly overrides the explicit
-                    # weekday-granularity contract with the parenthetical
-                    # calendar aid (and can spend the whole response debating
-                    # the two).  Its documented mode switch fixes that narrow
-                    # fixed-evidence temporal failure.  Keep native reasoning
-                    # for search-mode and fixed single/multi-hop rows, where it
-                    # is useful and where globally disabling it caused fake
-                    # search tags despite evidence already being visible.
-                    if (
-                        not effective_search_mode
-                        and str(q.get("qtype") or "") == "temporal"
-                    ):
-                        solver_system += "\n\n/no_think"
                 prompt_messages = (
                     solver_search_messages(solver_system, user)
                     if effective_search_mode else [
@@ -5642,6 +5839,138 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 out[i, p] = float(vals[i])
         return out
 
+    def _coverage_probes(self, writer_extras: List[dict]) -> List[List[dict]]:
+        """One recall question per sampled NEW-session turn, per dialog (writer reward).
+
+        Turns are sampled deterministically in (run, step, stream); the CURRENT policy
+        writes the question and its short answer (coverage_probe.py); unparseable
+        outputs are dropped. Returned dicts have the live-question shape so every
+        downstream consumer (grounding hint by evidence id, solver slot, self-judge,
+        artifacts) treats them like any other question; ``kind="coverage"`` keeps them
+        out of the proposer reservoir and gives them their own writer-reward bucket.
+        """
+        from quarl.memsp.coverage_probe import (
+            classify_coverage_probe, coverage_probe_messages, parse_coverage_probe,
+        )
+        from quarl.memsp.live_proposer import FOCUS_MIN_WORDS, exact_turn_spans
+
+        n_probes = int(getattr(self, "coverage_probes_per_dialog", 0))
+        n_dialogs = len(writer_extras) // max(1, self.writer_n)
+        if n_probes <= 0 or n_dialogs <= 0:
+            return [[] for _ in range(n_dialogs)]
+        rows, meta = [], []  # meta: (dialog index, span)
+        for d in range(n_dialogs):
+            ei = writer_extras[d * self.writer_n]
+            sessions = self.stream_sessions[ei["stream_id"]]
+            k, j = int(ei["k"]), int(ei["j"])
+            new = sessions[k:k + j][-1:]
+            spans = exact_turn_spans(new, "current")
+            # 2026-10-01: sample fact-bearing turns (same mechanical length
+            # filter as the focus windows); c23 s1 declared "none" on 22/32
+            # probes when one-line reactions were sampled like any other turn.
+            long_spans = [sp for sp in spans if len(str(sp.get("text", "")).split()) >= FOCUS_MIN_WORDS]
+            spans = long_spans or spans
+            rng = random.Random(stable_int_seed(
+                self.run_namespace, self.global_steps, "coverage_probes",
+                str(ei["stream_id"]), base_seed=self.data_seed,
+            ))
+            for span in rng.sample(spans, min(n_probes, len(spans))):
+                rows.append({
+                    "data_source": "memsp_coverage_probe",
+                    "prompt": coverage_probe_messages(span["text"], span["timestamp"]),
+                    "ability": "question-writing",
+                    "reward_model": {"style": "rule", "ground_truth": {"target": ["<coverage probe>"]}},
+                    "extra_info": {"probe_index": len(meta), "search_mode": 0},
+                })
+                meta.append((d, span))
+        probes: List[List[dict]] = [[] for _ in range(n_dialogs)]
+        if not rows:
+            return probes
+        world_size = int(self.actor_rollout_wg.world_size)
+        while len(rows) % world_size:
+            padded = dict(rows[-1])
+            padded["extra_info"] = {"probe_index": -1, "search_mode": 0}
+            rows.append(padded)
+        gen = self._generate_role_trajectories(
+            self._prepare_solving_batch_from_data(rows), {}, "coverage_probe", 1,
+            float(getattr(self, "verification_temperature", 0.0)),
+        )
+        responses = self.tokenizer.batch_decode(gen.batch["responses"], skip_special_tokens=True)
+        gen_extra = gen.non_tensor_batch["extra_info"]
+        self._coverage_probe_counts = {"requested": len(meta), "valid": 0, "none": 0, "unparsed": 0}
+        for i, response in enumerate(responses):
+            idx = int(gen_extra[i]["probe_index"])
+            if idx < 0:
+                continue
+            parsed = parse_coverage_probe(response)
+            if parsed is None:
+                self._coverage_probe_counts[classify_coverage_probe(response)] += 1
+                continue
+            d, span = meta[idx]
+            self._coverage_probe_counts["valid"] += 1
+            probes[d].append({
+                "q": parsed[0], "a": parsed[1], "qtype": "single_hop", "kind": "coverage",
+                "distance": 0, "evidence_ids": [span["span_id"]], "source_spans": [dict(span)],
+            })
+        return probes
+
+    def _self_judge_scores(self, items: List[Tuple[str, str, str]]) -> List[Optional[float]]:
+        """Grade (question, reference, prediction) triples with the CURRENT policy.
+
+        Self-play counterpart of quarl/memsp/llm_judge.py (memsp.answer_reward_metric=
+        self_judge): one focused grading prompt per solver answer, generated by the same
+        policy with native thinking, verdict inside <answer>. A verdict that does not
+        parse returns None and the caller falls back to token F1 for that row (counted in
+        memsp/solver_llm_judge_fallbacks, exactly like the external judge). Identical
+        triples are graded once. Judge rows are never added to any role's update.
+        """
+        from quarl.memsp.self_judge import parse_self_judge_verdict, self_judge_messages
+
+        if not items:
+            return []
+        unique: Dict[Tuple[str, str, str], Optional[float]] = {}
+        order: List[Tuple[str, str, str]] = []
+        for it in items:
+            if it not in unique:
+                unique[it] = None
+                order.append(it)
+        _vt = float(getattr(self, "verification_temperature", 0.0))
+        chunk_size = max(1, int(getattr(self, "qprop_verification_batch_size", 64)))
+        for start in range(0, len(order), chunk_size):
+            chunk = order[start:start + chunk_size]
+            rows = [{
+                "data_source": "memsp_self_judge",
+                "prompt": self_judge_messages(q, g, pred),
+                "ability": "answer-grading",
+                "reward_model": {"style": "rule", "ground_truth": {"target": ["<self judge>"]}},
+                "extra_info": {"judge_index": start + j, "search_mode": 0},
+            } for j, (q, g, pred) in enumerate(chunk)]
+            # Worker dispatch requires a world-size multiple; padded rows repeat the
+            # last item and are ignored on read-back (judge_index=-1).
+            world_size = int(self.actor_rollout_wg.world_size)
+            while len(rows) % world_size:
+                padded = dict(rows[-1])
+                padded["extra_info"] = {"judge_index": -1, "search_mode": 0}
+                rows.append(padded)
+            batch = self._prepare_solving_batch_from_data(rows)
+            votes = max(1, int(getattr(self, "self_judge_votes", 1)))
+            gen = self._generate_role_trajectories(
+                batch, {}, "self_judge", votes, _vt,
+            )
+            responses = self.tokenizer.batch_decode(gen.batch["responses"], skip_special_tokens=True)
+            gen_extra = gen.non_tensor_batch["extra_info"]
+            ballots: Dict[int, List[float]] = {}
+            for i, response in enumerate(responses):
+                idx = int(gen_extra[i]["judge_index"])
+                if idx < 0:
+                    continue
+                v = parse_self_judge_verdict(extract_answer(response))
+                if v is not None:
+                    ballots.setdefault(idx, []).append(v)
+            for idx, vs in ballots.items():
+                unique[order[idx]] = float(sum(vs) / len(vs))
+        return [unique[it] for it in items]
+
     def _compute_memsp_rewards(
         self, writer_batch: DataProto, solver_batch: DataProto,
         mem_records: List[dict], c: List[List[int]],
@@ -5661,21 +5990,25 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         search_evidence_valid_flags = np.zeros(n_solver, dtype=bool)
         judge_by_row: Dict[int, float] = {}
         judge_fallbacks = 0
-        if getattr(self, "answer_reward_metric", "token_f1") == "llm_judge":
-            from quarl.memsp.llm_judge import judge_scores
-
+        _metric = getattr(self, "answer_reward_metric", "token_f1")
+        if _metric in ("llm_judge", "self_judge"):
             rows = [
                 k for k in range(n_solver)
                 if extract_answer(responses[k]) is not None
             ]
-            judged = judge_scores([
+            items = [
                 (
                     str(extra[k].get("question", "")),
                     str(extra[k]["answer"]),
                     str(extract_answer(responses[k])),
                 )
                 for k in rows
-            ])
+            ]
+            if _metric == "self_judge":
+                judged = self._self_judge_scores(items)
+            else:
+                from quarl.memsp.llm_judge import judge_scores
+                judged = judge_scores(items)
             for k, score in zip(rows, judged):
                 if score is None:
                     judge_fallbacks += 1
@@ -5693,7 +6026,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 getattr(self, "answer_reward_metric", "token_f1"),
             ) if prediction is not None else 0.0
             if k in judge_by_row:
-                base_score = judge_by_row[k]
+                _w = float(getattr(self, "answer_reward_f1_blend", 0.0))
+                base_score = (1.0 - _w) * judge_by_row[k] + _w * float(lexical_solver_scores[k])
             # In search mode the solver has no memory in-context: no completed,
             # well-formed tool call means its answer is unsupported, so it must
             # score 0. In-context rows legitimately answer without searching,
@@ -5747,6 +6081,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 raw_lexical_solver_scores[k]
             )
             extra[k]["solver_raw_answer_reward"] = float(raw_solver_scores[k])
+            # pure judge verdict (before any F1 blend) so the self-judge bias audit stays valid
+            extra[k]["solver_judge_score"] = float(judge_by_row[k]) if k in judge_by_row else None
             extra[k]["solver_answer_reward_metric"] = getattr(
                 self, "answer_reward_metric", "token_f1"
             )
@@ -5768,6 +6104,29 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             return float(np.mean(acc.get((i, j), [0.0])))
 
         def grounded_for(i: int, j: int) -> float:
+            # 2026-09-25: `c[i][j]` is `int(mean_f1 >= verification_f1_threshold)`
+            # (_solver_sufficiency_check) -- a hard 0.5 binary gate on a
+            # continuous in-context probe score. With writer_grounding_gated_f1
+            # (every real launcher's actual default is true, not the
+            # __init__ default of false) the per-question writer reward
+            # multiplies by this gate, so c=0 zeroes the WHOLE reward for
+            # that question regardless of how well the downstream, full
+            # live-search solver actually did. Measured this session:
+            # ~30% of temporal/multi-hop questions land at c=0 by step 30-50,
+            # and per the sufficiency check's own rationale text, over 90%
+            # of those have the evidence present in the writer's hint (the
+            # underlying probe just missed the F1 threshold -- exactly the
+            # kind of wrong-date/paraphrase brittleness this session already
+            # confirmed token_f1 is prone to). Use the continuous score the
+            # same check already computes (`_last_sufficiency_f1`, set by
+            # _solver_sufficiency_check right before this function runs)
+            # instead of the threshold's binary verdict -- no magic cutoff
+            # silently discarding partial credit. Falls back to the binary
+            # `c[i][j]` only when the continuous grid isn't available (e.g.
+            # a direct unit-test call that bypasses _solver_sufficiency_check).
+            f1_grid = getattr(self, "_last_sufficiency_f1", None)
+            if f1_grid is not None and i < len(f1_grid) and j < len(f1_grid[i]):
+                return float(f1_grid[i][j])
             return float(c[i][j])
 
         writer_vals = torch.zeros(n_writers, dtype=torch.float32)
@@ -5837,7 +6196,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if self.writer_type_balanced_reward:
                 by_type = {}
                 for question, reward in zip(kinds, per_question_reward):
-                    by_type.setdefault(question.get("qtype", "unknown"), []).append(reward)
+                    # coverage probes are their own bucket (2026-09-30): one
+                    # more represented type, weighted equally with the rest.
+                    bucket = (
+                        "coverage" if question.get("kind") == "coverage"
+                        else question.get("qtype", "unknown")
+                    )
+                    by_type.setdefault(bucket, []).append(reward)
                 writer_content_reward = float(np.mean([
                     np.mean(rewards) for rewards in by_type.values()
                 ]))
@@ -5854,10 +6219,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             exact_duplicate_penalty_uncapped = (
                 getattr(self, "writer_exact_duplicate_penalty", 0.0)
                 * max(0, duplicate_change)
-            )
-            semantic_warning_penalty_uncapped = (
-                getattr(self, "writer_semantic_warning_penalty", 0.0)
-                * len(mem_records[i].get("semantic_update_warnings") or [])
             )
             # 2026-09-08: drop_invalid_provenance_ops/drop_invalid_target_ops
             # (stage2_prompts.py) already salvage the transaction instead of
@@ -5879,9 +6240,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 * bad_reference_op_count
             )
             quality_penalty_uncapped = (
-                exact_duplicate_penalty_uncapped
-                + semantic_warning_penalty_uncapped
-                + bad_reference_penalty_uncapped
+                exact_duplicate_penalty_uncapped + bad_reference_penalty_uncapped
             )
             writer_quality_penalty = min(
                 getattr(
@@ -5896,31 +6255,29 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 if quality_penalty_uncapped > 0.0 else 0.0
             )
             exact_duplicate_penalty = exact_duplicate_penalty_uncapped * quality_scale
-            semantic_warning_penalty = semantic_warning_penalty_uncapped * quality_scale
             bad_reference_penalty = bad_reference_penalty_uncapped * quality_scale
-            # Uncapped-then-capped like the penalties above, but kept out of
-            # quality_penalty_uncapped/quality_scale on purpose -- see the
-            # comment on writer_consolidation_credit at init.
-            consolidation_credit_uncapped = (
-                getattr(self, "writer_consolidation_credit", 0.0)
-                * max(0, -duplicate_change)
-            )
-            consolidation_credit = min(
-                getattr(
-                    self,
-                    "writer_consolidation_credit_cap",
-                    consolidation_credit_uncapped,
-                ),
-                consolidation_credit_uncapped,
-            )
             size_pen = self.mu * charged_tokens / max(
                 1, mem_records[i].get("budget", self.memory_budget)
             )
-            if not mem_records[i].get("contract_valid", True):
-                # Override rather than add: no solver credit inherited from an
-                # unchanged cached memory may offset a malformed current write.
+            if (
+                not mem_records[i].get("contract_valid", True)
+                and not mem_records[i].get("envelope_valid", False)
+            ):
+                # Unreadable envelope: nothing was applied, so no partial credit.
                 writer_vals[i] = self.writer_invalid_penalty
                 reward_reason = "invalid_contract_override"
+            elif not mem_records[i].get("contract_valid", True):
+                # 2026-09-28 (ported from staged_repo_20260924_historyredesign):
+                # a readable envelope with some invalid items still applied its
+                # valid siblings; charge in proportion to the invalid fraction,
+                # floored at the fully-invalid penalty.
+                invalid_op_frac = 1.0 - float(mem_records[i].get("valid_op_frac", 0.0))
+                writer_vals[i] = max(
+                    self.writer_invalid_penalty,
+                    writer_content_reward - size_pen - writer_quality_penalty
+                    - abs(self.writer_invalid_penalty) * invalid_op_frac,
+                )
+                reward_reason = "partial_invalid_proportional"
             elif mem_records[i].get("transaction_rejected", False):
                 # The syntax can be perfect while the environment applies none
                 # of it. A neutral no-op reward taught no distinction between a
@@ -5931,7 +6288,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             else:
                 writer_vals[i] = (
                     writer_content_reward - size_pen - writer_quality_penalty
-                    + consolidation_credit
                 )
                 reward_reason = "valid_causal_reward"
             writer_f1_components.append(mean_f1)
@@ -5962,21 +6318,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "exact_duplicate_penalty": float(exact_duplicate_penalty),
                 "exact_duplicate_penalty_uncapped": float(
                     exact_duplicate_penalty_uncapped
-                ),
-                "consolidation_credit": float(consolidation_credit),
-                "consolidation_credit_uncapped": float(
-                    consolidation_credit_uncapped
-                ),
-                "consolidation_credit_cap": float(
-                    getattr(
-                        self,
-                        "writer_consolidation_credit_cap",
-                        consolidation_credit_uncapped,
-                    )
-                ),
-                "semantic_warning_penalty": float(semantic_warning_penalty),
-                "semantic_warning_penalty_uncapped": float(
-                    semantic_warning_penalty_uncapped
                 ),
                 "bad_reference_penalty": float(bad_reference_penalty),
                 "bad_reference_penalty_uncapped": float(
@@ -6167,6 +6508,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "memsp/attr_read_failure_rate": attr["read_failure"] / max(1, n_attributed),
             "memsp/attr_success_rate": attr["success"] / max(1, n_attributed),
         })
+
+        # Per-qtype training-time solver F1 / reward (same definitions as the
+        # aggregates above), so each qtype's in-training learning curve is
+        # visible before validation reports it.
+        solver_qtypes = [str(extra[k].get("qtype") or "unknown") for k in range(n_solver)]
+        for qtype in sorted(set(solver_qtypes)):
+            rows_q = [k for k in range(n_solver) if solver_qtypes[k] == qtype]
+            metrics[f"memsp/solver_f1_{qtype}"] = float(np.mean(raw_lexical_solver_scores[rows_q]))
+            metrics[f"memsp/solver_answer_reward_{qtype}"] = float(np.mean(raw_solver_scores[rows_q]))
+            metrics[f"memsp/solver_policy_reward_{qtype}"] = float(np.mean(solver_policy_scores[rows_q]))
+            metrics[f"memsp/solver_n_{qtype}"] = float(len(rows_q))
 
         # stage-2/4: retention vs new breakdown + judge-pass by probe distance (M6 acceptance curve)
         if questions_per_mem is not None:
@@ -6364,45 +6716,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "extra_info", np.array([{} for _ in writer_text], dtype=object)
         )
 
-        # 2026-09-05: the main writer training path is now unconditionally
-        # one-pass (review removed entirely, see _generate_writer_
-        # trajectories' own docstring) -- every writer_review_*/
-        # writer_initial_draft_* field below is now always empty/False/0,
-        # not a sign anything failed. Explicit fields make that
-        # unambiguous in the durable artifact instead of leaving a reader
-        # to infer "no review happened" from an all-zero diagnostics block
-        # that looks identical to "review silently failed."
-        writer_review_diagnostics = []
-        for extra in writer_extra:
-            extra = dict(extra or {})
-            diagnostics = extra.get("writer_initial_draft_diagnostics")
-            if isinstance(diagnostics, str):
-                try:
-                    diagnostics = json.loads(diagnostics)
-                except json.JSONDecodeError:
-                    diagnostics = {"contract_valid": False, "error": "invalid_diagnostic_json"}
-            if not isinstance(diagnostics, dict):
-                diagnostics = {}
-            initial_raw = str(extra.get("writer_initial_draft_response") or "")
-            writer_review_diagnostics.append({
-                "writer_architecture": "one_pass",
-                "writer_generation_temperature": getattr(
-                    self, "writer_temperature", None
-                ),
-                "writer_review_applied": False,
-                "writer_review_pass": int(extra.get("writer_review_pass", 0) or 0),
-                "writer_initial_draft_available": bool(initial_raw),
-                "writer_initial_draft_contract_valid": diagnostics.get("contract_valid"),
-                "writer_initial_draft_parse_error": diagnostics.get("error"),
-                "writer_initial_draft_invalid_ops": diagnostics.get("invalid_operations"),
-                "writer_initial_draft_response_chars": len(initial_raw),
-                "writer_review_unreferenced_source_spans": len(
-                    extra.get("writer_review_unreferenced_source_span_ids") or []
-                ),
-                "writer_review_budget": extra.get("writer_review_budget"),
-                "writer_review_bank_tokens": extra.get("writer_review_bank_tokens"),
-                "writer_review_bank_entries": extra.get("writer_review_bank_entries"),
-            })
+        writer_review_diagnostics = [{
+            "writer_architecture": "one_pass",
+            "writer_generation_temperature": getattr(self, "writer_temperature", None),
+        } for _ in writer_extra]
         solver_extra = solver_batch.non_tensor_batch["extra_info"]
         suffix = "" if batch_idx is None else f"_batch_{batch_idx:02d}"
         path = os.path.join(out_dir, f"step_{self.global_steps:04d}{suffix}.jsonl")
@@ -6458,6 +6775,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "solver_search_evidence_valid"
                     ),
                     "solver_raw_f1_reward": ex.get("solver_raw_f1_reward"),
+                    "solver_judge_score": ex.get("solver_judge_score"),
                     "solver_raw_answer_reward": ex.get(
                         "solver_raw_answer_reward"
                     ),
@@ -6577,6 +6895,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         if task.get("multihop_anchor_index") is not None
                         else None
                     ),
+                    "focus_span_ids": rec.get("focus_span_ids"),
+                    "focus_adhered": rec.get("focus_adhered"),
                     "literal_plan_status": rec.get("literal_plan_status"),
                     "literal_plan_response": rec.get(
                         "literal_plan_response"
@@ -6881,11 +7201,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         ]
                         for d, candidates in enumerate(reservoir_replay_per_dialog)
                     ]
+                    with marked_timer("coverage_probes", timing_raw):
+                        coverage_per_dialog = self._coverage_probes(list(writer_extras))
                     reward_questions_per_dialog = [
-                        list(live) + list(hidden) + list(reservoir)
-                        for live, hidden, reservoir in zip(
+                        list(live) + list(hidden) + list(reservoir) + list(coverage)
+                        for live, hidden, reservoir, coverage in zip(
                             live_per_dialog, hidden_replay_per_dialog,
-                            reservoir_replay_per_dialog,
+                            reservoir_replay_per_dialog, coverage_per_dialog,
                         )
                     ]
                     # Variable question counts already align the post-write
@@ -7013,6 +7335,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "memsp/retention_reservoir_realized_frac": (
                             reservoir_selected
                             / max(1, retention_target * len(reservoir_replay_per_dialog))
+                        ),
+                        "memsp/coverage_probes_requested": float(
+                            getattr(self, "_coverage_probe_counts", {}).get("requested", 0)
+                        ),
+                        "memsp/coverage_probes_valid": float(
+                            getattr(self, "_coverage_probe_counts", {}).get("valid", 0)
+                        ),
+                        "memsp/coverage_probes_none": float(
+                            getattr(self, "_coverage_probe_counts", {}).get("none", 0)
+                        ),
+                        "memsp/coverage_probes_unparsed": float(
+                            getattr(self, "_coverage_probe_counts", {}).get("unparsed", 0)
                         ),
                         "memsp/dialogs_skipped_no_live_frac": sum(
                             1 for qs in reward_questions_per_dialog if not qs
@@ -7325,6 +7659,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                                 world_size=ws,
                                 adv_estimator=self.qprop_adv_estimator,
                             )
+                            # Group proposer rows by (dialog, qtype) so
+                            # group-baseline estimators get real, like-for-
+                            # like groups (see proposer_group_uids).
+                            if len(prop_gen.batch):
+                                prop_gen.non_tensor_batch["uid"] = proposer_group_uids(
+                                    prop_cands, self.qprop_n,
+                                    f"{self.run_namespace}::s{self.global_steps}",
+                                )
                         metrics["memsp/inference_only"] = float(self.inference_only)
                         if self.inference_only:
                             counterfactual = {
@@ -7428,6 +7770,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ):
                     with marked_timer("memsp_validation", timing_raw):
                         metrics.update(self._validate_memsp())
+                if is_last_step and getattr(self, "_final_test_files", None):
+                    with marked_timer("memsp_final_test", timing_raw):
+                        metrics.update(self._final_test_memsp())
                 metrics.update(compute_timing_metrics(batch=solver_gen, timing_raw=timing_raw))
                 metrics.update(self._prompt_length_metrics_for_step(self.global_steps))
                 tracking_logger.log(data=metrics, step=self.global_steps)
@@ -7438,7 +7783,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # refresh plots every step so the anchor plot (train vs
                 # held-out) is never more than one step stale.
                 row = {"step": self.global_steps}
-                row.update({k: v for k, v in metrics.items() if k.startswith(("memsp/", "qprop/", "val/"))})
+                row.update({k: v for k, v in metrics.items() if k.startswith(("memsp/", "qprop/", "val/", "test/"))})
                 self._curve_rows.append(row)
                 pd.DataFrame(self._curve_rows).to_csv(self._curves_path, index=False)
                 try:
@@ -7481,6 +7826,142 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         if self.inference_only else "[MemSP] training complete"
                     )
                     return
+
+    def _official_locomo_questions(self, stream_ids, stream_sessions):
+        """Official LoCoMo category 1-4 questions for the given streams."""
+        locomo_path = os.path.join(
+            os.environ.get("REPO_DIR", "."), "data/raw/locomo10.json"
+        )
+        category_names = {
+            1: "multi_hop",
+            2: "temporal",
+            3: "open_domain",
+            4: "single_hop",
+            5: "adversarial",
+        }
+        out = {}
+        if os.path.exists(locomo_path):
+            with open(locomo_path, encoding="utf-8") as handle:
+                samples = apply_locomo_qa_repairs(json.load(handle))
+            for sample in samples:
+                sid = f"locomo_{sample['sample_id']}"
+                if sid not in stream_ids:
+                    continue
+                questions = []
+                n_sessions = len(stream_sessions.get(sid, []))
+                for qa in sample.get("qa", []):
+                    category = qa.get("category")
+                    answer = qa.get("answer")
+                    # Evaluate all answer-bearing categories except adversarial.
+                    # Open-domain is both reported separately and included in
+                    # the primary category-1/2/3/4 overall F1.
+                    if category not in (1, 2, 3, 4) or answer is None:
+                        continue
+                    evidence_ids = [
+                        canonical_locomo_evidence_id(evidence_id)
+                        for evidence_id in qa.get("evidence", [])
+                    ]
+                    evidence_sessions = [
+                        evidence_session_number(evidence_id)
+                        for evidence_id in evidence_ids
+                    ]
+                    invalid_evidence_sessions = sorted({
+                        index for index in evidence_sessions
+                        if not 1 <= index <= n_sessions
+                    })
+                    if invalid_evidence_sessions:
+                        raise RuntimeError(
+                            f"official validation question for {sid} references "
+                            f"sessions outside its complete {n_sessions}-session "
+                            f"timeline: {invalid_evidence_sessions}"
+                        )
+                    # Overfit-ladder cutoff: a question whose evidence lies
+                    # beyond the intended session cutoff is out of scope
+                    # for this run, not invalid data -- skip it rather
+                    # than ask something unanswerable from the memory
+                    # this run is actually seeded with.
+                    if (
+                        self.validation_session_cutoff is not None
+                        and evidence_sessions
+                        and max(evidence_sessions) > self.validation_session_cutoff
+                    ):
+                        continue
+                    distance = (
+                        n_sessions - min(evidence_sessions)
+                        if evidence_sessions else 0
+                    )
+                    questions.append({
+                        "q": str(qa["question"]),
+                        "a": str(answer),
+                        "qtype": category_names[category],
+                        "kind": "final",
+                        "distance": max(0, distance),
+                        # Preserve exact official provenance for the
+                        # evidence ladder and stage-conditioned metrics.
+                        # Open-domain questions may legitimately be empty.
+                        "evidence_ids": evidence_ids,
+                    })
+                out[sid] = questions
+        return out
+
+
+    def _final_test_memsp(self) -> Dict[str, float]:
+        """Run _validate_memsp once on the held-out test streams (final model).
+
+        Reads the test windows, sessions and official questions only now,
+        swaps them in, writes results to <run>/test/, and returns the metrics
+        renamed val/* -> test/*.
+        """
+        import pandas as pd
+
+        test_ids: List[str] = []
+        for data_path in dict.fromkeys(map(str, self._final_test_files)):
+            infos = pd.read_parquet(data_path, columns=["extra_info"])["extra_info"]
+            for info in infos:
+                sid = str(info["stream_id"])
+                if sid not in test_ids:
+                    test_ids.append(sid)
+        overlap = set(test_ids) & self._train_val_stream_ids
+        if overlap:
+            raise RuntimeError(
+                f"final_test_files streams overlap training/validation: {sorted(overlap)}"
+            )
+        test_sessions: Dict[str, List[dict]] = {}
+        sdf = pd.read_parquet(self._sessions_path)
+        for r in sdf.sort_values("session_idx").itertuples():
+            if str(r.stream_id) in test_ids:
+                test_sessions.setdefault(str(r.stream_id), []).extend(json.loads(r.sessions))
+        missing = set(test_ids) - set(test_sessions)
+        if missing:
+            raise RuntimeError(f"test streams missing from {self._sessions_path}: {sorted(missing)}")
+        self._test_stream_ids = test_ids
+        self._test_stream_sessions = test_sessions
+        self._streaming_test_questions = self._official_locomo_questions(test_ids, test_sessions)
+        missing_q = set(test_ids) - set(self._streaming_test_questions)
+        if missing_q:
+            raise RuntimeError(f"missing official test questions for {sorted(missing_q)}")
+        saved = (
+            self._validation_stream_ids,
+            self._streaming_validation_questions,
+            self.stream_sessions,
+        )
+        self._validation_stream_ids = list(self._test_stream_ids)
+        self._streaming_validation_questions = self._streaming_test_questions
+        self.stream_sessions = {**self.stream_sessions, **self._test_stream_sessions}
+        self._eval_split_dir = "test"
+        try:
+            result = self._validate_memsp()
+        finally:
+            (
+                self._validation_stream_ids,
+                self._streaming_validation_questions,
+                self.stream_sessions,
+            ) = saved
+            self._eval_split_dir = "val"
+        return {
+            ("test/" + k[len("val/"):] if k.startswith("val/") else "test/" + k): v
+            for k, v in result.items()
+        }
 
     def _validate_memsp(self) -> Dict[str, float]:
         """Chronological final-memory validation with no parameter updates.
@@ -7530,7 +8011,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # writing them here preserves exactly the same final artifacts while
         # also making partial validation runs diagnostically useful.
         run_dir = os.path.dirname(self.config.trainer.default_local_dir)
-        val_dir = os.path.join(run_dir, "val")
+        val_dir = os.path.join(run_dir, getattr(self, "_eval_split_dir", "val"))
         os.makedirs(val_dir, exist_ok=True)
         with open(
             os.path.join(val_dir, f"step_{self.global_steps:04d}_writer.jsonl"),
@@ -7574,6 +8055,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         writer_retained_span_counts: Dict[str, Tuple[int, int]] = {}
         writer_history_retained_span_counts: Dict[str, int] = {}
         writer_history_cited_spans: Dict[str, set] = {}
+        # 2026-09-29 loss decomposition (see best_span_token_f1): per-bank
+        # answer texts and cited span ids, built once per conversation.
+        bank_texts_by_sid: Dict[str, List[str]] = {}
+        cited_spans_by_sid: Dict[str, set] = {}
+        writer_entry_novel_token_rate_by_conv: Dict[str, float] = {}
         episode_ids: List[str] = []
         timing: Dict[str, float] = {}
         # Post-hoc error analysis needs the raw validation evidence, not just
@@ -7627,6 +8113,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 )
                 writer_history_retained_span_counts[sid] = len(
                     writer_history_cited_spans[sid]
+                )
+                writer_entry_novel_token_rate_by_conv[sid] = entry_novel_token_rate(
+                    entries, writer_sessions
                 )
                 questions = self._streaming_validation_questions[sid]
                 if self.validation_evidence_mode in {
@@ -7815,12 +8304,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # inherited solver generator otherwise uses the training
                 # temperature and rollout_n, which made identical base
                 # checkpoints report different step-0 F1 across runs.
+                _val_t = float(getattr(self, "validation_solver_temperature", 0.0))
                 solver_gen = self._generate_solver_trajectories(
                     solver_batch,
                     timing,
                     rollout_n=1,
-                    do_sample=False,
-                    temperature=0.0,
+                    do_sample=_val_t > 0.0,
+                    temperature=_val_t,
                 )
                 responses = self.tokenizer.batch_decode(
                     solver_gen.batch["responses"], skip_special_tokens=True
@@ -7895,8 +8385,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             synthesis_batch,
                             timing,
                             rollout_n=1,
-                            do_sample=False,
-                            temperature=0.0,
+                            do_sample=_val_t > 0.0,
+                            temperature=_val_t,
                         )
                         generated_synthesis = self.tokenizer.batch_decode(
                             synthesis_gen.batch["responses"],
@@ -7994,6 +8484,40 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         or "<information>no results</information>" in search_response
                     ))
                     chunk_q = chunk[local_idx] if local_idx < len(chunk) else {}
+                    # 2026-09-29 loss decomposition. Gold-aware oracles, never
+                    # rewards: what an extractive answerer could at best score
+                    # from (a) what this trajectory retrieved and (b) the
+                    # whole final bank, plus whether the writer cited the
+                    # official evidence turns at all.
+                    if sid not in bank_texts_by_sid:
+                        bank_entries = conv_records[sid].get("entries") or []
+                        bank_texts_by_sid[sid] = bank_answer_texts(bank_entries)
+                        cited_spans_by_sid[sid] = bank_cited_span_ids(bank_entries)
+                    retrieved_texts = [
+                        str(item.get("fact") or item.get("text") or "")
+                        for item in accumulated_information_entries(search_response)
+                    ]
+                    span_oracle_retrieved = (
+                        best_span_token_f1(retrieved_texts, extra["answer"])
+                        if retrieved_texts else 0.0
+                    )
+                    span_oracle_bank = best_span_token_f1(
+                        bank_texts_by_sid[sid], extra["answer"]
+                    )
+                    gold_token_recall_bank = token_recall_in_texts(
+                        bank_texts_by_sid[sid], extra["answer"]
+                    )
+                    gold_evidence_ids = [
+                        str(evidence_id)
+                        for evidence_id in (chunk_q.get("evidence_ids") or [])
+                    ]
+                    gold_evidence_cited = (
+                        all(
+                            evidence_id in cited_spans_by_sid[sid]
+                            for evidence_id in gold_evidence_ids
+                        )
+                        if gold_evidence_ids else None
+                    )
                     val_records.append({
                         "step": self.global_steps,
                         "validation_evidence_mode": self.validation_evidence_mode,
@@ -8016,6 +8540,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "score_lenient": float(lenient_score),
                         "score_bleu": float(bleu_score),
                         "score_containment": float(containment_f1_score),
+                        "span_oracle_retrieved_f1": float(span_oracle_retrieved),
+                        "span_oracle_bank_f1": float(span_oracle_bank),
+                        "gold_token_recall_bank": float(gold_token_recall_bank),
+                        "gold_evidence_cited": gold_evidence_cited,
                         "search_evidence_valid": bool(search_evidence_valid),
                         "qtype": extra.get("qtype", ""),
                         "distance": int(chunk_q.get("distance", 0)),
@@ -8231,6 +8759,47 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "val/question_micro_f1_containment": float(np.mean(
                 [r["score_containment"] for r in val_records]
             )) if val_records else 0.0,
+            # 2026-09-29 loss decomposition (gold-aware oracles, diagnostics
+            # only). headroom_bank is loss no retriever/solver can recover
+            # (writer paraphrase/omission); headroom_retrieval is answer
+            # wording in the bank that the trajectory never retrieved;
+            # headroom_answer_selection is retrieved wording the solver did
+            # not return. The three sum to at most 1 - canonical F1.
+            "val/span_oracle_retrieved_f1": _mean_or_zero(
+                [r["span_oracle_retrieved_f1"] for r in val_records]
+            ),
+            "val/span_oracle_bank_f1": _mean_or_zero(
+                [r["span_oracle_bank_f1"] for r in val_records]
+            ),
+            "val/gold_token_recall_bank": _mean_or_zero(
+                [r["gold_token_recall_bank"] for r in val_records]
+            ),
+            "val/headroom_answer_selection_f1": _mean_or_zero([
+                max(0.0, r["span_oracle_retrieved_f1"] - r["score_canonical"])
+                for r in val_records
+            ]),
+            "val/headroom_retrieval_f1": _mean_or_zero([
+                max(0.0, r["span_oracle_bank_f1"] - r["span_oracle_retrieved_f1"])
+                for r in val_records
+            ]),
+            "val/headroom_bank_f1": _mean_or_zero(
+                [1.0 - r["span_oracle_bank_f1"] for r in val_records]
+            ),
+            "val/gold_evidence_cited_rate": _mean_or_zero([
+                float(r["gold_evidence_cited"]) for r in val_records
+                if r["gold_evidence_cited"] is not None
+            ]),
+            "val/f1_gold_evidence_cited": _mean_or_zero([
+                r["score_canonical"] for r in val_records
+                if r["gold_evidence_cited"] is True
+            ]),
+            "val/f1_gold_evidence_uncited": _mean_or_zero([
+                r["score_canonical"] for r in val_records
+                if r["gold_evidence_cited"] is False
+            ]),
+            "val/writer_entry_novel_token_rate": _mean_or_zero(
+                list(writer_entry_novel_token_rate_by_conv.values())
+            ),
             "val/question_micro_f1_system_contract": float(np.mean(
                 [r["score_system_contract"] for r in val_records]
             )) if val_records else 0.0,
@@ -8280,6 +8849,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         for qtype, scores in type_scores.items():
             result[f"val/f1_{qtype}"] = float(np.mean(scores))
             result[f"val/n_{qtype}"] = float(len(scores))
+        oracle_by_qtype: Dict[str, List[dict]] = {}
+        for record in val_records:
+            oracle_by_qtype.setdefault(str(record.get("qtype") or ""), []).append(record)
+        for qtype, records in oracle_by_qtype.items():
+            result[f"val/span_oracle_bank_f1_{qtype}"] = _mean_or_zero(
+                [r["span_oracle_bank_f1"] for r in records]
+            )
+            result[f"val/span_oracle_retrieved_f1_{qtype}"] = _mean_or_zero(
+                [r["span_oracle_retrieved_f1"] for r in records]
+            )
         for bucket, scores in distance_scores.items():
             # These buckets cover every final-memory question, not a qtype named
             # "retention". Use an evidence-distance name going forward. Keep the
@@ -8428,166 +9007,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # to that role's update, after judge-passing/trainable filtering.
         return gen_batch.union(old_log_prob)
 
-    def _review_writer_trajectories(
-        self,
-        draft_batch: DataProto,
-        contexts: List[dict],
-        timing_raw: Dict,
-        *,
-        phase: str,
-        temperature: float,
-        pass_index: int,
-    ) -> DataProto:
-        """Generate complete replacement transactions from first-pass drafts."""
-        from quarl.memsp.stage2_prompts import (
-            apply_ops_locally, parse_ops, validate_operation_targets,
-            writer_review_messages,
-        )
-
-        if len(contexts) != len(draft_batch.batch):
-            raise RuntimeError(
-                f"{phase}: {len(contexts)} review contexts for "
-                f"{len(draft_batch.batch)} writer drafts"
-            )
-        raw_drafts = self.tokenizer.batch_decode(
-            draft_batch.batch["responses"], skip_special_tokens=True
-        )
-        rows = []
-        for row_index, (raw_draft, context, original_extra) in enumerate(zip(
-            raw_drafts, contexts, draft_batch.non_tensor_batch["extra_info"]
-        )):
-            draft = strip_leading_think(raw_draft)
-            operations, diagnostics = parse_ops(
-                draft, return_diagnostics=True,
-            )
-            allowed_spans = set(map(str, context["source_span_ids"]))
-            cited_spans = {
-                str(span_id)
-                for operation in operations
-                for span_id in (operation.get("source_span_ids") or [])
-            }
-            unknown_spans = sorted(cited_spans - allowed_spans)
-            target_error = validate_operation_targets(
-                operations, context.get("addressable_ids") or []
-            )
-            if unknown_spans:
-                diagnostics = {
-                    **diagnostics,
-                    "contract_valid": False,
-                    "error": f"unknown_source_span_ids:{unknown_spans}",
-                }
-            if target_error:
-                diagnostics = {
-                    **diagnostics,
-                    "contract_valid": False,
-                    "error": target_error,
-                }
-            # A schema/target-valid draft can still be atomically rejected at
-            # commit time by the whole-bank budget or the per-entry dense-
-            # encoder limit -- and commit happens strictly after review, so
-            # that outcome would otherwise never reach any generation the
-            # model produces. Simulate it now so review can see and fix it,
-            # the same way it already sees a bad id or an invented span.
-            if diagnostics.get("contract_valid", False):
-                _, _, dry_run_stats = apply_ops_locally(
-                    context.get("entries") or [],
-                    operations,
-                    budget_tokens=context["budget"],
-                    next_id_start=0,
-                    count_tokens=lambda t: len(
-                        self.tokenizer.encode(t, add_special_tokens=False)
-                    ),
-                    entry_token_limit=self.dense_entry_max_tokens or None,
-                    count_entry_tokens=lambda t: len(
-                        self.tokenizer.encode(t, add_special_tokens=False)
-                    ),
-                )
-                if dry_run_stats.get("transaction_rejected"):
-                    reason = (
-                        "entry_exceeds_dense_encoder_limit"
-                        if dry_run_stats.get("skipped_entry_limit")
-                        else "would_exceed_memory_budget"
-                    )
-                    diagnostics = {
-                        **diagnostics,
-                        "contract_valid": False,
-                        "error": (
-                            f"{reason}:budget={context['budget']}:"
-                            f"bank_tokens={context['bank_tokens']}"
-                        ),
-                    }
-            # Malformed/truncated drafts are exactly the responses most likely
-            # to consume the whole generation envelope. Repeating that text in
-            # the review prompt can overflow max_prompt_length and prevent the
-            # recovery pass from running. The literal sessions are authoritative
-            # and sufficient to reconstruct a replacement. Valid but unusually
-            # large drafts are bounded for the same reason.
-            draft_for_review = draft
-            if not diagnostics.get("contract_valid", False):
-                draft_for_review = "(invalid draft omitted; reconstruct from the evidence)"
-            elif len(draft_for_review) > 12000:
-                draft_for_review = (
-                    "(oversized draft omitted; reconstruct from the evidence while "
-                    "preserving all durable facts)"
-                )
-            unreferenced = sorted(allowed_spans - cited_spans)
-            extra = dict(original_extra)
-            extra.setdefault("writer_initial_draft_response", raw_draft)
-            extra.setdefault(
-                "writer_initial_draft_diagnostics",
-                json.dumps(diagnostics, ensure_ascii=False, sort_keys=True),
-            )
-            extra.update({
-                "index": row_index,
-                "writer_review_pass": pass_index,
-                "writer_review_input_response": raw_draft,
-                "writer_review_input_diagnostics": json.dumps(
-                    diagnostics, ensure_ascii=False, sort_keys=True
-                ),
-                "writer_review_unreferenced_source_span_ids": unreferenced,
-                "writer_review_budget": context["budget"],
-                "writer_review_bank_tokens": context["bank_tokens"],
-                "writer_review_bank_entries": context["bank_entries"],
-            })
-            rows.append({
-                "data_source": "memsp_writer_review",
-                "prompt": writer_review_messages(
-                    memory=context["memory"],
-                    sessions=context["sessions"],
-                    draft=draft_for_review,
-                    diagnostic=json.dumps(
-                        diagnostics, ensure_ascii=False, sort_keys=True
-                    ),
-                    unreferenced_spans=unreferenced,
-                    native_thinking=self.writer_native_thinking,
-                    budget=context["budget"],
-                    bank_tokens=context["bank_tokens"],
-                    bank_entries=context["bank_entries"],
-                ),
-                "ability": "memory-maintenance",
-                "reward_model": {
-                    "style": "rule",
-                    "ground_truth": {"target": ["<computed downstream>"]},
-                },
-                "extra_info": extra,
-            })
-        reviewed = self._generate_role_trajectories(
-            self._prepare_solving_batch_from_data(rows),
-            timing_raw,
-            phase=phase,
-            n=1,
-            temperature=temperature,
-        )
-        # The reviewer is the final writer action, but alternatives originating
-        # from one dialog must remain one GRPO group.  A fresh uid per review row
-        # would collapse every group to size one and silently eliminate writer
-        # learning.
-        if "uid" in draft_batch.non_tensor_batch:
-            reviewed.non_tensor_batch["uid"] = np.array(
-                list(draft_batch.non_tensor_batch["uid"]), dtype=object
-            )
-        return reviewed
-
     def _generate_writer_trajectories(self, batch: DataProto, timing_raw: Dict) -> DataProto:
         """Generate and train directly on the sampled writer draft.
 
@@ -8680,10 +9099,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         """
         self._last_graph_prepass_metrics = {}
         from quarl.memsp.live_proposer import (
-            WHOLE_SESSION_QTYPES, allocate_stage4_qtypes, build_proposer_row,
-            coverage_target_for_qtype, exact_turn_spans,
+            WHOLE_SESSION_QTYPES, allocate_stage4_qtypes, assign_focus_windows,
+            build_proposer_row, coverage_target_for_qtype, exact_turn_spans,
             feasible_stage4_qtypes,
-            stage4_evidence_pool,
+            stage4_evidence_pool, temporal_capacity,
         )
         from quarl.memsp.multihop_search_proposer import (
             build_multihop_search_row,
@@ -8864,12 +9283,33 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     wid, self.global_steps, "qtype_schedule",
                     base_seed=self.data_seed,
                 )),
+                # 2026-10-01: never more temporal slots than the session has
+                # time-bearing turns (median 2) -- see temporal_capacity. One
+                # slot always stays open: relational time ("before I moved")
+                # is not regex-visible and feasible_stage4_qtypes keeps the
+                # regex out of the admission decision on purpose.
+                capacities={"temporal": max(1, temporal_capacity(dialog["current_turns"]))},
             )
+
+            # 2026-09-30: per-slot focus windows over the current session (see
+            # live_proposer.assign_focus_windows): different current turns per
+            # sibling slot, random cut offset per step, full session still shown.
+            focus_per_slot = assign_focus_windows(
+                dialog["current_turns"], list(qtype_schedule),
+                random.Random(stable_int_seed(
+                    wid, self.global_steps, "focus_windows", base_seed=self.data_seed,
+                )),
+            )
+            current_label_by_span = {
+                span["span_id"]: cid for cid, span in dialog["multihop_id_map"].items()
+                if span.get("source_kind") == "current"
+            }
 
             for slot in range(self.qprop_n):
                 rng = random.Random(stable_int_seed(
                     wid, self.global_steps, slot, base_seed=self.data_seed
                 ))
+                focus_span_ids = list(focus_per_slot[slot])
                 # Allocated from the quota RESTRICTED to feasible types, never
                 # substituted afterwards. An infeasible type used to degrade to
                 # single_hop, which silently biased the realized curriculum
@@ -8950,6 +9390,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         wid, stream_id, index=len(rows),
                         current_pool_text=dialog["multihop_current_pool_text"],
                         episode_id=dialog["multihop_episode_id"],
+                        anchor_label=current_label_by_span.get(
+                            focus_span_ids[0] if focus_span_ids else None
+                        ),
                     )
                 else:
                     row = build_proposer_row(
@@ -8957,9 +9400,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         memory_text=None, context_spans=context_spans,
                         composition_mode=composition_mode,
                         required_evidence_ids=required_evidence_ids,
+                        focus_span_ids=focus_span_ids,
                     )
                 rows.append(row)
                 tasks.append({"window_id": wid, "stream_id": stream_id, "qtype": qtype,
+                              "focus_span_ids": focus_span_ids,
                               "spans": spans, "sessions": prefix + new,
                               "distance_by_span": span_distance,
                               "cited_evidence": context_spans is not None,
@@ -9015,10 +9460,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             prop_batch, timing_raw, phase="qproposer", n=1,
             temperature=self.qprop_temperature,
         )
-        first_responses = self.tokenizer.batch_decode(
-            first_gen.batch["responses"], skip_special_tokens=True
-        )
-
         final_rows = [
             first_gen.select_idxs([candidate_index])
             for candidate_index in range(len(tasks))
@@ -9032,147 +9473,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # "DECISION: remove graph/relation multi-hop machinery" and
         # 2026-09-04 "code review" entries.
 
-        # 2026-09-03: temporal/single_hop/multi_hop diversity retry -- see
-        # program.md 2026-09-03 entries. temporal/single_hop's evidence pool
-        # is identical on every independent attempt, so temperature-sampled
-        # attempts against the same window
-        # routinely converged on the literal same question (measured: 3-4
-        # of 8 dialogs per step with ALL candidates textually identical,
-        # even at raised temperature -- a temperature-only fix was tested
-        # and did not help). multi_hop joined this group once its slot cap
-        # was removed (program.md 2026-09-03 "v12 result" -- it used to be
-        # capped at 1 attempt per window via bundle_cursor/len(bundles), so
-        # duplication was structurally impossible; now it can draw several
-        # independent attempts against the same one combined pool, the
-        # same shape of risk temporal/single_hop already had). Each retry
-        # round shows the model what every OTHER candidate in its group
-        # currently reads (its own real generated output, updated after
-        # each round), and asks for something genuinely different -- every
-        # turn stays fully citable, nothing about what to ask is suggested
-        # or restricted. Lightweight duplicate check only (regex question-
-        # text extraction, exact question text or exact normalized answer
-        # match -- same as select_diverse_questions); the full gate pipeline still runs
-        # exactly once, downstream, on whichever response (original or the
-        # last retry) ends up here.
-        #
-        # A single retry pass measurably helped temporal/single_hop but did
-        # not eliminate the problem (14/16 window/qtype groups with a
-        # duplicate at step 1, 10/16 at step 2 of the live v11 check -- see
-        # program.md). Looping up to _QPROP_DIVERSITY_RETRY_MAX_ROUNDS
-        # bounded rounds lets a candidate that still collides after one
-        # retry get another chance, rather than accepting the first
-        # retry's result unconditionally.
-        _QPROP_DIVERSITY_RETRY_MAX_ROUNDS = 3
-        diversity_groups: Dict[tuple, List[int]] = {}
-        for candidate_index, task in enumerate(tasks):
-            if task["qtype"] in ("temporal", "single_hop", "multi_hop"):
-                diversity_groups.setdefault(
-                    (task["window_id"], task["qtype"]), []
-                ).append(candidate_index)
-
-        from quarl.memsp.scoring import extract_multihop_candidate_json
-
-        def _extract_question(response: str) -> Optional[str]:
-            # Pre-clean via the same JSON-tail isolation multi_hop's own
-            # parse uses, so this regex only ever sees the final JSON, not
-            # incidental "question"/"answer"-shaped text a search result or
-            # native <think> reasoning could contain. A no-op for
-            # temporal/single_hop responses, which are already pure JSON.
-            cleaned = extract_multihop_candidate_json(response) or response
-            match = re.search(r'"question"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned)
-            return " ".join(match.group(1).split()) if match else None
-
-        def _extract_answer(response: str) -> Optional[str]:
-            cleaned = extract_multihop_candidate_json(response) or response
-            match = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned)
-            return " ".join(match.group(1).split()) if match else None
-
-        dialog_by_window = {d["window_id"]: d for d in dialog_inputs}
-
-        current_responses: Dict[int, str] = dict(enumerate(first_responses))
-        for round_index in range(1, _QPROP_DIVERSITY_RETRY_MAX_ROUNDS + 1):
-            diversity_retry_indices: List[int] = []
-            for indices in diversity_groups.values():
-                seen_texts: List[str] = []
-                seen_answers: List[str] = []
-                for candidate_index in indices:
-                    response = current_responses[candidate_index]
-                    question = _extract_question(response)
-                    if not question:
-                        continue
-                    # 2026-09-09: dropped the token-Jaccard near-duplicate
-                    # branch here (removed project-wide per explicit user
-                    # direction -- false positives on genuinely distinct
-                    # questions that merely share several words). Exact
-                    # question-text match and exact normalized-answer match
-                    # remain: live data showed 5 differently worded
-                    # questions in one window all resolving to the same
-                    # answer ("Boston parks", program.md 2026-09-03 "v12
-                    # result -- supply fix verified"), which the
-                    # normalized-answer check alone already catches without
-                    # any wording-overlap heuristic.
-                    answer = _extract_answer(response)
-                    normalized_answer = (
-                        " ".join(answer.lower().split()) if answer else None
-                    )
-                    is_dup = (
-                        question in seen_texts
-                        or (
-                            normalized_answer is not None
-                            and normalized_answer in seen_answers
-                        )
-                    )
-                    if is_dup:
-                        diversity_retry_indices.append(candidate_index)
-                    else:
-                        seen_texts.append(question)
-                        if normalized_answer is not None:
-                            seen_answers.append(normalized_answer)
-
-            if not diversity_retry_indices:
-                break
-
-            retry_rows = []
-            for row_index, candidate_index in enumerate(diversity_retry_indices):
-                task = tasks[candidate_index]
-                group_key = (task["window_id"], task["qtype"])
-                prior_questions = [
-                    q for q in (
-                        _extract_question(current_responses[i])
-                        for i in diversity_groups[group_key] if i != candidate_index
-                    ) if q
-                ]
-                if task["qtype"] == "multi_hop":
-                    dialog = dialog_by_window[task["window_id"]]
-                    retry_rows.append(build_multihop_search_row(
-                        task["window_id"], task["stream_id"], index=row_index,
-                        current_pool_text=dialog["multihop_current_pool_text"],
-                        episode_id=dialog["multihop_episode_id"],
-                        prior_attempt_questions=prior_questions,
-                    ))
-                else:
-                    retry_rows.append(build_proposer_row(
-                        task["window_id"], task["stream_id"], task["qtype"],
-                        task["spans"], index=row_index,
-                        context_spans=task["context_spans"],
-                        composition_mode=task["composition_mode"],
-                        required_evidence_ids=task["required_evidence_ids"],
-                        prior_attempt_questions=prior_questions,
-                    ))
-            diversity_retry_batch = self._prepare_solving_batch_from_data(retry_rows)
-            diversity_retry_gen = self._generate_role_trajectories(
-                diversity_retry_batch, timing_raw,
-                phase=f"qproposer_diversity_retry_{round_index}", n=1,
-                temperature=self.qprop_temperature,
-            )
-            retry_responses = self.tokenizer.batch_decode(
-                diversity_retry_gen.batch["responses"], skip_special_tokens=True
-            )
-            for row_index, candidate_index in enumerate(diversity_retry_indices):
-                final_rows[candidate_index] = diversity_retry_gen.select_idxs([row_index])
-                current_responses[candidate_index] = retry_responses[row_index]
-
-        # Every multi_hop slot (original + every diversity retry) for this
+        # 2026-09-30: the sequential "diversity retry" (up to 3 extra small
+        # generation passes regenerating exact-duplicate siblings) is gone.
+        # Siblings now start from different FOCUS TURNS (assign_focus_windows),
+        # which removes the cause; gate D still rejects a residual duplicate.
+        # One parallel proposer pass per step, nothing serial after it.
+        # Every multi_hop slot for this
         # dialog has now consumed its raw-history episode; release it so
         # memory_server's _stores dict does not grow unbounded across steps.
         for dialog in dialog_inputs:
@@ -9561,9 +9867,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     f"episodes [{chunk_start}:{chunk_end}] of "
                     f"{len(support_records)}"
                 )
+            # 2026-09-29: follows memsp.m7.verification_temperature like
+            # every other gate episode (was hard-coded greedy; greedy Qwen3
+            # thinking loops to the length cap -> inconclusive verdicts).
+            _vt = float(getattr(self, "verification_temperature", 0.0))
             gen = self._generate_solver_trajectories(
                 batch, timing_raw, rollout_n=1,
-                do_sample=False, temperature=0.0,
+                do_sample=_vt > 0.0, temperature=_vt,
             )
             responses = self.tokenizer.batch_decode(
                 gen.batch["responses"], skip_special_tokens=True
@@ -9588,6 +9898,60 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     _parse_candidate_verdict(extract_answer(response))
                 )
                 sample["candidate_support_raw_response"] = response
+
+        # Answer-form check: one focused call per Gate-A candidate of a qtype in
+        # memsp.m7.answer_form_hard_reject_qtypes (apply_answer_form_hard_reject
+        # reads the verdict). Other qtypes never get one.
+        form_qtypes = getattr(self, "qprop_answer_form_hard_reject_qtypes", frozenset())
+        if form_qtypes:
+            form_idx = [
+                idx for idx, meta in enumerate(support_meta)
+                if meta[0] == "a" and meta[3] == 0
+                and str(parsed[meta[1]].get("qtype", "")) in form_qtypes
+            ]
+            for chunk_start in range(0, len(form_idx), verification_batch_size):
+                chunk = form_idx[chunk_start:chunk_start + verification_batch_size]
+                chunk_records = [support_records[idx] for idx in chunk]
+                batch, _rows = self._assemble_solver_branches(
+                    chunk_records,
+                    [
+                        [{**support_questions[idx][0],
+                          "qtype": parsed[support_meta[idx][1]].get("qtype", "")}]
+                        for idx in chunk
+                    ],
+                    [[1] for _ in chunk],
+                    shuffle_seed=stable_int_seed(
+                        self.run_namespace, self.global_steps,
+                        "qprop_answer_form", chunk_start,
+                        base_seed=self.data_seed,
+                    ),
+                    direct_evidence_jsons=[support_evidence_jsons[idx] for idx in chunk],
+                    direct_verification_candidates=[support_candidates[idx] for idx in chunk],
+                    direct_answer_form_flags=[True for _ in chunk],
+                )
+                if batch is None:
+                    raise RuntimeError("answer-form shadow check assembled no solver batch")
+                _vt = float(getattr(self, "verification_temperature", 0.0))
+                gen = self._generate_solver_trajectories(
+                    batch, timing_raw, rollout_n=1,
+                    do_sample=_vt > 0.0, temperature=_vt,
+                )
+                responses = self.tokenizer.batch_decode(
+                    gen.batch["responses"], skip_special_tokens=True
+                )
+                extra = gen.non_tensor_batch["extra_info"]
+                for i, response in enumerate(responses):
+                    local = extra[i].get("writer_idx")
+                    if local is None or not 0 <= local < len(chunk):
+                        raise RuntimeError(
+                            f"answer-form shadow row {i} has writer_idx {local!r}"
+                        )
+                    label, k, removed_span_id, sample_idx = support_meta[chunk[local]]
+                    sample = sample_results[(label, k, removed_span_id)][sample_idx]
+                    sample["answer_form_verdict"] = _parse_candidate_verdict(
+                        extract_answer(response)
+                    )
+                    sample["answer_form_raw_response"] = response
 
         mh_ablations: Dict[int, List[dict]] = {}
         composition_checks: Dict[int, dict] = {}
@@ -9652,22 +10016,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             best_support = float(support_scores[best_idx])
             candidate_verdicts: List[Optional[str]] = []
             if label == "a":
-                from quarl.memsp.live_proposer import (
-                    temporal_answer_contract_violation,
-                    temporal_answer_mechanically_supported,
-                )
-                temporal_contract_ok = (
-                    parsed[k].get("qtype") == "temporal"
-                    and temporal_answer_contract_violation(
-                        parsed[k]["a"], parsed[k]["spans"]
-                    ) is None
-                )
-                temporal_mechanical = (
-                    parsed[k].get("qtype") == "temporal"
-                    and temporal_answer_mechanically_supported(
-                        parsed[k]["a"], parsed[k]["spans"]
-                    )
-                )
                 for sample in samples:
                     quality = sample["question_quality_verdict"]
                     support = sample["candidate_support_verdict"]
@@ -9685,20 +10033,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         quality_verdict=quality,
                         support_verdict=support,
                         hidden_exact=hidden_exact,
-                        qtype=str(parsed[k].get("qtype", "")),
-                        temporal_contract_ok=temporal_contract_ok,
-                        temporal_mechanically_supported=temporal_mechanical,
                     ))
             elif label == "b":
-                from quarl.memsp.live_proposer import (
-                    temporal_answer_mechanically_supported,
-                )
-                temporal_mechanical = (
-                    parsed[k].get("qtype") == "temporal"
-                    and temporal_answer_mechanically_supported(
-                        parsed[k]["a"], parsed[k]["spans"]
-                    )
-                )
                 for sample in samples:
                     quality = sample["question_quality_verdict"]
                     support = sample["candidate_support_verdict"]
@@ -9708,12 +10044,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     if quality == "invalid":
                         candidate_verdicts.append("incorrect")
                     elif support == "correct":
-                        candidate_verdicts.append("correct")
-                    elif temporal_mechanical:
-                        # Calendar arithmetic is objective. The policy verifier
-                        # repeatedly used the recording date or miscomputed the
-                        # preceding weekday even when one cited relative-time
-                        # phrase determines exactly one answer.
                         candidate_verdicts.append("correct")
                     elif support == "incorrect" and hidden_exact:
                         # B's candidate-hidden answer reads the same bounded
@@ -9766,6 +10096,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for verdict in support_verdicts
             ]
             common = {
+                "answer_form_shadow_verdict": samples[0].get("answer_form_verdict"),
+                "answer_form_shadow_raw_response": samples[0].get("answer_form_raw_response"),
                 "gate_a_agreement_f1_threshold": agreement_threshold,
                 "gate_a_agreement_rejected": agreement_rejected,
                 "empirical_f1": mean_f1,
@@ -10073,12 +10405,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             **getattr(self, "_verify_candidate_counts", {}),
             "after_a": len(after_a), "after_mh": len(after_mh),
         }
+        # 2026-09-30: a gate is computed only when it can reject. B and C were
+        # shadow-only in every arm (gate_b/c_hard_reject false): one full solver
+        # rollout per surviving candidate each, ~20% of step time, and no
+        # candidate or reward ever depended on the result (C passed 100%).
+        bc_labels = frozenset(
+            label for label, on in (
+                ("b", getattr(self, "qprop_gate_b_hard_reject", False)),
+                ("c", getattr(self, "qprop_gate_c_hard_reject", False)),
+            ) if on
+        )
         gate_b: Dict[int, dict] = {}
         gate_c: Dict[int, dict] = {}
-        if after_mh:
+        if after_mh and bc_labels:
             _, gate_b, gate_c, _ = self._solver_verify_gates_abc(
-                after_mh, timing_raw, labels=frozenset({"b", "c"}),
-                prior_a=gate_a,
+                after_mh, timing_raw, labels=bc_labels, prior_a=gate_a,
             )
         return gate_a, gate_b, gate_c, gate_mh
 
@@ -10155,8 +10496,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "gate_D semantic check assembled no solver batch for "
                 f"{len(mem_records)} comparisons"
             )
+        _vt = float(getattr(self, "verification_temperature", 0.0))
         gen = self._generate_solver_trajectories(
-            batch, timing_raw or {}, rollout_n=1, do_sample=False,
+            batch, timing_raw or {}, rollout_n=1, do_sample=_vt > 0.0,
+            temperature=_vt,
         )
         responses = self.tokenizer.batch_decode(
             gen.batch["responses"], skip_special_tokens=True
@@ -10185,7 +10528,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         Returns one candidate record per rollout, aligned with prop_gen rows.
         """
         from quarl.memsp.live_proposer import (
-            candidate_is_explicit_abstention,
+            candidate_is_explicit_abstention, focus_adherence,
             evidence_label_map,
             gate_candidate,
             parse_candidate_details,
@@ -10318,6 +10661,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     t.get("evidence_bundle_metadata", {})
                 ),
                 "required_evidence_ids": list(t.get("required_evidence_ids", [])),
+                "focus_span_ids": list(t.get("focus_span_ids") or []),
+                "focus_adhered": focus_adherence(evidence_ids, t.get("focus_span_ids") or []),
                 "selected_evidence_ids": evidence_ids,
                 "source_spans": [dict(span) for span in selected_spans],
                 "candidate_evidence_pool": [dict(span) for span in t["spans"]],
@@ -10417,31 +10762,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         _verify_timing = timing_raw if timing_raw is not None else {}
         self._verify_episode_counts = {}
         self._verify_candidate_counts = {"parsed": len(parsed)}
-        # Candidates that gate_candidate will reject at the deterministic format
-        # stage never reach gate A, so do not spend verification rollouts on
-        # them (same accept/reject outcome, less generation).
-        from quarl.memsp.live_proposer import candidate_format_violation
-
-        _to_verify = {
-            k: spec for k, spec in parsed.items()
-            if candidate_format_violation(
-                spec["q"], spec["a"], spec["spans"],
-                candidate_labels=spec.get("candidate_labels"),
-            ) is None
-        }
+        _to_verify = dict(parsed)
         self._verify_candidate_counts["verified"] = len(_to_verify)
         (
             precomputed_gate_a,
             precomputed_gate_b,
             precomputed_gate_c,
             precomputed_gate_mh,
-        ) = (
-            (
-                self._solver_verify_gates_staged
-                if getattr(self, "qprop_staged_gate_verification", False)
-                else self._solver_verify_gates_abc
-            )(_to_verify, _verify_timing)
-        )
+        ) = self._solver_verify_gates_staged(_to_verify, _verify_timing)
 
         def finish(k):
             spec = parsed[k]
@@ -10452,13 +10780,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 enable_gate_mh=self.qprop_enable_gate_mh,
                 gate_a_hard_reject=self.qprop_gate_a_hard_reject,
                 gate_b_hard_reject=self.qprop_gate_b_hard_reject,
-                gate_t_hard_reject=getattr(
-                    self, "qprop_gate_t_hard_reject", False
-                ),
                 gate_ab_joint_contradiction_hard_reject=(
                     self.qprop_gate_ab_joint_contradiction_hard_reject
                 ),
-                precomputed_gate_a=precomputed_gate_a.get(k),
+                precomputed_gate_a=apply_answer_form_hard_reject(
+                    precomputed_gate_a.get(k), spec["qtype"],
+                    getattr(self, "qprop_answer_form_hard_reject_qtypes", ()),
+                ),
                 precomputed_gate_b=precomputed_gate_b.get(k),
                 precomputed_gate_c=precomputed_gate_c.get(k),
                 precomputed_gate_mh=precomputed_gate_mh.get(k),
@@ -10699,8 +11027,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         excluded_unverified, excluded_shadow_review = [], []
         excluded_curriculum = []
         abstained_scheduled = []
+        multihop_no_search = []
         excluded_multistage = []
         excluded_gate_d_duplicate = []
+        consistent_partial = []
         gap_credit_actionable, gap_credit_inherited, gap_credit_inconclusive = [], [], []
         support_fractions_valid_writers = []
 
@@ -10728,6 +11058,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "excluded_multistage_credit_assignment"
                 )
                 excluded_multistage.append(k)
+                continue
+            if (
+                not rec["valid"]
+                and rec.get("qtype") == "multi_hop"
+                and rec.get("generation_architecture") == "raw_session_multiturn_search"
+                and getattr(self, "qprop_no_search_penalty", 0.0) != 0.0
+                and not extract_returned_information_ids(str(rec.get("raw_response") or ""))
+            ):
+                vals[k] = self.qprop_no_search_penalty
+                rec["proposer_trainable"] = True
+                rec["proposer_reward_reason"] = "multihop_no_search"
+                rec["solver_success_rate"] = None
+                multihop_no_search.append(k)
                 continue
             if not rec["valid"]:
                 if rec.get("selection_stage") == "abstained_no_valid_question":
@@ -10880,12 +11223,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 rec["solver_success_rate"] = None
                 continue
             shadow_reasons = list(rec.get("shadow_review_reasons") or [])
-            if not shadow_reasons:
+            # 2026-09-29: recompute only for legacy records that never carried
+            # the field. gate_candidate always sets it (possibly empty), and
+            # re-deriving from the raw gate_b_shadow_failed flag here silently
+            # re-quarantined every B verdict gate_candidate had released.
+            if "shadow_review_reasons" not in rec:
                 shadow_reasons = [
                     label for label, failed in (
                         ("A_grounding", rec.get("gate_a_shadow_failed", False)),
-                        ("B_full_corpus", rec.get("gate_b_shadow_failed", False)),
-                        ("T_relative_time", rec.get("gate_t_shadow_failed", False)),
+                        ("B_full_corpus", rec.get(
+                            "gate_b_content_disagreement",
+                            rec.get("gate_b_shadow_failed", False),
+                        )),
                         ("C_no_memory", rec.get("gate_c_shadow_failed", False)),
                     )
                     if failed
@@ -10959,8 +11308,44 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             else:
                 rec["solver_success_rate_source"] = "downstream_memory"
                 downstream_scored.append(k)
-            s = float(np.mean(scores))
+            # 2026-09-29: `s` used to be the mean lenient token-F1 over the
+            # branches, which rewards a question every rollout gets HALF
+            # right (form mismatch, a consistently wrong date, an incomplete
+            # list) exactly like a genuinely 50/50 question. With
+            # difficulty_success_threshold > 0 each branch is first judged
+            # success/failure at that threshold, so only real disagreement
+            # among rollouts/writers earns difficulty credit. The raw mean is
+            # kept beside it for the dumps and for the consistent-partial
+            # diagnostic (measured at the verification comparator regardless
+            # of the configured mode, so a legacy run still reports how much
+            # of its reward is the artifact).
+            s_raw = float(np.mean(scores))
+            success_threshold = float(
+                getattr(self, "qprop_difficulty_success_threshold", 0.0) or 0.0
+            )
+            diagnostic_threshold = float(
+                getattr(self, "qprop_verification_f1_threshold", 0.5) or 0.5
+            )
+            s_binarized_diag = float(np.mean([
+                1.0 if float(score) >= diagnostic_threshold else 0.0
+                for score in scores
+            ]))
+            if success_threshold > 0.0:
+                s = float(np.mean([
+                    1.0 if float(score) >= success_threshold else 0.0
+                    for score in scores
+                ]))
+            else:
+                s = s_raw
             rec["solver_success_rate"] = s
+            rec["solver_success_rate_raw_f1"] = s_raw
+            rec["solver_success_rate_binarized_diagnostic"] = s_binarized_diag
+            rec["consistent_partial_match"] = bool(
+                0.3 <= s_raw <= 0.7
+                and (s_binarized_diag <= 0.05 or s_binarized_diag >= 0.95)
+            )
+            if rec["consistent_partial_match"]:
+                consistent_partial.append(k)
             s_used.append(s)
             if self.qprop_reward_type == "one_minus_acc":
                 # SSP's minimax reward vs the solver — well-posed here only over
@@ -11022,6 +11407,72 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     if k in slotted else "excluded_no_solver_slot"
                 )
 
+        # 2026-09-25: exact-duplicate reward split. This build's
+        # reinforce_plus_plus (verl core_algos.py, confirmed by direct read)
+        # whitens returns across the WHOLE batch with no index/uid grouping
+        # at all, unlike reinforce_plus_plus_baseline or GRPO -- so N exact
+        # copies of one dialog's question compete for exactly one solver
+        # slot (select_unique_questions/select_diverse_questions dedup by
+        # exact whitespace-normalized text only, no cap since 2026-09-08),
+        # and the N-1 that lose the slot land here as
+        # "excluded_no_solver_slot": proposer_trainable=False, zero
+        # gradient, not negative. Nothing disincentivizes resampling an
+        # already-good question instead of a new one. Measured this
+        # session: unique proposal text among valid candidates fell from
+        # 93% (step 1) to 49% (step 50) on the completed GSPO+sizepen run.
+        # This is NOT the previously-rejected fuzzy-similarity gate
+        # (2026-09-08/09-13 -- user: "i dont want jaccard or another as i
+        # said"): it reuses the SAME exact-string match selection already
+        # computes, the "genuinely mechanical/provable" carve-out that
+        # decision itself allows. It is also NOT the previously-corrected
+        # gate_D flat penalty (2026-09-15, reverted after "no per-gate
+        # severity ranking to hand-pick"): every exact-text copy in a
+        # dialog receives the IDENTICAL value (their shared reward divided
+        # by copy count), so no single rollout is penalized below its
+        # siblings -- it only removes the incentive to make the same good
+        # choice 4 times instead of ranging once. Unconditional: the
+        # collapse this fixes is confirmed, not a hypothesis, and this
+        # project's standing practice (2026-09-25 user direction) is to
+        # remove a confirmed-bad mechanism outright rather than leave it
+        # reachable behind a flag that a future launch could silently
+        # re-enable the old behavior through.
+        qprop_n = getattr(self, "qprop_n", None) or 0
+        if qprop_n > 0:
+            dup_clusters: Dict[Tuple[int, str], List[int]] = {}
+            for k, rec in enumerate(cands):
+                if not rec.get("valid"):
+                    continue
+                key_text = " ".join(str(rec.get("question", "")).split())
+                if not key_text:
+                    continue
+                dialog_idx = k // qprop_n
+                dup_clusters.setdefault((dialog_idx, key_text), []).append(k)
+            for members in dup_clusters.values():
+                if len(members) < 2:
+                    continue
+                winners = [
+                    k for k in members
+                    if cands[k].get("proposer_trainable")
+                    and cands[k].get("proposer_reward_reason")
+                    != "excluded_no_solver_slot"
+                ]
+                losers = [
+                    k for k in members
+                    if cands[k].get("proposer_reward_reason")
+                    == "excluded_no_solver_slot"
+                ]
+                if not winners or not losers:
+                    continue
+                total = float(sum(float(vals[k]) for k in winners))
+                split_val = total / len(members)
+                for k in members:
+                    vals[k] = split_val
+                    reason = cands[k].get("proposer_reward_reason", "")
+                    cands[k]["proposer_reward_reason"] = (
+                        f"{reason}+duplicate_reward_split:{len(members)}"
+                    )
+                    cands[k]["proposer_trainable"] = True
+
         reward_formula = (
             "1-s" if self.qprop_reward_type == "one_minus_acc" else "4*s*(1-s)"
         )
@@ -11036,6 +11487,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "quality_rejected": bool(rec.get("quality_rejected", False)),
                 "reward_formula": reward_formula,
                 "solver_success_rate": rec.get("solver_success_rate"),
+                "solver_success_rate_raw_f1": rec.get("solver_success_rate_raw_f1"),
+                "solver_success_rate_binarized_diagnostic": rec.get(
+                    "solver_success_rate_binarized_diagnostic"
+                ),
+                "consistent_partial_match": bool(
+                    rec.get("consistent_partial_match", False)
+                ),
+                "difficulty_success_threshold": float(
+                    getattr(self, "qprop_difficulty_success_threshold", 0.0) or 0.0
+                ),
                 "solver_success_rate_source": rec.get("solver_success_rate_source"),
                 "shadow_review_reasons": rec.get("shadow_review_reasons", []),
                 "invalid_penalty": float(self.qprop_invalid_penalty),
@@ -11090,6 +11551,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 else 0.0
             ),
             "qprop/abstained_scheduled_count": len(abstained_scheduled),
+            "qprop/multihop_no_search_count": len(multihop_no_search),
+            # 2026-09-29: the `s` the difficulty reward actually used, the raw
+            # mean-F1 it used to use, and the share of scored questions that
+            # are "consistently half-right" (every branch F1 in the middle,
+            # none crossing the verification comparator) -- the artifact
+            # difficulty_success_threshold removes from the reward.
+            "qprop/difficulty_success_threshold": float(
+                getattr(self, "qprop_difficulty_success_threshold", 0.0) or 0.0
+            ),
+            "qprop/success_rate_raw_f1_mean": _mean_or_zero([
+                float(cands[k]["solver_success_rate_raw_f1"])
+                for k in downstream_scored
+            ]),
+            "qprop/consistent_partial_share": (
+                len(consistent_partial) / len(downstream_scored)
+                if downstream_scored else 0.0
+            ),
             "qprop/selection_excluded_coverage_target": selections.get(
                 "coverage_target", 0
             ),
@@ -11249,7 +11727,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             multihop_active_gate_clean.append(bool(
                 rec.get("valid")
                 and gates.get("A_grounding", {}).get("passed") is True
-                and gates.get("T_absolute_answer", {}).get("passed") is True
                 and gates.get("B_uniqueness", {}).get("passed") is True
                 and gates.get("C_memory_necessity", {}).get("passed") is True
                 and mh_clean
@@ -11282,9 +11759,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics[f"qprop/verify_episodes_{_label}"] = float(_n)
         for _name, _n in sorted(getattr(self, "_verify_candidate_counts", {}).items()):
             metrics[f"qprop/verify_candidates_{_name}"] = float(_n)
-        metrics["qprop/verify_staged"] = float(
-            getattr(self, "qprop_staged_gate_verification", False)
-        )
         metrics["qprop/solver_verified_frac"] = float(np.mean([
             rec["gate_a_source"] == "solver_verification" for rec in reached_gate_a
         ])) if reached_gate_a else 0.0
@@ -11435,6 +11909,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             metrics[f"qprop/valid_rate_{qtype}"] = float(np.mean([
                 rec["valid"] for rec in subset
             ]))
+            # Per-qtype proposer reward, same two views as the aggregate
+            # qprop/reward_mean(_trainable) above, so a weak qtype's learning
+            # signal is visible on its own.
+            qtype_vals = [
+                float(vals[k]) for k, rec in enumerate(cands)
+                if rec.get("qtype", "unknown") == qtype
+            ]
+            qtype_trainable_vals = [
+                float(vals[k]) for k, rec in enumerate(cands)
+                if rec.get("qtype", "unknown") == qtype
+                and rec.get("proposer_trainable", False)
+            ]
+            metrics[f"qprop/reward_mean_{qtype}"] = float(np.mean(qtype_vals))
+            metrics[f"qprop/reward_mean_trainable_{qtype}"] = (
+                float(np.mean(qtype_trainable_vals)) if qtype_trainable_vals else 0.0
+            )
+            metrics[f"qprop/n_{qtype}"] = float(len(subset))
             # gate_Q is the dominant rejection reason overall; break it down by
             # qtype specifically to test whether it's disproportionately
             # rejecting multi_hop's "genuine composition vs two

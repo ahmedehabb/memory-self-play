@@ -143,7 +143,7 @@ def _trainer_stub(
     search_efficiency_penalty=0.0, answer_reward_metric="token_f1",
     exact_duplicate_penalty=0.0, quality_penalty_cap=0.1,
     bad_reference_penalty=0.0,
-    consolidation_credit=0.0, consolidation_credit_cap=0.1,
+    qprop_n=0,
 ):
     """A bare object carrying only the attributes the two reward functions
     actually read from `self` -- bypasses MemSPRayTrainer.__init__ (Ray/FSDP)
@@ -159,8 +159,6 @@ def _trainer_stub(
         writer_exact_duplicate_penalty=exact_duplicate_penalty,
         writer_quality_penalty_cap=quality_penalty_cap,
         writer_bad_reference_penalty=bad_reference_penalty,
-        writer_consolidation_credit=consolidation_credit,
-        writer_consolidation_credit_cap=consolidation_credit_cap,
         solver_search_efficiency_penalty=search_efficiency_penalty,
         answer_reward_metric=answer_reward_metric,
         dense_entry_max_tokens=512,
@@ -168,6 +166,7 @@ def _trainer_stub(
         qprop_reward_type=reward_type,
         qprop_coverage_gap_enable=coverage_gap_enable,
         qprop_coverage_gap_reward=coverage_gap_reward,
+        qprop_n=qprop_n,
         # config is the authority on which qtypes exist, so the requested-vs-
         # realized metrics report a row per configured qtype even when a step
         # requested none of it -- an absent row and a genuine 0.0 must not look
@@ -191,9 +190,7 @@ def _writer_reward(
     answer_reward_metric="token_f1",
     exact_duplicate_penalty=0.0,
     quality_penalty_cap=0.1,
-    semantic_warning_penalty=0.0,
     bad_reference_penalty=0.0,
-    consolidation_credit=0.0, consolidation_credit_cap=0.1,
 ):
     """One writer (i=0) with len(solver_answers) questions, each answered by
     exactly one solver rollout. Returns the writer's scalar reward.
@@ -205,10 +202,7 @@ def _writer_reward(
     )
     stub.writer_exact_duplicate_penalty = exact_duplicate_penalty
     stub.writer_quality_penalty_cap = quality_penalty_cap
-    stub.writer_semantic_warning_penalty = semantic_warning_penalty
     stub.writer_bad_reference_penalty = bad_reference_penalty
-    stub.writer_consolidation_credit = consolidation_credit
-    stub.writer_consolidation_credit_cap = consolidation_credit_cap
     n_q = len(solver_answers)
     solver_batch = _dp(
         (n_q, 4),
@@ -386,6 +380,68 @@ def test_grounding_gated_f1_removes_unsupported_exact_guess_credit():
     assert gated == pytest.approx(0.0)
 
 
+def test_grounding_gated_f1_uses_continuous_sufficiency_score_not_binary_threshold():
+    """2026-09-25: c[i][j] is a hard int(mean_f1 >= 0.5) verdict from a
+    NARROWER in-context probe than the full live-search solver reward.
+    Measured this session: ~30% of temporal/multi-hop questions land at
+    c=0, and per the check's own rationale text, over 90% of those have the
+    evidence present -- the probe just missed the threshold (the same
+    token_f1 brittleness already confirmed elsewhere this session), not a
+    real write failure. grounded_for must use the continuous score
+    (_last_sufficiency_f1, set by _solver_sufficiency_check right before
+    _compute_memsp_rewards runs in production) instead of hard-zeroing the
+    whole per-question reward whenever the binary gate says 0."""
+    common = dict(
+        mem_records=[{
+            "n_tokens": 0,
+            "budget": 512,
+            "entries": [{"fact": "unsupported distractor"}],
+            "overflow": False,
+        }],
+        solver_answers=["<search>capital</search><answer>Paris</answer>"],
+        gold_answers=["Paris"],
+        judge_passes=[0],  # binary verdict says "insufficient"
+        grounded_credit=0.3,
+        grounding_gated_f1=True,
+    )
+    stub = _trainer_stub(
+        grounded_credit=common["grounded_credit"],
+        grounding_gated_f1=True,
+    )
+    stub.writer_exact_duplicate_penalty = 0.0
+    stub.writer_quality_penalty_cap = 0.1
+    stub.writer_bad_reference_penalty = 0.0
+    stub.tokenizer = _StubTokenizer(common["solver_answers"])
+    solver_batch = _dp(
+        (1, 4),
+        non_tensor_batch={
+            "extra_info": np.array(
+                [{"answer": "Paris", "qtype": "single_hop", "writer_idx": 0, "q_idx": 0}],
+                dtype=object,
+            )
+        },
+    )
+    writer_batch = _dp((1, 4))
+    c = [[0]]
+    # The continuous probe actually scored 0.4 -- below the 0.5 threshold
+    # (hence c=0), but real, nonzero partial credit, not "no evidence".
+    stub._last_sufficiency_f1 = [[0.4]]
+    questions_per_mem = [[{"kind": "new", "qtype": "single_hop"}]]
+    writer_rewards, _, _, _ = MemSPRayTrainer._compute_memsp_rewards(
+        stub, writer_batch, solver_batch, [common["mem_records"][0]], c,
+        questions_per_mem,
+    )
+    reward = float(writer_rewards[0, 3])
+    # Old behavior (test above, same inputs minus _last_sufficiency_f1) was
+    # a hard 0.0. With the continuous score, the writer must earn SOME
+    # credit proportional to the 0.4 probe score, not be zeroed outright:
+    # the solver's answer ("Paris") matches gold exactly (f1=1.0), so
+    # gated = grounded_for * (grounded_credit + (1-grounded_credit)*f1)
+    #       = 0.4 * (0.3 + 0.7*1.0) = 0.4.
+    assert reward > 0.0
+    assert reward == pytest.approx(0.4)
+
+
 def test_invalid_writer_cannot_inherit_perfect_solver_credit_from_cached_memory():
     reward, metrics = _writer_reward(
         mem_records=[{
@@ -443,23 +499,23 @@ def test_writer_copy_everything_reward_hacking_is_suppressed_by_size_penalty():
     assert huge_reward < small_reward - 0.1
 
 
-def test_writer_reward_penalizes_duplicate_growth_and_failed_redundant_updates():
+def test_writer_reward_penalizes_duplicate_growth_and_bad_references_up_to_the_cap():
     reward, metrics = _writer_reward(
         mem_records=[{
             "n_tokens": 0,
             "budget": 512,
             "entries": [{"fact": "Paris"}, {"fact": "Paris"}],
             "overflow": False,
-            "semantic_update_warnings": [{"id": "m3"}],
+            "op_failures": {"bad_target_id": 1},
         }],
         solver_answers=["<search>q</search><answer>Paris</answer>"],
         gold_answers=["Paris"],
         grounded_credit=0.0,
         exact_duplicate_penalty=0.1,
-        semantic_warning_penalty=0.05,
+        bad_reference_penalty=0.05,
     )
-    # The two handcrafted terms total 0.15 before capping, but one response
-    # can never lose more than 0.1 to these mechanical quality heuristics.
+    # The two mechanical terms total 0.15 before capping, but one response
+    # can never lose more than 0.1 to them.
     assert reward == pytest.approx(0.9)
     assert metrics["memsp/writer_quality_penalty_mean"] == pytest.approx(0.1)
     assert metrics["memsp/writer_quality_penalty_uncapped_mean"] == pytest.approx(0.15)
@@ -531,55 +587,6 @@ def test_writer_resource_charges_are_action_relative():
     # Content stays raw post-write F1 (=1), while the independent resource
     # terms charge only +50/500 tokens and +1 duplicate caused by this action.
     assert reward == pytest.approx(1.0 - 0.05 * (50 / 500) - 0.1)
-
-
-def test_writer_consolidation_credit_rewards_duplicate_reduction():
-    """A DELETE/UPDATE that removes duplicates the writer did not create this
-    step must pay off, not merely avoid a charge -- the exact symmetric
-    counterpart to test_writer_resource_charges_are_action_relative's +1
-    duplicate penalty case."""
-    reward, _ = _writer_reward(
-        mem_records=[{
-            "n_tokens": 400,
-            "pre_memory_n_tokens": 400,
-            "pre_memory_exact_duplicate_count": 3,
-            "budget": 500,
-            # post-write: only "Paris" duplicated once (1), down from 3 pre-write.
-            "entries": [{"fact": "Paris"}, {"fact": "Paris"}, {"fact": "Rome"}],
-            "overflow": False,
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        grounded_credit=0.0,
-        consolidation_credit=0.1,
-        consolidation_credit_cap=0.5,
-    )
-    # duplicate_change = 1 - 3 = -2 -> credit = 0.1 * 2 = 0.2, no token
-    # charge (n_tokens == pre_memory_n_tokens), F1 = 1.
-    assert reward == pytest.approx(1.0 + 0.2)
-
-
-def test_writer_consolidation_credit_is_response_capped_and_not_zeroed_by_quality_scale():
-    reward, _ = _writer_reward(
-        mem_records=[{
-            "n_tokens": 0,
-            "pre_memory_exact_duplicate_count": 20,
-            "budget": 512,
-            # post-write: zero duplicates left -> duplicate_change = -20.
-            "entries": [{"fact": "Paris"}],
-            "overflow": False,
-        }],
-        solver_answers=["<search>q</search><answer>Paris</answer>"],
-        gold_answers=["Paris"],
-        grounded_credit=0.0,
-        consolidation_credit=0.1,
-        consolidation_credit_cap=0.3,
-        # No growth-side penalties fire here (duplicate_change < 0), so
-        # quality_penalty_uncapped == 0 and quality_scale == 0 -- the credit
-        # must still apply in full up to its OWN cap, not be swept into that
-        # scale and zeroed out.
-    )
-    assert reward == pytest.approx(1.0 + 0.3)
 
 
 def test_writer_reward_no_longer_weights_retention_over_new():
@@ -771,7 +778,7 @@ def test_qprop_gate_d_duplicate_is_neutral_and_not_trainable():
     # duplicate candidates where only 1 survives to be kept, the other 3
     # rejections are not something THAT rollout could have controlled (no
     # rollout has visibility into what other rollouts/prior steps already
-    # asked -- prior_attempt_questions is same-round-retry only), so flat
+    # asked), so flat
     # -1.0 there is noise, not a learnable lesson. Neutral exclusion (like
     # verification_inconclusive) is the principled treatment.
     cands = [{
@@ -1074,6 +1081,56 @@ def test_qprop_intermediate_difficulty_peaks_at_fifty_fifty():
     assert r_hard[0] == pytest.approx(0.0)  # correctly does NOT reward unsolvable questions
 
 
+def test_qprop_difficulty_success_threshold_zeroes_consistent_partial_matches():
+    """2026-09-29: under mean-F1, a question EVERY rollout gets half right
+    (F1 0.4 x4: 'soccer' vs gold 'playing soccer', a consistently wrong date)
+    earns s=0.4 -> 4*s*(1-s)=0.96, nearly the maximum, although the solver
+    is not uncertain at all. With the threshold the same branches are four
+    failures (s=0 -> 0.0); four consistent F1 0.6 answers are four successes
+    (s=1 -> 0.0); only genuine disagreement (1,0,1,0 -> s=0.5) pays 1.0."""
+    cands = [{"valid": True, "reject_stage": None}]
+    legacy, _ = _qprop_reward(cands, {0: [0.4, 0.4, 0.4, 0.4]}, slotted_ks=[0])
+    assert legacy[0] == pytest.approx(0.96)
+
+    def _binarized(scores):
+        stub = _trainer_stub(reward_type="intermediate_difficulty", invalid_penalty=0.0)
+        stub.qprop_difficulty_success_threshold = 0.5
+        cands_local = [{"valid": True, "reject_stage": None}]
+        acc = {(0, 0): scores}
+        vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(
+            stub, _dp((1, 4)), cands_local, [[{"_prop_k": 0}]], [[1]], acc
+        )
+        return float(vals[0, 3]), cands_local[0], metrics
+
+    reward, rec, metrics = _binarized([0.4, 0.4, 0.4, 0.4])
+    assert reward == pytest.approx(0.0)
+    assert rec["solver_success_rate"] == pytest.approx(0.0)
+    assert rec["solver_success_rate_raw_f1"] == pytest.approx(0.4)
+    assert rec["consistent_partial_match"] is True
+    assert metrics["qprop/consistent_partial_share"] == pytest.approx(1.0)
+    assert metrics["qprop/difficulty_success_threshold"] == pytest.approx(0.5)
+
+    reward, rec, _ = _binarized([0.6, 0.6, 0.6, 0.6])
+    assert reward == pytest.approx(0.0)
+    assert rec["solver_success_rate"] == pytest.approx(1.0)
+
+    reward, rec, metrics = _binarized([1.0, 0.0, 1.0, 0.0])
+    assert reward == pytest.approx(1.0)
+    assert rec["consistent_partial_match"] is False
+    assert metrics["qprop/consistent_partial_share"] == pytest.approx(0.0)
+
+    # Legacy mode still reports the diagnostic share without changing reward.
+    stub = _trainer_stub(reward_type="intermediate_difficulty", invalid_penalty=0.0)
+    cands_local = [{"valid": True, "reject_stage": None}]
+    vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, _dp((1, 4)), cands_local, [[{"_prop_k": 0}]], [[1]],
+        {(0, 0): [0.4, 0.4, 0.4, 0.4]},
+    )
+    assert float(vals[0, 3]) == pytest.approx(0.96)
+    assert metrics["qprop/consistent_partial_share"] == pytest.approx(1.0)
+    assert metrics["qprop/difficulty_success_threshold"] == pytest.approx(0.0)
+
+
 def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questions():
     """DOCUMENTED VULNERABILITY, not a bug to silently fix: under
     one_minus_acc (SSP's raw minimax), a question the solver gets COMPLETELY
@@ -1170,6 +1227,80 @@ def test_qprop_never_slotted_valid_candidate_filled_to_scored_mean_not_penalized
     assert float(vals[1, 3]) == pytest.approx(difficulty_k0)  # filled to scored mean, not 0
 
 
+def test_qprop_duplicate_reward_split_shares_credit_and_makes_loser_trainable():
+    """Two exact-text copies of one dialog's question: only one gets a solver
+    slot (k=0, s=0.8 -> difficulty 0.64). The split is unconditional
+    (2026-09-25: no flag -- the collapse it fixes is confirmed, not a
+    hypothesis), so both must land at 0.64/2=0.32 and both must be
+    trainable -- neither rollout is penalized below the other, but the pair
+    no longer earns 2x a unique question's reward mass."""
+    cands = [
+        {"valid": True, "reject_stage": None, "question": "same question"},
+        {"valid": True, "reject_stage": None, "question": "same question"},
+    ]
+    questions_per_mem = [[{"_prop_k": 0}]]
+    c = [[1]]
+    acc = {(0, 0): [0.8]}
+    prop_gen = _dp((2, 4))
+    stub = _trainer_stub(qprop_n=2)
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, prop_gen, cands, questions_per_mem, c, acc
+    )
+    split_val = (4.0 * 0.8 * 0.2) / 2
+    assert float(vals[0, 3]) == pytest.approx(split_val)
+    assert float(vals[1, 3]) == pytest.approx(split_val)
+    assert cands[0]["proposer_trainable"] is True
+    assert cands[1]["proposer_trainable"] is True
+    assert "duplicate_reward_split:2" in cands[1]["proposer_reward_reason"]
+    assert "duplicate_reward_split:2" in cands[0]["proposer_reward_reason"]
+
+
+def test_qprop_duplicate_reward_split_ignores_distinct_questions():
+    """A candidate that never got a slot for a reason OTHER than being an
+    exact-text duplicate (here: a genuinely distinct question, still capped
+    out under a hypothetical scarce-slot scenario) must not be pulled into
+    someone else's cluster and must keep the plain neutral-fill treatment."""
+    cands = [
+        {"valid": True, "reject_stage": None, "question": "question A"},
+        {"valid": True, "reject_stage": None, "question": "question B"},
+    ]
+    questions_per_mem = [[{"_prop_k": 0}]]
+    c = [[1]]
+    acc = {(0, 0): [0.8]}
+    prop_gen = _dp((2, 4))
+    stub = _trainer_stub(qprop_n=2)
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, prop_gen, cands, questions_per_mem, c, acc
+    )
+    difficulty_k0 = 4.0 * 0.8 * 0.2
+    assert float(vals[0, 3]) == pytest.approx(difficulty_k0)
+    assert float(vals[1, 3]) == pytest.approx(difficulty_k0)
+    assert cands[1]["proposer_trainable"] is False
+    assert cands[1]["proposer_reward_reason"] == "excluded_no_solver_slot"
+
+
+def test_qprop_duplicate_reward_split_scoped_per_dialog_not_cross_dialog():
+    """Identical question text in TWO DIFFERENT dialogs is coincidence, not a
+    wasted-rollout duplicate within one dialog's 16 siblings -- must not be
+    merged into one cluster across dialogs."""
+    cands = [
+        {"valid": True, "reject_stage": None, "question": "same question"},  # dialog 0
+        {"valid": True, "reject_stage": None, "question": "same question"},  # dialog 1
+    ]
+    questions_per_mem = [[{"_prop_k": 0}], [{"_prop_k": 1}]]
+    c = [[1], [1]]
+    acc = {(0, 0): [0.8], (1, 0): [0.6]}
+    prop_gen = _dp((2, 4))
+    stub = _trainer_stub(qprop_n=1)
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, prop_gen, cands, questions_per_mem, c, acc
+    )
+    assert float(vals[0, 3]) == pytest.approx(4.0 * 0.8 * 0.2)
+    assert float(vals[1, 3]) == pytest.approx(4.0 * 0.6 * 0.4)
+    assert "duplicate_reward_split" not in cands[0]["proposer_reward_reason"]
+    assert "duplicate_reward_split" not in cands[1]["proposer_reward_reason"]
+
+
 def _solver_extra(rows):
     return [{"writer_idx": w, "q_idx": q, "judge_pass": j} for w, q, j in rows]
 
@@ -1239,7 +1370,8 @@ def test_llm_judge_module_scores_and_reports_failures(monkeypatch):
                     return type("R", (), {"choices": [_Msg(word)]})()
 
     lj._cache.clear()
-    monkeypatch.setattr("openai.OpenAI", lambda: _Client())
+    monkeypatch.setattr("openai.OpenAI", lambda **kw: _Client())
+    monkeypatch.setattr(lj, "_sleep", lambda seconds: None)  # retries back off; keep the test instant
     out = lj.judge_scores([("q", "yes", "yes"), ("q", "a, b", "a"), ("q", "x", "boom")])
     assert out == [1.0, 0.5, None]
 
@@ -1266,3 +1398,75 @@ def test_qprop_parse_failure_penalty_hits_unterminated_output_not_abstention():
     assert cands[0]["proposer_reward_reason"] == "parse_failure_contract"
     assert float(vals[1, 3]) == pytest.approx(0.0)
     assert float(vals[2, 3]) == pytest.approx(0.0)
+
+
+def test_multihop_no_search_penalty_targets_only_unsearched_invalid_candidates():
+    """2026-09-30: ~60% of multi-hop search-proposer trajectories never searched and
+    then abstained at the same 0.0 as a real attempt. With no_search_penalty set,
+    an invalid multi-hop candidate that received no real <information> result is
+    penalized; abstaining AFTER a real search, other qtypes, and the default 0.0
+    are untouched. A model quoting the literal tag inside its thinking is not a search."""
+    arch = "raw_session_multiturn_search"
+    searched = ('<think>look</think><search>Doug guitar</search>\nuser\n<information>\n'
+                '[{"id": "m3", "fact": "Doug bought a guitar"}]</information>\n'
+                'assistant\n{"question":"","answer":"","evidence_ids":[]}')
+    quoted = ('<think>no <information> block was returned, so abstain</think>'
+              '{"question":"","answer":"","evidence_ids":[]}')
+
+    def cands():
+        return [
+            {"valid": False, "qtype": "multi_hop", "generation_architecture": arch,
+             "selection_stage": "abstained_no_valid_question", "raw_response": quoted},
+            {"valid": False, "qtype": "multi_hop", "generation_architecture": arch,
+             "selection_stage": "abstained_no_valid_question", "raw_response": searched},
+            {"valid": False, "qtype": "single_hop", "generation_architecture": arch,
+             "selection_stage": "abstained_no_valid_question", "raw_response": quoted},
+        ]
+
+    stub = _trainer_stub()
+    stub.qprop_invalid_penalty = 0.0
+    stub.qprop_parse_failure_penalty = -0.3
+    stub.qprop_no_search_penalty = -0.3
+    c = cands()
+    vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(stub, _dp((3, 4)), c, [[]], [[]], {})
+    assert float(vals[0, 3]) == pytest.approx(-0.3)
+    assert c[0]["proposer_reward_reason"] == "multihop_no_search"
+    assert float(vals[1, 3]) == pytest.approx(0.0)
+    assert float(vals[2, 3]) == pytest.approx(0.0)
+    assert metrics["qprop/multihop_no_search_count"] == 1
+
+    stub.qprop_no_search_penalty = 0.0  # default: historical behaviour
+    c = cands()
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(stub, _dp((3, 4)), c, [[]], [[]], {})
+    assert float(vals[0, 3]) == pytest.approx(0.0)
+    assert c[0]["proposer_reward_reason"] != "multihop_no_search"
+
+
+def test_solver_training_metrics_are_split_by_qtype():
+    """2026-09-26: per-qtype training-time solver F1/reward mirror the aggregates."""
+    _, _, metrics = _solver_score(
+        "<search>country</search><answer>Portugal</answer>", "Portugal",
+        qtype="temporal", return_details=True,
+    )
+    assert metrics["memsp/solver_f1_temporal"] == pytest.approx(metrics["memsp/solver_f1_all"])
+    assert metrics["memsp/solver_answer_reward_temporal"] == pytest.approx(
+        metrics["memsp/solver_answer_reward_all"]
+    )
+    assert metrics["memsp/solver_policy_reward_temporal"] == pytest.approx(
+        metrics["memsp/solver_policy_reward_mean"]
+    )
+    assert metrics["memsp/solver_n_temporal"] == 1.0
+
+
+def test_qprop_reward_metrics_are_split_by_qtype():
+    cands = [
+        {"valid": True, "reject_stage": None, "qtype": "temporal"},
+        {"valid": False, "reject_stage": "parse", "qtype": "single_hop"},
+    ]
+    vals, metrics = _qprop_reward(
+        cands, per_cand_scores={0: [0.5]}, slotted_ks=[0], invalid_penalty=-1.0
+    )
+    assert metrics["qprop/reward_mean_temporal"] == pytest.approx(float(vals[0]))
+    assert metrics["qprop/reward_mean_single_hop"] == pytest.approx(float(vals[1]))
+    assert metrics["qprop/reward_mean_trainable_temporal"] == pytest.approx(float(vals[0]))
+    assert metrics["qprop/n_temporal"] == 1.0

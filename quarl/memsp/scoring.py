@@ -176,6 +176,81 @@ def best_token_f1(prediction: str, truths: Iterable[str]) -> float:
     return max((token_f1_lenient(prediction, truth) for truth in truths), default=0.0)
 
 
+def best_span_token_f1(
+    texts: Iterable[str], truth: str, max_span_tokens: int = 14
+) -> float:
+    """Canonical token-F1 of the BEST contiguous window of any text vs ``truth``.
+
+    2026-09-29: a gold-aware oracle span selector, i.e. an UPPER BOUND on what
+    an extractive answerer could score from ``texts``. It is a validation
+    diagnostic only and is never a reward: it knows the gold answer. Used to
+    decompose the validation loss into three headrooms that the headline
+    micro-F1 hides:
+
+    - ``span_oracle_bank``: best window over the whole writer bank. ``1 -
+      this`` is loss that no retriever or solver can recover because the
+      answer wording no longer exists in memory (writer paraphrase/omission).
+    - ``span_oracle_retrieved``: best window over what the solver actually
+      retrieved. ``bank - retrieved`` is retrieval headroom.
+    - ``retrieved - actual`` is answer selection/form headroom.
+
+    Measured on the best 2026-09-28 checkpoint (val F1 0.492): bank oracle
+    0.600, retrieved oracle 0.540 -- the memory content itself capped F1 near
+    0.60 while retrieval cost only ~0.06.
+
+    Same normalisation, set intersection, and precision/recall definitions
+    as ``token_f1`` (windows are lists, so a repeated token in a window still
+    counts against precision exactly as it does there). Windows are bounded
+    by ``max_span_tokens`` because a LoCoMo gold is a short phrase; the bound
+    only removes windows that could not beat a shorter one anyway. Returns
+    0.0 when ``truth`` normalises to nothing or no text shares a token.
+    """
+    truth_tokens = normalize_text(truth).split()
+    if not truth_tokens:
+        return 0.0
+    truth_set = set(truth_tokens)
+    n_truth = len(truth_tokens)
+    best = 0.0
+    for text in texts:
+        tokens = normalize_text(text).split()
+        if not tokens or truth_set.isdisjoint(tokens):
+            continue
+        n = len(tokens)
+        for start in range(n):
+            if tokens[start] not in truth_set:
+                continue
+            window = set()
+            for end in range(start, min(n, start + max_span_tokens)):
+                window.add(tokens[end])
+                common = len(window & truth_set)
+                precision = common / (end - start + 1)
+                recall = common / n_truth
+                f1 = 2.0 * precision * recall / (precision + recall)
+                if f1 > best:
+                    best = f1
+        if best >= 1.0:
+            return 1.0
+    return best
+
+
+def token_recall_in_texts(texts: Iterable[str], truth: str) -> float:
+    """Fraction of the gold's distinct normalised tokens present anywhere in ``texts``.
+
+    Companion diagnostic to ``best_span_token_f1``: a high recall with a low
+    span oracle means the answer tokens survive in memory but scattered
+    across a paraphrase, not as an answerable span.
+    """
+    truth_set = set(normalize_text(truth).split())
+    if not truth_set:
+        return 0.0
+    seen = set()
+    for text in texts:
+        seen.update(normalize_text(text).split())
+        if truth_set <= seen:
+            return 1.0
+    return len(truth_set & seen) / len(truth_set)
+
+
 def best_token_f1_canonical(prediction: str, truths: Iterable[str]) -> float:
     """Reported-metric F1: canonical SQuAD, paper-comparable."""
     return max((token_f1(prediction, truth) for truth in truths), default=0.0)
@@ -199,13 +274,13 @@ def answer_reward_score(
         return best_token_f1(prediction, truths)
     if metric == "exact_match":
         return best_exact_match(prediction, truths)
-    if metric == "llm_judge":
+    if metric in ("llm_judge", "self_judge"):
         # The judge needs the question and is applied in batch by the trainer
         # to the solver training reward only; every other caller (gates,
         # sufficiency checks) keeps the deterministic token-F1 comparator.
         return best_token_f1(prediction, truths)
     raise ValueError(
-        "answer reward metric must be 'token_f1', 'exact_match' or 'llm_judge'; "
+        "answer reward metric must be 'token_f1', 'exact_match', 'llm_judge' or 'self_judge'; "
         f"got {metric!r}"
     )
 

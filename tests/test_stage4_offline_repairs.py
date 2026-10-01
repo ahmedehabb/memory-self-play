@@ -17,15 +17,7 @@ from examples.memsp.audit_stage4_artifacts import (
 from examples.memsp.probe_multihop_raw_session_search import (
     memory_coverage_diagnostics,
 )
-from quarl.memsp.live_proposer import (
-    QTYPE_GENERATION_RULES,
-    allocate_stage4_qtypes,
-    build_proposer_row,
-    candidate_is_explicit_abstention,
-    coverage_target_for_qtype,
-    evidence_label_map,
-    temporal_generation_hints,
-)
+from quarl.memsp.live_proposer import (QTYPE_GENERATION_RULES, allocate_stage4_qtypes, build_proposer_row, candidate_is_explicit_abstention, coverage_target_for_qtype, evidence_label_map)
 from quarl.memsp.multihop_literal import (
     FORMAT_TEMPLATE,
     LITERAL_PLAN_TEMPLATE,
@@ -227,22 +219,6 @@ def test_qtype_allocation_redistributes_scarce_multihop_capacity():
     ) == [5, 5, 5]
 
 
-def test_temporal_hints_anchor_future_periods_and_preserve_approximation():
-    spans = [{
-        "span_id": "s1:1",
-        "timestamp": "3 August 2023",
-        "text": (
-            "Maria: The fundraiser is next week; I started volunteering "
-            "about a year ago."
-        ),
-    }]
-    labels = evidence_label_map(spans)
-
-    hints = temporal_generation_hints(spans, labels)
-
-    assert "the week after 3 August 2023" in hints
-    assert "exact event day is not determined" in hints
-    assert hints.startswith("DERIVED TIME FACTS:")
 
 
 def test_atomic_prompts_name_observed_premise_and_event_identity_failures():
@@ -252,7 +228,7 @@ def test_atomic_prompts_name_observed_premise_and_event_identity_failures():
     assert "not when the speaker shared it" in QTYPE_GENERATION_RULES[
         "temporal"
     ]
-    assert "Never emit the context-free template" in QTYPE_GENERATION_RULES[
+    assert "'What does the shared photo depict?' is never allowed" in QTYPE_GENERATION_RULES[
         "single_hop"
     ]
     assert "quality gate rejects generic caption-description probes" in (
@@ -405,9 +381,9 @@ def test_solver_distinguishes_singular_selection_from_real_aggregation():
     assert "For a SINGULAR question" in rule
     assert "repeated support is corroboration" in rule
     assert "Only aggregate when the wording explicitly requests multiple" in rule
-    assert "shortest answer span" in MemSPRayTrainer.ANSWER_SPAN_RULE
+    assert "complete answer span" in MemSPRayTrainer.ANSWER_SPAN_RULE
     assert "explicitly labeled open_domain" in MemSPRayTrainer.INFERENCE_RULE
-    assert "Boston maps to the United States" in MemSPRayTrainer.INFERENCE_RULE
+    assert "Krakow maps to Poland" in MemSPRayTrainer.INFERENCE_RULE
     assert "PHASE 1 -- RETRIEVE" in MemSPRayTrainer.SOLVER_SEARCH_RULES
     assert "demonstrated reactions" in MemSPRayTrainer.SOLVER_SEARCH_RULES
 
@@ -435,7 +411,9 @@ def test_gate_a_uses_a_compact_general_falsification_contract():
     assert "record/photo is not by itself a changed state" in prompt
     assert "explicit reference back to it" in prompt
     assert "Sampled examples do not prove completeness" in prompt
-    assert "question_type/type_contract metadata" in prompt
+    assert "6. Type contract: binding; violating it is Invalid" in prompt
+    assert "'What does the shared photo depict?' is Invalid" in prompt
+    assert "dating an untimed event by it is Invalid" in prompt
     assert len(prompt.split()) <= 1400
     for named_example in (
         "Nike", "Frank Ocean", "dance studio", "aptitude-test",
@@ -731,36 +709,6 @@ def test_valid_unslotted_proposer_does_not_recycle_gate_a_f1_as_reward():
     assert metrics["qprop/n_scored"] == 0
 
 
-def test_shadow_gate_disagreement_keeps_score_diagnostic_not_training_reward():
-    trainer = object.__new__(MemSPRayTrainer)
-    trainer.qprop_invalid_penalty = 0.0
-    trainer.qprop_coverage_gap_enable = False
-    trainer.qprop_coverage_gap_reward = 0.0
-    trainer.qprop_reward_type = "intermediate_difficulty"
-    trainer.stage4_quota = {}
-    trainer._place_last_token = lambda values, _batch: values
-    candidate = {
-        "valid": True,
-        "qtype": "temporal",
-        "gate_a_shadow_failed": False,
-        "gate_b_shadow_failed": True,
-        "gate_t_shadow_failed": False,
-    }
-
-    rewards, metrics = trainer._compute_qproposer_rewards(
-        None,
-        [candidate],
-        [[{"_prop_k": 0}]],
-        [[1]],
-        {(0, 0): [0.5]},
-    )
-
-    assert rewards.tolist() == [0.0]
-    assert candidate["solver_success_rate"] == 0.5
-    assert candidate["solver_success_rate_source"] == "downstream_memory_diagnostic"
-    assert candidate["proposer_trainable"] is False
-    assert candidate["proposer_reward_reason"] == "excluded_shadow_review:B_full_corpus"
-    assert metrics["qprop/shadow_review_excluded_count"] == 1
 
 
 def test_curriculum_target_miss_is_neutral_not_semantic_rejection():
@@ -1675,15 +1623,14 @@ def test_multihop_acceptance_probe_never_defaults_to_a_template_fallback():
         assert 'row.get("parse_status") == "parsed"' in launcher
         assert "gpt-oss" not in launcher.casefold()
         assert "independent-gate" not in launcher.casefold()
-    # Initial anchor and evidence decisions retain native reasoning. Only a
-    # second pass after an unparseable/truncated trace disables thinking so it
-    # can serialize the already-attempted decision instead of looping again.
+    # 2026-09-29: native reasoning is never disabled, including serialization
+    # retries after an unparseable/truncated trace (standing user rule).
     assert "enable_thinking=True" in probe
     assert "search_serialization_repair_prompt" in probe
     assert "_PLAN_SERIALIZATION_FAILURES" in probe
     assert '"abstention_reason_not_grounded"' in probe
-    assert "enable_thinking=False" in probe
-    assert "enable_thinking=not serialization_only" in probe
+    assert "enable_thinking=False" not in probe
+    assert "enable_thinking=not serialization_only" not in probe
 
 
 def test_live_proposer_runs_multihop_as_one_multiturn_search_trajectory(

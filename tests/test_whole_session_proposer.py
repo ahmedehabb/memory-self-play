@@ -151,60 +151,54 @@ def test_temporal_prompt_demonstrates_shared_natural_date_style():
 
     assert '"answer":"16 December 2022"' in prompt
     assert 'not an ISO/numeric rewrite such as "2022-12-16"' in prompt
-    assert "shortest COMPLETE evidence-grounded phrase or list" in prompt
+    assert "COMPLETE evidence-grounded phrase or list" in prompt
     assert "Match the answer's precision to the evidence" in prompt
     assert "Never invent a day, month, year" in prompt
 
 
-def test_prior_attempt_questions_absent_by_default():
-    """2026-09-03: no diversity-retry hint when nothing precedes this attempt."""
+def test_focus_turns_render_as_labels_and_default_to_any():
+    """2026-09-30: FOCUS TURNS are a preference line in the task message; every
+    turn stays shown and citable exactly as without a focus."""
     prefix, new, memory = _window()
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "temporal", random.Random(0), memory_entries=memory
     )
-    prompt = build_proposer_row(
+    baseline = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
     )["prompt"][1]["content"]
-    assert "ALREADY PROPOSED" not in prompt
-
-
-def test_prior_attempt_questions_shown_without_restricting_citability():
-    """2026-09-03: the diversity-retry hint lists prior questions and asks
-    for something different, but must never narrow what's citable -- every
-    turn stays in the prompt exactly as without the hint (see program.md
-    2026-09-03: a prior draft that narrowed citable evidence for temporal
-    silently broke valid answers; this must never repeat that)."""
-    prefix, new, memory = _window()
-    citable, context, _ = stage4_evidence_pool(
-        prefix, new, "temporal", random.Random(0), memory_entries=memory
-    )
-    baseline_row = build_proposer_row(
+    assert "FOCUS TURNS: (any)" in baseline and "ALREADY PROPOSED" not in baseline
+    focus_ids = [str(sp["span_id"]) for sp in citable[:2]]
+    focused_row = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
+        focus_span_ids=focus_ids,
     )
-    baseline_prompt = baseline_row["prompt"][1]["content"]
-    retry_row = build_proposer_row(
-        "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
-        prior_attempt_questions=["When did Nia return?", "When did Dave move?"],
-    )
-    retry_prompt = retry_row["prompt"][1]["content"]
+    focused = focused_row["prompt"][1]["content"]
+    line = focused.splitlines()[0]
+    assert line.startswith("FOCUS TURNS: [") and line.count("[") == 2
+    assert "ask about a fact stated in those turns" in focused_row["prompt"][0]["content"]
+    # the conversation block is identical: nothing is hidden or restricted
+    assert focused.split("CONVERSATION:")[1] == baseline.split("CONVERSATION:")[1]
 
-    assert "ALREADY PROPOSED THIS ROUND" in retry_prompt
-    assert "When did Nia return?" in retry_prompt
-    assert "When did Dave move?" in retry_prompt
-    # 2026-09-16: the static "choose something different" instruction lives
-    # in the system message (SESSION_STATIC_RULES) -- see its comment in
-    # live_proposer.py.
-    assert "genuinely different fact, time, or relation" in (
-        retry_row["prompt"][0]["content"] + retry_prompt
-    )
-    # every turn shown in the baseline prompt is still shown, unrestricted
-    for turn in new[0]["turns"]:
-        assert turn["text"] in retry_prompt
-    labels = evidence_label_map(citable)
-    for label in labels:
-        assert f"[{label} |" in retry_prompt
-    label_prefix = f"[{next(iter(labels))[0]}"
-    assert baseline_prompt.count(label_prefix) == retry_prompt.count(label_prefix)
+
+def test_assign_focus_windows_deals_distinct_windows_and_rotates():
+    from quarl.memsp.live_proposer import assign_focus_windows, focus_adherence
+    spans = [{"span_id": f"s3:{i}", "text": f"Ana said something long enough number {i} yesterday"
+              if i % 3 else "ok", "timestamp": "1 May 2023"} for i in range(1, 13)]
+    qtypes = ["single_hop", "single_hop", "temporal", "temporal", "multi_hop", "multi_hop"]
+    out = assign_focus_windows(spans, qtypes, random.Random(3))
+    assert len(out) == 6 and all(out)
+    assert out[0] != out[1]                      # sibling single-hop windows differ
+    assert out[2] != out[3]                      # sibling temporal windows differ
+    assert out[4] != out[5] and len(out[4]) == 1 # one current turn per multi-hop slot
+    assert all(len(w) <= 4 for w in out)
+    for w in out[4:]:                            # multi-hop anchors are fact-bearing turns
+        assert spans[int(w[0].split(":")[1]) - 1]["text"] != "ok"
+    # different seeds cut the session at different offsets
+    other = assign_focus_windows(spans, qtypes, random.Random(4))
+    assert set(map(tuple, out[:2])) != set(map(tuple, other[:2])) or out[0] != other[0]
+    assert focus_adherence(["s3:2", "s3:9"], out[0]) in (True, False)
+    assert focus_adherence(["s3:2"], []) is None
+    assert assign_focus_windows([], qtypes, random.Random(0)) == [[] for _ in qtypes]
 
 
 def test_session_prompt_forbids_unsupported_premises_and_photo_wrappers():
@@ -419,3 +413,26 @@ def test_whole_session_qtypes_no_longer_includes_retention():
     a reservoir-recycled label, never a thing WHOLE_SESSION_QTYPES builds
     a pool for."""
     assert set(WHOLE_SESSION_QTYPES) == {"single_hop", "temporal"}
+
+
+def test_temporal_capacity_caps_slots_to_time_bearing_turns():
+    from quarl.memsp.live_proposer import allocate_stage4_qtypes, temporal_capacity
+    spans = [{"span_id": f"s1:{i}", "text": t} for i, t in enumerate([
+        "Mara adopted a greyhound named Pip last Sunday after months of searching",
+        "ok", "Mara's brother moved to Oslo two weeks ago for a new job",
+        "Mara likes rye bread and swims most mornings at the harbor pool",
+    ], 1)]
+    assert temporal_capacity(spans) == 2
+    quota = {"single_hop": 0.3, "multi_hop": 0.3, "temporal": 0.3, "retention": 0.1}
+    sched = allocate_stage4_qtypes(
+        quota, {"single_hop", "temporal", "multi_hop"}, 16, random.Random(0),
+        capacities={"temporal": max(1, temporal_capacity(spans))},
+    )
+    assert sched.count("temporal") == 2 and len(sched) == 16
+    # a session with no regex-visible time keeps exactly one temporal slot
+    sched0 = allocate_stage4_qtypes(
+        quota, {"single_hop", "temporal", "multi_hop"}, 16, random.Random(0),
+        capacities={"temporal": max(1, temporal_capacity(spans[1:2] + spans[3:]))},
+    )
+    assert sched0.count("temporal") == 1
+

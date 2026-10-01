@@ -25,11 +25,6 @@ from examples.memsp.probe_proposer_prompt_ab import (  # noqa: E402
     support_prompt,
 )
 from quarl.memsp.multihop_graph import semantic_node_ablation_views  # noqa: E402
-from quarl.memsp.live_proposer import (  # noqa: E402
-    question_requests_time,
-    temporal_answer_contract_violation,
-    temporal_answer_mechanically_supported,
-)
 from quarl.memsp.question_factory import (  # noqa: E402
     chronological_spans,
     render_search_result_json,
@@ -312,12 +307,6 @@ def apply_gate_outcomes(task: dict) -> None:
         hidden_prediction or "", task["answer"], task["qtype"]
     )
     hidden_exact = strict_text_equal(hidden_prediction or "", task["answer"])
-    temporal_mechanical = (
-        task.get("qtype") == "temporal"
-        and temporal_answer_mechanically_supported(
-            task["answer"], task.get("selected_spans", [])
-        )
-    )
     task["gate_b_verdict"] = b_verdict
     task["gate_b_hidden_prediction"] = hidden_prediction
     task["gate_b_hidden_f1"] = hidden_f1
@@ -326,7 +315,6 @@ def apply_gate_outcomes(task: dict) -> None:
     task["gate_b"] = (
         "fail" if corpus_quality == "invalid"
         else "pass" if b_verdict == "correct"
-        or temporal_mechanical
         or (b_verdict == "incorrect" and hidden_exact)
         else "fail" if b_verdict == "incorrect"
         else "inconclusive"
@@ -334,7 +322,6 @@ def apply_gate_outcomes(task: dict) -> None:
     task["gate_b_reason"] = (
         "corpus_quality_invalid" if corpus_quality == "invalid"
         else "support_correct" if b_verdict == "correct"
-        else "temporal_mechanical_rescue" if temporal_mechanical
         else "hidden_exact_rescue" if b_verdict == "incorrect" and hidden_exact
         else "support_incorrect" if b_verdict == "incorrect"
         else "verifier_contract_inconclusive"
@@ -364,16 +351,6 @@ def apply_gate_outcomes(task: dict) -> None:
         else "pass" if c_verdict == "incorrect"
         else "inconclusive"
     )
-    temporal_violation = (
-        temporal_answer_contract_violation(
-            task["answer"], task.get("selected_spans", [])
-        )
-        if task["qtype"] == "temporal"
-        or question_requests_time(task.get("question", ""))
-        else None
-    )
-    task["gate_t"] = "fail" if temporal_violation is not None else "pass"
-    task["gate_t_reason"] = temporal_violation
 
 
 def write_results(output_dir: Path, tasks: list[dict], summary: dict) -> None:

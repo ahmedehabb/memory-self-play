@@ -39,9 +39,6 @@ from quarl.memsp.live_proposer import (
     evidence_label_map,
     exact_turn_spans,
     parse_candidate_details,
-    proposer_format_contract_violation,
-    question_requests_time,
-    temporal_answer_contract_violation,
 )
 from quarl.memsp.scoring import extract_answer
 from quarl.trainer.ppo.memsp_ray_trainer import (
@@ -126,7 +123,7 @@ def parse_formatted_question(raw: str, task: dict) -> tuple[str, str | None]:
     )
     if parsed is None or evidence_ids != task["selected_evidence_ids"]:
         return "invalid_candidate_contract", None
-    violation = proposer_format_contract_violation(parsed, task["answer"])
+    violation = None
     return (violation, None) if violation else ("parsed", parsed)
 
 
@@ -519,7 +516,7 @@ def main() -> None:
         workers=args.workers,
         max_tokens=min(args.node_max_tokens, args.formatter_max_tokens),
         timeout=args.timeout, seed=args.seed + 1000,
-        enable_thinking=False, temperature=0.0,
+        enable_thinking=True, temperature=0.0,
     ):
         task = candidate_sets[index]
         status, extraction = (
@@ -1018,8 +1015,8 @@ def main() -> None:
         if task.get("gate_a") == "pass":
             apply_graph_gate_mh(task)
         temporal = (
-            temporal_answer_contract_violation(task["answer"], task["selected_spans"])
-            if question_requests_time(task["question"]) else None
+            None
+            if False else None
         )
         task["gate_t"] = "fail" if temporal else "pass"
         task["gate_t_reason"] = temporal

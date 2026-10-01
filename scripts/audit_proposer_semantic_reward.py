@@ -243,7 +243,7 @@ def _call_one(base_urls: list[str], model: str, row: dict, timeout: float, max_t
             extra_body={
                 "top_k": -1,
                 "repetition_penalty": 1.0,
-                "chat_template_kwargs": {"enable_thinking": False},
+                "chat_template_kwargs": {"enable_thinking": True},
             },
         )
         raw = str(response.choices[0].message.content or "")

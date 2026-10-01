@@ -10,8 +10,6 @@ import json
 import re
 import threading
 from collections import Counter
-from datetime import timedelta
-from dateutil import parser as date_parser
 from typing import Dict, List, Tuple
 
 WRITER_OPS_SYSTEM = (
@@ -29,6 +27,13 @@ WRITER_OPS_SYSTEM = (
 # Keeping a margin above every observed valid response lets the JSON grammar
 # force arrays closed before a repetition loop can consume the whole response.
 WRITER_MAX_ADD_OPS = 40
+
+# 2026-09-30: the optional per-entry `event_time` field (2026-09-29) is gone.
+# The writer filled it on 1-8% of entries and training never raised that, so
+# it was schema, cleaning, merge and rendering code for a field the model did
+# not use. WHEN an event happened now belongs inside the fact text itself
+# (WRITER_TIME_RULE below); the environment still attaches the recording date.
+
 WRITER_MAX_UPDATE_OPS = 24
 WRITER_MAX_DELETE_OPS = 8
 
@@ -175,7 +180,61 @@ Use `update_kind:"correction"` only for this exact shape: the speaker states the
 true (a mistake, misremembering, or false premise), never for a state that was genuinely true and
 has since changed -- that is `update_kind:"progression"`, shown in the earlier examples.
 
+EXAMPLE 6 — CONTENT, NOT CONVERSATION
+Input:
+CURRENT BANK STATUS: 0 of 500 tokens already used (0 entries total; 0 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+(empty)
+NEW SESSION(S):
+[Session s905 — 4:00 pm on 3 March, 2023]
+[span_id=s905:1] Rhea: I went to the harbor lantern festival yesterday. The banners all said "Light the Way Home".
+[span_id=s905:2] Ivo: Wow, that sounds amazing! What was the best part?
+[span_id=s905:3] Rhea: Releasing a paper lantern with my sister Mira.
+[span_id=s905:4] Ivo: Thanks for sharing, that's lovely.
+Output:
+{"operations":[{"op":"add","text":"Rhea went to the harbor lantern festival yesterday","source_span_ids":["s905:1"]},{"op":"add","text":"The banners at the harbor lantern festival Rhea attended said 'Light the Way Home'","source_span_ids":["s905:1"]},{"op":"add","text":"The best part of the harbor lantern festival for Rhea was releasing a paper lantern with her sister Mira","source_span_ids":["s905:2","s905:3"]}]}
+Ivo's question and thanks add no entry of their own; the quoted banner text is kept word for word.
+
+EXAMPLE 8 — LONG CHATTY TURN: EVERY TIME PHRASE SURVIVES
+Input:
+CURRENT BANK STATUS: 0 of 500 tokens already used (0 entries total; 0 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+(empty)
+NEW SESSION(S):
+[Session s907 — 2:10 pm on 9 August, 2023]
+[span_id=s907:1] Sanne: Hey Bram! Guess what I did this week - I applied to three nursing programs! Big step. Also, my brother Teun made me this ceramic mug for my 21st birthday ten years ago and I still use it every morning, it reminds me of home. Oh and yesterday I finally ran 10 km without stopping. [shared photo: a photography of a white mug with a blue rim]
+Output:
+{"operations":[{"op":"add","text":"Sanne applied to three nursing programs this week","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne's brother Teun made her a ceramic mug for her 21st birthday ten years ago; she still uses it every morning and it reminds her of home","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne ran 10 km without stopping yesterday","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne shared a photo of a white mug with a blue rim","source_span_ids":["s907:1"]}]}
+"this week", "ten years ago" and "yesterday" are answer-bearing and stay in the facts exactly as said; a later question "How long ago was Sanne's 21st birthday?" is answerable only because "ten years ago" was kept. Never replace them with the session date.
+
+EXAMPLE 9 — A REPEATED MENTION IS NOT AN UPDATE; NEW INFORMATION WITH ITS OWN TIME IS
+Input:
+CURRENT BANK STATUS: 60 of 500 tokens already used (2 entries total; 2 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+[m40] CURRENT: Bram took his kids to a climbing gym last Friday [recorded: 2:10 pm on 9 August, 2023]
+[m41] CURRENT: Bram is training for a half-marathon in October [recorded: 2:10 pm on 9 August, 2023]
+NEW SESSION(S):
+[Session s908 — 11:00 am on 30 September, 2023]
+[span_id=s908:1] Bram: Remember that climbing gym trip with the kids? Still talking about it. Anyway, I finished the half-marathon last Sunday, 1h58!
+Output:
+{"operations":[{"op":"update","id":"m41","update_kind":"progression","text":"Bram finished the half-marathon last Sunday in 1h58","source_span_ids":["s908:1"]}]}
+The climbing trip is only mentioned again, so m40 keeps its original date and gets no operation (re-emitting it as an update would wrongly move "last Friday" to 30 September). The half-marathon result is new information with its own time, so it updates m41 and carries "last Sunday" from this session.
+
+EXAMPLE 10 — A NEW DETAIL ON A KNOWN TOPIC IS A NEW ENTRY, NOT AN APPENDED ONE
+Input:
+CURRENT BANK STATUS: 40 of 500 tokens already used (1 entry total; 1 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+[m12] CURRENT: Wren adopted a greyhound named Pip last Sunday [recorded: 4:00 pm on 3 March, 2024]
+NEW SESSION(S):
+[Session s909 — 6:30 pm on 21 March, 2024]
+[span_id=s909:1] Wren: Pip had her first vet visit yesterday, all healthy. She is terrified of the stairs though, we carry her up every night.
+Output:
+{"operations":[{"op":"add","text":"Wren's greyhound Pip had her first vet visit yesterday and is healthy","source_span_ids":["s909:1"]},{"op":"add","text":"Wren's greyhound Pip is terrified of the stairs; Wren carries her up every night","source_span_ids":["s909:1"]}]}
+Both facts are about Pip, but neither changes what m12 states (the adoption, dated by its own session), so m12 is left alone. Writing an UPDATE of m12 such as "Wren adopted a greyhound named Pip last Sunday; Pip had her first vet visit yesterday" would merge two events under one recording date -- "yesterday" would then read as 2 March instead of 20 March -- and would grow the entry with every later detail. UPDATE only when the SAME fact's value changed (for example, if Wren later says Pip is no longer afraid of the stairs, that updates the stairs entry).
+
 End of fictional examples. Use only the live task data in the user message below."""
+
+
 
 # Keep these short recency reminders in the system message.  They address two
 # observed base-checkpoint failure modes without mixing instructions into the
@@ -209,120 +268,26 @@ WRITER_OPS_DEMO_ASSISTANT = (
 
 
 def writer_ops_messages(
-    task_prompt: str, *, native_thinking: bool = True, system_prompt: str = WRITER_OPS_SYSTEM,
+    task_prompt: str, *, system_prompt: str = WRITER_OPS_SYSTEM,
 ) -> List[dict]:
     """Build one writer chat with examples embedded in the system message.
 
-    ``/no_think`` is Qwen3's own user-prompt mode switch, not a fabricated
-    reasoning prefix or output repair.  It is opt-in so a matched full-self-play
-    arm can test whether native monologues are causing JSON truncation while the
-    solver keeps its normal native reasoning and search behavior.
+    Native thinking is always on (standing user rule): no ``/no_think`` switch exists.
 
-    ``system_prompt`` defaults to the bare WRITER_OPS_SYSTEM (used by
-    writer_review_messages's second-pass review task, which has its own
-    separate WRITER_REVIEW_TEMPLATE). The main write-ops call site
-    (memsp_ray_trainer.py) passes the fuller WRITER_OPS_SYSTEM + static
-    rules instead. Reward details are never model-visible.
+    ``system_prompt`` defaults to the bare WRITER_OPS_SYSTEM. The main
+    write-ops call site (memsp_ray_trainer.py) passes the fuller
+    WRITER_OPS_SYSTEM + static rules instead. Reward details are never
+    model-visible.
     """
     full_system = (
         system_prompt
         + "\n\n" + WRITER_OPS_INCONTEXT_EXAMPLES
         + "\n\n" + _WRITER_ANTI_REPETITION_REMINDER
     )
-    if not native_thinking:
-        full_system += "\n\n/no_think"
     return [
         {"role": "system", "content": full_system},
         {"role": "user", "content": task_prompt},
     ]
-
-
-WRITER_REVIEW_TEMPLATE = """Review the draft memory transaction against the evidence below and emit one COMPLETE REPLACEMENT transaction. The draft is untrusted: it may be truncated, malformed, omit durable facts, lose exact answer-bearing details, use a wrong operation, or cite a wrong span.
-
-Do a literal span-by-span coverage audit before responding. In particular, recover durable facts hidden in short follow-ups (for example, an answer such as "They were awestruck and humbled" must be resolved against the adjacent question), pronouns and demonstratives, question premises, exact list members, names, relationships, reasons, beliefs, quantities, places, and temporal wording. Preserve every truth-conditional qualifier and modality: `most reptiles` must not become `reptiles`; `might`, `considering`, `plans to`, `used to`, and `cannot` must not become completed or unconditional facts. Preserve distinct facts that could answer different questions as distinct atomic operations. A span may be left uncited only when it contains no new durable fact or when its full fact is already represented by the draft or retrieved bank. Do not invent information merely to cite every span.
-
-Keep any correct draft operation. Fix or remove unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank. UPDATE only a displayed id when the old and new complete facts share the identical wording frame and differ solely in a numeric value; record every other progression/correction/refinement as a new ADD so the old dated fact remains independently retrievable. DELETE only a duplicate (exact wording or clear paraphrase) whose complete content survives elsewhere, an explicit retraction, or a redundant entry just folded into a sibling UPDATE via `absorbed_into`. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
-
-CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({bank_entries} entries total). The complete transaction is atomic: if its resulting bank exceeds {budget} tokens, every operation is rejected. Stay within the remaining budget by avoiding redundant facts and omitting facts already completely represented; never sacrifice answer-bearing detail merely to shorten text.
-
-Return the `add`/`update`/`delete` arrays, even when empty. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation.
-
-PARSER DIAGNOSTIC FOR THE DRAFT:
-{diagnostic}
-
-RETRIEVED EXISTING MEMORY WORKING SET:
-{memory}
-
-NEW SESSION(S):
-{sessions}
-
-UNREFERENCED SPANS IN THE DRAFT (audit these; citation is not mandatory when non-durable/already covered):
-{unreferenced_spans}
-
-DRAFT TRANSACTION:
-{draft}
-"""
-
-# 2026-09-16: previously hardcoded the numeric-only UPDATE restriction --
-# a real inconsistency with the main writer path once that restriction was
-# lifted there. That restriction has since been removed entirely, not just
-# defaulted off (see writer_update_guidance_text's docstring), so this
-# legacy review utility now shares the exact same UPDATE guidance text as the
-# main writer path via writer_update_guidance_text. Production training,
-# validation, prefix refresh, and standalone inference do not call this
-# utility; they all use the ordinary one-pass writer distribution.
-WRITER_REVIEW_RULES_TEMPLATE = """Review a draft memory transaction against the live evidence and emit one COMPLETE REPLACEMENT transaction. The draft is untrusted: it may be truncated, malformed, omit durable facts, lose exact answer-bearing details, use a wrong operation, or cite a wrong span.
-
-Perform a literal span-by-span coverage audit. Resolve short follow-ups, pronouns, demonstratives, confirmed question premises, exact list members, names, relationships, reasons, quantities, places, and temporal wording. Preserve qualifiers, modality, negation, and distinct independently answerable facts. Do not invent information merely to cite every span.
-
-Keep correct draft operations. Remove or fix unsupported, duplicate, destructive, wrong-target, or lossy operations. ADD only facts absent from the retrieved bank.
-{update_guidance}
-DELETE only a true duplicate whose content survives elsewhere or an explicit retraction; to consolidate two redundant entries, list an UPDATE of the survivor followed by a DELETE of the other. Every ADD/UPDATE must cite only displayed NEW SESSION span ids that directly support it.
-
-Use the live bank status to remain within budget. Return the `operations` array, even when empty. Every operation must be independently valid against the displayed pre-write bank; never make one operation depend on a sibling. Emit only one compact bare JSON object with exactly the writer schema fields; this is a full replacement, not a patch, critique, ledger, Markdown block, or explanation."""
-
-
-def writer_review_messages(
-    *,
-    memory: str,
-    sessions: str,
-    draft: str,
-    diagnostic: str,
-    unreferenced_spans: List[str],
-    native_thinking: bool = False,
-    budget: int | str = "unknown",
-    bank_tokens: int | str = "unknown",
-    bank_entries: int | str = "unknown",
-) -> List[dict]:
-    """Build the compact second-pass writer coverage/contract review chat.
-
-    The reviewer sees literal raw evidence and the bounded edit working set, but
-    not downstream questions or gold answers.  It therefore cannot leak the
-    evaluation target into memory.  Its output is a complete replacement
-    transaction and remains subject to the exact same fail-closed parser and
-    provenance validation as a first-pass writer output.
-    """
-    task = (
-        f"CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used "
-        f"({bank_entries} entries total). The complete transaction is atomic: "
-        f"if its resulting bank exceeds {budget} tokens, every operation is "
-        "rejected.\n\n"
-        f"PARSER DIAGNOSTIC FOR THE DRAFT:\n{str(diagnostic).strip() or 'unknown'}\n\n"
-        f"RETRIEVED EXISTING MEMORY WORKING SET:\n{memory}\n\n"
-        f"NEW SESSION(S):\n{sessions}\n\n"
-        "UNREFERENCED SPANS IN THE DRAFT:\n"
-        f"{', '.join(map(str, unreferenced_spans)) or '(none)'}\n\n"
-        "DRAFT TRANSACTION:\n"
-        f"{str(draft).strip() or '(empty or truncated)'}\n"
-    )
-    review_rules = WRITER_REVIEW_RULES_TEMPLATE.format(
-        update_guidance=writer_update_guidance_text()
-    )
-    return writer_ops_messages(
-        task,
-        native_thinking=native_thinking,
-        system_prompt=WRITER_OPS_SYSTEM + "\n\n" + review_rules,
-    )
 
 
 def writer_output_contract_text() -> str:
@@ -378,6 +343,14 @@ def writer_output_contract_text() -> str:
     )
 
 
+# memsp.writer_update_state_key (default False): the trainer sets this module
+# flag once at init so every render site shares one wording. True selects the
+# state-key UPDATE wording below (2026-09-29): canonv2 s25 showed a new event
+# folded into a general topic entry by UPDATE ("enriches ... adds detail to"),
+# while arms whose changes discourage ADD had rising writer omissions.
+UPDATE_GUIDANCE_STATE_KEY = False
+
+
 def writer_update_guidance_text() -> str:
     """Render the UPDATE bullet.
 
@@ -395,6 +368,26 @@ def writer_update_guidance_text() -> str:
     history (visible to the solver as a prior state), so a wrong or overly
     bold update still keeps the old answer-bearing fact retrievable.
     """
+    if UPDATE_GUIDANCE_STATE_KEY:
+        return (
+            "- UPDATE changes the value of ONE state key of an existing entry (see STATE/IDENTITY KEY): the\n"
+            "  same person's same attribute or status now has a new value, or the speaker corrects it. The new\n"
+            "  text supersedes the old one and the environment keeps the old value in the entry's history, so\n"
+            "  the old dated state stays answerable. An `update` operation has exactly\n"
+            "  `op,id,update_kind,text,source_span_ids`. Target the id that holds this key -- never a different\n"
+            "  person's, event's, or key's entry. A new event, activity, item, trip, photo, or project on a\n"
+            "  known topic is a NEW fact: ADD it, even when an entry about the same hobby or theme exists\n"
+            "  (Wren's first glassblowing class is an ADD next to her entry about bookbinding, not an UPDATE of\n"
+            "  it; Wren's sailboat going from 'being repaired' to 'back on the water' is an UPDATE). When two\n"
+            "  retrieved entries are partial versions of the same key, UPDATE the survivor with the complete\n"
+            "  fact and DELETE the redundant entry. Both operations must independently target ids from the\n"
+            "  displayed pre-write bank. Never consolidate independently answer-bearing episodes.\n"
+            "- CHOOSING update_kind: use `progression` when the OLD fact was genuinely true and has since\n"
+            "  changed, advanced, or gained detail -- the normal case for any evolving state. Use `correction`\n"
+            "  only when the speaker states the OLD fact was never true at all: a mistake, misremembering, or a\n"
+            "  premise now stated as false -- not merely outdated. When unsure which applies, use `progression`;\n"
+            "  it is the default and the far more common real case."
+        )
     return (
         "- UPDATE enriches, refines, or corrects an existing entry: the fact refers to the SAME entity or\n"
         "  event as the targeted id and its new text supersedes the old one, without needing to differ only\n"
@@ -445,12 +438,23 @@ Rules:
   person, charity, job, hobby, or photo is not the same key. Concurrent roles and activities coexist:
   joining a fire brigade does not replace a job; a new community project does not replace an older
   project; a new photo/event does not refine an older photo/event. ADD those distinct facts.
+- WRITE THE CONTENT, NOT THE CONVERSATION: an entry states what is true in the person's life, in the
+  speaker's own specific words. Never write that a turn happened: not "Odile mentioned knitting",
+  "Tomas described the banners", "Odile asked about the fair", or "Tomas thanked Odile". Write
+  "Odile knits and bakes to stay busy while her wrist heals" and "the banners at the harbor fair
+  Tomas attended said 'Light the Way Home'". Keep the exact names, titles, quoted words,
+  numbers, and phrases a later question would ask for; do not replace them with a summary such as
+  "energetic atmosphere" or "prideful posters". A turn that only asks, thanks, praises, agrees, or
+  reacts adds no entry unless it states or confirms a durable fact, and then the entry states that fact.
 - SELF-CONTAINED: explicitly name the person the fact is ABOUT and avoid unresolved pronouns
   such as he, she, they, it, this, or that. Ignore a turn only when it contains no durable
   information after resolving it against adjacent turns. Short wording, a question mark,
   acknowledgement, encouragement, emotion, advice, or abstract language does NOT by itself make a
   turn disposable: preserve any durable event, relationship, preference, reason, belief, support,
-  intention, or state that it introduces, presupposes, confirms, or clarifies. A question may carry
+  intention, or state that it introduces, presupposes, confirms, or clarifies. A feeling, reaction,
+  realization, or piece of advice about a specific event is answer-bearing too: keep it with its
+  event and the speaker's words ("Ilse carved the heron sculpture with a sense of calm and pride";
+  "after the relay swim Tomas realized pacing matters more than speed"). A question may carry
   a durable premise even when its surface form asks rather than states.
 - PHOTO CAPTIONS ARE NOT IDENTITY EVIDENCE: a `[shared photo: ...]` caption describes only the
   visible image content (an automated description of pixels, nothing more). It does NOT establish
@@ -458,8 +462,8 @@ Rules:
   even present. Extract only what the caption visibly describes (for example, "a photo depicting a
   person doing a squat on gym equipment was shared"); never rewrite it as a fact about the speaker
   ("Marek did a squat at the gym") unless the surrounding dialogue text itself states that.
-- RESOLVE SHORT FOLLOW-UPS: audit adjacent turns together. Replies such as "They were awestruck and
-  humbled", "last week", "the Pacific Northwest", or "charades and a scavenger hunt" are often the
+- RESOLVE SHORT FOLLOW-UPS: audit adjacent turns together. Replies such as "They were thrilled and a
+  bit nervous", "last week", "the Scottish Highlands", or "charades and a scavenger hunt" are often the
   exact answer-bearing detail. Rewrite them as self-contained facts with the speaker/entity/event
   supplied by the neighboring turn, and cite every span directly needed for that resolution.
 - CONFIRMED QUESTION PREMISES: a direct "yes", "yeah", "yep", "exactly", or equivalent answer
@@ -665,24 +669,14 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
         # Raw turns remain in the audit corpus and are never copied into the
         # deployable memory bank. The validated span ids are sufficient to pair
         # a compact fact with its source during offline fidelity evaluation.
-        # Resolve day-precise relative wording against the session that produced
-        # it, before the fact is committed. Doing it here (rather than trusting
-        # the solver to subtract) is what makes the attached timestamp actually
-        # usable -- see resolve_relative_dates_in_fact.
         cited_session_ids = {span_id.split(":", 1)[0] for span_id in cited}
         cited_sessions = [
             session for session in sessions
             if str(session.get("session_id")) in cited_session_ids
         ]
-        # A multi-session ingestion window used to resolve every relative date
-        # against sessions[0] and attach every ingested session to every op.
-        # That silently wrote incorrect dates for facts cited from later
-        # sessions and polluted provenance. Resolve only when the operation's
-        # own citations identify one unambiguous source session.
-        if len(cited_sessions) == 1:
-            clean_text = resolve_relative_dates_in_fact(
-                clean_text, cited_sessions[0].get("timestamp", "")
-            )
+        # The fact is stored exactly as the writer wrote it (2026-09-27: no
+        # post-processing of relative dates); its source session timestamp is
+        # attached and shown to readers as [recorded: ...].
         op["fact"] = clean_text
         op["text"] = clean_text  # legacy transport compatibility
         op["source_sessions"] = [
@@ -693,115 +687,10 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
     return op
 
 
-def canonicalize_relative_date(answer: str, session_timestamp: str) -> str:
-    """Resolve simple conversational relative dates against the source session."""
-    if not answer or not session_timestamp:
-        return answer
-    try:
-        base = date_parser.parse(session_timestamp, fuzzy=True)
-    except (ValueError, TypeError, OverflowError):
-        return answer
-    low = answer.strip().lower()
-    offsets = {"today": 0, "yesterday": -1, "tomorrow": 1, "last week": -7, "next week": 7}
-    days = offsets.get(low)
-    if days is None:
-        m = re.fullmatch(r"(\d+)\s+days?\s+ago", low)
-        if m:
-            days = -int(m.group(1))
-    if days is None:
-        return answer
-    return (base + timedelta(days=days)).date().isoformat()
-
-
 _WEEKDAYS = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
     "friday": 4, "saturday": 5, "sunday": 6,
 }
-
-# Only expressions with an unambiguous day-offset from the session date. "last
-# month"/"last year"/"recently" are deliberately absent: they do not denote a
-# specific day, and inventing one would be worse than leaving the phrase alone.
-_RELATIVE_DAY_RE = re.compile(
-    r"\b(?:(yesterday|today|tomorrow)"
-    r"|(?:the\s+day\s+before\s+yesterday)"
-    r"|(?:(\d+)\s+days?\s+ago)"
-    r"|(?:last\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)))\b(?!\s*\()",
-    re.IGNORECASE,
-)
-
-_RELATIVE_PERIOD_RE = re.compile(
-    r"\b(?:(last\s+(?:month|year|spring|summer|autumn|fall))"
-    r"|(a\s+few\s+years\s+ago))\b(?!\s*\()",
-    re.IGNORECASE,
-)
-
-
-def resolve_relative_dates_in_fact(fact: str, session_timestamp: str) -> str:
-    """Append the absolute date to day-precise relative wording inside a fact.
-
-    The writer contract intentionally tells the model to keep the original time
-    wording ("yesterday", "last Friday") and relies on the session timestamp
-    being attached alongside. Measured on a real validation bank, that is not
-    sufficient: 13.9% of entries (48/345) carried an unresolved relative
-    expression, the solver retrieved them correctly, and then answered with the
-    SESSION date rather than doing the offset arithmetic. Example: entry
-    "Caroline attended an LGBTQ support group yesterday" recorded at 8 May 2023,
-    gold answer 7 May 2023, model answered "8 May 2023". Temporal questions had
-    the worst writer-side loss of any type (57.1% of them unanswerable from the
-    bank).
-
-    This keeps the original wording -- which is genuinely answer-bearing -- and
-    adds the resolved time next to it, so no arithmetic is required downstream.
-    Coarse periods remain coarse: ``last month`` receives a month/year and
-    ``last summer`` a season/year, never an invented day.
-
-    See ANTIPATTERNS.md #7.
-    """
-    if not fact or not session_timestamp:
-        return fact
-    try:
-        base = date_parser.parse(str(session_timestamp), fuzzy=True)
-    except (ValueError, TypeError, OverflowError):
-        return fact
-
-    def _replace(match: "re.Match") -> str:
-        whole = match.group(0)
-        simple, n_days, weekday = match.group(1), match.group(2), match.group(3)
-        if simple:
-            days = {"yesterday": -1, "today": 0, "tomorrow": 1}[simple.lower()]
-        elif n_days:
-            days = -int(n_days)
-        elif weekday:
-            # "last <weekday>" = the most recent strictly-earlier occurrence.
-            delta = (base.weekday() - _WEEKDAYS[weekday.lower()]) % 7
-            days = -(delta or 7)
-        elif "day before yesterday" in whole.lower():
-            days = -2
-        else:
-            return whole
-        resolved = (base + timedelta(days=days)).date()
-        return f"{whole} ({resolved.strftime('%-d %B %Y')})"
-
-    resolved_fact = _RELATIVE_DAY_RE.sub(_replace, fact)
-
-    def _replace_period(match: "re.Match") -> str:
-        period, few_years = match.group(1), match.group(2)
-        if few_years:
-            return f"{few_years} (a few years before {base.year})"
-        label = str(period).lower().removeprefix("last ")
-        if label == "year":
-            anchor = f"in {base.year - 1}"
-        elif label == "month":
-            prior = base.replace(day=1) - timedelta(days=1)
-            anchor = f"in {prior.strftime('%B %Y')}"
-        else:
-            end_month = {"spring": 5, "summer": 8, "autumn": 11, "fall": 11}[label]
-            period_year = base.year if base.month > end_month else base.year - 1
-            canonical_label = "autumn" if label == "fall" else label
-            anchor = f"in {canonical_label} {period_year}"
-        return f"{period} ({anchor})"
-
-    return _RELATIVE_PERIOD_RE.sub(_replace_period, resolved_fact)
 
 OP_RE = re.compile(
     r"^\s*(?:(ADD)\s*:?\s+(.+)|(UPDATE)\s+(\S+)\s*:\s*(.+)|(DELETE)\s+(\S+)\s*)$",
@@ -828,13 +717,14 @@ def normalize_entry(entry: dict) -> dict:
         or entry.get("source_span_ids")
         or entry.get("history")
     ):
-        return with_storage_kind({
+        normalized = {
             "id": entry.get("id"),
             "fact": str(entry.get("fact") or entry.get("text") or "").strip(),
             "source_sessions": list(entry.get("source_sessions") or []),
             "source_span_ids": list(entry.get("source_span_ids") or []),
             "history": list(entry.get("history") or []),
-        })
+        }
+        return with_storage_kind(normalized)
     text = str(entry.get("text", ""))
     sessions = []
     for block in re.findall(r"\[source_sessions\s*:\s*([^\]]*)\]", text, re.I):
@@ -943,8 +833,6 @@ def solver_view(entry: dict) -> str:
     times = [str(s.get("timestamp", "unknown")) for s in e["source_sessions"]]
     suffix = f" [recorded: {'; '.join(dict.fromkeys(times))}]" if times else ""
     current_fact = e["fact"]
-    if len(times) == 1:
-        current_fact = resolve_relative_dates_in_fact(current_fact, times[0])
     current = f"CURRENT: {current_fact}{suffix}".strip()
     history = []
     for version in e.get("history", []):
@@ -953,8 +841,6 @@ def solver_view(entry: dict) -> str:
                  for s in version.get("source_sessions", [])]
         time_text = f" [recorded: {'; '.join(dict.fromkeys(times))}]" if times else ""
         history_fact = str(version.get("fact", ""))
-        if len(times) == 1:
-            history_fact = resolve_relative_dates_in_fact(history_fact, times[0])
         history.append(f"{status}: {history_fact}{time_text}")
     return " | ".join(history + [current])
 
@@ -965,31 +851,32 @@ def writer_view(entry: dict) -> str:
 
 
 def charged_text(entry: dict) -> str:
-    """Exact tokenizer charge: everything answer-bearing plus fixed entry framing."""
-    return solver_view(entry)
+    """Budget charge: only the text the WRITER authored -- the current fact and
+    every retained history version. Never the environment's metadata.
+
+    2026-09-29: this used to be the full ``solver_view`` ("CURRENT: <fact>
+    [recorded: 1:56 pm on 8 May, 2023]" plus "SUPERSEDED: ..." labels). On the
+    best checkpoint's validation banks that framing was 55-59% of the charged
+    tokens, ~23 tokens per entry: the writer paid a fixed tax for every new
+    atomic fact (pushing it toward fewer, bundled entries) and half the budget
+    held boilerplate it never wrote. Status labels and recording dates are
+    provenance attached by the environment (like Memory-R2's timestamp and
+    source-turn ids); they stay in ``solver_view`` for search and reading --
+    dates measurably help retrieval -- but are not charged. History versions
+    remain charged: they are authored text and keep UPDATE's cost honest.
+    """
+    e = normalize_entry(entry)
+    parts = []
+    for version in e.get("history", []):
+        parts.append(str(version.get("fact", "")))
+    parts.append(str(e["fact"]))
+    return "\n".join(part for part in parts if part.strip())
 
 
 def render_memory(entries: List[dict]) -> str:
     if not entries:
         return "(empty)"
     return "\n".join(f"- {writer_view(e)}" for e in entries)
-
-
-def render_writer_review_memory(entries: List[dict]) -> str:
-    """Compact current-state edit view for the writer's second pass.
-
-    The first pass has already inspected full provenance/history. Repeating it
-    beside raw sessions and a draft can exceed the strict 8192-token prompt
-    ceiling, especially after many updates. The reviewer only needs valid ids
-    and current facts to avoid duplicate ADDs and wrong-target UPDATEs; it never
-    performs historical QA from this compact view.
-    """
-    if not entries:
-        return "(empty)"
-    return "\n".join(
-        f"- [{normalize_entry(entry)['id']}] {normalize_entry(entry)['fact']}"
-        for entry in entries
-    )
 
 
 def render_sessions(sessions: List[dict]) -> str:
@@ -1040,20 +927,34 @@ def merge_entry_lineage(old_text: str, new_text: str) -> str:
     return " ".join(pieces)
 
 
-MAX_ENTRY_HISTORY = 1
-# 2026-09-01: history used to append unboundedly -- every UPDATE on the same
-# entry added another version, so an entry updated N times carried N+1
-# renderable states. charged_text == solver_view(entry) (both need full
-# history for correctness on "what was true before" questions), so this
-# directly charged the writer's own budget MORE for UPDATE than the ADD it
-# was meant to replace grew, removing UPDATE's whole incentive to exist.
-# Capping to the single most recent prior state keeps genuine "before the
-# most recent change" answerability (the common case for a temporal/
-# retention question) while making UPDATE's charged cost bounded instead of
-# growing with the entry's own update count -- a real, not just nominal,
-# token saving over repeated ADDs.
+# 2026-09-01 capped history to one prior state (MAX_ENTRY_HISTORY = 1) to bound
+# UPDATE's charged cost. Removed 2026-09-28 (ported from
+# staged_repo_20260924_historyredesign): the cap silently and budget-
+# independently destroyed older versions (N+Y evicted 397 versions / 568 spans).
+# charged_text already prices every stored version, so an UPDATE that would
+# exceed the budget is rejected atomically like an ADD; only the silent
+# destruction is gone.
+def _same_fact_text(a: str, b: str) -> bool:
+    """Mechanical equality of two facts: case, whitespace and trailing punctuation aside."""
+    def _norm(t: str) -> str:
+        return re.sub(r"\s+", " ", str(t or "").strip().lower()).rstrip(".!")
+    return _norm(a) == _norm(b) and bool(_norm(a))
+
+
 def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
     old, new = normalize_entry(old_entry), normalize_entry(new_op)
+    # 2026-09-30 re-assertion guard: an UPDATE whose fact text is unchanged states no
+    # new information -- it merely re-mentions the fact in a later session. Re-stamping
+    # it with the new session moved the event's recorded_at (real case: "took her kids
+    # to a pottery workshop last Friday", said 15 July, re-asserted verbatim on 13
+    # September -> "last Friday" then resolved to the wrong week). Keep the original
+    # dates, record the new spans as extra provenance, push no history.
+    if _same_fact_text(old["fact"], new["fact"]):
+        merged = dict(normalize_entry(old_entry))
+        merged["source_span_ids"] = list(old["source_span_ids"]) + [
+            s for s in new["source_span_ids"] if s not in old["source_span_ids"]
+        ]
+        return merged
     kind = str(new_op.get("update_kind", "progression")).lower()
     if kind not in ("progression", "correction"):
         kind = "progression"
@@ -1065,10 +966,10 @@ def merge_structured_entry(old_entry: dict, new_op: dict) -> dict:
     history = list(old.get("history", []))
     if not history or history[-1] != old_version:
         history.append(old_version)
-    history = history[-MAX_ENTRY_HISTORY:]
-    return {"id": old["id"], "fact": new["fact"],
-            "source_sessions": new["source_sessions"],
-            "source_span_ids": new["source_span_ids"], "history": history}
+    merged = {"id": old["id"], "fact": new["fact"],
+              "source_sessions": new["source_sessions"],
+              "source_span_ids": new["source_span_ids"], "history": history}
+    return merged
 
 
 def history_evicted_span_ids(old_entry: dict, merged_entry: dict) -> set:
@@ -1114,6 +1015,26 @@ _UPDATE_STOP = {
     "with", "now", "new",
 }
 
+_NAME_STOPWORDS = {
+    "i", "the", "a", "an", "in", "on", "at", "she", "he", "they", "it", "her", "his", "their",
+    "this", "that", "these", "those", "since", "after", "before", "when", "while", "during",
+    "last", "next", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september",
+    "october", "november", "december", "dr", "mr", "ms", "mrs", "new", "one", "two", "three",
+    "current", "now", "yes", "no",
+}
+
+
+def _fact_person_names(fact: str) -> set:
+    """Capitalized name tokens in a fact (mechanical; possessives stripped)."""
+    names = set()
+    for token in re.findall(r"\b[A-Z][a-z]+(?:'s)?\b", str(fact or "")):
+        base = token[:-2] if token.endswith("'s") else token
+        if base.lower() not in _NAME_STOPWORDS:
+            names.add(base)
+    return names
+
+
 def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
     """Trust any genuinely new, non-empty UPDATE content.
 
@@ -1154,6 +1075,15 @@ def validate_update(old_entry: dict, new_op: dict) -> Tuple[bool, str]:
         return True, "exact_noop"
     if not new_norm:
         return False, "empty_update_content"
+    # 2026-09-30 wrong-target guard (mechanical): both facts name people and the
+    # name sets are disjoint. Real case: entry about Caroline's support group
+    # UPDATEd with "Melanie plans to swim with the kids", burying Caroline's
+    # fact in history. On two real banks this flagged 4/150 transitions, all
+    # that one wrong target, no false positives. The caller preserves the old
+    # entry and stores the new fact as a separate ADD.
+    old_names, new_names = _fact_person_names(old_fact), _fact_person_names(new_fact)
+    if old_names and new_names and not (old_names & new_names):
+        return False, "subject_mismatch"
     return True, "trusted_content_update"
 
 
@@ -1618,11 +1548,8 @@ def drop_invalid_target_ops(
     could self-correct: ADD cannot trigger this failure mode at all, so a
     transaction that mixes several safe ADDs with one risky UPDATE/DELETE
     put its ENTIRE reward at risk on the single riskiest op, and there was
-    no offsetting reward for a successful one. The writer's own review pass
-    (`WRITER_REVIEW_TEMPLATE`) already shows the model this exact diagnostic
-    and explicitly sanctions "fix or remove" -- so the model was never
-    uninformed, it was rationally avoiding a catastrophic, uncapped
-    downside with no matching upside.
+    no offsetting reward for a successful one -- the model was rationally
+    avoiding a catastrophic, uncapped downside with no matching upside.
 
     This mirrors a precedent already established elsewhere in this same
     file: a near-duplicate ADD is already skipped individually ("partial

@@ -190,7 +190,6 @@ esac
 export ENABLE_GATE_MH=${ENABLE_GATE_MH:-true}
 export GATE_A_HARD_REJECT=${GATE_A_HARD_REJECT:-true}
 export GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-false}
-export GATE_T_HARD_REJECT=${GATE_T_HARD_REJECT:-false}
 export GATE_C_HARD_REJECT=${GATE_C_HARD_REJECT:-false}
 export GATE_AB_JOINT_CONTRADICTION_HARD_REJECT=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT:-false}
 export ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
@@ -221,7 +220,6 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.verification_f1_threshold=0.5 \
     memsp.m7.gate_a_hard_reject=${GATE_A_HARD_REJECT} \
     memsp.m7.gate_b_hard_reject=${GATE_B_HARD_REJECT} \
-    memsp.m7.gate_t_hard_reject=${GATE_T_HARD_REJECT} \
     memsp.m7.gate_c_hard_reject=${GATE_C_HARD_REJECT} \
     memsp.m7.gate_ab_joint_contradiction_hard_reject=${GATE_AB_JOINT_CONTRADICTION_HARD_REJECT} \
     memsp.m7.enable_gate_mh=${ENABLE_GATE_MH} \

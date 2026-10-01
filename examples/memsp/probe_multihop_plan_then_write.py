@@ -33,7 +33,6 @@ from examples.memsp.probe_proposer_prompt_ab import (  # noqa: E402
 )
 from quarl.memsp.live_proposer import (  # noqa: E402
     evidence_label_map,
-    proposer_format_contract_violation,
 )
 from quarl.trainer.ppo.memsp_ray_trainer import strip_leading_think  # noqa: E402
 
@@ -203,7 +202,7 @@ def parse_written_question(raw: str, answer: str) -> tuple[str, str | None]:
     question = obj["question"].strip()
     if not question or answer.lower() in question.lower():
         return "invalid_written_question", None
-    if proposer_format_contract_violation(question, answer) is not None:
+    if None is not None:
         return "written_format_violation", None
     return "parsed", question
 

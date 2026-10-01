@@ -133,6 +133,10 @@ class _MemoryToolBase(BaseTool):
             # Retrieval budgets can be routed by the environment-known
             # question type. This value is never model-controlled.
             "bound_qtype": kwargs.get("bound_qtype"),
+            # 2026-10-01: the multi-hop PROPOSER searches a raw-history
+            # episode (one entry per turn); its recall budget is separate from
+            # the solver's memory-bank topk (proposer_search_topk below).
+            "multihop_proposer_search": bool(kwargs.get("multihop_proposer_search")),
         }
         if _VerlToolResponse is None:
             return instance_id
@@ -245,6 +249,11 @@ class MemorySearchTool(_MemoryToolBase):
     def __init__(self, config: dict, tool_schema: OpenAIFunctionToolSchema):
         super().__init__(config, tool_schema)
         self.topk = int(config.get("topk", 3))
+        # Raw-history search budget for the multi-hop proposer. Measured
+        # offline on validation multi-hop evidence (dense, per-turn index,
+        # query = question): recall@16 0.49 with 20% of questions finding
+        # no evidence turn at all; recall@32 0.61 and 8%. 0 = same as topk.
+        self.proposer_search_topk = int(config.get("proposer_search_topk", 0) or 0)
         self.source_ledger_topk = int(config.get("source_ledger_topk", 0))
         self.topk_by_qtype = {
             str(key): int(value)
@@ -504,6 +513,8 @@ class MemorySearchTool(_MemoryToolBase):
             retrieval_topk = getattr(self, "topk_by_qtype", {}).get(
                 bound_qtype, self.topk
             )
+            if state.get("multihop_proposer_search") and getattr(self, "proposer_search_topk", 0):
+                retrieval_topk = int(self.proposer_search_topk)
             source_ledger_topk = getattr(
                 self, "source_ledger_topk_by_qtype", {}
             ).get(
@@ -556,12 +567,18 @@ class MemorySearchTool(_MemoryToolBase):
                     returned.append({
                         "id": entry_id,
                         "fact": d.get("fact", d.get("contents", d.get("text", ""))),
-                        "timestamps": d.get("timestamps", []),
+                        # 2026-09-29: model-facing key renamed from
+                        # "timestamps": it is the date the fact was SAID
+                        # (session recording time), and the old name read
+                        # like the event time -- the most common temporal
+                        # error is returning it as the event date. The
+                        # memory server's internal field is unchanged.
+                        "recorded_at": d.get("timestamps", []),
                         "history": [
                             {
                                 "fact": h.get("fact", ""),
                                 "status": h.get("status", "superseded"),
-                                "timestamps": [s.get("timestamp", "unknown")
+                                "recorded_at": [s.get("timestamp", "unknown")
                                                for s in h.get("source_sessions", [])],
                             }
                             for h in d.get("history", [])

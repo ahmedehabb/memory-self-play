@@ -135,6 +135,25 @@ def test_search_routes_retrieval_budget_by_bound_qtype():
     assert metrics["source_ledger_topk"] == 0
 
 
+def test_multihop_proposer_search_uses_its_own_recall_budget():
+    """2026-10-01: the proposer's raw-history episode gets proposer_search_topk
+    (recall@16 0.49 vs @32 0.61 on validation multi-hop evidence); solver rows of
+    the same bound_qtype keep the memory-bank topk."""
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice works."}]]])
+    tool.proposer_search_topk = 32
+    tool._instance_dict["request"]["bound_qtype"] = "multi_hop"
+    tool._instance_dict["request"]["multihop_proposer_search"] = True
+    _execute(tool, ["Alice employment"])
+    assert calls[0][1]["topk"] == 32
+
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice works."}]]])
+    tool.proposer_search_topk = 32
+    tool._instance_dict["request"]["bound_qtype"] = "multi_hop"
+    tool._instance_dict["request"]["multihop_proposer_search"] = False
+    _execute(tool, ["Alice employment"])
+    assert calls[0][1]["topk"] == tool.topk
+
+
 def test_first_search_fuses_model_query_with_bound_original_question():
     tool, calls = _tool([[
         [{"id": "m1", "fact": "Maria has friends from church."}],

@@ -5,17 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarl.memsp.live_proposer import (
-    build_proposer_row,
-    evidence_label_map,
-    gate_candidate,
-    candidate_format_violation,
-    proposer_format_contract_violation,
-    question_requests_time,
-    temporal_answer_contract_violation,
-    temporal_answer_mechanically_supported,
-    temporal_answer_is_bare_relative,
-)
+from quarl.memsp.live_proposer import (build_proposer_row, evidence_label_map, gate_candidate)
 from quarl.memsp.question_factory import Factory
 from quarl.trainer.ppo.memsp_ray_trainer import (
     MemSPRayTrainer,
@@ -139,22 +129,6 @@ def test_gate_b_dense_corpus_uses_exact_raw_turn_ids(monkeypatch):
     assert [span["span_id"] for span in oracle] == ["s4:13"]
 
 
-def test_gate_b_rescues_objectively_proven_relative_date():
-    task = {
-        "qtype": "temporal",
-        "question": "When did Audrey buy toys?",
-        "answer": "16 October 2023",
-        "selected_spans": [{
-            "timestamp": "19 October 2023",
-            "text": "Audrey: I bought toys last Monday.",
-        }],
-        "gate_b_support": {"ok": True, "raw": "<answer>Incorrect</answer>"},
-        "gate_b_hidden": {"ok": True, "raw": "<answer>9 October 2023</answer>"},
-        "gate_c_equivalence": {"ok": True, "raw": "<answer>Incorrect</answer>"},
-    }
-    apply_gate_outcomes(task)
-    assert task["gate_b"] == "pass"
-    assert task["gate_b_reason"] == "temporal_mechanical_rescue"
 
 
 def test_gate_b_full_corpus_quality_rejects_ambiguous_aggregation():
@@ -252,225 +226,31 @@ def test_solver_preserves_temporal_granularity_and_ordinal_event_identity():
     assert "An ordinal such as first, second, third, fourth" in full
     assert "later entry that merely mentions the old event does not move" in full
     assert "make an event-time ledger before answering" in full
-    assert "not the entry timestamp" in full
+    # 2026-09-29: recording time is presented as `recorded_at` in search results.
+    assert "not the recorded_at date itself" in full
     assert "use that parenthetical value" not in full
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "a few years ago",
-        "two months ago",
-        "last Friday",
-        "the other day",
-        "this morning",
-    ],
-)
-def test_temporal_gate_rejects_unanchored_relative_answers(answer):
-    assert temporal_answer_is_bare_relative(answer)
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "25 May 2022",
-        "Friday, 25 May 2022",
-        "summer 2019",
-        "growing up",
-        "during childhood",
-        "when he was growing up",
-        "last weekend of April 2023",
-        "last Friday (7 April 2023)",
-    ],
-)
-def test_temporal_gate_accepts_anchored_answers(answer):
-    assert not temporal_answer_is_bare_relative(answer)
 
 
-def test_temporal_gate_rejects_invented_day_for_bare_week_evidence():
-    spans = [{
-        "text": "John: Last week I visited the veterans' hospital.",
-        "timestamp": "3:34 pm on 17 July, 2023",
-    }]
-    assert temporal_answer_contract_violation("10 July 2023", spans) == (
-        "unsupported_day_precision_from_week_period"
-    )
-    assert temporal_answer_contract_violation(
-        "the week before 17 July 2023", spans
-    ) is None
 
 
-def test_temporal_gate_preserves_mechanical_and_coarse_granularity():
-    assert temporal_answer_contract_violation(
-        "28 July 2023",
-        [{"text": "Maria: I got a puppy two weeks ago."}],
-    ) is None
-    assert temporal_answer_contract_violation(
-        "March 2023",
-        [{"text": "John: I attended the convention last month."}],
-    ) is None
-    assert temporal_answer_contract_violation(
-        "the weekend of 15 July 2023",
-        [{"text": "Maria: I went hiking last weekend."}],
-    ) is None
-
-    weekend_span = [{
-        "text": "Maria: I went hiking last weekend.",
-        "timestamp": "7 April 2023",
-    }]
-    assert temporal_answer_contract_violation(
-        "the weekend before 7 April 2023", weekend_span
-    ) is None
-    assert temporal_answer_contract_violation(
-        "the weekend of 1 April 2023", weekend_span
-    ) is None
-    assert temporal_answer_contract_violation(
-        "the weekend of 4 April 2023", weekend_span
-    ) == "incorrect_anchored_weekend"
-    assert temporal_answer_contract_violation(
-        "July 15-16, 2023",
-        [{
-            "text": "Maria: I went hiking last weekend.",
-            "timestamp": "22 July 2023",
-        }],
-    ) == "unsupported_boundary_dates_from_weekend_period"
 
 
-def test_temporal_gate_checks_exact_relative_date_arithmetic():
-    spans = [{
-        "text": "Maria: I got a puppy two weeks ago.",
-        "timestamp": "12:10 am on 11 August, 2023",
-    }]
-    assert temporal_answer_contract_violation("28 July 2023", spans) is None
-    assert temporal_answer_contract_violation("29 July 2023", spans) == (
-        "incorrect_mechanical_relative_date"
-    )
-    assert temporal_answer_mechanically_supported("28 July 2023", spans)
-    assert not temporal_answer_mechanically_supported("29 July 2023", spans)
-
-    last_night = [{
-        "text": "Calvin: I took the Tokyo photo last night.",
-        "timestamp": "16 May 2023",
-    }]
-    assert temporal_answer_contract_violation("15 May 2023", last_night) is None
-    assert temporal_answer_mechanically_supported("15 May 2023", last_night)
-    assert temporal_answer_contract_violation(
-        "14 May 2023", last_night
-    ) == "incorrect_mechanical_relative_date"
 
 
-def test_weekend_form_check_does_not_borrow_an_unrelated_citation_timestamp():
-    spans = [
-        {"text": "Maria: I went hiking last weekend.", "timestamp": ""},
-        {"text": "Dave: I prefer football.", "timestamp": "4 May 2023"},
-    ]
-    assert temporal_answer_contract_violation(
-        "the weekend of 29 April 2023", spans
-    ) is None
-    assert not temporal_answer_mechanically_supported(
-        "the weekend of 29 April 2023", spans
-    )
 
 
-def test_temporal_gate_checks_and_proves_last_year_arithmetic():
-    spans = [{
-        "text": "Maria: Last year I took a solo trip.",
-        "timestamp": "4 May 2023",
-    }]
-    assert temporal_answer_contract_violation("2022", spans) is None
-    assert temporal_answer_contract_violation("2021", spans) == (
-        "incorrect_mechanical_relative_year"
-    )
-    assert temporal_answer_mechanically_supported("2022", spans)
 
 
-def test_temporal_mechanical_year_override_cannot_be_opened_by_extra_citation():
-    spans = [
-        {
-            "text": "Maria: Last year I took a solo trip.",
-            "timestamp": "4 May 2023",
-        },
-        {
-            "text": "Dave: I prefer hiking.",
-            "timestamp": "1 June 2023",
-        },
-    ]
-    assert temporal_answer_mechanically_supported("2022", spans)
-    assert not temporal_answer_mechanically_supported("2019", spans)
-
-    # Two incompatible relative-year anchors are ambiguous, so neither value
-    # receives the positive mechanical override.
-    ambiguous = spans + [{
-        "text": "Ana: Last year I started basketball.",
-        "timestamp": "1 June 2024",
-    }]
-    assert not temporal_answer_mechanically_supported("2022", ambiguous)
-    assert not temporal_answer_mechanically_supported("2023", ambiguous)
 
 
-@pytest.mark.parametrize(
-    "question",
-    [
-        "When did Maria start aerial yoga?",
-        "What activity does Maria use for peace, and when did she start it?",
-        "What year did John graduate?",
-        "How long ago did Maria move?",
-    ],
-)
-def test_temporal_clause_detection_is_independent_of_qtype(question):
-    assert question_requests_time(question)
 
 
-def test_multihop_temporal_clause_cannot_bypass_gate_t():
-    spans = [
-        {
-            "span_id": "s2:1", "session_id": "s2", "source_kind": "current",
-            "timestamp": "12 June 2023", "text": "Maria: Aerial yoga helps me switch off.",
-        },
-        {
-            "span_id": "s1:1", "session_id": "s1", "source_kind": "historical",
-            "timestamp": "17 December 2022", "text": "Maria: I just started aerial yoga.",
-        },
-    ]
-    rec = gate_candidate(
-        Factory(), sessions=[], stream_id="stream",
-        q="When did Maria start the activity that helps her relax?",
-        a="recently", spans=spans, qtype="multi_hop",
-        rng=random.Random(0), skip_dedup=True,
-        gate_t_hard_reject=False,
-        precomputed_gate_a={"passed": True},
-        precomputed_gate_b={"passed": True},
-        precomputed_gate_c={"passed": True},
-    )
-    assert rec["gates"]["T_absolute_answer"]["reason"] == "relative_answer"
-    assert rec["gate_t_shadow_failed"] is True
-    assert rec["eligible_for_role_training"] is False
 
 
-def test_temporal_proposer_receives_objective_granularity_hints():
-    spans = [{
-        "span_id": "s30:1",
-        "session_id": "s30",
-        "source_kind": "current",
-        "timestamp": "12:10 am on 11 August, 2023",
-        "text": "Maria: I got a puppy two weeks ago.",
-    }]
-    prompt = build_proposer_row(
-        "w", "stream", "temporal", spans, 0, context_spans=spans
-    )["prompt"][1]["content"]
-    assert "'two weeks ago' = 28 July 2023" in prompt
-
-    week_span = [{
-        **spans[0],
-        "span_id": "s24:1",
-        "timestamp": "3:34 pm on 17 July, 2023",
-        "text": "John: Last week I visited the veterans' hospital.",
-    }]
-    prompt = build_proposer_row(
-        "w", "stream", "temporal", week_span, 0, context_spans=week_span
-    )["prompt"][1]["content"]
-    assert "the week before 17 July 2023" in prompt
-    assert "no invented event day" in prompt
 
 
 @pytest.mark.parametrize("qtype", ["single_hop", "temporal"])
@@ -515,31 +295,10 @@ def test_atomic_proposer_preserves_modality_and_personalizes_public_facts():
     assert "supports when it was scheduled, not when it happened" in temporal
 
 
-def test_format_gate_rejects_unresolved_template_placeholder():
-    assert proposer_format_contract_violation(
-        "What did [Name] do earlier and later?", "aerial yoga; volunteering"
-    ) == "unresolved_template_placeholder"
 
 
-@pytest.mark.parametrize("answer", ["It", "Unknown", "that thing"])
-def test_format_gate_defers_apparent_placeholder_answers_to_evidence_gate(answer):
-    # ``It``/``Unknown`` can be real titles or names, while the referent of
-    # ``that thing`` depends on cited context. None is a wire-format defect.
-    assert proposer_format_contract_violation(
-        "What title or locally resolved value did Ann state?", answer
-    ) is None
 
 
-def test_format_gate_rejects_prompt_local_excerpt_but_not_real_e3_entity():
-    assert proposer_format_contract_violation(
-        "What did Dave say in the first excerpt?", "Berlin"
-    ) == "forbidden_excerpt_reference"
-    assert proposer_format_contract_violation(
-        "Which road did Dave take?", "E3"
-    ) is None
-    assert proposer_format_contract_violation(
-        "What did [A1] represent?", "football"
-    ) == "forbidden_evidence_label_reference"
 
 
 def test_evidence_label_map_is_salted_deterministic_and_distinct_per_pool():
@@ -558,81 +317,10 @@ def test_evidence_label_map_is_salted_deterministic_and_distinct_per_pool():
         assert label != "E1"
 
 
-def test_format_gate_catches_a_bare_assigned_label_mentioned_in_prose():
-    """The bug this replaces: 'mentioned in E1' was not caught by the old
-    fixed-word regex (it only matched 'evidence E1', 'label E1', etc.).
-    Exact membership against the real per-candidate alphabet catches any
-    surrounding wording, and a real entity that is NOT one of this
-    candidate's labels is left alone."""
-    spans = [{"span_id": "s1:1", "source_kind": "current", "timestamp": "t"}]
-    labels = evidence_label_map(spans)
-    assigned = next(iter(labels))
-    assert proposer_format_contract_violation(
-        f"What was the store concept mentioned in {assigned}?", "a bakery",
-        candidate_labels=labels.keys(),
-    ) == "forbidden_evidence_label_reference"
-    # an unrelated real entity name is never flagged just because some other
-    # pool's alphabet happens to look similar
-    assert proposer_format_contract_violation(
-        "Which road did Dave take?", "E3", candidate_labels=labels.keys(),
-    ) is None
 
 
-@pytest.mark.parametrize(
-    "question",
-    [
-        "What changed in Joan's current session and an earlier conversation?",
-        "Which places did Joan mention across sessions?",
-        "What did Joan discuss in the previous chat?",
-    ],
-)
-def test_format_gate_rejects_pipeline_provenance_language(question):
-    assert proposer_format_contract_violation(
-        question, "coastal town"
-    ) == "forbidden_provenance_reference"
 
 
-def test_format_gate_uses_original_full_prompt_label_namespace():
-    """A cited subset has a different salted label map from the full prompt.
-
-    Gate-time label detection must therefore use the original prompt map, not
-    recompute a fresh salt from only the one span the proposer cited.
-    """
-    full_spans = [
-        {
-            "span_id": "s25:22", "session_id": "s25",
-            "source_kind": "current", "timestamp": "19 August 2022",
-            "text": "Kylie: The photo was taken at a mountain resort.",
-        },
-        {
-            "span_id": "s25:24", "session_id": "s25",
-            "source_kind": "current", "timestamp": "19 August 2022",
-            "text": "Kylie: I was snowboarding there.",
-        },
-    ]
-    original_labels = evidence_label_map(full_spans)
-    leaked_label = next(iter(original_labels))
-    cited_span_id = original_labels[leaked_label]
-    cited_span = next(
-        span for span in full_spans if span["span_id"] == cited_span_id
-    )
-    assert leaked_label not in evidence_label_map([cited_span])
-
-    rec = gate_candidate(
-        Factory(), sessions=[], stream_id="stream",
-        q=f"Where was the photo in [{leaked_label}] taken?",
-        a="a mountain resort", spans=[cited_span], qtype="single_hop",
-        rng=random.Random(0), skip_dedup=True,
-        precomputed_gate_a={"passed": True},
-        precomputed_gate_b={"passed": True},
-        precomputed_gate_c={"passed": True},
-        candidate_labels=original_labels.keys(),
-    )
-    assert rec["valid"] is False
-    assert rec["reject_stage"] == "gate_format"
-    assert rec["gates"]["format"]["reason"] == (
-        "forbidden_evidence_label_reference"
-    )
 
 
 def test_multihop_prompt_requires_real_connection_not_shared_topic_alone():
@@ -682,81 +370,10 @@ def test_gate_a_general_contract_covers_identity_coreference_and_completeness():
     assert "Sampled examples do not prove completeness" in template
 
 
-def test_gate_a_rescues_only_temporal_protocol_inconclusive_with_support():
-    assert _combine_gate_a_verdict(
-        quality_verdict=None,
-        support_verdict="correct",
-        hidden_exact=False,
-        qtype="temporal",
-        temporal_contract_ok=True,
-    ) == "correct"
-    assert _combine_gate_a_verdict(
-        quality_verdict=None,
-        support_verdict="correct",
-        hidden_exact=False,
-        qtype="multi_hop",
-        temporal_contract_ok=True,
-    ) == "inconclusive"
 
 
-def test_gate_a_temporal_explicit_invalid_quality_no_longer_overrides_correct_support():
-    # 2026-09-16: real data kept surfacing new sub-patterns (life-stage vague
-    # answers, calculated relative dates, same-day-timing answers, even
-    # plain directly-stated dates) where the candidate-HIDDEN quality pass
-    # answers "Unknown" -- it has no candidate to anchor its own reasoning
-    # and is measurably less reliable at temporal's non-trivial calendar
-    # inference than the candidate-SHOWN support pass, which independently
-    # re-derives the same evidence with calendar-resolution rules spelled
-    # out in its own prompt. A dedicated false-acceptance audit found zero
-    # bad temporal acceptances across 40 sampled support-verdict passes, so
-    # that pass has earned the trust the hidden quality pass repeatedly
-    # failed to earn for this qtype. This is temporal-only.
-    assert _combine_gate_a_verdict(
-        quality_verdict="invalid",
-        support_verdict="correct",
-        hidden_exact=True,
-        qtype="temporal",
-        temporal_contract_ok=True,
-    ) == "correct"
-    assert _combine_gate_a_verdict(
-        quality_verdict="invalid",
-        support_verdict="correct",
-        hidden_exact=False,
-        qtype="multi_hop",
-        temporal_contract_ok=True,
-    ) == "incorrect"
-    # A genuinely incorrect temporal support verdict still is not rescued --
-    # this only stops Invalid quality from overriding a CORRECT support read.
-    assert _combine_gate_a_verdict(
-        quality_verdict="invalid",
-        support_verdict="incorrect",
-        hidden_exact=False,
-        qtype="temporal",
-        temporal_contract_ok=True,
-    ) == "incorrect"
 
 
-def test_gate_a_temporal_mechanical_proof_rescues_an_explicit_invalid_quality_verdict():
-    # temporal_mechanically_supported is now a redundant-but-still-correct
-    # path given the broader support_verdict=="correct" rescue above; kept
-    # as its own gate since it's a deterministic, non-LLM proof (regex +
-    # date arithmetic) independent of any LLM verdict at all.
-    assert _combine_gate_a_verdict(
-        quality_verdict="invalid",
-        support_verdict="correct",
-        hidden_exact=False,
-        qtype="temporal",
-        temporal_contract_ok=True,
-        temporal_mechanically_supported=True,
-    ) == "correct"
-    assert _combine_gate_a_verdict(
-        quality_verdict="invalid",
-        support_verdict="correct",
-        hidden_exact=False,
-        qtype="multi_hop",
-        temporal_contract_ok=True,
-        temporal_mechanically_supported=True,
-    ) == "incorrect"
 
 
 def test_candidate_support_prompt_resolves_calendar_relations():
@@ -791,28 +408,6 @@ def test_temporal_proposer_prompt_allows_supported_life_stage_granularity():
     assert "do not invent a calendar date" in prompt
 
 
-def test_relative_temporal_gate_can_be_preserved_as_shadow_review():
-    span = {
-        "span_id": "s1:1",
-        "session_id": "s1",
-        "timestamp": "2023-01-01",
-        "text": "Alice: I went there last year.",
-    }
-    rec = gate_candidate(
-        Factory(), sessions=[], stream_id="stream",
-        q="When did Alice go there?", a="last year", spans=[span],
-        qtype="temporal", rng=random.Random(0), skip_dedup=True,
-        gate_t_hard_reject=False,
-        precomputed_gate_a={"passed": True},
-        precomputed_gate_b={"passed": True},
-        precomputed_gate_c={"passed": True},
-    )
-    assert rec["valid"] is True
-    assert rec["gate_t_shadow_failed"] is True
-    assert rec["gate_t_hard_reject_enabled"] is False
-    assert rec["gates"]["T_absolute_answer"]["reason"] == "relative_answer"
-    assert rec["review_required"] is True
-    assert rec["eligible_for_role_training"] is False
 
 
 def test_prefix_exact_operation_dedup_is_structural_and_provenance_safe():
@@ -927,7 +522,6 @@ def test_prefix_refresh_uses_only_normal_policy_generation():
         tokenizer=FakeTokenizer(),
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
-        writer_native_thinking=True,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
@@ -981,7 +575,6 @@ def test_prefix_refresh_does_not_recover_invalid_normal_policy_generation():
         tokenizer=FakeTokenizer(),
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
-        writer_native_thinking=True,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 100,
@@ -1046,7 +639,6 @@ def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
         tokenizer=FakeTokenizer(),
         writer_retrieval_topk=10,
         _writer_dense_retriever=None,
-        writer_native_thinking=False,
         dense_entry_max_tokens=1000,
         global_steps=0,
         _prefix_budget=lambda _session, _stream: 1000,
@@ -1481,44 +1073,8 @@ def test_gate_candidate_excludes_inconclusive_verification_neutrally(stage):
     )
 
 
-@pytest.mark.parametrize(
-    "question",
-    [
-        "What did Tim do in his yoga session?",
-        "What did Jon talk about in a conversation with his mother?",
-        "Where has Dana gone camping?",
-        "What do Jon and Gina both have in common?",
-    ],
-)
-def test_format_gate_keeps_legitimate_session_and_conversation_words(question):
-    assert proposer_format_contract_violation(question, "answer") is None
 
 
-@pytest.mark.parametrize(
-    "q,a,qtype",
-    [
-        ("Where has Dana gone camping?", "lake, forest", "multi_hop"),
-        ("What changed in Ann's current session?", "x", "single_hop"),
-        ("What did [Name] say?", "x", "single_hop"),
-        ("When did Alice create her garden?", "12 June 2022", "temporal"),
-    ],
-)
-def test_prefilter_agrees_with_gate_candidate_format_stage(q, a, qtype):
-    """The trainer skips policy verification for exactly the candidates that
-    gate_candidate would reject at gate_format, so the two must never differ."""
-    spans = [{"span_id": "s1:1", "session_id": "s1", "source_kind": "current",
-              "timestamp": "5:51 pm on 12 June, 2022",
-              "text": "Alice: I recently created a garden by the lake and forest."}]
-    reason = candidate_format_violation(q, a, spans)
-    rec = gate_candidate(
-        Factory(), sessions=[], stream_id="s", q=q, a=a, spans=spans, qtype=qtype,
-        rng=random.Random(0), skip_dedup=True,
-        precomputed_gate_a={"passed": True}, precomputed_gate_b={"passed": True},
-        precomputed_gate_c={"passed": True},
-    )
-    assert (reason is not None) == (rec["reject_stage"] == "gate_format")
-    if reason is not None:
-        assert rec["gates"]["format"]["reason"] == reason
 
 
 @pytest.mark.parametrize(
@@ -1605,13 +1161,14 @@ def _staged_verification_fixture():
     return parsed, table
 
 
-def _run_gate_candidates(parsed, a, b, c, mh):
+def _run_gate_candidates(parsed, a, b, c, mh, gate_b_hard_reject=True, gate_c_hard_reject=True):
     out = {}
     for k, spec in parsed.items():
         rec = gate_candidate(
             Factory(), spec["sessions"], spec["stream_id"], spec["q"], spec["a"],
             spec["spans"], spec["qtype"], spec["rng"], skip_dedup=True,
             enable_gate_mh=True,
+            gate_b_hard_reject=gate_b_hard_reject, gate_c_hard_reject=gate_c_hard_reject,
             precomputed_gate_a=a.get(k), precomputed_gate_b=b.get(k),
             precomputed_gate_c=c.get(k), precomputed_gate_mh=mh.get(k),
         )
@@ -1637,6 +1194,7 @@ def test_staged_gate_verification_matches_full_pass_with_less_work():
     stub = SimpleNamespace(
         qprop_enable_solver_verification=True, qprop_gate_a_hard_reject=True,
         qprop_enable_gate_mh=True, _solver_verify_gates_abc=None,
+        qprop_gate_b_hard_reject=True, qprop_gate_c_hard_reject=True,
     )
     stub._solver_verify_gates_abc = lambda subset, timing, labels=None, prior_a=None: fake_abc(
         stub, subset, timing, labels, prior_a
@@ -1665,6 +1223,42 @@ def test_staged_gate_verification_matches_full_pass_with_less_work():
             n += len(subset) * len(labels or {"a", "b", "c"})
         return n
     assert episodes(calls) < episodes(full_calls)
+
+
+def test_shadow_only_gates_b_and_c_are_not_computed():
+    """2026-09-30: a gate runs only when it can reject. With gate_b/c_hard_reject
+    false (every arm so far) B/C were one solver rollout per survivor each and
+    no decision ever read them."""
+    parsed, table = _staged_verification_fixture()
+    calls = []
+
+    def fake_abc(subset, timing, labels=None, prior_a=None):
+        calls.append(set(labels or ()))
+        a = {k: dict(table[k][0]) for k in subset} if "a" in labels else {}
+        mh = {k: dict(table[k][1]) for k in subset
+              if "mh" in labels and table[k][1] is not None
+              and subset[k]["qtype"] == "multi_hop"}
+        return a, {}, {}, mh
+
+    stub = SimpleNamespace(
+        qprop_enable_solver_verification=True, qprop_gate_a_hard_reject=True,
+        qprop_enable_gate_mh=True, qprop_gate_b_hard_reject=False,
+        qprop_gate_c_hard_reject=False, _solver_verify_gates_abc=fake_abc,
+    )
+    gate_a, gate_b, gate_c, gate_mh = MemSPRayTrainer._solver_verify_gates_staged.__get__(stub)(parsed, {})
+    assert calls == [{"a"}, {"mh"}] and gate_b == {} and gate_c == {}
+    assert set(gate_a) == set(parsed)
+    # gate_candidate still resolves every candidate without B/C results, with the
+    # same A/MH outcomes as when B/C were computed in shadow.
+    outcome = _run_gate_candidates(parsed, gate_a, gate_b, gate_c, gate_mh,
+                                   gate_b_hard_reject=False, gate_c_hard_reject=False)
+    assert outcome[0][1] == "gate_A" and outcome[1][1] == "gate_MH"
+    assert outcome[2][0] is True and outcome[4][0] is True
+
+    stub.qprop_gate_b_hard_reject = True
+    calls.clear()
+    MemSPRayTrainer._solver_verify_gates_staged.__get__(stub)(parsed, {})
+    assert calls == [{"a"}, {"mh"}, {"b"}]
 
 
 def test_verify_pass_label_restriction_builds_only_requested_episodes():
@@ -1721,3 +1315,14 @@ def test_verify_pass_label_restriction_builds_only_requested_episodes():
     assert {x for batch in seen for x in batch} <= {"b", "c"} and seen
     # The A/B agreement figure is computed from the earlier A verdict.
     assert "gate_ab_prediction_f1" in b2[0] and "gate_ab_prediction_f1" in a[0]
+
+
+def test_candidate_support_prompt_rejects_audited_false_accept_patterns():
+    """2026-09-26 QA audit: patterns the support pass had marked Correct."""
+    prompt = MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE.format(
+        information_json="[]", question="When did it happen?", candidate_answer="last week",
+    )
+    assert "a bare relative time ('last Friday', 'next month'" in prompt
+    assert "a recording date given as the date of an event" in prompt
+    assert "repeats another" in prompt
+    assert "rests only on a [shared photo: ...] caption" in prompt

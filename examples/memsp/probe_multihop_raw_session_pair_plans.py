@@ -43,9 +43,6 @@ from quarl.memsp.live_proposer import (  # noqa: E402
     evidence_label_map,
     exact_turn_spans,
     parse_candidate_details,
-    proposer_format_contract_violation,
-    question_requests_time,
-    temporal_answer_contract_violation,
 )
 from quarl.memsp.multihop_literal import (  # noqa: E402
     configure_raw_session_dense_retriever,
@@ -149,7 +146,7 @@ def parse_formatted_question(raw: str, task: dict) -> tuple[str, str | None]:
     )
     if q is None or evidence_ids != task["selected_evidence_ids"]:
         return "invalid_candidate_contract", None
-    violation = proposer_format_contract_violation(q, task["answer"])
+    violation = None
     if violation is not None:
         return violation, None
     return "parsed", q
@@ -443,7 +440,7 @@ def main() -> None:
             retry_requests, base_url=args.base_url, model=args.model,
             workers=args.workers, max_tokens=stage_token_caps["formatter"],
             timeout=args.timeout, seed=args.seed + 1000 + retry,
-            enable_thinking=False,
+            enable_thinking=True,
         ):
             status, searches = parse_search_plan(
                 result.get("raw", ""), window_tasks[index]["current_spans"]
@@ -582,7 +579,7 @@ def main() -> None:
                 ),
                 timeout=args.timeout,
                 seed=args.seed + retry + (10000 if serialization_only else 0),
-                enable_thinking=not serialization_only,
+                enable_thinking=True,  # never disabled, even on serialization retries (user rule)
             ):
                 status, plan = parse_plan(
                     result.get("raw", ""), tasks[index]["spans"],
@@ -792,7 +789,7 @@ def main() -> None:
                     args.seed + 100 + retry
                     + (10000 if serialization_only else 0)
                 ),
-                enable_thinking=not serialization_only,
+                enable_thinking=True,  # never disabled, even on serialization retries (user rule)
             ):
                 status, plan = parse_plan(
                     result.get("raw", ""), refined_tasks[index]["spans"],
@@ -1414,10 +1411,8 @@ def main() -> None:
             else:
                 apply_gate_mh(task)
         temporal_violation = (
-            temporal_answer_contract_violation(
-                task["answer"], task["selected_spans"]
-            )
-            if question_requests_time(task["question"])
+            None
+            if False
             else None
         )
         task["gate_t"] = "fail" if temporal_violation else "pass"

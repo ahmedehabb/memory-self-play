@@ -62,11 +62,13 @@ def load_locomo(path: Path):
             for t in conv[f"session_{k}"] or []:
                 text = t.get("text") or ""
                 if t.get("blip_caption"):
-                    text = (
-                        f"{text} [shared photo: {t['blip_caption']} -- depicts only what is "
-                        "described; who sent it and who/what is pictured are NOT established "
-                        "by this caption alone, only by the dialogue text]"
-                    ).strip()
+                    # 2026-09-30: caption only. The 130-char epistemic disclaimer
+                    # that used to follow it was 18% of all training turn text
+                    # (1,226 photo turns), polluted the multi-hop search index,
+                    # and validation/test rows never carried it. The rule itself
+                    # lives once in the role prompts (stage2_prompts PHOTO
+                    # CAPTIONS ARE NOT IDENTITY EVIDENCE; live_proposer).
+                    text = f"{text} [shared photo: {t['blip_caption']}]".strip()
                 turns.append({"speaker": t["speaker"], "text": text})
             if turns:
                 sessions.append({

@@ -31,7 +31,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from quarl.memsp.stage2_prompts import (  # noqa: E402
     WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE,
-    canonicalize_relative_date, charged_text,
+    charged_text,
     render_memory, render_sessions, retrieve_entries_multiquery, session_turn_queries,
     validate_memory_state, writer_ops_messages, writer_output_contract_text,
     writer_update_guidance_text,
@@ -245,7 +245,7 @@ def main():
 
             def pack(q, kind):
                 source_session = sessions[q["session_idx"]]
-                answer = canonicalize_relative_date(q["a"], source_session.get("timestamp", ""))
+                answer = q["a"]
                 return {"q": q["q"], "a": answer, "qtype": q.get("qtype", ""),
                         "kind": kind, "src_session": q["session_idx"],
                         "distance": (k + j - 1) - q["session_idx"]}
@@ -262,7 +262,6 @@ def main():
                 "data_source": "memsp_stage2",
                 "prompt": writer_ops_messages(
                     prompt_user,
-                    native_thinking=True,
                     system_prompt=system_prompt,
                 ),
                 "ability": "memory-maintenance",

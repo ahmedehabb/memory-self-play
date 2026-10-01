@@ -51,7 +51,6 @@ from quarl.memsp.live_proposer import (  # noqa: E402
     evidence_label_map,
     exact_turn_spans,
     parse_candidate_details,
-    proposer_format_contract_violation,
 )
 from quarl.memsp.scoring import extract_answer  # noqa: E402
 from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
@@ -326,7 +325,7 @@ def parse_decision(
         return "no_current_citation", {}
     if not any(span.get("source_kind") == "historical" for span in selected):
         return "no_historical_citation", {}
-    violation = proposer_format_contract_violation(q, a)
+    violation = None
     if violation is not None:
         return violation, {}
     return "parsed", {
@@ -494,7 +493,7 @@ def main() -> None:
         search_requests, base_url=args.base_url, model=args.model,
         workers=args.workers, max_tokens=args.max_tokens,
         timeout=args.timeout, seed=args.seed,
-        enable_thinking=False,
+        enable_thinking=True,
     ):
         tasks[index][label] = result
 

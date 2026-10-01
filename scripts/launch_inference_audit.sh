@@ -33,7 +33,7 @@ set -e
 
 # Always summarize durable partial artifacts. A completed audit contains all
 # three sections; on failure this still identifies the last role/stage reached.
-RUN_DIR="${OUTPUT_ROOT:-$SCRIPT_DIR/../outputs}/$RUN_NAME"
+RUN_DIR="${SSP_OUTPUT_ROOT:-${OUTPUT_ROOT:-$SCRIPT_DIR/../outputs}}/$RUN_NAME"
 python "$SCRIPT_DIR/report_inference_audit.py" "$RUN_DIR" \
     --output "$RUN_DIR/inference_audit_summary.json" || true
 exit "$status"

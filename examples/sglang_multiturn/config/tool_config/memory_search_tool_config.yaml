@@ -7,6 +7,7 @@ tools:
       # Independently ranked omission-ledger quota. It has no effect when the
       # bank contains only learned semantic writer entries.
       source_ledger_topk: 0
+      proposer_search_topk: 0  # 2026-10-01: multi-hop proposer raw-history recall budget (0 = topk)
       # Optional environment-routed budgets. Keys are bound qtypes from the
       # dataset row, never model input. Empty maps preserve the global values.
       topk_by_qtype: {}

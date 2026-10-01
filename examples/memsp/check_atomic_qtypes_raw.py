@@ -31,7 +31,6 @@ from quarl.memsp.live_proposer import (  # noqa: E402
     evidence_label_map,
     exact_turn_spans,
     parse_candidate_details,
-    proposer_format_contract_violation,
     stage4_evidence_pool,
 )
 from examples.memsp.selfplay_gate_utils import (  # noqa: E402
@@ -98,7 +97,7 @@ def run_one(base_url: str, model: str, prefix: list, new: list,
     rec["question"], rec["answer"] = q, a
     selected = [span_by_id[span_id] for span_id in evidence_ids]
 
-    format_violation = proposer_format_contract_violation(q, a)
+    format_violation = None
     if format_violation:
         rec["stage"] = f"reject_format_{format_violation}"
         rec["valid"] = False

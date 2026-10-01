@@ -173,7 +173,7 @@ Apply these general tests in order:
 4. Necessity. Removing either citation must make its requested value unknown. Reject paraphrases,
    arbitrary chronology, parallel facts without a precise bounded category, independent details,
    and prerequisites already entailed by a later result.
-5. Fidelity. Copy minimal complete support clauses and the shortest contiguous substring that fills
+5. Fidelity. Copy the complete, never-truncated contiguous substring that fills
    each slot. The question supplies subject, scope, and role. Preserve modality, negation, object
    identity, modifiers, quantities, recipients, purposes, determiners, and qualifiers needed for
    truth. Keep `a`, `an`, or `the` when part of a name/title, quantity/type, or grammar; never strip
@@ -1186,8 +1186,8 @@ For a repaired plan return exactly:
 "shared_scope":"concrete semantic category, entity, or relation",
 "historical_support_quote":"verbatim complete clause or locally coreferential two-sentence excerpt",
 "current_support_quote":"verbatim complete clause or locally coreferential two-sentence excerpt",
-"historical_answer_component":"shortest complete contiguous verbatim value",
-"current_answer_component":"shortest complete contiguous verbatim value"}}
+"historical_answer_component":"complete contiguous verbatim value",
+"current_answer_component":"complete contiguous verbatim value"}}
 
 Each component preserves exactly the wording needed for the requested value. A one-word entity,
 count, duration, category member, or state is valid when the question supplies its subject and

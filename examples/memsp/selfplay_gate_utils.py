@@ -181,30 +181,10 @@ def apply_gate_a(task: dict) -> None:
         hidden_prediction, [task["answer"]]
     )
     hidden_exact = strict_text_equal(hidden_prediction, task["answer"])
-
-    from quarl.memsp.live_proposer import (
-        temporal_answer_contract_violation,
-        temporal_answer_mechanically_supported,
-    )
-
-    temporal_contract_ok = (
-        task.get("qtype") == "temporal"
-        and temporal_answer_contract_violation(
-            task["answer"], task.get("selected_spans", [])
-        ) is None
-    )
     verdict = _combine_gate_a_verdict(
         quality_verdict=quality_verdict,
         support_verdict=support_verdict,
         hidden_exact=hidden_exact,
-        qtype=str(task.get("qtype", "")),
-        temporal_contract_ok=temporal_contract_ok,
-        temporal_mechanically_supported=(
-            task.get("qtype") == "temporal"
-            and temporal_answer_mechanically_supported(
-                task["answer"], task.get("selected_spans", [])
-            )
-        ),
     )
     combined = (
         "pass" if verdict == "correct"

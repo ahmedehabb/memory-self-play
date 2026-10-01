@@ -27,7 +27,6 @@ from quarl.memsp.multihop_search_proposer import (
     build_multihop_search_row,
 )
 from quarl.memsp.batching import resolve_role_optimizer_steps
-from quarl.memsp.stage2_prompts import resolve_relative_dates_in_fact
 from quarl.worker.fsdp_worker import maybe_pause_scheduler_step, role_update_minibatch_size
 
 
@@ -249,79 +248,16 @@ def test_token_bleu_applies_brevity_penalty():
 # #7 writer must not store unresolved relative time
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize(
-    "fact,timestamp,expected",
-    [
-        (
-            "Caroline attended an LGBTQ support group yesterday",
-            "1:56 pm on 8 May, 2023",
-            "Caroline attended an LGBTQ support group yesterday (7 May 2023)",
-        ),
-        (
-            "Melanie made a plate today",
-            "1:33 pm on 25 August, 2023",
-            "Melanie made a plate today (25 August 2023)",
-        ),
-        (
-            "Sam ran a race 3 days ago",
-            "4:33 pm on 12 July, 2023",
-            "Sam ran a race 3 days ago (9 July 2023)",
-        ),
-    ],
-)
-def test_relative_dates_are_resolved_against_the_session(fact, timestamp, expected):
-    assert resolve_relative_dates_in_fact(fact, timestamp) == expected
 
 
-def test_last_weekday_resolves_to_the_most_recent_earlier_occurrence():
-    # 27 June 2023 is a Tuesday; "last Friday" is 23 June 2023.
-    out = resolve_relative_dates_in_fact("Caroline went last Friday", "27 June, 2023")
-    assert out == "Caroline went last Friday (23 June 2023)"
 
 
-def test_last_weekday_on_the_same_weekday_goes_back_a_full_week():
-    # 27 June 2023 is a Tuesday; "last Tuesday" must be 20 June, not 27 June.
-    out = resolve_relative_dates_in_fact("Sam went last Tuesday", "27 June, 2023")
-    assert out == "Sam went last Tuesday (20 June 2023)"
 
 
-@pytest.mark.parametrize(
-    ("fact", "expected"),
-    [
-        (
-            "Melanie shared a painting she painted last year",
-            "Melanie shared a painting she painted last year (in 2022)",
-        ),
-        (
-            "Evan started lifting weights last month",
-            "Evan started lifting weights last month (in April 2023)",
-        ),
-        (
-            "Deborah took her last photo with Karlie last summer",
-            "Deborah took her last photo with Karlie last summer (in summer 2022)",
-        ),
-        (
-            "Deborah's mother passed away a few years ago",
-            "Deborah's mother passed away a few years ago (a few years before 2023)",
-        ),
-    ],
-)
-def test_coarse_relative_periods_are_anchored_without_inventing_a_day(fact, expected):
-    assert resolve_relative_dates_in_fact(fact, "8 May, 2023") == expected
 
 
-def test_unresolvable_recently_is_left_alone():
-    fact = "Sam went hiking recently"
-    assert resolve_relative_dates_in_fact(fact, "8 May, 2023") == fact
 
 
-def test_relative_resolution_is_safe_without_a_timestamp():
-    assert resolve_relative_dates_in_fact("Sam went yesterday", "") == "Sam went yesterday"
-    assert resolve_relative_dates_in_fact("", "8 May, 2023") == ""
-    assert (
-        resolve_relative_dates_in_fact("Sam went yesterday", "not a date")
-        == "Sam went yesterday"
-    )
 
 
 # --------------------------------------------------------------------------
@@ -436,14 +372,23 @@ def test_multihop_live_task_self_selects_current_fact_and_requires_minimal_pair(
     # multihop_search_proposer.py. Check the combined system+live-task text.
     live_task = row["prompt"][-1]["content"]
     full = row["prompt"][0]["content"] + live_task
-    assert "no id is pre-assigned" in full
+    # 2026-09-30 (user-requested): each slot now gets an ASSIGNED CURRENT TURN as a
+    # soft preference in the task message (assign_focus_windows rotates it across
+    # sibling slots); "(any)" when none. Still no contract: nothing is rejected
+    # for citing another current id, and the model still names its id in thinking.
     assert live_task.startswith("CURRENT SESSION:\n")
+    assert live_task.rstrip().endswith("ASSIGNED CURRENT TURN: (any)")
+    anchored = build_multihop_search_row(
+        "window", "stream", 0, "[c1 | timestamp=t] Dana: camped by a lake", "episode",
+        anchor_label="c1",
+    )["prompt"][-1]["content"]
+    assert anchored.rstrip().endswith("ASSIGNED CURRENT TURN: [c1]")
+    assert "use the nearest current turn that does" in row["prompt"][0]["content"]
     assert "Reminder:" not in live_task
     assert "Reminder: after a brief think, your first action" in row["prompt"][0]["content"]
     assert "choose exactly ONE concrete, answer-bearing fact" not in live_task
-    assert "Choose a turn that states a specific fact" in row["prompt"][0]["content"]
     assert "assigned fact is" not in full
-    assert "name it in your thinking" in full
+    assert "name it in your thinking" in full or "Name the exact current id you are using in your thinking" in full
     # 2026-09-21 (user): thinking mode is always ON; nothing turns it off and the
     # in-context examples show real pre-search and post-search thinking.
     assert "/no_think" not in row["prompt"][0]["content"]

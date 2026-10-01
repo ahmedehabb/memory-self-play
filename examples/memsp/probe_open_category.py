@@ -50,7 +50,7 @@ def call_chat(base_url: str, model: str, messages: list[dict], *, max_tokens: in
             max_tokens=max_tokens, seed=seed,
             extra_body={
                 "top_k": -1, "repetition_penalty": 1.0,
-                "chat_template_kwargs": {"enable_thinking": False},
+                "chat_template_kwargs": {"enable_thinking": True},
             },
         )
         content = str(response.choices[0].message.content or "")

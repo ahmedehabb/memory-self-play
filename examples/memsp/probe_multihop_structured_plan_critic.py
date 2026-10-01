@@ -22,8 +22,6 @@ sys.path.insert(0, str(REPO))
 from examples.memsp.probe_proposer_prompt_ab import call_chat, stable_seed  # noqa: E402
 from quarl.memsp.live_proposer import (  # noqa: E402
     evidence_label_map,
-    question_requests_time,
-    temporal_answer_contract_violation,
 )
 from quarl.trainer.ppo.memsp_ray_trainer import strip_leading_think  # noqa: E402
 
@@ -165,10 +163,8 @@ def main() -> None:
         task["structured_critic"] = verdict
         task["structured_critic_reason"] = reason
         temporal_violation = (
-            temporal_answer_contract_violation(
-                task["answer"], task["selected_spans"]
-            )
-            if question_requests_time(task["question"])
+            None
+            if False
             else None
         )
         task["gate_t"] = "fail" if temporal_violation else "pass"

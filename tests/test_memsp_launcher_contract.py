@@ -127,6 +127,51 @@ def test_writer_temperature_is_independent_from_proposer_temperature():
     assert "WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-0.3}" in ladder
 
 
+def test_difficulty_success_threshold_is_launch_controlled_and_legacy_by_default():
+    """2026-09-29: the proposer difficulty reward's per-branch success
+    threshold must be reachable from the launcher and default to the legacy
+    mean-F1 behaviour so no in-flight arm changes."""
+    train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    assert (
+        "QPROP_DIFFICULTY_SUCCESS_THRESHOLD=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD:-0.0}"
+        in train_launcher
+    )
+    assert (
+        "memsp.m7.difficulty_success_threshold=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD}"
+        in train_launcher
+    )
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    assert "difficulty_success_threshold: 0.0" in config
+
+
+def test_answer_form_gate_and_clause_answers_are_launch_controlled():
+    """2026-09-29: the temporal answer-form hard reject and the single-hop
+    clause-answer prompt variant are opt-in per arm and off by default."""
+    real = REAL_TRAINING_LAUNCHER.read_text(encoding="utf-8")
+    assert (
+        "${ANSWER_FORM_HARD_REJECT_QTYPES:+memsp.m7.answer_form_hard_reject_qtypes="
+        "${ANSWER_FORM_HARD_REJECT_QTYPES}}" in real
+    )
+    assert 'memsp.m7.single_hop_clause_answers="${PROPOSER_CLAUSE_ANSWERS:-false}"' in real
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    assert "answer_form_hard_reject_qtypes: []" in config
+    assert "single_hop_clause_answers: false" in config
+
+
+def test_sampling_truncation_and_validation_solver_temperature_are_launch_controlled():
+    """2026-09-29: top_p/top_k for sampled generation and the validation solver
+    temperature are launcher knobs whose defaults keep the historical behaviour."""
+    train = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    assert "ROLLOUT_TOP_P=${ROLLOUT_TOP_P:-1.0}" in train
+    assert "ROLLOUT_TOP_K=${ROLLOUT_TOP_K:--1}" in train
+    assert "actor_rollout_ref.rollout.top_p=${ROLLOUT_TOP_P}" in train
+    assert "actor_rollout_ref.rollout.top_k=${ROLLOUT_TOP_K}" in train
+    assert "VALIDATION_SOLVER_TEMPERATURE=${VALIDATION_SOLVER_TEMPERATURE:-0.0}" in train
+    assert "memsp.validation_solver_temperature=${VALIDATION_SOLVER_TEMPERATURE}" in train
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    assert "validation_solver_temperature: 0.0" in config
+
+
 def test_prefix_refresh_has_no_review_or_recovery_knob():
     """Prefix candidates must come from the ordinary one-pass writer policy."""
     train_launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
@@ -146,8 +191,10 @@ def test_fresh_writer_runs_keep_native_thinking_explicitly_enabled():
         encoding="utf-8"
     )
 
-    assert "WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}" in train_launcher
-    assert "writer_native_thinking: true" in config
+    # 2026-09-29: the switch is removed entirely; thinking is always on and no
+    # launcher, config key or prompt builder can append /no_think.
+    assert "WRITER_NATIVE_THINKING" not in train_launcher
+    assert "writer_native_thinking:" not in config
 
 
 def test_standalone_writer_tools_use_system_data_split_without_schema_forcing():
@@ -189,10 +236,10 @@ def test_real_training_preserves_per_attempt_ray_crash_evidence():
     # socket path (107-byte limit); the run name is preserved separately in
     # RAY_DIAGNOSTIC_DIR.
     assert "RAY_TMPDIR=${TMPDIR:-/tmp}/sr$$" in launcher
-    assert "RAY_DIAGNOSTIC_DIR=$CANONICAL_REPO/outputs/ray_diagnostics/$RUN_NAME" in launcher
+    assert "RAY_DIAGNOSTIC_DIR=${SSP_OUTPUT_ROOT:-$CANONICAL_REPO/outputs}/ray_diagnostics/$RUN_NAME" in launcher
     assert "unset RAY_ADDRESS" in launcher
     assert 'cp -a "$ray_session/logs" "$ray_target/"' in launcher
-    assert "ALLOCATION_LOCK_ROOT=$CANONICAL_REPO/outputs/hourly_monitor/allocation_locks" in launcher
+    assert "ALLOCATION_LOCK_ROOT=${SSP_OUTPUT_ROOT:-$CANONICAL_REPO/outputs}/hourly_monitor/allocation_locks" in launcher
     assert 'ALLOCATION_LOCK=$ALLOCATION_LOCK_ROOT/$SLURM_JOB_ID.lockdir' in launcher
     assert 'if ! mkdir "$ALLOCATION_LOCK"' in launcher
     assert 'rmdir "$ALLOCATION_LOCK"' in launcher

@@ -45,7 +45,7 @@ SERVICE_LOG=${TMPDIR:-/tmp}/${RUN_NAME}_memory_server.log
 # 2026-08-30 real-training attempt fail in ray.init() itself. /tmp is
 # node-local, so the PID alone is already unique -- no need for RUN_NAME.
 RAY_TMPDIR=${TMPDIR:-/tmp}/sr$$
-RAY_DIAGNOSTIC_DIR=$CANONICAL_REPO/outputs/ray_diagnostics/$RUN_NAME
+RAY_DIAGNOSTIC_DIR=${SSP_OUTPUT_ROOT:-$CANONICAL_REPO/outputs}/ray_diagnostics/$RUN_NAME
 export RAY_TMPDIR
 unset RAY_ADDRESS
 mkdir -p "$RAY_TMPDIR"
@@ -85,7 +85,7 @@ if [[ -z "${SLURM_JOB_ID:-}" || ! "$SLURM_JOB_ID" =~ ^[0-9]+$ ]]; then
     echo "FATAL: launch_real_training.sh requires a numeric SLURM_JOB_ID" >&2
     exit 2
 fi
-ALLOCATION_LOCK_ROOT=$CANONICAL_REPO/outputs/hourly_monitor/allocation_locks
+ALLOCATION_LOCK_ROOT=${SSP_OUTPUT_ROOT:-$CANONICAL_REPO/outputs}/hourly_monitor/allocation_locks
 ALLOCATION_LOCK=$ALLOCATION_LOCK_ROOT/$SLURM_JOB_ID.lockdir
 mkdir -p "$ALLOCATION_LOCK_ROOT"
 if ! mkdir "$ALLOCATION_LOCK"; then
@@ -155,7 +155,7 @@ http_ok "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" || {
 
 export REPO_OVERRIDE=$STAGED_REPO
 export DATA_REPO_OVERRIDE=$CANONICAL_REPO
-export OUTPUT_ROOT=$CANONICAL_REPO/outputs
+export OUTPUT_ROOT=${SSP_OUTPUT_ROOT:-$CANONICAL_REPO/outputs}
 export ACTOR_PATH
 export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
@@ -174,6 +174,11 @@ export EXPERIMENT_NAME=${RUN_NAME#train_}
 export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/locomo_train_conv30_43_hist25.parquet}
 export SESSIONS_PARQUET=${SESSIONS_PARQUET:-$CANONICAL_REPO/data/streams/locomo_sessions_with_hist25.parquet}
 export VAL_FILE=${VAL_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_val.parquet}
+# Held-out test pass on the final in-memory model (no checkpoint needed).
+# OFF by default: enable only for the final, validation-selected configuration,
+# e.g. FINAL_TEST_FILE=$CANONICAL_REPO/data/streams/locomo_6test_conv41_42_44_47_48_50.parquet
+# (the six LoCoMo conversations used by neither training nor validation).
+export FINAL_TEST_FILE=${FINAL_TEST_FILE:-}
 export MEMORY_SERVER_URL=http://${NODE_HOST}:${MEMORY_PORT}
 export SEARCH_IP=$NODE_HOST
 export TOTAL_STEPS=${TOTAL_STEPS:-20}
@@ -234,8 +239,9 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.enable_solver_verification=true \
     memsp.m7.verification_f1_threshold=0.5 \
     memsp.m7.gate_a_hard_reject=true \
-    memsp.m7.gate_b_hard_reject=false \
-    memsp.m7.gate_t_hard_reject=false \
+    ${ANSWER_FORM_HARD_REJECT_QTYPES:+memsp.m7.answer_form_hard_reject_qtypes=${ANSWER_FORM_HARD_REJECT_QTYPES}} \
+    memsp.m7.single_hop_clause_answers="${PROPOSER_CLAUSE_ANSWERS:-false}" \
+    memsp.m7.gate_b_hard_reject="${GATE_B_HARD_REJECT:-false}" \
     memsp.m7.gate_c_hard_reject=false \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-true}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
@@ -243,7 +249,8 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \
     memsp.gates.same_step_semantic_dedup="${GATE_D_SAME_STEP_SEMANTIC_DEDUP:-false}" \
     memsp.validation_max_batches="${VALIDATION_MAX_BATCHES:-999}" \
-    memsp.validation_evidence_mode="${VALIDATION_EVIDENCE_MODE:-writer_search}"
+    memsp.validation_evidence_mode="${VALIDATION_EVIDENCE_MODE:-writer_search}" \
+    "memsp.final_test_files=[${FINAL_TEST_FILE}]"
 status=$?
 set -e
 echo "REAL_TRAINING_RESULT status=$status run=$RUN_NAME staged_repo=$STAGED_REPO"

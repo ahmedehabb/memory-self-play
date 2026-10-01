@@ -74,7 +74,7 @@ def roll_stream(client, model, stream_id, sessions, budget_cfg, max_tokens, toke
             r = client.chat.completions.create(
                 model=model,
                 messages=writer_ops_messages(
-                    prompt, native_thinking=True, system_prompt=system_prompt,
+                    prompt, system_prompt=system_prompt,
                 ),
                 temperature=0.0, max_tokens=max_tokens,
             )

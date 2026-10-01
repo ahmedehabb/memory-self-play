@@ -27,7 +27,6 @@ from typing import Iterable, Iterator
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from quarl.memsp.live_proposer import proposer_format_contract_violation  # noqa: E402
 
 
 INFORMATION_RE = re.compile(r"<information>\s*(.*?)\s*</information>", re.S)
@@ -165,7 +164,7 @@ def proposer_audit(run_dir: Path) -> tuple[dict, list[dict]]:
             if not question or not answer or len(source_spans) < 2:
                 protocol_violation = "not_parseable_or_under_cited"
             else:
-                protocol_violation = proposer_format_contract_violation(question, answer)
+                protocol_violation = None
             multi_protocol["generated"] += 1
             if protocol_violation is None:
                 multi_protocol["protocol_eligible"] += 1

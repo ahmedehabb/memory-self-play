@@ -30,8 +30,6 @@ from quarl.memsp.live_proposer import (
     candidate_is_explicit_abstention,
     evidence_label_map,
     parse_candidate_details,
-    proposer_format_contract_violation,
-    temporal_answer_contract_violation,
 )
 from quarl.memsp.scoring import normalize_text, token_f1_lenient
 
@@ -266,11 +264,11 @@ def summarize(args: argparse.Namespace) -> None:
         span_by_id = {str(span["span_id"]): span for span in evidence}
         cited = [span_by_id[span_id] for span_id in cited_ids if span_id in span_by_id]
         temporal_violation = (
-            temporal_answer_contract_violation(answer, cited)
+            None
             if question and pool["qtype"] == "temporal" else None
         )
         format_violation = (
-            proposer_format_contract_violation(question, answer)
+            None
             if question else None
         )
         evidence_text = " ".join(str(span.get("text") or "") for span in cited)

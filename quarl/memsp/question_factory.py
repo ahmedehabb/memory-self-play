@@ -200,7 +200,7 @@ def render_search_result_json(
             item = {
                 "id": f"m{i + 1}",
                 "fact": sp["text"],
-                "timestamps": [sp.get("timestamp", "unknown")],
+                "recorded_at": [sp.get("timestamp", "unknown")],
                 "history": [],
             }
             if include_provenance:

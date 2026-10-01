@@ -61,8 +61,17 @@ _LEADING_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.IGNORECASE | re.
 
 
 def strip_leading_think(text: str) -> str:
-    """Drop an optional native-thinking prefix before structured parsing."""
-    return _LEADING_THINK_RE.sub("", str(text or "")).strip()
+    """Drop an optional native-thinking prefix before structured parsing.
+
+    Qwen3's template leaves the model to open ``<think>`` itself; Qwen3.5-architecture
+    templates (e.g. Qwen3.8-27B) pre-fill ``<think>\n`` in the generation prompt, so the
+    completion starts INSIDE the think block and only contains the closing tag.
+    """
+    text = str(text or "")
+    close = text.find("</think>")
+    if close != -1 and text.rfind("<think>", 0, close) == -1:
+        text = text[close + len("</think>"):]
+    return _LEADING_THINK_RE.sub("", text).strip()
 
 
 def memory_call(base_url, endpoint, payload, timeout=60):
@@ -140,13 +149,26 @@ def load_locomo(path, limit):
 class Runner:
     def __init__(self, base_url, model, api_key="none", timeout=120, tokenizer=None, memory_url=None,
                  writer_dense_retriever=None, writer_temperature=0.8,
-                 writer_native_thinking=True):
+                 solver_temperature=0.0, top_p=1.0, top_k=-1, chat_template_kwargs=None,
+                 writer_max_tokens=6144, solver_max_tokens=6144, final_answer_max_tokens=4096):
         self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=2)
         self.model = model
         self.tokenizer = tokenizer
         self.memory_url = memory_url
         self.writer_temperature = float(writer_temperature)
-        self.writer_native_thinking = bool(writer_native_thinking)
+        # Solver sampling. Default 0.0 keeps the historical greedy behavior; production
+        # validation now samples (memsp.validation_solver_temperature, rollout top_p/top_k).
+        self.solver_temperature = float(solver_temperature)
+        self.sampling_extra = {"top_p": float(top_p)}
+        extra = {}
+        if int(top_k) > 0:
+            extra["top_k"] = int(top_k)
+        if chat_template_kwargs:
+            extra["chat_template_kwargs"] = dict(chat_template_kwargs)
+        self.extra_body = extra or None
+        self.writer_max_tokens = int(writer_max_tokens)
+        self.solver_max_tokens = int(solver_max_tokens)
+        self.final_answer_max_tokens = int(final_answer_max_tokens)
         # 2026-09-01: default None keeps the writer's own working-set
         # retrieval on BM25 (unchanged); pass a WriterMemoryDenseRetriever
         # (see quarl/memsp/stage2_prompts.py) to A/B it against dense.
@@ -164,6 +186,7 @@ class Runner:
             model=self.model,
             messages=messages,
             temperature=temperature, max_tokens=max_tokens,
+            **self.sampling_extra, extra_body=self.extra_body,
         )
         return r.choices[0].message.content.strip()
 
@@ -245,14 +268,15 @@ class Runner:
                 draft_raw = self.chat_messages(
                     writer_ops_messages(
                         prompt,
-                        native_thinking=self.writer_native_thinking,
                         system_prompt=system_prompt,
                     ),
                     temperature=self.writer_temperature,
-                    max_tokens=6144,
+                    max_tokens=self.writer_max_tokens,
                 )
-            except Exception:
+            except Exception as exc:
                 audit["generation_failures"] += 1
+                if audit["generation_failures"] <= 3:  # never fail silently
+                    print(f"[writer generation failure] {type(exc).__name__}: {exc}"[:600], flush=True)
                 continue
             draft = strip_leading_think(draft_raw)
             draft_ops, draft_diagnostics = parse_and_validate_writer_operations(
@@ -357,12 +381,10 @@ class Runner:
             + MemSPRayTrainer.SOLVER_FIXED_MEMORY_RULES + "\n\n"
             + SOLVER_FIXED_INCONTEXT_EXAMPLE
         )
-        if qtype == "temporal":
-            system += "\n\n/no_think"
         try:
             out = self.chat(system, SOLVER_TEMPLATE.format(
                                 memory=memory_text, question=typed_question),
-                            temperature=0.0, max_tokens=4096)
+                            temperature=self.solver_temperature, max_tokens=4096)
         except Exception:
             return ""
         out = strip_leading_think(out)
@@ -399,8 +421,9 @@ class Runner:
         for round_index in range(max_rounds):
             try:
                 r = self.client.chat.completions.create(
-                    model=self.model, messages=messages, temperature=0.0, max_tokens=6144,
-                    stop=["</search>"],
+                    model=self.model, messages=messages, temperature=self.solver_temperature,
+                    max_tokens=self.solver_max_tokens, stop=["</search>"],
+                    **self.sampling_extra, extra_body=self.extra_body,
                 )
             except Exception:
                 return ""
@@ -495,7 +518,8 @@ class Runner:
         messages.append({"role": "user", "content": "Now give your final answer inside <answer> and </answer>."})
         try:
             r = self.client.chat.completions.create(
-                model=self.model, messages=messages, temperature=0.0, max_tokens=4096,
+                model=self.model, messages=messages, temperature=self.solver_temperature,
+                max_tokens=self.final_answer_max_tokens, **self.sampling_extra, extra_body=self.extra_body,
             )
             out = strip_leading_think(r.choices[0].message.content or "")
         except Exception:
@@ -541,9 +565,6 @@ def main():
     p.add_argument("--writer-retrieval-embedding-device", default="cpu")
     p.add_argument("--writer-temperature", type=float, default=0.8,
                    help="match memsp.writer_temperature used by trainable/prefix writer samples")
-    p.add_argument("--no-writer-native-thinking", action="store_false",
-                   dest="writer_native_thinking",
-                   help="match memsp.writer_native_thinking=false when evaluating that arm")
     p.add_argument("--search-topk", type=int, default=8,
                    help="hits returned per search; default matches TOOL_TOPK in training")
     p.add_argument("--max-search-rounds", type=int, default=3,
@@ -573,6 +594,17 @@ def main():
                    help="memories above this word count are solved via the <search> loop (M6.4)")
     p.add_argument("--max-questions", type=int, default=0, help="max QA per conversation")
     p.add_argument("--workers", type=int, default=16)
+    p.add_argument("--solver-temperature", type=float, default=0.0,
+                   help="solver sampling temperature (production validation: 0.6)")
+    p.add_argument("--top-p", type=float, default=1.0, help="top_p for writer and solver (production: 0.95)")
+    p.add_argument("--top-k", type=int, default=-1, help="top_k for writer and solver (production: 20)")
+    p.add_argument("--no-model-match", dest="model_match", action="store_false",
+                   help="skip the policy-as-judge match (score offline with scripts/judge_validation_offline.py)")
+    p.add_argument("--chat-template-kwargs", default="",
+                   help='JSON dict passed as chat_template_kwargs, e.g. {"reasoning_effort": "medium"} (Qwen3.8)')
+    p.add_argument("--writer-max-tokens", type=int, default=6144)
+    p.add_argument("--solver-max-tokens", type=int, default=6144, help="per search round")
+    p.add_argument("--final-answer-max-tokens", type=int, default=4096)
     p.add_argument("--tag", default="run")
     p.add_argument("--out-dir", default=str(REPO / "outputs/eval"))
     args = p.parse_args()
@@ -598,7 +630,10 @@ def main():
     runner = Runner(args.base_url, args.model, tokenizer=tokenizer, memory_url=args.memory_url,
                      writer_dense_retriever=writer_dense_retriever,
                      writer_temperature=args.writer_temperature,
-                     writer_native_thinking=args.writer_native_thinking)
+                     solver_temperature=args.solver_temperature, top_p=args.top_p, top_k=args.top_k,
+                     chat_template_kwargs=json.loads(args.chat_template_kwargs) if args.chat_template_kwargs else None,
+                     writer_max_tokens=args.writer_max_tokens, solver_max_tokens=args.solver_max_tokens,
+                     final_answer_max_tokens=args.final_answer_max_tokens)
     judge = Runner(args.judge_url or args.base_url, args.judge_model or args.model)
 
     if args.benchmark == "longmemeval":
@@ -651,7 +686,7 @@ def main():
             else:
                 pred = runner.solve(memory_text, q["question"], qtype=qtype)
             em, f1 = em_f1(pred, q["answer"])
-            mm = judge.model_match(q["question"], q["answer"], pred) if em == 0 else True
+            mm = (judge.model_match(q["question"], q["answer"], pred) if em == 0 else True) if args.model_match else None
             return {"conv_id": conv["conv_id"], "category": q["category"], "question": q["question"],
                     "gold": str(q["answer"]), "pred": pred, "em": em, "f1": f1, "match": bool(mm),
                     "mem_words": mem_words}
@@ -677,14 +712,14 @@ def main():
         rs = by_cat[cat]
         em = sum(r["em"] for r in rs) / len(rs)
         f1 = sum(r["f1"] for r in rs) / len(rs)
-        mm = sum(r["match"] for r in rs) / len(rs)
+        mm = sum(bool(r["match"]) for r in rs) / len(rs)
         summary[cat_names.get(cat, cat)] = {"n": len(rs), "em": round(em, 4), "f1": round(f1, 4), "match": round(mm, 4)}
         print(f"{str(cat_names.get(cat, cat)):<14}{len(rs):<7}{em:<8.3f}{f1:<8.3f}{mm:.3f}")
     overall = {
         "n": len(results),
         "em": round(sum(r["em"] for r in results) / max(1, len(results)), 4),
         "f1": round(sum(r["f1"] for r in results) / max(1, len(results)), 4),
-        "match": round(sum(r["match"] for r in results) / max(1, len(results)), 4),
+        "match": round(sum(bool(r["match"]) for r in results) / max(1, len(results)), 4),
         "mem_words_mean": round(sum(r["mem_words"] for r in results) / max(1, len(results)), 1),
     }
     print("overall:", overall)

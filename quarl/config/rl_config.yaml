@@ -113,11 +113,15 @@ memsp:
   # Training-only answer reward. `exact_match` is standard normalized EM and
   # is an explicit sparse-reward ablation; neither option changes canonical
   # validation token-F1 or the token-F1 gate comparator.
-  answer_reward_metric: token_f1  # token_f1 | exact_match | llm_judge (OPENAI_API_KEY; solver train reward only)
+  answer_reward_metric: token_f1  # token_f1 | exact_match | llm_judge (OPENAI_API_KEY; experiment only) | self_judge (policy grades its own answer; solver train reward only)
+  answer_reward_f1_blend: 0.0  # llm_judge/self_judge only: reward = (1-w)*judge + w*token_f1 (2026-09-30)
+  self_judge_votes: 1  # self_judge only: sampled verdicts averaged per answer (2026-09-30)
+  writer_grounding_self_judge: false  # writer sufficiency probe graded by the policy judge instead of token F1 (2026-09-30)
   # Independent scopes: ladder training may stop after session N while
   # validation rebuilds the complete conversation. Null means no cutoff.
   training_session_cutoff: null
   validation_session_cutoff: null
+  final_test_files: []  # held-out test streams evaluated once on the final model (test/* metrics)
   # A contract-valid writer receives mean downstream solver F1 minus
   # mu*tokens/budget. Contract-invalid output receives writer_invalid_penalty
   # instead: it must not inherit high F1 from old facts already in the cached
@@ -178,6 +182,10 @@ memsp:
   # in-run reservoir follows the same empirical-solvability contract.
   writer_hidden_replay_path: null
   writer_hidden_replay_max_per_dialog: 0
+  # 2026-09-30: coverage probes -- one policy-written recall question per sampled
+  # new-session turn, joined to the writer's question set (quarl/memsp/coverage_probe.py).
+  # The writer is otherwise scored only on the proposer's few difficulty-picked questions.
+  coverage_probes_per_dialog: 0
   writer_adv_estimator: grpo
   # Legacy writer reward = (1-w)*post-write solver token-F1 + w*post-write
   # grounded-memory sufficiency, averaged uniformly across represented types.
@@ -200,13 +208,12 @@ memsp:
   # These terms are small relative to answer quality and never rescue an
   # invalid transaction; they close the positive-reward duplicate-growth path.
   writer_exact_duplicate_penalty: 0.1
-  # Hard upper bound on ALL handcrafted writer-quality charges in one
-  # response (exact duplicates + semantic update warnings + bad references).
+  # Hard upper bound on the mechanical writer-quality charges in one
+  # response (exact duplicates + bad references).
   # The budget itself remains a hard total-state constraint; this only
   # prevents a long operation list from producing a multi-point reward
   # penalty.
   writer_quality_penalty_cap: 0.1
-  writer_semantic_warning_penalty: 0.05
   # 2026-09-08: charges an op that drop_invalid_provenance_ops/
   # drop_invalid_target_ops salvaged out of the transaction (an invented
   # source_span_id or a wrong-target UPDATE/DELETE id) instead of letting
@@ -214,15 +221,17 @@ memsp:
   # reward -- identical to one never attempted -- so the writer has no
   # gradient against hallucinating a reference, only protection from the old
   # catastrophic all-or-nothing penalty for doing it.
+  # 2026-09-29: validation solver sampling temperature (0 = greedy, the old hard-coded behaviour).
+  # Greedy Qwen3 thinking loops; >0 samples with actor_rollout_ref.rollout.top_p/top_k.
+  validation_solver_temperature: 0.0
+  validation_writer_temperature: 0.0  # 0 = greedy val writer (degenerates in thinking mode); set to writer_temperature to validate the sampled policy
+  writer_update_state_key: false  # UPDATE = new value of ONE state key; new event on a known topic = ADD
+  solver_commit_rule: false  # 2026-09-29: default OFF -- no benefit after step 0 over 4 evals (nocommit arm); true = norules9 sentence
   writer_bad_reference_penalty: 0.05
-  # 2026-09-08: symmetric counterpart to writer_exact_duplicate_penalty. A
-  # DELETE/UPDATE that reduces the writer's own exact-duplicate count earns
-  # this credit per duplicate removed, capped separately from (and never
-  # netted against) the penalty cap above -- so a real consolidation always
-  # pays off instead of only ever avoiding a charge. Set to 0 to reproduce
-  # the pre-2026-09-08 penalty-only behavior.
-  writer_consolidation_credit: 0.1
-  writer_consolidation_credit_cap: 0.1
+  # 2026-09-30: writer_semantic_warning_penalty, writer_unused_add_penalty and
+  # writer_consolidation_credit removed -- measured at 0 firings over 3,264
+  # writer rewards (c18); the reward is grounded * (credit + (1-credit) * solver
+  # score) - size - the two mechanical charges above.
   writer_type_balanced_reward: true
   # Every session in a configured training conversation must have a row whose
   # window starts there. Stage-4 creates questions live, so an obsolete offline
@@ -341,11 +350,8 @@ memsp:
   gradient_alignment_probe: false
   gradient_alignment_samples: 8192
   validation_max_batches: 999     # max merged 32-question solver rounds; 999 evaluates every validation conversation fully
-  # Qwen3-native mode switch for the structured writer only. Fresh runs keep
-  # native reasoning enabled; false is reserved for explicit historical or
-  # diagnostic no-think arms and appends the model's documented /no_think
-  # instruction without injecting reasoning tags.
-  writer_native_thinking: true
+  # 2026-09-29: writer_native_thinking removed entirely; native thinking is always on
+  # for every role and nothing appends /no_think (standing user rule).
   # 2026-09-16: writer_trust_update_content removed entirely (was a bool
   # gating a restricted numeric-only-slot-change UPDATE mode) per explicit
   # user direction ("why trust content update is bool? we should never have
@@ -404,16 +410,22 @@ memsp:
     # crashed 116->27 at one refresh and never recovered; LoCoMo source-span
     # coverage fell 6-16 points from step 0 to step 20 across every
     # completed round-6 arm). Now gated by `prefix_challenger_passes_
-    # promotion_gate` (structural validity, zero rejected transactions,
-    # nonempty memory, and coverage_tolerance below) instead of ranked; a
-    # failing challenger is discarded and the incumbent cache is retained.
+    # promotion_gate` (structural validity only: zero rejected
+    # transactions, nonempty memory -- see that function's own docstring
+    # for why a coverage-regression check is no longer part of this) instead
+    # of ranked; a failing challenger is discarded and the incumbent cache
+    # is retained.
     challenger_attempts: 1
-    # Reject an otherwise-valid challenger if its own per-stream LoCoMo
-    # source-span coverage would regress by more than this many absolute
-    # points versus the currently-installed cache for that stream. A
-    # constraint, not a reward to maximize -- maximizing it would recreate
-    # the same hoarding incentive the old token-count ranking had.
-    coverage_tolerance: 0.03
+    # 2026-09-25: the coverage-regression promotion gate that used to live
+    # here was removed entirely (not capped) -- see
+    # prefix_challenger_passes_promotion_gate's docstring in
+    # memsp_ray_trainer.py. It was a one-way ratchet (25-40 step cache
+    # staleness measured), and its original justification (avoiding a
+    # hoarding incentive from ranking multiple challengers) no longer
+    # applies now that challenger_attempts above is hard-enforced to
+    # exactly 1 -- there is nothing left to rank. Only structural validity
+    # (never a rejected transaction, never an empty memory) still gates
+    # promotion now.
     contract_valid_floor: 0.7
     # Real intake measurements (locomo_sessions.parquet, policy tokenizer) show
     # the old base=1024/ratio=0.25 floor was binding almost immediately (by
@@ -517,6 +529,7 @@ memsp:
                                   # Failed raw multi-hop pairs are filtered in a generation-only
                                   # semantic prepass before final candidate allocation.
     parse_failure_penalty: 0.0    # extra (negative) reward for unterminated/unparseable proposer output that is not a well-formed abstention; 0 = off
+    no_search_penalty: 0.0        # reward for an invalid multi-hop search-proposer candidate that received no real <information> result (2026-09-30); 0 = off
     invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
                                   # CHANGED 2026-08-03 from -1.0. Skill-Self-Play
                                   # GATES the difficulty reward on validity
@@ -530,6 +543,10 @@ memsp:
                                   # REINFORCE++ baseline without drowning the
                                   # objective. See ANTIPATTERNS.md #4.
     coverage_gap_enable: false    # isolated ablation; the reference proposer remains solver-F1-only
+    # 2026-09-25: exact-text-duplicate proposals in one dialog now
+    # unconditionally share reward instead of the losers being neutrally
+    # excluded -- no flag here (removed, not defaulted): the collapse this
+    # fixes is confirmed, not a hypothesis.
     gate_a_soft_exclude_from_solver: false
     reject_closeness_scale: 0.0   # bounded reward for near-miss gate-A/B rejects
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
@@ -540,7 +557,6 @@ memsp:
                                   # the same 0-support case
     writer_gap_lambda: 0.5        # max bonus/floor when no valid writer supports the question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
-    staged_gate_verification: false  # run gates in gate_candidate's read order (A, MH on A-survivors, B/C on survivors); same accept/reject, ~half the verification episodes
     gate_a_agreement_f1: {single_hop: 0.0, multi_hop: 0.0, temporal: 0.0, retention: 0.0}
                                   # opt-in per-qtype floor on the candidate-hidden solver's F1 vs the proposed answer
                                   # (e.g. {multi_hop:0.6,single_hop:0.6}); 0 = gate A verdict only. Keys must pre-exist for Hydra overrides.
@@ -620,8 +636,20 @@ memsp:
                                # a capability diagnostic, not question
                                # validity: a solver temporal/reasoning miss
                                # must not veto a supported frontier question
-    gate_t_hard_reject: false  # bare-relative time is observable, but resolution
-                               # depends on the cited timestamp and target granularity
+    # 2026-09-29: qtypes whose candidates fail gate A on an `incorrect`
+    # answer-form verdict (bare relative time, recording date as event date,
+    # duplicated items, first-person paste). 2026-09-30: the focused policy
+    # check runs only for these qtypes (no shadow mode). E.g. [temporal].
+    answer_form_hard_reject_qtypes: []
+    # 2026-09-29: single-hop proposer prompt variant. LoCoMo single-hop golds
+    # are 47% verbatim substrings of the evidence turn (81% of gold tokens in
+    # it) and often clause-shaped ("keep trying new things until something
+    # sparks excitement"); self-play single-hop answers average 3.8 tokens
+    # (entities), so the writer's paraphrasing of descriptive content is never
+    # penalised and 72% of validation entries are reported speech. True asks
+    # for clause answers copied from the speaker's own wording (third person)
+    # for reason/advice/description facts. Default false = unchanged prompt.
+    single_hop_clause_answers: false
     gate_c_hard_reject: false  # the old empty-evidence verifier always answered Unknown.
                                # The active public-prior/leakage probe is kept shadow-only
                                # until its new decisions are calibrated on reviewed examples.
@@ -643,6 +671,23 @@ memsp:
                                   # for exactly this reason. Both are frontier
                                   # objectives only if the pool is also filtered;
                                   # see solver_branch_filter: frontier.
+    # 2026-09-29: how the per-candidate solver success rate `s` in the
+    # difficulty reward is measured. 0 (legacy) = mean lenient token-F1 over
+    # the downstream branches. >0 = fraction of branches whose F1 reaches
+    # this threshold (0.5 = the same comparator as verification_f1_threshold
+    # / the writer sufficiency gate). Motivation, measured on the best run
+    # (norules7ctl, steps 20-35, 739 selected questions): 204 of them were
+    # "consistently half-right" -- EVERY rollout landed at F1 0.3-0.7
+    # ('soccer' vs gold 'playing soccer'; the same wrong date 16/16 times;
+    # an incomplete list every time). Under mean-F1 those earn s~0.5 and
+    # therefore the MAXIMUM 4*s*(1-s) reward, although the solver is not
+    # uncertain at all: the reward is paying for answer-form mismatch and
+    # label error, not difficulty. Binarizing per branch first makes such a
+    # question s=0 or s=1 (reward 0) and pays only when rollouts genuinely
+    # disagree; mean proposer reward on that data falls 0.566 -> 0.229, i.e.
+    # ~60% of the proposer's reward was this artifact. Default 0.0 keeps
+    # every running arm byte-identical; the canonv6 arm tests 0.5.
+    difficulty_success_threshold: 0.0
     stage4_quota: {single_hop: 0.20, multi_hop: 0.40, temporal: 0.20, retention: 0.20}
                                   # 2026-09-01: was equal-weight (0.25 each); boosted multi_hop
                                   # because its real feasibility rate is far below the other

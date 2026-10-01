@@ -10,21 +10,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quarl.memsp.question_factory import Factory, render_search_result_json, render_spans
-from quarl.memsp.live_proposer import (
-    gate_candidate, parse_candidate, temporal_answer_is_bare_relative,
-)
-from quarl.memsp.stage2_prompts import (
-    WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA,
-    WRITER_OPS_TEMPLATE, WRITER_STATIC_RULES,
-    apply_ops_locally,
-    attach_provenance, canonicalize_relative_date, drop_invalid_target_ops,
-    entry_to_add_seed_op,
-    merge_structured_entry,
-    normalize_entry, parse_ops, retrieve_entries,
-    solver_view, update_retention_score, validate_operation_targets,
-    validate_update, writer_ops_messages, writer_output_contract_text,
-    writer_review_messages, writer_update_guidance_text,
-)
+from quarl.memsp.live_proposer import (gate_candidate, parse_candidate)
+from quarl.memsp.stage2_prompts import (WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, drop_invalid_target_ops, entry_to_add_seed_op, merge_structured_entry, normalize_entry, parse_ops, retrieve_entries, solver_view, update_retention_score, validate_operation_targets, validate_update, writer_ops_messages, writer_output_contract_text, writer_update_guidance_text)
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
 )
@@ -629,110 +616,6 @@ def test_entry_to_add_seed_op_strips_fields_write_entry_no_longer_accepts():
     assert seeded["text"] == "Alice moved to Berlin"
     assert "derived_from" not in seeded
     assert "combines" not in seeded
-
-
-def test_writer_review_diagnostic_surfaces_budget_violation():
-    """A schema-valid draft that would blow the budget must still be visible
-    to review -- otherwise commit-time rejection is invisible to the model,
-    since review is the last generation before the real memory write."""
-
-    class FakeTokenizer:
-        @staticmethod
-        def encode(text, add_special_tokens=False):
-            return str(text).split()
-
-        @staticmethod
-        def batch_decode(responses, skip_special_tokens=True):
-            return responses
-
-    draft = json.dumps({
-        "operations": [{
-            "op": "add",
-            "text": "one two three four five six seven eight nine ten",
-            "source_span_ids": ["s1:1"],
-        }],
-    })
-
-    captured = {}
-
-    def fake_generate(rows, *_args, **_kwargs):
-        captured["rows"] = rows
-        return SimpleNamespace(non_tensor_batch={})
-
-    trainer = SimpleNamespace(
-        tokenizer=FakeTokenizer(),
-        writer_native_thinking=True,
-        dense_entry_max_tokens=0,
-        _prepare_solving_batch_from_data=lambda rows: rows,
-        _generate_role_trajectories=fake_generate,
-    )
-    draft_batch = SimpleNamespace(
-        batch={"responses": [draft]},
-        non_tensor_batch={"extra_info": [{}]},
-    )
-    context = {
-        "memory": "(empty)", "sessions": "[Session s1]", "budget": 3,
-        "bank_tokens": 0, "bank_entries": 0,
-        "source_span_ids": ["s1:1"], "addressable_ids": [], "entries": [],
-    }
-    run = MemSPRayTrainer._review_writer_trajectories.__get__(trainer)
-    run(draft_batch, [context], {}, phase="test", temperature=0.0, pass_index=1)
-
-    diag = json.loads(captured["rows"][0]["extra_info"]["writer_review_input_diagnostics"])
-    assert diag["contract_valid"] is False
-    assert "would_exceed_memory_budget" in diag["error"]
-    # The reviewer's own prompt must carry the same diagnostic, not just the
-    # bookkeeping copy in extra_info.
-    review_prompt = captured["rows"][0]["prompt"][-1]["content"]
-    assert "would_exceed_memory_budget" in review_prompt
-
-
-def test_writer_review_diagnostic_surfaces_entry_limit_violation():
-    class FakeTokenizer:
-        @staticmethod
-        def encode(text, add_special_tokens=False):
-            return str(text).split()
-
-        @staticmethod
-        def batch_decode(responses, skip_special_tokens=True):
-            return responses
-
-    draft = json.dumps({
-        "operations": [{
-            "op": "add",
-            "text": "one two three four five six seven eight nine ten",
-            "source_span_ids": ["s1:1"],
-        }],
-    })
-
-    captured = {}
-
-    def fake_generate(rows, *_args, **_kwargs):
-        captured["rows"] = rows
-        return SimpleNamespace(non_tensor_batch={})
-
-    trainer = SimpleNamespace(
-        tokenizer=FakeTokenizer(),
-        writer_native_thinking=True,
-        dense_entry_max_tokens=3,
-        _prepare_solving_batch_from_data=lambda rows: rows,
-        _generate_role_trajectories=fake_generate,
-    )
-    draft_batch = SimpleNamespace(
-        batch={"responses": [draft]},
-        non_tensor_batch={"extra_info": [{}]},
-    )
-    context = {
-        "memory": "(empty)", "sessions": "[Session s1]", "budget": 1000,
-        "bank_tokens": 0, "bank_entries": 0,
-        "source_span_ids": ["s1:1"], "addressable_ids": [], "entries": [],
-    }
-    run = MemSPRayTrainer._review_writer_trajectories.__get__(trainer)
-    run(draft_batch, [context], {}, phase="test", temperature=0.0, pass_index=1)
-
-    diag = json.loads(captured["rows"][0]["extra_info"]["writer_review_input_diagnostics"])
-    assert diag["contract_valid"] is False
-    assert "entry_exceeds_dense_encoder_limit" in diag["error"]
 
 
 def test_async_request_preserves_unpadded_prompt_and_position_ids():
@@ -2507,7 +2390,9 @@ def test_selfplay_dialog_selection_never_depends_on_legacy_question_pool():
     assert selfplay_dialog_indices(5, writer_n=2, world_size=4) == [0, 1, 2, 3]
 
 
-def test_qproposer_reinforce_filters_rows_but_grpo_keeps_complete_groups():
+def test_qproposer_update_indices_keep_only_trainable_rows_for_every_estimator():
+    # 2026-09-29: group estimators no longer pull non-trainable rows of the
+    # dialog into the update (their batch-mean filler got real advantages).
     candidates = [
         {"proposer_trainable": True},
         {"proposer_trainable": False},
@@ -2521,7 +2406,7 @@ def test_qproposer_reinforce_filters_rows_but_grpo_keeps_complete_groups():
     ) == [0, 2]
     assert qproposer_update_indices(
         candidates, qprop_n=4, world_size=2, adv_estimator="grpo",
-    ) == [0, 1, 2, 3]
+    ) == [0, 2]
 
 
 def test_writer_update_indices_excludes_empty_groups_from_all_actor_losses():
@@ -2656,8 +2541,11 @@ def test_local_ops_accept_exact_token_counter():
     )
     assert stats["applied"] == 1 and entries
 
+    # 2026-09-29: the charge is the authored text only ("ab cd" -> 4 under this
+    # counter), no longer the "CURRENT: ... [recorded: ...]" framing, so a budget
+    # below 4 is what must reject it.
     entries, _, stats = apply_ops_locally(
-        [], [{"op": "add", "text": "ab cd"}], budget_tokens=10,
+        [], [{"op": "add", "text": "ab cd"}], budget_tokens=3,
         next_id_start=0, count_tokens=lambda text: len(text.replace(" ", "")),
     )
     assert stats["skipped_budget"] == 1 and not entries
@@ -2923,7 +2811,10 @@ def test_trust_content_update_applies_genuine_enrichment_directly():
     assert "CURRENT: Emily loves to play cricket with friends" in rendered
 
 
-def test_merge_structured_entry_bounds_history_to_most_recent_prior_state():
+def test_merge_structured_entry_keeps_every_prior_state():
+    # 2026-09-28 (ported from 2026-09-24 historyredesign): MAX_ENTRY_HISTORY's cap (which silently destroyed the
+    # version-before-last on a second UPDATE) was removed -- every UPDATE now
+    # grows history by exactly one entry, with nothing ever evicted.
     entry = {"id": "m1", "fact": "Alice lives in Boston", "source_sessions": [],
               "source_span_ids": [], "history": []}
     entry = merge_structured_entry(entry, {
@@ -2935,12 +2826,13 @@ def test_merge_structured_entry_bounds_history_to_most_recent_prior_state():
         "op": "update", "id": "m1", "update_kind": "progression",
         "fact": "Alice lives in Seattle", "source_sessions": [], "source_span_ids": [],
     })
-    # A second UPDATE must not grow the charged/rendered size further --
-    # only the immediately-preceding state stays, the Boston state is gone.
-    assert len(entry["history"]) == 1
-    assert entry["history"][0]["fact"] == "Alice lives in Denver"
+    # Both prior states survive the second UPDATE -- Boston is not gone.
+    assert len(entry["history"]) == 2
+    assert [h["fact"] for h in entry["history"]] == [
+        "Alice lives in Boston", "Alice lives in Denver",
+    ]
     rendered = solver_view(entry)
-    assert "Boston" not in rendered
+    assert "SUPERSEDED: Alice lives in Boston" in rendered
     assert "SUPERSEDED: Alice lives in Denver" in rendered
     assert "CURRENT: Alice lives in Seattle" in rendered
 
@@ -2969,14 +2861,6 @@ def test_writer_update_guidance_text_always_trusts_content():
     assert "enriches, refines, or corrects" in text
     assert "differ solely in a numeric value" not in text
     assert "mechanically restricted" not in text
-
-
-def test_writer_static_rules_do_not_contradict_update_guidance():
-    rules = " ".join(WRITER_STATIC_RULES.lower().split())
-    assert "moved on, that is an update of that entry" in rules
-    assert "normal state change or contradiction is an update" in rules
-    assert "record the new state as a new fact" not in rules
-    assert "change or contradiction still uses a new add" not in rules
 
 
 def test_correction_update_no_longer_requires_same_relation():
@@ -3175,7 +3059,7 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     # real grounded scenario -- previously "correction" appeared nowhere in
     # the prompt at all (only "progression" was ever demonstrated), per
     # explicit user direction ("i dont want anything not grounded").
-    assert len(example_lines) == 5
+    assert len(example_lines) == 9  # 2026-09-30: +example 8 (buried time phrases), 9 (re-mention vs update); 2026-10-01: +10 (new detail = ADD, not an appended update)
     for line in example_lines:
         payload = json.loads(line)
         assert set(payload) == {"operations"}
@@ -3237,12 +3121,12 @@ def test_writer_few_shot_teaches_boundary_without_repair_or_think_tags():
     assert diagnostics["contract_valid"] is True
 
 
-def test_writer_can_use_native_nothink_mode_without_injected_reasoning_tags():
-    messages = writer_ops_messages("ACTUAL WRITER TASK", native_thinking=False)
+def test_writer_prompt_never_disables_native_thinking():
+    messages = writer_ops_messages("ACTUAL WRITER TASK")
 
     assert messages[-1]["content"] == "ACTUAL WRITER TASK"
     assert "<think>" not in messages[-1]["content"]
-    assert messages[0]["content"].endswith("/no_think")
+    assert "/no_think" not in messages[0]["content"]
 
 
 def test_solver_prompts_request_reasoning_without_forcing_think_tags():
@@ -3253,7 +3137,8 @@ def test_solver_prompts_request_reasoning_without_forcing_think_tags():
 
 def test_solver_answer_rule_requires_the_minimal_requested_span():
     rule = MemSPRayTrainer.ANSWER_SPAN_RULE
-    assert "shortest answer span" in rule
+    assert "complete answer span" in rule
+    assert "Do not truncate a specific answer to a shorter" in rule
     assert "Do not restate the question" in rule
     assert "true-but-unasked details" in rule
     assert "include the requested unit" in rule
@@ -3354,19 +3239,6 @@ def test_bootstrap_rejection_reason_classifies_each_failure_mode():
     assert _bootstrap_candidate_rejection_reason(0.9, 0, 10, 0.7) is None
 
 
-def test_promotion_gate_rejects_coverage_regression_beyond_tolerance():
-    passes, reason = prefix_challenger_passes_promotion_gate(
-        {
-            "transaction_rejections": 0, "final_entries": 10,
-            "retained_source_span_coverage": 0.60,
-        },
-        incumbent_coverage=0.70,
-        tolerance=0.03,
-    )
-    assert passes is False
-    assert reason == "coverage_regression"
-
-
 def test_retained_coverage_measures_final_memory_not_historical_emission():
     sessions = [
         {"session_id": "s1", "turns": [{}, {}]},
@@ -3381,21 +3253,22 @@ def test_retained_coverage_measures_final_memory_not_historical_emission():
     assert prefix_retained_source_span_coverage([], []) == 1.0
 
 
-def test_promotion_gate_allows_coverage_drop_within_tolerance():
+def test_promotion_gate_promotes_any_structurally_valid_challenger():
+    """2026-09-25: coverage/QA regression checks were removed entirely (not
+    capped) -- with challenger_attempts hard-enforced to exactly 1, there is
+    no ranking of multiple candidates for a coverage floor to protect
+    against, so a structurally-valid challenger is promoted regardless of
+    its coverage number."""
     passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.68},
-        incumbent_coverage=0.70,
-        tolerance=0.03,
+        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.01},
     )
     assert passes is True
     assert reason == "promoted"
 
 
-def test_promotion_gate_rejects_any_transaction_rejection_regardless_of_coverage():
+def test_promotion_gate_rejects_transaction_rejection():
     passes, reason = prefix_challenger_passes_promotion_gate(
         {"transaction_rejections": 1, "final_entries": 10, "retained_source_span_coverage": 0.95},
-        incumbent_coverage=0.10,
-        tolerance=0.03,
     )
     assert passes is False
     assert reason == "transaction_rejected"
@@ -3404,23 +3277,9 @@ def test_promotion_gate_rejects_any_transaction_rejection_regardless_of_coverage
 def test_promotion_gate_rejects_empty_memory():
     passes, reason = prefix_challenger_passes_promotion_gate(
         {"transaction_rejections": 0, "final_entries": 0, "retained_source_span_coverage": 1.0},
-        incumbent_coverage=0.10,
-        tolerance=0.03,
     )
     assert passes is False
     assert reason == "empty_memory"
-
-
-def test_promotion_gate_passes_open_when_incumbent_coverage_unknown():
-    # No recorded incumbent coverage (e.g. a bookkeeping gap) must not block
-    # promotion on its own -- the structural checks still apply.
-    passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.01},
-        incumbent_coverage=None,
-        tolerance=0.03,
-    )
-    assert passes is True
-    assert reason == "promoted"
 
 
 def test_qa_pass_rate_is_open_when_no_probes_harvested_yet():
@@ -3444,52 +3303,6 @@ def test_qa_pass_rate_scores_structural_evidence_coverage():
     ]
     assert prefix_question_provenance_pass_rate(entries, probes) == pytest.approx(2 / 3)
     assert prefix_challenger_qa_pass_rate(entries, probes) == pytest.approx(2 / 3)
-
-
-def test_promotion_gate_rejects_qa_regression_even_with_fine_coverage():
-    entries_ok = [{"id": "m1", "source_span_ids": ["s1:1"]}]
-    entries_lost = [{"id": "m1", "source_span_ids": ["s9:9"]}]
-    probes = [{"evidence_ids": ["s1:1"]}]
-    passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.99},
-        incumbent_coverage=0.10,  # raw coverage looks fine, even improved
-        tolerance=0.03,
-        incumbent_entries=entries_ok,
-        challenger_entries=entries_lost,
-        reservoir_probes=probes,
-    )
-    assert passes is False
-    assert reason == "qa_regression"
-
-
-def test_promotion_gate_allows_qa_drop_within_tolerance():
-    entries_ok = [{"id": "m1", "source_span_ids": ["s1:1", "s2:2", "s3:3", "s4:4"]}]
-    entries_dropped_one = [{"id": "m1", "source_span_ids": ["s2:2", "s3:3", "s4:4"]}]
-    probes = [
-        {"evidence_ids": ["s1:1"]}, {"evidence_ids": ["s2:2"]},
-        {"evidence_ids": ["s3:3"]}, {"evidence_ids": ["s4:4"]},
-    ]
-    passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.99},
-        incumbent_coverage=0.10,
-        tolerance=0.30,  # 1/4 = 0.25 drop, inside tolerance
-        incumbent_entries=entries_ok,
-        challenger_entries=entries_dropped_one,
-        reservoir_probes=probes,
-    )
-    assert passes is True
-    assert reason == "promoted"
-
-
-def test_promotion_gate_qa_check_is_a_noop_without_reservoir_probes():
-    # Purely additive: omitting the new params must reproduce old behavior.
-    passes, reason = prefix_challenger_passes_promotion_gate(
-        {"transaction_rejections": 0, "final_entries": 10, "retained_source_span_coverage": 0.68},
-        incumbent_coverage=0.70,
-        tolerance=0.03,
-    )
-    assert passes is True
-    assert reason == "promoted"
 
 
 def test_latest_snapshot_entries_picks_the_highest_index():
@@ -3686,44 +3499,10 @@ def test_writer_ops_parser_rejects_xml_operations():
     ) == []
 
 
-def test_provenance_and_relative_date_are_mechanical():
-    sessions = [{"session_id": "s2", "timestamp": "25 May 2022", "turns": [
-        {"speaker": "Gina", "text": "I heard back today."}
-    ]}]
-    op = attach_provenance({"op": "add", "text": "Gina heard back today.",
-                            "source_span_ids": ["s2:1"]}, sessions)
-    # Since 2026-08-03 the original wording is KEPT and the resolved absolute
-    # date is appended, so no downstream role has to do the arithmetic. Storing
-    # bare relative wording made temporal the worst question type in the bank
-    # (57.1% of temporal answers were unrecoverable). See ANTIPATTERNS.md #7.
-    assert op["fact"] == "Gina heard back today (25 May 2022)."
-    assert op["source_sessions"] == [
-        {"session_id": "s2", "timestamp": "25 May 2022"}
-    ]
-    assert canonicalize_relative_date("today", "25 May 2022") == "2022-05-25"
-    assert canonicalize_relative_date("yesterday", "25 May 2022") == "2022-05-24"
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "a few years ago", "two months ago", "last Friday",
-        "the other day", "this morning",
-    ],
-)
-def test_temporal_gate_rejects_word_quantity_and_deictic_answers(answer):
-    assert temporal_answer_is_bare_relative(answer) is True
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "25 May 2022", "Friday, 25 May 2022", "summer 2019",
-        "growing up", "during childhood", "last weekend of April 2023",
-    ],
-)
-def test_temporal_gate_accepts_anchored_answers(answer):
-    assert temporal_answer_is_bare_relative(answer) is False
 
 
 def test_writer_cannot_copy_or_invent_provenance():
@@ -3772,7 +3551,7 @@ def test_writer_keeps_temporal_wording_in_fact_text():
     # this test guards. The resolved date is added beside it, never instead of
     # it, so both "when did Gina adopt Max" phrasings remain answerable.
     assert "yesterday" in op["fact"]
-    assert op["fact"] == "Gina adopted Max yesterday (25 May 2022)."
+    assert op["fact"] == "Gina adopted Max yesterday."
 
 
 def test_writer_provenance_uses_cited_session_not_first_window_session():
@@ -3791,29 +3570,10 @@ def test_writer_provenance_uses_cited_session_not_first_window_session():
         "source_span_ids": ["s2:1"],
     }, sessions)
 
-    assert op["fact"] == "Gina adopted Max yesterday (9 May 2023)."
+    assert op["fact"] == "Gina adopted Max yesterday."
     assert op["source_sessions"] == [
         {"session_id": "s2", "timestamp": "10 May 2023"}
     ]
-
-
-def test_writer_review_is_full_replacement_without_gold_answer_leakage():
-    messages = writer_review_messages(
-        memory="- [m1] Gina adopted Max.",
-        sessions="[Session s2 — 10 May 2023]\n[span_id=s2:1] Gina: They were thrilled.",
-        draft='{"add":[],"update":[],"delete":[]}',
-        diagnostic="contract_valid=true",
-        unreferenced_spans=["s2:1"],
-        native_thinking=False,
-    )
-
-    prompt = messages[-1]["content"]
-    system = messages[0]["content"]
-    assert "COMPLETE REPLACEMENT" in system
-    assert "full replacement, not a patch" in system
-    assert "s2:1" in prompt
-    assert "gold answer" not in prompt.lower()
-    assert system.endswith("/no_think")
 
 
 def test_rendered_spans_expose_citable_ids():
@@ -4043,9 +3803,11 @@ def test_solver_search_evidence_gate_is_shared_and_not_vacuously_true():
     ) is False
 
 
-def test_history_eviction_is_counted_only_for_spans_truly_lost():
-    # MAX_ENTRY_HISTORY=1: the second UPDATE pushes the first-superseded
-    # version (span s1:3) out for good. The first UPDATE evicts nothing.
+def test_history_is_never_evicted_by_repeated_updates():
+    # 2026-09-28 (ported from 2026-09-24 historyredesign): MAX_ENTRY_HISTORY's cap (which silently destroyed the
+    # version-before-last on a second UPDATE, regardless of budget headroom)
+    # was removed. Repeated UPDATEs on the same entry now retain every prior
+    # version; the only thing that can ever reject growth is the budget.
     old = [{
         "id": "m1", "fact": "Omar has 2 dogs", "source_sessions": [],
         "source_span_ids": ["s1:3"], "history": [],
@@ -4056,20 +3818,10 @@ def test_history_eviction_is_counted_only_for_spans_truly_lost():
         {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
          "source_span_ids": ["s9:2"]},
     ]
-    new, _, stats = apply_ops_locally(old, ops, budget_tokens=200, next_id_start=1)
+    new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=1)
     assert new[0]["source_span_ids"] == ["s9:2"]
-    assert [h["source_span_ids"] for h in new[0]["history"]] == [["s5:4"]]
-    assert stats["history_evicted_versions"] == 1
-    assert stats["history_evicted_source_spans"] == 1
-
-    # A span re-cited by the new version is a re-citation, not a loss.
-    _, _, stats = apply_ops_locally(old, [
-        {"op": "update", "id": "m1", "fact": "Omar has 3 dogs",
-         "source_span_ids": ["s5:4"]},
-        {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
-         "source_span_ids": ["s1:3"]},
-    ], budget_tokens=200, next_id_start=1)
-    assert stats["history_evicted_versions"] == 1
+    assert [h["source_span_ids"] for h in new[0]["history"]] == [["s1:3"], ["s5:4"]]
+    assert stats["history_evicted_versions"] == 0
     assert stats["history_evicted_source_spans"] == 0
 
 
@@ -4084,12 +3836,15 @@ def test_history_inclusive_retained_coverage_counts_history_spans():
     assert prefix_history_retained_source_span_count(entries, sessions) == 2
 
 
-def test_history_evicted_span_ids_are_recorded_and_bank_wide_loss_is_separable():
-    # Cap 1: the second UPDATE evicts the first-superseded version (s1:3).
+def test_history_evicted_span_ids_stay_empty_and_every_span_remains_cited():
+    # 2026-09-28 (ported from 2026-09-24 historyredesign): with MAX_ENTRY_HISTORY's cap removed, a span that used to
+    # be evicted by a second UPDATE (s1:3, previously pushed out of m1's
+    # history) now stays on the entry permanently -- so it is cited via m1
+    # alone, independent of whether any other entry (m2) happens to also
+    # cite it.
     old = [
         {"id": "m1", "fact": "Omar has 2 dogs", "source_sessions": [],
          "source_span_ids": ["s1:3"], "history": []},
-        # another live entry that independently cites s1:3
         {"id": "m2", "fact": "Omar walks dogs", "source_sessions": [],
          "source_span_ids": ["s1:3"], "history": []},
     ]
@@ -4100,22 +3855,17 @@ def test_history_evicted_span_ids_are_recorded_and_bank_wide_loss_is_separable()
          "source_span_ids": ["s9:2"]},
     ]
     new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=2)
-    # Entry-local view says s1:3 was evicted from m1 ...
-    assert stats["history_evicted_span_ids"] == ["s1:3"]
-    assert stats["history_evicted_source_spans"] == 1
-    # ... but the final bank still cites it via m2, so it is NOT genuinely lost.
+    assert stats["history_evicted_span_ids"] == []
+    assert stats["history_evicted_source_spans"] == 0
     sessions = [
         {"session_id": "s1", "turns": [{}, {}, {}]},
         {"session_id": "s5", "turns": [{}, {}, {}, {}]},
         {"session_id": "s9", "turns": [{}, {}]},
     ]
-    cited = prefix_history_cited_source_spans(new, sessions)
-    assert {"s1:3", "s5:4", "s9:2"} <= cited
-    assert set(stats["history_evicted_span_ids"]) - cited == set()
-    # Remove m2 from the bank: now the same span is genuinely lost.
+    # s1:3 stays cited via m1's own preserved history even with m2 removed.
     bank_without_m2 = [e for e in new if e["id"] != "m2"]
-    cited2 = prefix_history_cited_source_spans(bank_without_m2, sessions)
-    assert set(stats["history_evicted_span_ids"]) - cited2 == {"s1:3"}
+    cited = prefix_history_cited_source_spans(bank_without_m2, sessions)
+    assert {"s1:3", "s5:4", "s9:2"} <= cited
 
 
 def test_rejected_transaction_reports_no_committed_history_eviction():
@@ -4127,8 +3877,7 @@ def test_rejected_transaction_reports_no_committed_history_eviction():
             "source_span_ids": ["s1:3"], "status": "superseded",
         }],
     }]
-    # This update would evict s1:3 under MAX_ENTRY_HISTORY=1, but the tiny
-    # budget rejects the complete staged transaction. The original bank and
+    # The tiny budget rejects the complete staged transaction. The original bank and
     # its history therefore survive, and committed-eviction diagnostics must
     # remain zero.
     new, _, stats = apply_ops_locally(old, [{
@@ -4195,3 +3944,4 @@ def test_parsers_accept_decoded_text_of_both_turn_layouts():
     for text in (legacy, native):
         assert extract_multihop_candidate_json(text + js) == js
         assert extract_answer(text + "<answer>a</answer>") == "a"
+

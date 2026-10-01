@@ -825,9 +825,7 @@ def summarize_validation(run_dir: Path) -> dict[str, Any]:
             "score_buckets": dict(score_buckets),
             "by_qtype": {key: mean(values) for key, values in sorted(by_type.items())},
             "by_conversation": {key: mean(values) for key, values in sorted(by_conv.items())},
-            "answer_contract_valid_rate": rate(
-                sum(row.get("prediction") not in (None, "") for row in rows), len(rows)
-            ),
+            "answer_contract_valid_rate": rate(sum(bool(row.get("response")) for row in rows), len(rows)),
             "search_evidence_valid_rate": rate(sum(bool(row.get("search_evidence_valid")) for row in rows), len(rows)),
             "search_calls_mean": mean(search_counts),
             "prediction_to_gold_token_ratio_mean": mean(verbosity_ratios),

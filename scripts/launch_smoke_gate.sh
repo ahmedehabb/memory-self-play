@@ -122,7 +122,7 @@ http_ok "http://${NODE_HOST}:${MEMORY_PORT}/openapi.json" || {
 
 export REPO_OVERRIDE=$STAGED_REPO
 export DATA_REPO_OVERRIDE=$CANONICAL_REPO
-export OUTPUT_ROOT=$CANONICAL_REPO/outputs
+export OUTPUT_ROOT=${SSP_OUTPUT_ROOT:-$CANONICAL_REPO/outputs}
 export ACTOR_PATH
 export RUN_NAME
 export EXPERIMENT_NAME=${RUN_NAME#train_}
@@ -156,8 +156,8 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.enable_solver_verification=true \
     memsp.m7.verification_f1_threshold=0.5 \
     memsp.m7.gate_a_hard_reject=true \
+    memsp.m7.answer_form_shadow="${ANSWER_FORM_SHADOW:-false}" \
     memsp.m7.gate_b_hard_reject=false \
-    memsp.m7.gate_t_hard_reject=false \
     memsp.m7.gate_c_hard_reject=false \
     memsp.m7.parse_failure_penalty="${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}" \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \

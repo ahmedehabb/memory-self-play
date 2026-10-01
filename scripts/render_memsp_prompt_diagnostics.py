@@ -86,7 +86,7 @@ def main() -> None:
     )
     prompts: dict[str, list[dict]] = {
         "01_writer.txt": writer_ops_messages(
-            writer_task, native_thinking=True, system_prompt=writer_system
+            writer_task, system_prompt=writer_system
         )
     }
 

@@ -219,16 +219,17 @@ MULTIHOP_SEARCH_SYSTEM = (
 # reopening any of the (extensively, empirically tuned -- see this file's
 # dated history above) instruction phrasing. See program.md 2026-09-16.
 MULTIHOP_SEARCH_STATIC_RULES = (
-    "Choose a turn that states a specific fact about its speaker, then search "
-    "for ONE genuinely distinct earlier instance in the same narrow category "
-    "about that same person. A greeting, question, encouragement, or vague "
-    "reaction is context rather than an answer-bearing fact. Your final pair "
-    "may use any ONE suitable current id shown in the task message; no id is "
-    "pre-assigned. "
-    "Choose the exact current id you are using and name it in your thinking; "
-    "this is the ONLY fact your final pair's current side may cite. Commit to "
-    "it before the first search and cite that same id later, not a different "
-    "one you notice afterward.\n\n"
+    "The task message names an ASSIGNED CURRENT TURN (2026-09-30): start from the "
+    "specific fact that turn states about its speaker and search for ONE "
+    "genuinely distinct earlier instance in the same narrow category about that "
+    "same person. If the assigned turn states no such fact (a greeting, question, "
+    "encouragement, or vague reaction is context, not an answer-bearing fact), use "
+    "the nearest current turn that does; if it says `(any)`, choose freely. The "
+    "other current turns are context for reading it (who is speaking, what \"it\" "
+    "refers to). Name the exact current id you are using in your thinking; this is "
+    "the ONLY fact your final pair's current side may cite. Commit to it before the "
+    "first search and cite that same id later, not a different one you notice "
+    "afterward.\n\n"
     "A date difference between two turns inside the CURRENT SESSION block "
     "is never a real historical connection -- that whole block is handed "
     "to you at once, not searched, no matter what timestamps its own turns "
@@ -247,9 +248,6 @@ MULTIHOP_SEARCH_STATIC_RULES = (
     "well-known the guess is. In your thinking before the search, do not list "
     "hypothetical results or possible earlier facts, and do not draft a question "
     "or decide an answer yet.\n\n"
-    "If the live data lists QUESTIONS ALREADY PROPOSED THIS ROUND, ask about "
-    "a genuinely different fact, time, or relation while keeping all current "
-    "turns and live search results available.\n\n"
     "{qtype_rules}\n\n"
     + PROPOSER_OUTPUT_RULES_LIVE_SEARCH
 )
@@ -265,7 +263,7 @@ _MULTIHOP_SEARCH_FIRST_REMINDER = (
     "draft a question or guess an answer before a real result comes back."
 )
 MULTIHOP_SEARCH_TASK_TEMPLATE = (
-    "CURRENT SESSION:\n{current_pool}\n\n{prior_attempts}"
+    "CURRENT SESSION:\n{current_pool}\n\nASSIGNED CURRENT TURN: {anchor}"
 )
 
 # 2026-09-11: injected by sglang_rollout.py as a fresh user turn immediately
@@ -510,7 +508,7 @@ def _demo_think(text: str) -> str:
 def _demo_results(rows) -> str:
     """Render search hits exactly like a live <information> block."""
     payload = [
-        {"id": i, "fact": fact, "timestamps": [ts], "history": []}
+        {"id": i, "fact": fact, "recorded_at": [ts], "history": []}
         for i, fact, ts in rows
     ]
     return "<information>\n" + json.dumps(payload) + "\n</information>"
@@ -688,7 +686,7 @@ def multihop_search_messages(system_prompt: str, task_prompt: str) -> List[dict]
 def build_multihop_search_row(
     window_id: str, stream_id: str, index: int,
     current_pool_text: str, episode_id: str,
-    prior_attempt_questions: "list[str] | None" = None,
+    anchor_label: "str | None" = None,
 ) -> dict:
     """RLHFDataset-compatible row for one multi-turn multi-hop proposer prompt.
 
@@ -698,11 +696,11 @@ def build_multihop_search_row(
     discovered live via search, then reconstructed post-hoc -- see
     memsp_ray_trainer.py's _propose_questions).
 
-    No current turn is pre-assigned. The model sees the raw current session
-    and chooses one answer-bearing current fact as part of its first search
-    action. This avoids forcing greetings, encouragement, or vague replies
-    into the answer while keeping question generation grounded in raw
-    session truth rather than writer memory.
+    2026-09-30: ``anchor_label`` names the slot's ASSIGNED CURRENT TURN (cN),
+    dealt by live_proposer.assign_focus_windows so a dialog's slots start from
+    different current facts. It is a preference stated in the task message
+    (the model may move to the nearest fact-bearing turn), never a contract:
+    nothing is rejected for citing a different current id.
 
     2026-09-12: real v30a+v30b data showed free choice let the model skip
     committing to any current fact at all (28/38 cross_time_source_contract
@@ -721,11 +719,6 @@ def build_multihop_search_row(
 
     Training rewards are deliberately absent from every model-visible message.
     """
-    prior_attempts = (
-        "QUESTIONS ALREADY PROPOSED THIS ROUND:\n"
-        + "\n".join(f"- {q}" for q in prior_attempt_questions)
-        if prior_attempt_questions else ""
-    )
     # Everything constant (never varies row to row) lives in the system
     # message; the task message carries only this dialog's actual data --
     # see MULTIHOP_SEARCH_STATIC_RULES's 2026-09-16 comment above.
@@ -736,7 +729,7 @@ def build_multihop_search_row(
     )
     prompt = MULTIHOP_SEARCH_TASK_TEMPLATE.format(
         current_pool=current_pool_text,
-        prior_attempts=prior_attempts,
+        anchor=f"[{anchor_label}]" if anchor_label else "(any)",
     )
     return {
         "data_source": "memsp_proposer",

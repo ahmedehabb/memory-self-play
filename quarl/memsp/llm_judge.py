@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from typing import List, Optional, Sequence, Tuple
 
 JUDGE_PROMPT = """You grade an answer to a question about a person's life, given the reference answer.
@@ -27,6 +28,7 @@ INCORRECT - it is wrong, contradicts the reference, or is empty/evasive."""
 
 _SCORES = {"CORRECT": 1.0, "PARTIAL": 0.5, "INCORRECT": 0.0}
 _cache: dict = {}
+_sleep = time.sleep  # backoff hook (tests replace it)
 _lock = threading.Lock()
 
 
@@ -41,7 +43,11 @@ def _judge_one(client, model: str, question: str, gold: str, pred: str) -> Optio
     with _lock:
         if k in _cache:
             return _cache[k]
-    for _ in range(3):
+    # 2026-09-30: arm x (GPT-4o, 3 immediate retries) lost 910/1040 calls at step 25 to API
+    # throttling. Retry with exponential backoff; a failure still never fabricates a score.
+    for attempt in range(6):
+        if attempt:
+            _sleep(min(30.0, 2.0 ** attempt))
         try:
             resp = client.chat.completions.create(
                 model=model, temperature=0, max_tokens=4,
@@ -68,7 +74,7 @@ def judge_scores(
         return []
     from openai import OpenAI
 
-    model = model or os.environ.get("MEMSP_JUDGE_MODEL", "gpt-4o")
-    client = OpenAI()
+    model = model or os.environ.get("MEMSP_JUDGE_MODEL", "gpt-4o-mini")
+    client = OpenAI(timeout=60.0, max_retries=2)
     with cf.ThreadPoolExecutor(max_workers) as ex:
         return list(ex.map(lambda it: _judge_one(client, model, *it), items))

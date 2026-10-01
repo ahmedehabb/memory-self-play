@@ -117,7 +117,7 @@ case "$RESUME_MODE" in
         ;;
     *) echo "FATAL: RESUME_MODE must be disable or resume_path, got: $RESUME_MODE" >&2; exit 2 ;;
 esac
-OUTPUT_DIR=$REPO/outputs/$RUN_NAME
+OUTPUT_DIR=${OUTPUT_ROOT:-$REPO/outputs}/$RUN_NAME
 SAVE_CHECKPOINT_DIR=$OUTPUT_DIR/ckpt
 if [[ "$RESUME_MODE" == disable && -d "$OUTPUT_DIR" ]] && \
    [[ -n "$(find "$OUTPUT_DIR" -mindepth 1 -print -quit)" ]]; then
@@ -160,9 +160,27 @@ VALIDATION_MAX_BATCHES=${VALIDATION_MAX_BATCHES:-999} # all held-out windows (bo
 VALIDATION_POST_RETRIEVAL_SYNTHESIS=${VALIDATION_POST_RETRIEVAL_SYNTHESIS:-false}
 VALIDATION_EVIDENCE_MODE=${VALIDATION_EVIDENCE_MODE:-writer_search}
 ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
+ANSWER_REWARD_F1_BLEND=${ANSWER_REWARD_F1_BLEND:-0.0}
+SELF_JUDGE_VOTES=${SELF_JUDGE_VOTES:-1}
+WRITER_GROUNDING_SELF_JUDGE=${WRITER_GROUNDING_SELF_JUDGE:-false}
 PROPOSER_PARSE_FAILURE_PENALTY=${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}
+PROPOSER_NO_SEARCH_PENALTY=${PROPOSER_NO_SEARCH_PENALTY:-0.0}
+# 2026-09-29: per-branch success threshold for the proposer's difficulty
+# reward (memsp.m7.difficulty_success_threshold). 0.0 = legacy mean lenient
+# token-F1; 0.5 = fraction of branches at/above the verification comparator,
+# which stops paying the proposer for questions every rollout gets half
+# right (form mismatch / label error). See rl_config.yaml for the numbers.
+QPROP_DIFFICULTY_SUCCESS_THRESHOLD=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD:-0.0}
+# 2026-09-29: nucleus/top-k truncation for every SAMPLED generation (training
+# rollouts of all roles, sampled gate verification, sampled validation).
+# Defaults reproduce the historical full-vocabulary sampling (1.0 / -1).
+# Measured: with full-vocabulary sampling at T=0.9 the proposer's reasoning
+# turns into multilingual token salad in 25-48% of outputs by step 25-30 in
+# every run. Qwen3's thinking-mode recommendation is top_p 0.95 / top_k 20.
+ROLLOUT_TOP_P=${ROLLOUT_TOP_P:-1.0}
+ROLLOUT_TOP_K=${ROLLOUT_TOP_K:--1}
+VALIDATION_SOLVER_TEMPERATURE=${VALIDATION_SOLVER_TEMPERATURE:-0.0}
 GATE_A_AGREEMENT_F1=${GATE_A_AGREEMENT_F1:-}
-STAGED_GATE_VERIFICATION=${STAGED_GATE_VERIFICATION:-false}
 # Optionally re-render the complete native chat after each tool result instead
 # of using Quark's incremental token path. Both paths append a verified
 # assistant marker; this switch is an inference-format arm, not a contract fix.
@@ -401,6 +419,7 @@ TOOL_TIMEOUT=${TOOL_TIMEOUT:-90}
 sed -i "s@backend:.*@backend: \"${TOOL_BACKEND}\"             # dense only@" "$TOOL_CONFIG"
 sed -i "s|^\([[:space:]]*\)topk:.*|\1topk: ${TOOL_TOPK}|" "$TOOL_CONFIG"
 sed -i "s|^\([[:space:]]*\)source_ledger_topk:.*|\1source_ledger_topk: ${TOOL_SOURCE_LEDGER_TOPK}|" "$TOOL_CONFIG"
+sed -i "s|^\([[:space:]]*\)proposer_search_topk:.*|\1proposer_search_topk: ${PROPOSER_SEARCH_TOPK:-0}|" "$TOOL_CONFIG"
 sed -i "s|min_score:.*|min_score: ${TOOL_MIN_SCORE}|" "$TOOL_CONFIG"
 sed -i "s|max_search_calls:.*|max_search_calls: ${MAX_SEARCH_CALLS}|" "$TOOL_CONFIG"
 sed -i "s|timeout:.*|timeout: ${TOOL_TIMEOUT}|" "$TOOL_CONFIG"
@@ -492,7 +511,6 @@ PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
 # gate, not more candidates.
 PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS:-3}
 PREFIX_REFRESH_CHALLENGER_ATTEMPTS=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS:-1}
-PREFIX_REFRESH_COVERAGE_TOLERANCE=${PREFIX_REFRESH_COVERAGE_TOLERANCE:-0.03}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
 PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 # Held-out conv42/47/48 replays showed that 0.45 atomically rejected 1/2/2
@@ -594,6 +612,16 @@ SAVE_FREQ=${SAVE_FREQ:-10}
 TEST_FREQ=${TEST_FREQ:-10}
 BATCH_SIZE=${BATCH_SIZE:-8}
 MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
+# 2026-09-25: val_batch_size previously always inherited BATCH_SIZE (no
+# separate override existed), which confounds any train-batch-size
+# comparison since validation decoding is itself batch-size-dependent
+# (byte-identical memory produced different F1 at different val_batch_size
+# purely from floating-point non-determinism in the rollout engine's
+# sequence packing -- ported from the batch16 arms' own fix, previously
+# only in those staged copies, not the base script every other arm used).
+# Fixed at 8 unconditionally (not inherited from BATCH_SIZE) so no future
+# arm that changes BATCH_SIZE can silently reintroduce the confound.
+VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-8}
 N_GPUS_PER_NODE=${N_GPUS_PER_NODE:-4}
 # veRL's inherited `ray_init.num_cpus: null` means "use every detected CPU"
 # and its own config warns this can hang under Slurm. Real held-allocation
@@ -644,7 +672,6 @@ WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 # Standing experiment rule: every fresh Qwen3 run keeps writer thinking on.
 # Historical no-think arms may only be reproduced by an explicit override;
 # they must never be selected by a launcher's default.
-WRITER_NATIVE_THINKING=${WRITER_NATIVE_THINKING:-true}
 # 2026-09-01: was a static rl_config.yaml-only value with no launcher
 # override at all -- adding wiring to test whether a wider working set
 # (beyond the current 24) lets the writer actually see both halves of a
@@ -762,6 +789,7 @@ ROTATE_ROLE_UPDATE_ORDER=${ROTATE_ROLE_UPDATE_ORDER:-false}
 # tighter epsilon than the token-level 0.2/0.285 -- reusing the token-level
 # clip range with loss_mode=gspo would almost never clip.
 LOSS_MODE=${LOSS_MODE:-vanilla}
+LOSS_MODE_ROLES=${LOSS_MODE_ROLES:-}
 CLIP_RATIO_LOW=${CLIP_RATIO_LOW:-0.2}
 CLIP_RATIO_HIGH=${CLIP_RATIO_HIGH:-0.285}
 LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
@@ -815,6 +843,11 @@ FREE_CACHE_ENGINE=${FREE_CACHE_ENGINE:-False}
 # expandable-segments allocator at initialization, so it must stay unset for
 # every SGLang rollout configuration.
 unset PYTORCH_CUDA_ALLOC_CONF
+# 2026-10-01: with the rollout engine resident (~17-20 GB) the actor update had
+# ~3 GB headroom; one long sequence's full-vocabulary (152k) entropy tensor
+# OOM-crashed c19 (s13) and c25 (s1, 256k tokens -- c21 trains 850k fine). verl's
+# chunked entropy + entropy checkpointing (numerically identical) are enabled on
+# the actor below.
 FSDP_TYPE=${FSDP_TYPE:-fsdp}
 # CPU offload was originally unconditional. On four H100s, Gate 020/021 were
 # killed by the host-memory cgroup at the first writer optimizer update while
@@ -850,7 +883,7 @@ python3 -m quarl.main_rl \
     data.train_files=${TRAIN_FILES_STR} \
     data.val_files=${TEST_FILES_STR} \
     data.train_batch_size=${BATCH_SIZE} \
-    data.val_batch_size=${BATCH_SIZE} \
+    data.val_batch_size=${VAL_BATCH_SIZE} \
     data.max_prompt_length=${MAX_PROMPT_LENGTH} \
     data.max_response_length=${MAX_RESPONSE_LENGTH} \
     data.return_raw_chat=True \
@@ -875,12 +908,15 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
+    ++actor_rollout_ref.actor.entropy_from_logits_with_chunking=True \
+    ++actor_rollout_ref.actor.entropy_checkpointing=True \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=${ACTOR_PARAM_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.offload_policy=${ACTOR_FSDP_OFFLOAD_POLICY} \
     +actor_rollout_ref.actor.fsdp_config.model_dtype=${FSDP_MODEL_DTYPE} \
     actor_rollout_ref.actor.policy_loss.loss_mode=${LOSS_MODE} \
+    actor_rollout_ref.actor.policy_loss.loss_mode_roles=${LOSS_MODE_ROLES} \
     actor_rollout_ref.actor.clip_ratio_low=${CLIP_RATIO_LOW} \
     actor_rollout_ref.actor.clip_ratio_high=${CLIP_RATIO_HIGH} \
     actor_rollout_ref.actor.loss_agg_mode=${LOSS_AGG_MODE} \
@@ -946,6 +982,8 @@ python3 -m quarl.main_rl \
     trainer.validation_data_dir=$OUTPUT_DIR/val \
     trainer.total_epochs=${TOTAL_EPOCHS} \
     trainer.total_training_steps=${TOTAL_STEPS} \
+    actor_rollout_ref.rollout.top_p=${ROLLOUT_TOP_P} \
+    actor_rollout_ref.rollout.top_k=${ROLLOUT_TOP_K} \
     actor_rollout_ref.rollout.val_kwargs.n=1 \
     actor_rollout_ref.rollout.val_kwargs.temperature=0.0 \
     actor_rollout_ref.rollout.val_kwargs.top_k=-1 \
@@ -991,13 +1029,17 @@ python3 -m quarl.main_rl \
     memsp.m7.sessions_parquet=${SESSIONS_PARQUET} \
     memsp.writer_hidden_replay_path=${WRITER_HIDDEN_REPLAY_PATH} \
     memsp.writer_hidden_replay_max_per_dialog=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG} \
+    memsp.coverage_probes_per_dialog=${COVERAGE_PROBES_PER_DIALOG:-0} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
+    memsp.solver_commit_rule=${SOLVER_COMMIT_RULE:-false} \
+    memsp.writer_update_state_key=${WRITER_UPDATE_STATE_KEY:-false} \
+    memsp.validation_writer_temperature=${VALIDATION_WRITER_TEMPERATURE:-0.0} \
+    memsp.validation_solver_temperature=${VALIDATION_SOLVER_TEMPERATURE} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
     memsp.writer_transaction_rejected_penalty=${WRITER_TRANSACTION_REJECTED_PENALTY} \
     memsp.writer_quality_penalty_cap=${WRITER_QUALITY_PENALTY_CAP} \
     memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
-    memsp.writer_native_thinking=${WRITER_NATIVE_THINKING} \
     memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
@@ -1017,14 +1059,17 @@ python3 -m quarl.main_rl \
     memsp.validation_post_retrieval_synthesis=${VALIDATION_POST_RETRIEVAL_SYNTHESIS} \
     memsp.validation_evidence_mode=${VALIDATION_EVIDENCE_MODE} \
     memsp.answer_reward_metric=${ANSWER_REWARD_METRIC} \
+    memsp.answer_reward_f1_blend=${ANSWER_REWARD_F1_BLEND} \
+    memsp.self_judge_votes=${SELF_JUDGE_VOTES} \
+    memsp.writer_grounding_self_judge=${WRITER_GROUNDING_SELF_JUDGE} \
     memsp.m7.parse_failure_penalty=${PROPOSER_PARSE_FAILURE_PENALTY} \
+    memsp.m7.no_search_penalty=${PROPOSER_NO_SEARCH_PENALTY} \
+    memsp.m7.difficulty_success_threshold=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD} \
     ${GATE_A_AGREEMENT_F1:+memsp.m7.gate_a_agreement_f1=${GATE_A_AGREEMENT_F1}} \
-    memsp.m7.staged_gate_verification=${STAGED_GATE_VERIFICATION} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.bootstrap_max_attempts=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS} \
     memsp.prefix_refresh.challenger_attempts=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS} \
-    memsp.prefix_refresh.coverage_tolerance=${PREFIX_REFRESH_COVERAGE_TOLERANCE} \
     memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
