@@ -454,9 +454,9 @@ def _native_thinking_is_closed_before_first_search(response: str) -> bool:
     Post-search synthesis is deliberately plain assistant text, so ``<think>``
     syntax has no meaning there.  We still must not turn an opening native-think
     block that crosses the first tool call into a valid trajectory merely by
-    ignoring a later orphan ``</think>``.  Masking completed blocks preserves
-    offsets; the first remaining valid search pair is therefore the same call
-    the external search parser sees.
+    ignoring a later orphan ``</think>``.  The first genuine observation is
+    paired with the nearest valid search call before it, and only the prefix up
+    to that call is checked for an unfinished native-think block.
 
     Responses with no valid search are handled by the ordinary no-observation
     parsing path below, which continues to require balanced native thinking.
