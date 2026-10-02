@@ -82,12 +82,11 @@ QUARK_SEARCH_DETECTOR_NAME = "quark-search"
 #
 # The real problem the forcing was built to solve (58.8% of candidates
 # guessing an answer from world knowledge before ever searching, under the
-# old single-shot prompt) is handled instead by (a) keeping the two-state
-# CONVERSATION structure below -- telling the model what matters right now
-# via an ordinary injected message, not a token-level mask, is legitimate
-# prompting, not enforcement -- and (b) multihop_search_reward_contract()
-# already states plainly, in the model's own prompt, that at least one
-# real search is required before finalizing. A mechanical, reward-level
+# old single-shot prompt) is handled instead by the multi-hop system contract,
+# which states what to do before and after each environment result and requires
+# at least one real search before finalizing. Results are inserted, loss-masked,
+# into the same assistant trajectory; the runtime injects no corrective or
+# phase-changing user message. A mechanical, reward-level
 # check mirroring solver_search_evidence_valid() (quarl/memsp/scoring.py --
 # a post-hoc check that a real search occurred, feeding the existing
 # invalid-candidate reward penalty, never a generation-time block) is the
@@ -548,52 +547,10 @@ class QuarkSGLangRollout(SGLangRollout):
         current_turns = 0
         user_turns = 0
         user_turn_rewards = []
-        # 2026-09-11: replaced the two corrective-retry mechanisms this
-        # block used to implement (inject-and-retry when no search
-        # happened; inject-and-retry when the final answer cited nothing a
-        # search returned) with a genuine two-STATE rollout instead. Per
-        # external review, verified against real data before acting: the
-        # corrective-retry approach "bloats trajectories, lets the model
-        # rehearse unsupported answers, obscures which action earned the
-        # reward, teaches recovery from protocol violations instead of
-        # following the protocol initially." The replacement is a control-
-        # flow change, not another correction: after each real tool
-        # response for a multi_hop row, inject a short, state-specific
-        # instruction (MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH, then
-        # MULTIHOP_COMPOSE_FINAL) UNCONDITIONALLY -- not only when
-        # something went wrong -- so the model is told what to do next at
-        # the moment it needs to know, rather than holding every possible
-        # instruction in mind from the start. Request-local guided decoding
-        # makes the two search actions and final JSON structural state
-        # transitions rather than optional prompt compliance.
-        #
-        # 2026-09-13 CORRECTION: this used to key off bound_qtype=="multi_hop"
-        # alone, on the stated assumption that solver rows never set that
-        # key -- FALSE. memsp_ray_trainer.py sets bound_qtype=q["qtype"] for
-        # every solver row too, so a solver row answering a multi_hop-labeled
-        # gold question (training or validation) also matched, and got
-        # hijacked into this proposer-only compose flow: the solver would
-        # receive MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH/MULTIHOP_COMPOSE_FINAL
-        # as injected user turns and get forced into MULTIHOP_FINAL_JSON_
-        # SCHEMA's {"question","answer","evidence_ids"} shape on its last
-        # turn instead of its own <answer>...</answer> contract -- 100%
-        # contract-invalid, which is why val_f1_multi_hop has been pinned at
-        # 0.0 (and val/solver_answer_contract_valid_rate correspondingly
-        # depressed) in every run since this mechanism was introduced on
-        # 2026-09-11. Real data: step_0000.jsonl validation rows showed all
-        # 69/69 multi_hop questions with prediction=None, raw response
-        # literally echoing MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH's text
-        # followed by a proposer-shaped JSON object. Fixed by requiring the
-        # dedicated multihop_proposer_search marker (set ONLY in
-        # multihop_search_proposer.py's own row construction, never by the
-        # solver's) instead of the qtype-derived, role-ambiguous bound_qtype.
-        # See program.md 2026-09-13.
-        _mh_create_kwargs = (
-            req.tools_kwargs.get("search", {}).get("create_kwargs", {})
-            if getattr(req, "tools_kwargs", None) else {}
-        )
-        _mh_is_multihop = bool(_mh_create_kwargs.get("multihop_proposer_search"))
-        _mh_search_count = 0
+        # Tool observations are the only environment insertions in MemSP's
+        # search-capable roles. They are loss-masked by
+        # add_tool_response_messages and resume the already-open assistant
+        # trajectory; no post-search user instruction is injected here.
 
         # Create request-level sampling parameters
         request_sampling_params = self.sampling_params.copy()
@@ -694,13 +651,6 @@ class QuarkSGLangRollout(SGLangRollout):
                     _req.add_tool_response_messages(self.processing_class, [resp for resp, _, _ in tool_call_results])
                     for tool_call, (resp, reward, metrics) in zip(parsed_tool_calls, tool_call_results):
                         _req.update_metrics(metrics, tool_call.function.name)
-                    if _mh_is_multihop:
-                        # The post-search choice rules live once in SYSTEM.
-                        # A tool result is new data and is sufficient to resume
-                        # generation; injecting another user instruction here
-                        # would duplicate the rules and violate the role/data
-                        # boundary used by every MemSP prompt.
-                        _mh_search_count += 1
                     if len(_req.input_ids) >= self.config.max_model_len:
                         finish_reason_type = FinishReasonTypeEnum.STOP
                         break
@@ -792,9 +742,10 @@ class QuarkSGLangRollout(SGLangRollout):
                             content,
                         )
 
-                        # Multi-hop reaches this branch only in its guided
-                        # final-JSON state; both preceding states are forced
-                        # search calls. No corrective retry is needed.
+                        # A non-tool completion is final unless the generic
+                        # interaction framework explicitly requests a user
+                        # turn. MemSP injects no post-search correction or
+                        # phase-transition message here.
                         if (
                             _req.interaction_kwargs
                             and self.interaction_map

@@ -68,19 +68,13 @@ class QuarkChatTemplate:
             "add_think_after_tool": True,
         },
         "qwen3_think": {
-            # Qwen3 native thinking mode and native ChatML turn boundaries.
-            # Search still uses this project's <search>/<information>
-            # protocol, but the assistant search turn is closed, the masked
-            # search result is a user turn, and generation resumes in a fresh
-            # assistant turn, exactly like Qwen3's native tool-response flow.
-            # The resulting
-            # <think>...reasoning...</think> preamble
-            # would break parse_ops()/parse_candidate()'s strict single-JSON-
-            # payload contract; callers must strip it before parsing (see
-            # strip_leading_think() in quarl/trainer/ppo/memsp_ray_trainer.py,
-            # added 2026-07-21 specifically to unblock this template). The
-            # solver's <answer>/<search> regex extraction does not need this
-            # -- it already tolerates arbitrary surrounding text.
+            # Qwen3 thinks natively once, before the first search.  A search
+            # result is an environment insertion inside that SAME assistant
+            # trajectory, not a fresh assistant turn: opening another native
+            # turn invites a second <think> state and produced the measured
+            # empty-think + orphan-</think> failures at validation step 0.
+            # After </information> the model therefore continues directly in
+            # plain text, then emits another <search> or its final answer.
             "system_prefix": "<|im_start|>system\n",
             "assist_prefix": "<|im_start|>assistant\n",
             "user_prefix": "<|im_start|>user\n",
@@ -93,9 +87,10 @@ class QuarkChatTemplate:
             "search_suffix": "</search>",
             "answer_prefix": "<answer>",
             "answer_suffix": "</answer>",
-            "search_result_prefix": "<|im_end|>\n<|im_start|>user\n<information>\n",
-            "search_result_suffix": "</information><|im_end|>\n",
-            "add_think_after_tool": True,
+            "search_result_prefix": "\n<information>\n",
+            "search_result_suffix": "</information>\n\n",
+            "add_think_after_tool": False,
+            "continue_after_tool": True,
             "turn_end": "<|im_end|>\n",
         },
         "R-Search": {
@@ -168,6 +163,10 @@ class QuarkChatTemplate:
         cls.search_result_prefix = config["search_result_prefix"]
         cls.search_result_suffix = config["search_result_suffix"]
         cls.add_think_after_tool = config["add_think_after_tool"]
+        # When true, a tool observation is masked environment text inside the
+        # current assistant trajectory.  No new assistant header (and hence no
+        # new native thinking phase) is opened after it.
+        cls.continue_after_tool = config.get("continue_after_tool", False)
         # Optional turn terminator appended after system/user content. Empty for
         # every historical template (they never closed those turns); the
         # "_closed" variants use Qwen3's native "<|im_end|>\n".
@@ -198,13 +197,17 @@ class QuarkChatTemplate:
                 prompt += cls.user_prefix + msg["content"] + cls.turn_end
 
             elif msg["role"] == "assistant":
-                # A tool response closes its turn. Runtime continuation starts
-                # a fresh assistant turn via generation_prompt_ids, so static
-                # histories (notably solver ICL demonstrations) must serialize
-                # the same assistant marker after a tool. Omitting it made the
-                # demonstration structurally different from live search and
-                # failed to teach post-retrieval synthesis.
-                if i == 0 or messages[i - 1]["role"] in {"user", "tool", "function"}:
+                # Most templates open a fresh assistant turn after a tool. The
+                # Qwen3 one-think template instead resumes the original
+                # assistant trajectory inline after the observation.
+                continues_after_tool = (
+                    i > 0
+                    and messages[i - 1]["role"] in {"tool", "function"}
+                    and cls.continue_after_tool
+                )
+                if not continues_after_tool and (
+                    i == 0 or messages[i - 1]["role"] in {"user", "tool", "function"}
+                ):
                     prompt += cls.assist_prefix + msg["content"]
                 else:
                     prompt += msg["content"]
@@ -249,7 +252,14 @@ class QuarkChatTemplate:
 
             else:
                 raise ValueError("no such role!!!", msg["role"])
-        if add_generation_prompt and messages[-1]["role"] in {"user", "tool", "function"}:
+        if (
+            add_generation_prompt
+            and messages[-1]["role"] in {"user", "tool", "function"}
+            and not (
+                messages[-1]["role"] in {"tool", "function"}
+                and cls.continue_after_tool
+            )
+        ):
             prompt = prompt + cls.assist_prefix
 
         return prompt

@@ -78,7 +78,7 @@ class ProblemExtractor:
             self.solver_user_prompt = """{}"""
         else:
             self.solver_system_prompt = """You are a helpful and harmless assistant."""
-            self.solver_user_prompt = """Answer the given question. You must conduct reasoning inside <think> and </think> first every time you get new information. After reasoning, if you find you lack some knowledge, you can call a search engine by <search> query </search>, and it will return the top searched results between <information> and </information>. You can search as many times as you want. If you find no further external knowledge needed, you can directly provide the answer inside <answer> and </answer> without detailed illustrations. For example, <answer> xxx </answer>. Question: {}"""
+            self.solver_user_prompt = """Answer the given question. If you lack knowledge, call the search engine with <search>query</search>; it returns environment-supplied results inside <information>...</information>. After every result, assess the evidence and then either search again or provide the final answer inside <answer>...</answer>. You may search as many times as needed. For example, <answer>xxx</answer>. Question: {}"""
 
     def extract_problems_from_trajectory_with_stats(
         self, input_text: str, output_text: str, metadata: Dict[str, Any] = None, batch_materials: List[str] = None

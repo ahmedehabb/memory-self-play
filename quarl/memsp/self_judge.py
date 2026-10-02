@@ -84,7 +84,9 @@ def self_judge_messages(question: str, gold: str, pred: str) -> List[dict]:
     ]
 
 
-def parse_self_judge_verdict(answer_text: Optional[str]) -> Optional[float]:
+def parse_self_judge_verdict(
+    answer_text: Optional[str], partial_score: float = SELF_JUDGE_SCORES["partial"]
+) -> Optional[float]:
     """Score for the text inside the final <answer> tag; None when no single label.
 
     ``INCORRECT`` contains ``CORRECT`` as a substring, so labels are matched as whole
@@ -93,4 +95,5 @@ def parse_self_judge_verdict(answer_text: Optional[str]) -> Optional[float]:
     labels = _LABEL_RE.findall(str(answer_text or ""))
     if not labels:
         return None
-    return SELF_JUDGE_SCORES[labels[-1].lower()]
+    label = labels[-1].lower()
+    return float(partial_score) if label == "partial" else SELF_JUDGE_SCORES[label]

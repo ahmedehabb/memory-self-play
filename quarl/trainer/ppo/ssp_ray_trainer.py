@@ -1460,8 +1460,17 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         )
 
         if "response_mask" in proposer_gen_batch.batch:
-            response_mask = proposer_gen_batch.batch["response_mask"]
-            last_token_positions = response_mask.sum(-1) - 1
+            response_mask = proposer_gen_batch.batch["response_mask"].bool()
+            # Multi-turn tool observations are environment tokens (mask 0)
+            # between model-generated spans (mask 1), so the mask need not be
+            # contiguous. Place the outcome on the actual last policy token,
+            # not ``sum(mask)-1`` which can point inside an observation.
+            positions = torch.arange(
+                response_length, device=response_mask.device
+            ).expand_as(response_mask)
+            last_token_positions = positions.masked_fill(
+                ~response_mask, -1
+            ).amax(dim=-1)
             for i in range(proposer_batch_size):
                 last_pos = last_token_positions[i].item()
                 if 0 <= last_pos < response_length:

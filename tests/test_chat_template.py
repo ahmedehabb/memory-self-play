@@ -18,9 +18,10 @@ def test_tool_continuation_has_exactly_one_assistant_marker():
             [*history, {"role": "assistant", "content": "Evidence check."}]
         )
         marker = QuarkChatTemplate.assist_prefix
-        assert open_turn.endswith(marker)
+        assert open_turn.endswith("</information>\n\n")
         assert completed == open_turn + "Evidence check."
-        assert not completed.endswith(marker + marker + "Evidence check.")
-        assert "<think>" not in open_turn[len(open_turn) - len(marker):]
+        assert completed.count(marker) == 1
+        assert "<|im_start|>user\n<information>" not in completed
+        assert "<think>" not in open_turn.split("</information>", 1)[1]
     finally:
         QuarkChatTemplate.set_template(previous)

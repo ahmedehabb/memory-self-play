@@ -448,29 +448,66 @@ def solver_search_evidence_valid(response: str, search_mode: int = 1) -> bool:
     return bool(extract_search_queries(response)) and search_contract_valid(response)
 
 
+def _native_thinking_is_closed_before_first_search(response: str) -> bool:
+    """Require native thinking to be balanced when the first real search starts.
+
+    Post-search synthesis is deliberately plain assistant text, so ``<think>``
+    syntax has no meaning there.  We still must not turn an opening native-think
+    block that crosses the first tool call into a valid trajectory merely by
+    ignoring a later orphan ``</think>``.  Masking completed blocks preserves
+    offsets; the first remaining valid search pair is therefore the same call
+    the external search parser sees.
+
+    Responses with no valid search are handled by the ordinary no-observation
+    parsing path below, which continues to require balanced native thinking.
+    """
+    response = str(response or "")
+    first_information = next(INFORMATION_BLOCK_RE.finditer(response), None)
+    if first_information is None:
+        return True
+    # A completed think block that closes only *after* the tool result would be
+    # hidden by whole-response masking, retrospectively making the real search
+    # disappear.  Instead, pair the first genuine observation with the nearest
+    # valid raw search call before it, then inspect thinking only up to that
+    # call's boundary.
+    preceding_searches = [
+        match
+        for match in _SEARCH_PAIR_RE.finditer(response, 0, first_information.start())
+        if is_valid_search_query(match.group(1))
+    ]
+    if not preceding_searches:
+        return True
+    first_search = preceding_searches[-1]
+    prefix = response[:first_search.start()]
+    return _THINK_TAG_RE.search(mask_native_thinking(prefix)) is None
+
+
 def extract_answer(response: str) -> Optional[str]:
     response = str(response or "")
-    # A live tool call can interrupt Qwen's native pre-search reasoning before
-    # it emits ``</think>``. SGLang then appends the tool result and starts a
-    # fresh assistant continuation; the concatenated audit transcript contains
-    # an unmatched OLD opener even when the final continuation has a perfectly
-    # closed reasoning block and one valid answer. Only the segment after the
-    # last completed tool observation can contain the final protocol answer.
-    # This also prevents answer-tag examples in pre-search reasoning or tool
-    # output from being mistaken for the answer, without fabricating any tags.
+    # The single native reasoning block precedes the first search. Search
+    # observations and later plain-text synthesis remain in that same assistant
+    # trajectory. Only the segment after the last completed observation can
+    # contain the final protocol answer; this also prevents answer-tag examples
+    # in pre-search reasoning or tool output from being mistaken for it.
     information_closes = list(re.finditer(
         r"</information>", response, re.IGNORECASE
     ))
     if information_closes:
+        # Native thinking belongs only to the pre-search phase.  Validate that
+        # boundary before discarding the earlier trajectory, then treat every
+        # character after the observation as ordinary model-authored synthesis.
+        # In particular, an orphan Qwen-style ``</think>`` immediately before
+        # the final answer is plain text here; it is not a protocol delimiter.
+        if not _native_thinking_is_closed_before_first_search(response):
+            return None
         response = response[information_closes[-1].end():]
-    response = mask_native_thinking(response)
-    # Complete native-reasoning blocks were blanked above. Any think delimiter
-    # still present is therefore unmatched/malformed, so an apparent answer
-    # tag after it is reasoning text (often the literal example
-    # ``<answer>...</answer>``), not a protocol answer. Fail closed instead of
-    # awarding the ellipsis or other tag mention as the model's prediction.
-    if _THINK_TAG_RE.search(response):
-        return None
+    else:
+        # Tool-less solver/verifier responses still use Qwen's native leading
+        # think block.  Hide a complete block so protocol examples mentioned
+        # inside reasoning do not count, and reject an unmatched delimiter.
+        response = mask_native_thinking(response)
+        if _THINK_TAG_RE.search(response):
+            return None
     matches = re.findall(r"<answer>(.*?)</answer>", response, re.DOTALL | re.IGNORECASE)
     # The solver contract requires exactly one complete answer element. Never
     # select a last answer or repair malformed/nested closing tags.
@@ -493,59 +530,41 @@ def extract_multihop_candidate_json(response: str) -> Optional[str]:
     ``<search>...<information>...<answer>`` pattern, applied to the proposer's
     ``<search>...<information>...{"question":...}`` pattern: only the segment
     after the last completed tool observation can contain the final protocol
-    JSON, and a native ``<think>`` block left unmatched after masking means
-    the trajectory is malformed and must fail closed rather than have its
-    reasoning text mistaken for the answer. Returns the trimmed candidate
-    text (still requires ``json.loads`` downstream, e.g. via
-    ``parse_candidate_details``) or ``None``.
+    JSON. Before any observation, a native ``<think>`` block left unmatched
+    after masking means the trajectory is malformed. After an observation,
+    synthesis is plain text and think-looking strings have no parser meaning.
+    Returns the trimmed candidate text (still requires ``json.loads``
+    downstream, e.g. via ``parse_candidate_details``) or ``None``.
     """
     response = str(response or "")
     information_closes = list(re.finditer(
         r"</information>", response, re.IGNORECASE
     ))
     if information_closes:
-        response = response[information_closes[-1].end():]
-    response = mask_native_thinking(response)
-    think_matches = list(_THINK_TAG_RE.finditer(response))
-    if think_matches:
-        # 2026-09-09: an unmatched <think> is not always the model's
-        # reasoning leaking into the answer -- real data showed the
-        # dominant real case is an effectively EMPTY think the model
-        # forgot to close ("<think>\n{json}", nothing but whitespace
-        # between the tag and an otherwise complete, well-formed JSON
-        # object). Only fail closed when real non-tag content sits
-        # between the last stray tag and the JSON that follows -- genuine
-        # reasoning bleeding toward the answer, which is the actual
-        # failure this guard exists to catch; an empty forgotten tag is a
-        # formatting slip, not a malformed trajectory.
-        after_tag = response[think_matches[-1].end():]
-        brace = after_tag.find("{")
-        if brace == -1 or after_tag[:brace].strip():
+        if not _native_thinking_is_closed_before_first_search(response):
             return None
-        tail = after_tag[brace:].strip()
-        return tail or None
-    # A live tool round-trip re-enters generation on a fresh assistant turn;
-    # SGLang's own chat-template role marker (a literal "assistant\n" plus
-    # framing) lands in the decoded text immediately after the tool
-    # observation, before the model's own continuation -- confirmed via real
-    # 2026-09-09 wave3 trajectories, where every one of these silently failed
-    # `json.loads` even though the model's own JSON was well-formed (masked
-    # native thinking around it is blank, but "assistant" itself is not
-    # whitespace, so a bare `.strip()` never removes it).
+        response = response[information_closes[-1].end():]
+    else:
+        response = mask_native_thinking(response)
+        # Tool-less historical/direct paths still fail closed on an unmatched
+        # native-thinking delimiter.  After a real observation, think syntax is
+        # intentionally not interpreted at all.
+        if _THINK_TAG_RE.search(response):
+            return None
+    # Historical fresh-turn trajectories can contain a decoded assistant role
+    # marker before the model text. The current one-think protocol continues
+    # inline and does not create that marker, but last-brace extraction remains
+    # compatible with old audit artifacts.
     #
-    # 2026-09-11: taking the FIRST opening brace here was safe only as long
+    # Taking the FIRST opening brace here was safe only as long
     # as nothing between the last real tool result and the model's own
     # answer ever contained a "{" -- real v24a/v24b data showed exactly this
-    # break when a COMPOSE-state message injected as a fresh user turn
-    # (`MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH`) happened to contain a literal
-    # JSON example: the FIRST brace after `</information>` was the
-    # controller's own instructional example, not the model's real answer,
-    # so every trajectory that searched then failed parsing. The compose
-    # messages no longer contain a literal brace (see
-    # `MULTIHOP_COMPOSE_AFTER_FIRST_SEARCH`/`MULTIHOP_COMPOSE_FINAL`,
-    # enforced by a regression test), but nothing else in this module
-    # structurally prevents that class of bug from recurring on some future
-    # edit. Generation always stops right after the model's own JSON object
+    # break when an older controller injected a COMPOSE-state user message
+    # containing a literal JSON example: the FIRST brace after
+    # `</information>` was the controller's example, not the model's answer.
+    # The current controller injects no such message, but free post-search
+    # analysis can still contain braces. Generation stops right after the
+    # model's own JSON object
     # -- nothing model-generated ever follows it -- and that object is flat
     # (three string/list fields, no nested braces), so its own opening brace
     # is always the LAST "{" in the whole remainder, regardless of how many
@@ -560,6 +579,17 @@ def extract_multihop_candidate_json(response: str) -> Optional[str]:
     if not tail:
         return None
     return tail
+
+
+# One environment-inserted tool result: an <information> opening, its body, and the NEAREST
+# closing tag, where the body contains no other <information> opening. 2026-10-02: the old
+# non-greedy pattern started at the FIRST literal "<information>" anywhere, so a tag the model
+# merely mentioned in prose ("I need a real <information> result") swallowed the following real
+# result up to its closing tag; that body was not JSON and the real block was never parsed.
+# 149 multi-hop proposals across d2/d3/d6 were penalized as "no search" after searching.
+INFORMATION_BLOCK_RE = re.compile(
+    r"<information>((?:(?!<information>).)*?)</information>", re.DOTALL | re.IGNORECASE
+)
 
 
 def extract_returned_information_ids(response: str) -> set:
@@ -585,9 +615,7 @@ def extract_returned_information_ids(response: str) -> set:
     "no new results" string body yields no ids, not an error.
     """
     ids = set()
-    for match in re.finditer(
-        r"<information>(.*?)</information>", str(response or ""), re.DOTALL
-    ):
+    for match in INFORMATION_BLOCK_RE.finditer(str(response or "")):
         try:
             obj = json.loads(match.group(1))
         except (json.JSONDecodeError, TypeError):

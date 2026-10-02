@@ -184,8 +184,8 @@ NEW SESSION(S):
 [Session s907 — 2:10 pm on 9 August, 2023]
 [span_id=s907:1] Sanne: Hey Bram! Guess what I did this week - I applied to three nursing programs! Big step. Also, my brother Teun made me this ceramic mug for my 21st birthday ten years ago and I still use it every morning, it reminds me of home. Oh and yesterday I finally ran 10 km without stopping. [shared photo: a photography of a white mug with a blue rim]
 Output:
-{"operations":[{"op":"add","text":"Sanne applied to three nursing programs this week","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne's brother Teun made her a ceramic mug for her 21st birthday ten years ago; she still uses it every morning and it reminds her of home","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne ran 10 km without stopping yesterday","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne shared a photo of a white mug with a blue rim","source_span_ids":["s907:1"]}]}
-"this week", "ten years ago" and "yesterday" are answer-bearing and stay in the facts exactly as said; a later question "How long ago was Sanne's 21st birthday?" is answerable only because "ten years ago" was kept. Never replace them with the session date.
+{"operations":[{"op":"add","text":"Sanne applied to three nursing programs this week","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne's brother Teun made her a ceramic mug for her 21st birthday ten years ago; she still uses it every morning and it reminds her of home; her shared photo shows it as a white mug with a blue rim","source_span_ids":["s907:1"]},{"op":"add","text":"Sanne ran 10 km without stopping yesterday","source_span_ids":["s907:1"]}]}
+"this week", "ten years ago" and "yesterday" are answer-bearing and stay in the facts exactly as said; a later question "How long ago was Sanne's 21st birthday?" is answerable only because "ten years ago" was kept. Never replace them with the session date. The photo shows the mug she is talking about, so its visible detail goes into the mug fact instead of a separate caption entry.
 
 EXAMPLE 7 — A REPEATED MENTION IS NOT AN UPDATE; NEW INFORMATION WITH ITS OWN TIME IS
 Input:
@@ -447,6 +447,12 @@ Rules:
   event and the speaker's words ("Ilse carved the heron sculpture with a sense of calm and pride";
   "after the relay swim Tomas realized pacing matters more than speed"). A question may carry
   a durable premise even when its surface form asks rather than states.
+- PHOTO CAPTIONS NEVER REPLACE THE SPEAKER'S WORDS: a `[shared photo: ...]` caption is attached to a
+  turn whose spoken text usually carries the facts (what the pictured thing is, where or when it
+  came from, why it matters, what the speaker did or felt). Record those spoken facts first, exactly
+  as for a turn without a photo. When the dialogue says what the photo shows, put the caption's
+  visible detail inside that fact; write a separate caption-only entry only for a photo the
+  dialogue does not describe. A caption entry is never a substitute for the turn's spoken content.
 - PHOTO CAPTIONS ARE NOT IDENTITY EVIDENCE: a `[shared photo: ...]` caption describes only the
   visible image content (an automated description of pixels, nothing more). It does NOT establish
   that the speaker performed the pictured activity, is the person shown, owns/took the photo, or was

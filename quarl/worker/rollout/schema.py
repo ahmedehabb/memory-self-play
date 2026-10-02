@@ -94,11 +94,19 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
             if self.input_ids[..., -self.generation_prompt_ids.shape[-1] :].eq(self.generation_prompt_ids).all()
             else self.generation_prompt_ids
         )
-        # A tool result ends the tool turn.  Start a normal new assistant turn
-        # with the tokenizer's generation marker, exactly as for a user turn.
-        # The marker contains no model reasoning: Qwen generates any
-        # <think>...</think> content itself from this point onward.
-        if generation_prompt_ids is not None and self.messages[-1].role != "assistant":
+        # qwen3_think keeps search observations inside the original assistant
+        # trajectory.  Starting a fresh assistant turn after every observation
+        # re-opened Qwen's native thinking protocol and caused a second think
+        # block.  Inline continuations resume immediately after </information>.
+        continuing_after_tool = (
+            self.messages[-1].role in {"tool", "function"}
+            and QSCT.continue_after_tool
+        )
+        if (
+            generation_prompt_ids is not None
+            and self.messages[-1].role != "assistant"
+            and not continuing_after_tool
+        ):
             self._update_input_ids(processing_class, generation_prompt_ids, attention_mask=True, loss_mask=False)
 
         if self.use_inference_chat_template:
@@ -127,7 +135,7 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
 
         if self.messages[-1].role in ["tool", "assistant"]:
             content = remove_prefix(content, QSCT.assist_prefix)
-            if not QSCT.add_think_after_tool:
+            if not QSCT.add_think_after_tool and not QSCT.continue_after_tool:
                 content = remove_prefix(content, QSCT.think_prefix)
             # add tool return to base_messages
             base_messages = [*BASE_CHAT_HISTORY, {"role": "tool", "content": json.dumps({"result": ""})}]

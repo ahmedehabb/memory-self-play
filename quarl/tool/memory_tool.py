@@ -273,6 +273,12 @@ class MemorySearchTool(_MemoryToolBase):
         self.dense_query_prefix = str(config.get("dense_query_prefix", ""))
         self.dense_weight = float(config.get("dense_weight", 0.5))
         self.max_search_calls = int(config.get("max_search_calls", 3))
+        # Solver searches only: a <search> body may hold up to this many queries, one per
+        # line (1 = the whole body is one query). Queries over the limit are rejected and
+        # reported back with their reason; the solver prompt states the limit.
+        self.max_queries_per_call = int(config.get("max_queries_per_call", 1))
+        if self.max_queries_per_call < 1:
+            raise ValueError("max_queries_per_call must be at least 1")
         if self.topk < 1:
             raise ValueError("topk must be at least 1")
         if self.source_ledger_topk < 0:
@@ -356,7 +362,7 @@ class MemorySearchTool(_MemoryToolBase):
         if call_number > self.max_search_calls:
             text = json.dumps({
                 "result": (
-                    "search budget exhausted; close </think>, then answer now using "
+                    "search budget exhausted; answer now using "
                     "the information already returned. Do not issue another search."
                 ),
                 "search_calls_used": self.max_search_calls,
@@ -392,6 +398,20 @@ class MemorySearchTool(_MemoryToolBase):
         # 2026-10-01: every query the tool does not run is reported back to the
         # model with its reason (never dropped silently).
         rejected_queries = []
+        max_queries = int(getattr(self, "max_queries_per_call", 1))
+        if max_queries > 1 and not state.get("multihop_proposer_search"):
+            query_list = [
+                line.strip()
+                for query in query_list
+                for line in str(query).split("\n")
+                if line.strip()
+            ]
+            for query in query_list[max_queries:]:
+                rejected_queries.append({
+                    "query": query,
+                    "reason": f"over the limit of {max_queries} queries per search call",
+                })
+            query_list = query_list[:max_queries]
         for query in query_list:
             query = str(query).strip()
             normalized = self._normalize_query(query)
@@ -436,7 +456,7 @@ class MemorySearchTool(_MemoryToolBase):
                 result = (
                     "query too long; use a short, focused query (a few keywords), not a long passage."
                     if remaining
-                    else "search budget exhausted; answer now using the information already returned. If you write <think>, you must close it with </think> before <answer>."
+                    else "search budget exhausted; answer now using the information already returned."
                 )
             elif duplicates:
                 result = (
@@ -444,14 +464,14 @@ class MemorySearchTool(_MemoryToolBase):
                     + (
                         "use a genuinely different query."
                         if remaining
-                        else "search budget exhausted; answer now using the information already returned. If you write <think>, you must close it with </think> before <answer>."
+                        else "search budget exhausted; answer now using the information already returned."
                     )
                 )
             else:
                 result = (
                     "invalid search query; use people plus event keywords."
                     if remaining
-                    else "search budget exhausted; answer now using the information already returned. If you write <think>, you must close it with </think> before <answer>."
+                    else "search budget exhausted; answer now using the information already returned."
                 )
             text = json.dumps({
                 "result": result,
@@ -568,7 +588,7 @@ class MemorySearchTool(_MemoryToolBase):
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
                 **({
-                    "instruction": "answer now using the information already returned; do not search again. If you write <think>, close it with </think> before <answer>"
+                    "instruction": "answer now using the information already returned; do not search again"
                 } if remaining == 0 else {}),
             }, ensure_ascii=False)
             state["reward"].append(text.strip())

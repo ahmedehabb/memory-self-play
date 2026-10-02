@@ -162,6 +162,7 @@ VALIDATION_EVIDENCE_MODE=${VALIDATION_EVIDENCE_MODE:-writer_search}
 ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
 ANSWER_REWARD_F1_BLEND=${ANSWER_REWARD_F1_BLEND:-0.0}
 SELF_JUDGE_VOTES=${SELF_JUDGE_VOTES:-1}
+SELF_JUDGE_PARTIAL_SCORE=${SELF_JUDGE_PARTIAL_SCORE:-0.5}
 WRITER_GROUNDING_SELF_JUDGE=${WRITER_GROUNDING_SELF_JUDGE:-false}
 PROPOSER_PARSE_FAILURE_PENALTY=${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}
 PROPOSER_NO_SEARCH_PENALTY=${PROPOSER_NO_SEARCH_PENALTY:-0.0}
@@ -426,12 +427,13 @@ sed -i "s|timeout:.*|timeout: ${TOOL_TIMEOUT}|" "$TOOL_CONFIG"
 # Use YAML rather than sed for the free-form prefix so punctuation in a model
 # instruction cannot corrupt the generated config.
 python3 - "$TOOL_CONFIG" "$TOOL_DENSE_QUERY_PREFIX" "$TOOL_DENSE_WEIGHT" \
-    "$TOOL_TOPK_BY_QTYPE_JSON" "$TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON" <<'PY'
+    "$TOOL_TOPK_BY_QTYPE_JSON" "$TOOL_SOURCE_LEDGER_TOPK_BY_QTYPE_JSON" \
+    "${SOLVER_MAX_QUERIES_PER_CALL:-1}" <<'PY'
 import json
 import sys
 import yaml
 
-path, prefix, weight, topk_by_qtype_json, ledger_by_qtype_json = sys.argv[1:]
+path, prefix, weight, topk_by_qtype_json, ledger_by_qtype_json, max_queries = sys.argv[1:]
 with open(path, encoding="utf-8") as fh:
     payload = yaml.safe_load(fh)
 config = payload["tools"][0]["config"]
@@ -439,6 +441,9 @@ config["dense_query_prefix"] = prefix
 config["dense_weight"] = float(weight)
 config["topk_by_qtype"] = json.loads(topk_by_qtype_json)
 config["source_ledger_topk_by_qtype"] = json.loads(ledger_by_qtype_json)
+config["max_queries_per_call"] = int(max_queries)
+if config["max_queries_per_call"] < 1:
+    raise SystemExit("FATAL: SOLVER_MAX_QUERIES_PER_CALL must be >= 1")
 if len(prefix) > 256:
     raise SystemExit("FATAL: TOOL_DENSE_QUERY_PREFIX exceeds 256 characters")
 if not 0.0 <= config["dense_weight"] <= 1.0:
@@ -1058,6 +1063,7 @@ python3 -m quarl.main_rl \
     memsp.answer_reward_metric=${ANSWER_REWARD_METRIC} \
     memsp.answer_reward_f1_blend=${ANSWER_REWARD_F1_BLEND} \
     memsp.self_judge_votes=${SELF_JUDGE_VOTES} \
+    memsp.self_judge_partial_score=${SELF_JUDGE_PARTIAL_SCORE} \
     memsp.writer_grounding_self_judge=${WRITER_GROUNDING_SELF_JUDGE} \
     memsp.m7.parse_failure_penalty=${PROPOSER_PARSE_FAILURE_PENALTY} \
     memsp.m7.no_search_penalty=${PROPOSER_NO_SEARCH_PENALTY} \

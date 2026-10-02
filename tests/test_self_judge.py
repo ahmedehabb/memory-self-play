@@ -84,3 +84,12 @@ def test_self_judge_scores_dedups_pads_and_falls_back_on_unparseable():
     stub.self_judge_votes = 3
     scores = MemSPRayTrainer._self_judge_scores(stub, items)
     assert scores == [1.0, 0.0, None, 1.0]
+
+
+def test_partial_verdict_score_is_configurable():
+    from quarl.memsp.self_judge import parse_self_judge_verdict
+
+    assert parse_self_judge_verdict("PARTIAL") == 0.5
+    assert parse_self_judge_verdict("PARTIAL", partial_score=0.25) == 0.25
+    assert parse_self_judge_verdict("CORRECT", partial_score=0.25) == 1.0
+    assert parse_self_judge_verdict("INCORRECT", partial_score=0.25) == 0.0

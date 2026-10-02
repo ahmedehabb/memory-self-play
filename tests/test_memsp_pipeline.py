@@ -471,6 +471,45 @@ def test_qwen3_think_preamble_is_removed_only_when_complete_and_leading():
     )
 
 
+def test_post_search_text_has_no_special_thinking_enforcement():
+    """After an observation, think-looking text has no parser semantics."""
+    from quarl.memsp.scoring import (
+        extract_answer, extract_multihop_candidate_json, search_contract_valid,
+    )
+
+    stray = "<think>\n</think>\n\nGoing through the hits. m2 says it.\n</think>\n\n"
+    balanced = "<think>Going through the hits.</think>\n"
+    info = "<think>plan</think><search>q</search><information>[]</information>"
+    assert extract_answer(info + "Going through the hits.\n<answer>7 May 2023</answer>") == "7 May 2023"
+    assert extract_answer(info + balanced + "<answer>7 May 2023</answer>") == "7 May 2023"
+    assert extract_answer(info + stray + "<answer>7 May 2023</answer>") == "7 May 2023"
+    assert extract_multihop_candidate_json(
+        info + balanced + '{"question":"Q?","answer":"a","evidence_ids":["c1","m1"]}'
+    ) is not None
+    assert extract_multihop_candidate_json(
+        info + stray + '{"question":"Q?","answer":"a","evidence_ids":["c1","m1"]}'
+    ) is not None
+    assert extract_multihop_candidate_json(
+        '<think>{"question":"Q?","answer":"a","evidence_ids":["c1","m1"]}'
+    ) is None
+    assert search_contract_valid(info + balanced + "<search>q2</search>") is True
+    # still strict: two answers after the result are rejected
+    assert extract_answer(info + "<answer>x</answer> or <answer>y</answer>") is None
+    # before any search the original native-thinking rule is unchanged
+    assert extract_answer("<think>I will write <answer>x</answer></think><answer>y</answer>") == "y"
+    assert extract_answer("stray </think><answer>y</answer>") is None
+
+
+def test_solver_and_multihop_demos_show_post_search_analysis_without_think_tags():
+    from quarl.trainer.ppo.memsp_ray_trainer import SOLVER_SEARCH_INCONTEXT_EXAMPLE as solver_demo
+    from quarl.memsp.multihop_search_proposer import MULTIHOP_SEARCH_INCONTEXT_EXAMPLES as mh_demo
+
+    for demo in (solver_demo, mh_demo):
+        for segment in demo.split("</information>")[1:]:
+            post_search = re.split(r"<search>|<answer>|\{\"question\"", segment)[0]
+            assert "<think>" not in post_search
+
+
 def test_parse_ops_rejects_json_string_serialization_layer():
     inner = json.dumps({
         "add": [{"text": "Rex is her dog", "source_span_ids": ["s1:2"]}],
@@ -743,6 +782,68 @@ def test_async_rollout_mutates_exclusively_owned_request_without_deepcopy():
     assert request.finish_reason == FinishReasonTypeEnum.STOP
 
 
+def test_post_search_content_reaches_normal_tool_parser_without_special_enforcement():
+    import asyncio
+    from verl.workers.rollout.schemas import (
+        AsyncRolloutRequestStateEnum, FinishReasonTypeEnum,
+    )
+
+    class FakeRequest:
+        state = AsyncRolloutRequestStateEnum.RUNNING
+        messages = [SimpleNamespace(role="tool", content="returned evidence")]
+        multi_modal_data = None
+        interaction_kwargs = {}
+        tools_kwargs = {}
+        request_id = "post-search-normal-flow"
+
+        def get_generation_prompt_ids(self, processing_class):
+            return [1]
+
+        def add_assistant_message(self, processing_class, content, tool_calls=None):
+            self.messages.append(
+                SimpleNamespace(role="assistant", content=content, tool_calls=tool_calls)
+            )
+
+        def finalize(self, processing_class, rewards, finish_reason):
+            self.state = AsyncRolloutRequestStateEnum.COMPLETED
+            self.finish_reason = finish_reason
+
+    parser_called = {"value": False}
+
+    class ObservingParser:
+        def has_tool_call(self, content):
+            parser_called["value"] = True
+            return False
+
+    async def fake_engine(request, sampling_params, image_data=None):
+        return {
+            "text": "<think>second phase</think><answer>x</answer>",
+            "meta_info": {"finish_reason": {"type": "stop"}},
+        }
+
+    rollout = SimpleNamespace(
+        _tp_rank=0,
+        sampling_params={},
+        config=SimpleNamespace(
+            response_length=32,
+            max_model_len=64,
+            multi_turn=SimpleNamespace(max_assistant_turns=2, max_user_turns=0),
+        ),
+        _handle_engine_call=fake_engine,
+        _function_call_parser=ObservingParser(),
+        interaction_map={},
+        _tool_map={},
+        processing_class=object(),
+    )
+    request = FakeRequest()
+    result = asyncio.run(QuarkSGLangRollout._async_rollout_a_request(rollout, request))
+
+    assert result is request
+    assert request.finish_reason == FinishReasonTypeEnum.STOP
+    assert parser_called["value"] is True
+    assert request.messages[-1].content.startswith("<think>second phase")
+
+
 @pytest.mark.skipif(
     __import__("torch").cuda.device_count() == 0,
     reason="request-device regression requires a compute GPU",
@@ -779,7 +880,7 @@ def test_rollout_schema_does_not_override_tool_results_with_reasoning_tokens():
     assert "direct_search_first" not in QuarkAsyncRolloutRequest.model_fields
 
 
-def test_tool_result_starts_fresh_assistant_turn_without_injecting_reasoning():
+def test_tool_result_resumes_same_assistant_turn_without_generation_marker():
     import torch
     from verl.workers.rollout.schemas import Message
 
@@ -794,12 +895,203 @@ def test_tool_result_starts_fresh_assistant_turn_without_injecting_reasoning():
         use_inference_chat_template=False,
     )
 
-    first = request.get_generation_prompt_ids(_CharacterTokenizer())
-    second = request.get_generation_prompt_ids(_CharacterTokenizer())
+    from quarl.utils.chat_template import QuarkChatTemplate as Q
 
-    assert first == [101, 201, 102]
+    previous = Q.get_current_template()
+    try:
+        Q.set_template("qwen3_think")
+        first = request.get_generation_prompt_ids(_CharacterTokenizer())
+        second = request.get_generation_prompt_ids(_CharacterTokenizer())
+    finally:
+        Q.set_template(previous)
+
+    # The tool observation is already in input_ids.  Resume the original
+    # assistant trajectory directly; do not append a fresh assistant marker.
+    assert first == [101, 201]
     assert second == first
-    assert request.loss_mask.tolist() == [[False, False, False]]
+    assert request.loss_mask.tolist() == [[False, False]]
+
+
+def test_inline_information_is_environment_masked_and_resumed_text_is_trainable(monkeypatch):
+    """Inline placement must never turn a tool observation into a target.
+
+    This exercises the same inherited ``add_tool_response_messages`` method
+    used by the live rollout.  The complete rendered information block -- its
+    wrapper tags as well as its payload -- must be appended with loss disabled;
+    the policy continuation immediately after it must switch loss back on.
+    """
+    import torch
+    from verl.workers.rollout.schemas import BASE_CHAT_HISTORY, Message
+    from quarl.utils.chat_template import QuarkChatTemplate as Q
+
+    class CharacterTemplateTokenizer:
+        def apply_chat_template(
+            self, messages, tools=None, add_generation_prompt=False, tokenize=False
+        ):
+            rendered = Q.apply_chat_template(
+                messages,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+            )
+            if tokenize:
+                return [ord(character) for character in rendered]
+            return rendered
+
+        def __call__(self, text, return_tensors="pt"):
+            assert return_tensors == "pt"
+            assert len(text) == 1
+            return {
+                "input_ids": torch.tensor(
+                    [[ord(character) for character in text[0]]], dtype=torch.long
+                )
+            }
+
+    tokenizer = CharacterTemplateTokenizer()
+
+    def fake_handle_apply_chat_template(
+        processing_class,
+        messages,
+        multi_modal_data,
+        tools=None,
+        add_generation_prompt=False,
+        tokenize=False,
+        return_dict=False,
+    ):
+        rendered = processing_class.apply_chat_template(
+            messages,
+            tools=tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=False,
+        )
+        if not tokenize:
+            return rendered
+        ids = torch.tensor(
+            [[ord(character) for character in rendered]], dtype=torch.long
+        )
+        if return_dict:
+            return {
+                "input_ids": ids,
+                "attention_mask": torch.ones_like(ids),
+            }
+        return ids
+
+    monkeypatch.setattr(
+        QuarkAsyncRolloutRequest,
+        "_handle_apply_chat_template",
+        staticmethod(fake_handle_apply_chat_template),
+    )
+
+    previous = Q.get_current_template()
+    try:
+        Q.set_template("qwen3_think")
+        base_length = len(Q.apply_chat_template(BASE_CHAT_HISTORY))
+        request = QuarkAsyncRolloutRequest.model_construct(
+            messages=[Message(role="assistant", content="<search>q</search>")],
+            input_ids=torch.tensor([[7]], dtype=torch.long),
+            prompt_ids=torch.tensor([[7]], dtype=torch.long),
+            attention_mask=torch.ones((1, 1), dtype=torch.long),
+            prompt_attention_mask=torch.ones((1, 1), dtype=torch.long),
+            position_ids=torch.zeros((1, 1), dtype=torch.long),
+            prompt_position_ids=torch.zeros((1, 1), dtype=torch.long),
+            loss_mask=torch.zeros((1, 1), dtype=torch.bool),
+            prompt_loss_mask=torch.zeros((1, 1), dtype=torch.bool),
+            tool_schemas=None,
+            multi_modal_keys=[],
+            multi_modal_data={},
+            multi_modal_inputs={},
+            base_conv_wo_gen_prompt_end_pos=base_length,
+            max_model_len=4096,
+            max_response_len=4095,
+        )
+
+        request.add_tool_response_messages(tokenizer, ["EVIDENCE"])
+        information_start = 1
+        information_end = request.input_ids.shape[-1]
+        information_text = "".join(
+            chr(token)
+            for token in request.input_ids[0, information_start:information_end].tolist()
+        )
+
+        assert information_text == "\n<information>\nEVIDENCE</information>\n\n"
+        assert not request.loss_mask[0, information_start:information_end].any()
+
+        continuation = "m1 is useful; search once more. <search>q2</search>"
+        request.add_assistant_message(tokenizer, continuation)
+        second_information_start = request.input_ids.shape[-1]
+        resumed_ids = request.input_ids[0, information_end:second_information_start]
+        resumed_text = "".join(chr(token) for token in resumed_ids.tolist())
+
+        assert resumed_text == continuation
+        assert request.loss_mask[0, information_end:second_information_start].all()
+
+        request.add_tool_response_messages(tokenizer, ["EVIDENCE2"])
+        second_information_end = request.input_ids.shape[-1]
+        second_information_text = "".join(
+            chr(token)
+            for token in request.input_ids[
+                0, second_information_start:second_information_end
+            ].tolist()
+        )
+        assert second_information_text == "\n<information>\nEVIDENCE2</information>\n\n"
+        assert not request.loss_mask[
+            0, second_information_start:second_information_end
+        ].any()
+
+        final_continuation = "m2 confirms it. </think><answer>x</answer>"
+        request.add_assistant_message(tokenizer, final_continuation)
+        final_ids = request.input_ids[0, second_information_end:]
+        assert "".join(chr(token) for token in final_ids.tolist()) == final_continuation
+        assert request.loss_mask[0, second_information_end:].all()
+
+        # ``truncate_output_ids`` is the final request-to-training split used
+        # by rollout finalization.  The mixed mask must survive as the emitted
+        # response_mask: observation off, resumed policy text on.
+        request.truncate_output_ids(tokenizer)
+        response_mask = request.response_loss_mask[0]
+        first_information_length = information_end - information_start
+        first_continuation_length = second_information_start - information_end
+        second_information_length = second_information_end - second_information_start
+        assert not response_mask[:first_information_length].any()
+        assert response_mask[
+            first_information_length:
+            first_information_length + first_continuation_length
+        ].all()
+        second_information_mask_start = (
+            first_information_length + first_continuation_length
+        )
+        assert not response_mask[
+            second_information_mask_start:
+            second_information_mask_start + second_information_length
+        ].any()
+        assert response_mask[
+            second_information_mask_start + second_information_length:
+        ].all()
+    finally:
+        Q.set_template(previous)
+
+
+def test_reward_placement_uses_actual_last_trainable_token_with_inline_observation():
+    import torch
+
+    # Search tokens (1), an inline environment result (0), resumed answer
+    # tokens (1), then padding (0). The old sum(mask)-1 formula returned index
+    # 3, which is inside the masked observation; the actual final policy token
+    # is index 5.
+    batch = SimpleNamespace(batch={
+        "responses": torch.zeros((2, 7), dtype=torch.long),
+        "response_mask": torch.tensor([
+            [1, 1, 0, 0, 1, 1, 0],
+            [1, 1, 1, 0, 0, 0, 0],
+        ], dtype=torch.long),
+    })
+    placed = MemSPRayTrainer._place_last_token(
+        SimpleNamespace(), torch.tensor([0.75, -0.25]), batch
+    )
+
+    assert placed[0].nonzero().flatten().tolist() == [5]
+    assert placed[0, 5].item() == pytest.approx(0.75)
+    assert placed[1].nonzero().flatten().tolist() == [2]
+    assert placed[1, 2].item() == pytest.approx(-0.25)
 
 
 def test_get_generation_prompt_ids_rejects_emptied_generation_prompt():
@@ -1354,10 +1646,9 @@ def test_solver_search_demo_is_chat_history_not_injected_generation():
     assert "assistant\n<think>" not in system  # role header is not example text
     assert SOLVER_SEARCH_DEMO_A_ANSWER == "<answer>Juniper</answer>"
     synthesis = SOLVER_SEARCH_DEMO_B_ANSWER
-    # 2026-09-18: every demo think block carries real reflection (bare/empty
-    # <think> skeletons were being imitated as empty thinks). The final block
-    # must be closed and directly followed by the answer.
-    assert "no further search is needed.\n</think>\n" + synthesis in system
+    # The post-search synthesis is plain text directly followed by the answer;
+    # only the pre-search native reasoning uses think delimiters.
+    assert "no further search is needed.\n" + synthesis in system
     assert "no further search is needed.\n</think>\n<answer>Juniper" not in system
     assert "<answer>Juniper</answer>" in system
     assert "<think>\n</think>" not in system  # no empty think skeletons anywhere
@@ -1373,9 +1664,8 @@ def test_live_tool_response_matches_assistant_turn_after_tool():
     # 2026-09-16: renamed/decoupled from the solver demo (which no longer
     # uses chat-message "tool" turns at all -- see the sibling test above).
     # This directly tests the same underlying invariant the old test
-    # protected: QuarkChatTemplate must insert a real assistant marker
-    # immediately after a genuine tool-role message in a LIVE (non-demo)
-    # multi-turn trajectory, with no injected/prefilled reasoning.
+    # protected: qwen3_think must resume directly after a genuine tool result
+    # in a LIVE trajectory, with no new role marker or prefilled reasoning.
     from quarl.utils.chat_template import QuarkChatTemplate
 
     live_messages = [
@@ -1396,9 +1686,10 @@ def test_live_tool_response_matches_assistant_turn_after_tool():
 
     first_result_end = rendered.index("</information>") + len("</information>")
     continuation = rendered[first_result_end:]
-    assistant_marker = QuarkChatTemplate.TEMPLATES["qwen3_think"]["assist_prefix"]
-    # Qwen closes the tool-result user turn before opening the next assistant.
-    assert continuation == "<|im_end|>\n" + assistant_marker
+    # The observation remains inside the already-open assistant trajectory.
+    assert continuation == "\n\n"
+    assert rendered.count("<|im_start|>assistant\n") == 1
+    assert "<|im_start|>user\n<information>" not in rendered
     # No injected/prefilled reasoning after the real tool response.
     assert not continuation.endswith("<think>")
 
@@ -1590,13 +1881,14 @@ def test_search_solver_uses_prompted_post_evidence_reasoning_not_token_injection
     prompt = MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE.format(question="Where did Mira go?")
     rules = MemSPRayTrainer.SOLVER_SEARCH_RULES
     assert prompt == "QUESTION:\nWhere did Mira go?"
-    assert "fresh native assistant turn" in rules
+    assert "same assistant trajectory" in rules
     assert "reason only about which evidence must be retrieved" in rules
     assert "Do not predict hypothetical results" in rules
     assert "assess only the actual returned entries" in rules
-    assert "synthesize all accumulated search results" in rules
-    assert "not a required reasoning tag" in rules
+    assert "synthesize all accumulated search results" in rules.lower()
     assert "runtime does not supply or enforce reasoning text" in rules
+    assert "Do not emit either <think>" not in rules
+    assert "without opening or closing another <think> block" not in rules
     assert "generate a new, concise <think>...</think> block" not in rules
     assert "<think>The retrieved fact directly states Mira's choice.</think>" not in rules
     assert "newly reopened <think>" not in rules
@@ -2436,7 +2728,7 @@ def test_protocol_parsers_ignore_tag_mentions_inside_native_thinking():
         "<answer> if evidence is sufficient.</think>"
         "<search>John school photo</search>"
         "<information>[]</information>"
-        "<think>The evidence is empty.</think><answer>Unknown</answer>"
+        "The evidence is empty. <answer>Unknown</answer>"
     )
     assert extract_search_queries(response) == ["John school photo"]
     assert search_contract_valid(response) is True
@@ -2452,14 +2744,47 @@ def test_unclosed_native_thinking_cannot_execute_a_protocol_tag():
     ) is None
 
 
-def test_answer_parser_accepts_fresh_post_tool_turn_after_interrupted_thinking():
+def test_answer_parser_rejects_native_thinking_left_open_across_first_search():
     response = (
         "<think>I need evidence <search>John politics</search>"
         "<information>[{\"fact\":\"John focuses on education\"}]</information>"
-        "\nassistant\n<think>The evidence answers it.</think>"
+        "\nThe evidence answers it. "
         "<answer>education</answer>"
     )
-    assert extract_answer(response) == "education"
+    assert extract_answer(response) is None
+
+
+def test_post_search_think_tags_are_plain_text_not_protocol():
+    from quarl.memsp.scoring import extract_multihop_candidate_json
+
+    prefix = (
+        "<think>plan</think><search>John politics</search>"
+        "<information>[{\"id\":\"m1\",\"fact\":\"John focuses on education\"}]"
+        "</information>The evidence answers it. "
+    )
+    # Qwen3's native prior often emits this closing token immediately before
+    # the final answer even though post-search synthesis did not open a second
+    # think block.  Post-search text is opaque to think syntax by design.
+    assert extract_answer(prefix + "</think><answer>education</answer>") == "education"
+    assert extract_answer(prefix + "<think><answer>education</answer>") == "education"
+
+    candidate = '{"question":"What does John focus on?","answer":"education","evidence_ids":["c1","m1"]}'
+    assert extract_multihop_candidate_json(prefix + "</think>" + candidate) == candidate
+
+
+def test_post_search_plain_text_does_not_rescue_unclosed_pre_search_thinking():
+    from quarl.memsp.scoring import extract_multihop_candidate_json
+
+    prefix = (
+        "<think>plan <search>John politics</search>"
+        "<information>[{\"id\":\"m1\",\"fact\":\"John focuses on education\"}]"
+        "</information>The evidence answers it. "
+    )
+    # A later closing token cannot retroactively make a search issued inside an
+    # unclosed native-think phase conform to the one-think boundary.
+    assert extract_answer(prefix + "</think><answer>education</answer>") is None
+    candidate = '{"question":"What does John focus on?","answer":"education","evidence_ids":["c1","m1"]}'
+    assert extract_multihop_candidate_json(prefix + "</think>" + candidate) is None
 
 
 def test_unclosed_native_thinking_uses_nearest_opening_tag_for_real_call():
@@ -3803,7 +4128,7 @@ def test_qwen3_think_uses_native_system_and_user_turn_boundaries():
     )
 
 
-def test_qwen3_think_gives_search_results_their_own_native_user_turn():
+def test_qwen3_think_keeps_search_results_in_the_original_assistant_turn():
     from quarl.utils.chat_template import QuarkChatTemplate as Q
 
     msgs = [
@@ -3818,25 +4143,53 @@ def test_qwen3_think_gives_search_results_their_own_native_user_turn():
         rendered = Q.apply_chat_template(msgs, add_generation_prompt=True)
     finally:
         Q.set_template(previous)
-    # Every turn closed; the tool result is a user turn (native Qwen3 layout),
-    # our <search>/<information> tags kept; the WHOLE tool object is shown (2026-10-01).
+    # The initial user turn is native ChatML.  Search observations are masked
+    # environment insertions inside the same assistant trajectory, so no second
+    # assistant header can reopen native thinking.
     assert rendered == (
         "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\nUSR<|im_end|>\n"
         "<|im_start|>assistant\n<search>q</search>"
-        "<|im_end|>\n<|im_start|>user\n<information>\n"
-        '{"result": [{"id": "m1", "fact": "x"}]}</information><|im_end|>\n'
-        "<|im_start|>assistant\n"
+        "\n<information>\n"
+        '{"result": [{"id": "m1", "fact": "x"}]}</information>\n\n'
     )
 
 
-def test_parsers_accept_decoded_text_of_both_turn_layouts():
+def test_qwen3_two_searches_have_one_assistant_header_and_one_think_block():
+    from quarl.utils.chat_template import QuarkChatTemplate as Q
+
+    msgs = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "QUESTION"},
+        {"role": "assistant", "content": "<think>plan</think>\n<search>first</search>"},
+        {"role": "tool", "content": json.dumps({"result": [{"id": "m1", "fact": "x"}]})},
+        {"role": "assistant", "content": "m1 helps. <search>second</search>"},
+        {"role": "tool", "content": json.dumps({"result": [{"id": "m2", "fact": "y"}]})},
+        {"role": "assistant", "content": "m2 completes it. <answer>x and y</answer>"},
+    ]
+    previous = Q.get_current_template()
+    try:
+        Q.set_template("qwen3_think")
+        rendered = Q.apply_chat_template(msgs)
+    finally:
+        Q.set_template(previous)
+
+    assert rendered.count("<|im_start|>assistant\n") == 1
+    assert rendered.count("<think>") == 1
+    assert rendered.count("</think>") == 1
+    post_search = rendered.split("</information>", 1)[1]
+    assert "<think>" not in post_search and "</think>" not in post_search
+    assert "m1 helps. <search>second</search>" in post_search
+    assert post_search.endswith("m2 completes it. <answer>x and y</answer>")
+
+
+def test_parsers_accept_inline_text_without_special_post_search_think_policy():
     from quarl.memsp.scoring import extract_answer, extract_multihop_candidate_json
 
     info = '[{"id": "m1", "fact": "x"}]'
-    legacy = f"<search>q</search><information>\n{info}\n</information>\n\nassistant\n<think>\n\n</think>\n\n"
-    native = f"<search>q</search>\nuser\n<information>\n{info}</information>\nassistant\n<think>\n\n</think>\n\n"
+    inline = f"<search>q</search><information>\n{info}\n</information>\n\nChecked m1.\n"
+    old_fresh_turn = f"<search>q</search>\nuser\n<information>\n{info}</information>\nassistant\n<think>\n\n</think>\n\n"
     js = '{"question":"Q?","answer":"a","evidence_ids":["c1","m1"]}'
-    for text in (legacy, native):
-        assert extract_multihop_candidate_json(text + js) == js
-        assert extract_answer(text + "<answer>a</answer>") == "a"
-
+    assert extract_multihop_candidate_json(inline + js) == js
+    assert extract_answer(inline + "<answer>a</answer>") == "a"
+    assert extract_multihop_candidate_json(old_fresh_turn + js) == js
+    assert extract_answer(old_fresh_turn + "<answer>a</answer>") == "a"

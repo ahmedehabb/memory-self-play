@@ -80,7 +80,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-OBSERVATION_RE = re.compile(r"<information>(.*?)</information>", re.DOTALL | re.IGNORECASE)
+from quarl.memsp.scoring import INFORMATION_BLOCK_RE as OBSERVATION_RE  # see its comment
 
 # An observation that carries no memory entry the solver had not already seen.
 # The memory tool answers a repeated or already-covered query with one of these
@@ -328,6 +328,11 @@ def _demo_query(tagged: str) -> str:
     return tagged.removeprefix("<search>").removesuffix("</search>")
 
 
+def _solver_demo_analysis(text: str) -> str:
+    """Render post-search analysis directly between the result and next action."""
+    return text.strip() + "\n"
+
+
 def _solver_demo_think(text: str) -> str:
     return "<think>\n" + text.strip() + "\n</think>\n"
 
@@ -336,9 +341,10 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     "TEACHING EXAMPLES -- read this as instructional material, not as something "
     "that already happened in this conversation or as a record you are "
     "continuing. These three fictional demonstrations show what a real attempt "
-    "looks like: you think briefly, make a search, the search returns many hits "
-    "(often twenty or so) of which only a few bear on the question, you think "
-    "through which hits answer which part and which do not, and then you answer. "
+    "looks like: you plan briefly, "
+    "make a search, the search returns many hits (often twenty or so) of which only a "
+    "few bear on the question, then go through which hits answer which part and which do not, and then you "
+    "write the final <answer> (or another <search>). "
     "Usually one search is enough (Example 1). When the hits leave a requested "
     "part unanswered, search again with a differently worded query for that "
     "part, then combine what both searches found (Example 2). Your own live task "
@@ -351,7 +357,7 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     + SOLVER_SEARCH_DEMO_A_QUERY + "\n"
     + _solver_demo_information_block(
         SOLVER_SEARCH_DEMO_A_ROWS, _demo_query(SOLVER_SEARCH_DEMO_A_QUERY), 2) + "\n"
-    + _solver_demo_think(SOLVER_SEARCH_DEMO_A_THINK_AFTER)
+    + _solver_demo_analysis(SOLVER_SEARCH_DEMO_A_THINK_AFTER)
     + SOLVER_SEARCH_DEMO_A_ANSWER + "\n\n"
     "EXAMPLE 2 -- the first search leaves a part unanswered, so a second search is needed:\n"
     + SOLVER_SEARCH_DEMO_B_USER + "\n"
@@ -359,12 +365,12 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     + SOLVER_SEARCH_DEMO_B_QUERY_1 + "\n"
     + _solver_demo_information_block(
         SOLVER_SEARCH_DEMO_B_ROWS_1, _demo_query(SOLVER_SEARCH_DEMO_B_QUERY_1), 2) + "\n"
-    + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_MID)
+    + _solver_demo_analysis(SOLVER_SEARCH_DEMO_B_THINK_MID)
     + SOLVER_SEARCH_DEMO_B_QUERY_2 + "\n"
     + _solver_demo_information_block(
         [row for row in SOLVER_SEARCH_DEMO_B_ROWS_2 if row[0] != "m118"],
         _demo_query(SOLVER_SEARCH_DEMO_B_QUERY_2), 1, omitted=["m118"]) + "\n"
-    + _solver_demo_think(SOLVER_SEARCH_DEMO_B_THINK_AFTER)
+    + _solver_demo_analysis(SOLVER_SEARCH_DEMO_B_THINK_AFTER)
     + SOLVER_SEARCH_DEMO_B_ANSWER + "\n\n"
     "EXAMPLE 3 -- resolve a relative time by arithmetic from the version that states it:\n"
     + SOLVER_SEARCH_DEMO_C_USER + "\n"
@@ -372,7 +378,7 @@ SOLVER_SEARCH_INCONTEXT_EXAMPLE = (
     + SOLVER_SEARCH_DEMO_C_QUERY + "\n"
     + _solver_demo_information_block(
         SOLVER_SEARCH_DEMO_C_ROWS, _demo_query(SOLVER_SEARCH_DEMO_C_QUERY), 2) + "\n"
-    + _solver_demo_think(SOLVER_SEARCH_DEMO_C_THINK_AFTER)
+    + _solver_demo_analysis(SOLVER_SEARCH_DEMO_C_THINK_AFTER)
     + SOLVER_SEARCH_DEMO_C_ANSWER
     + "\n\nEnd of teaching examples -- those were illustrations, not real "
     "prior turns. Everything below is your own real, live task: search "
@@ -645,25 +651,21 @@ def _combine_gate_a_verdict(
     return "inconclusive"
 
 
+
+
 LEADING_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
 
 def strip_leading_think(text: str) -> str:
     """Remove one leading <think>...</think> block, if present.
 
-    Qwen3's <think>/</think> are ordinary vocabulary tokens (not registered
-    special tokens), so they survive tokenizer.batch_decode(...,
-    skip_special_tokens=True) as literal text. The writer's parse_ops() and
-    the proposer's parse_candidate() both require their entire response to be
-    a single JSON payload with no surrounding markup -- a thinking preamble
-    would make every response fail regardless of the JSON that follows it.
-    Only a single leading block is stripped; a malformed/unclosed <think> or
-    one embedded mid-response is left as-is and still rejected downstream,
-    since that reflects a genuine formatting failure, not a reasoning
-    preamble to discard.
+    Single-turn roles (writer, session proposer, verifiers) have exactly one native
+    reasoning block before their JSON/verdict. Qwen3's <think>/</think> are ordinary
+    vocabulary tokens, so they survive decoding as literal text and must be removed
+    before the strict JSON parse. A malformed/unclosed <think> or one embedded
+    mid-response is left as-is and still rejected downstream.
     """
     return LEADING_THINK_RE.sub("", text, count=1)
-
 
 def stable_int_seed(*parts: object, base_seed: int = 0) -> int:
     """Return a process-independent 31-bit seed for reproducible sampling."""
@@ -1657,6 +1659,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if not bool(mcfg.get("solver_commit_rule", False)):
             self.SOLVER_SYSTEM = self.SOLVER_SYSTEM.replace(" " + self.SOLVER_COMMIT_RULE, "")
             assert self.SOLVER_COMMIT_RULE not in self.SOLVER_SYSTEM
+        # The solver's per-call query limit lives in the memory search tool config (the tool
+        # enforces it); the prompt states it whenever more than one query is allowed.
+        self.solver_max_queries_per_call = 1
+        _tool_path = OmegaConf.select(
+            self.config, "actor_rollout_ref.rollout.multi_turn.tool_config_path", default=None
+        )
+        if _tool_path and os.path.exists(str(_tool_path)):
+            for _tool in OmegaConf.load(str(_tool_path)).get("tools", []):
+                if str(_tool.get("class_name", "")).endswith("MemorySearchTool"):
+                    self.solver_max_queries_per_call = int(
+                        _tool.get("config", {}).get("max_queries_per_call", 1)
+                    )
+                    break
+        if self.solver_max_queries_per_call > 1:
+            self.SOLVER_SYSTEM = self.SOLVER_SYSTEM + self.solver_multi_query_statement(
+                self.solver_max_queries_per_call
+            )
         # 2026-09-16: writer_trust_update_content removed as a config knob
         # entirely (was a bool toggling content-trusted UPDATE vs. a
         # restricted numeric-slot-only mode) per explicit user direction
@@ -1826,6 +1845,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # verification temperature makes single list/multi-hop verdicts noisy: 52% agreement
         # with an external grader vs 87% for single-hop at 1 vote).
         self.self_judge_votes = max(1, int(mcfg.get("self_judge_votes", 1)))
+        # Reward value of a PARTIAL self-judge verdict (CORRECT 1, INCORRECT 0). At 0.5 a padded
+        # list that contains the reference scores the same as a coin-flip single answer, so
+        # committing only pays above 50% confidence.
+        self.self_judge_partial_score = float(mcfg.get("self_judge_partial_score", 0.5))
+        if not 0.0 <= self.self_judge_partial_score <= 1.0:
+            raise ValueError("memsp.self_judge_partial_score must be in [0, 1]")
         # Writer grounding probe scored by the policy judge (see _solver_sufficiency_check).
         self.writer_grounding_self_judge = bool(mcfg.get("writer_grounding_self_judge", False))
         if self.writer_grounding_self_judge and self.answer_reward_metric != "self_judge":
@@ -4925,10 +4950,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "reasoning that you should search again is not the same as actually doing it -- if any "
             "facet has no such result yet, you are not done: emit one more <search> for exactly that "
             "facet before answering, even if the first search already returned some plausible text. "
-            "Do this check inside your reasoning turn and always close it with </think> before "
-            "writing <answer> -- an <answer> that is not preceded by a closed </think> on this final "
-            "turn is discarded as malformed and scores zero regardless of whether the reasoning or "
-            "search behavior was correct, exactly like giving no answer at all."
+            "Before the first search, plan which evidence is needed. After any search result, do "
+            "the stop-and-check and then either search for a missing facet or write <answer>."
         ),
         "open_domain": (
             "OPEN_DOMAIN SOLVE PLAN: retrieve the concrete personal indicator described by the "
@@ -4996,6 +5019,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "you must use at least one complete, well-formed <search>...</search> call before "
         "answering; if memory evidence is already shown directly, no search call is required "
         "or permitted. Return exactly one non-empty final answer inside <answer> and </answer>. "
+        "After each search result, assess the returned evidence and then either issue one "
+        "<search>...</search> call for what is still missing or write the final "
+        "<answer>...</answer>. "
     )
     # norules9 (2026-09-28): targets post-reading indecision loops (empty answers).
     # memsp.solver_commit_rule (default false since 2026-09-29) adds it when true; see handoff
@@ -5030,6 +5056,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "(single_hop, multi_hop, temporal, open_domain or retention); it is metadata about the "
         "question, not part of it. "
     )
+    @staticmethod
+    def solver_multi_query_statement(limit: int) -> str:
+        return (
+            f"One <search>...</search> call may hold up to {limit} queries, one per line; each "
+            "query returns its own best-matching entries, an entry already returned is shown once, "
+            f"and every query beyond {limit} is not run and is listed in 'queries_rejected'. The call "
+            "uses one search however many queries it holds. "
+        )
+
     SOLVER_SYSTEM = (
         SOLVER_SYSTEM + "\n\n" + MEMORY_INTERFACE_DEFINITION + AGGREGATION_RULE + INFERENCE_RULE
         + TIME_ANSWER_RULE + ANSWER_SPAN_RULE + SEARCH_CONTRACT_STATEMENT
@@ -5362,10 +5397,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "allergies or symptoms rather than the unknown condition; game rules rather than the game "
         "name; the trip or city rather than the requested country; demonstrated reactions rather "
         "than an unseen hypothetical venue name.\n\n"
-        "PHASE 2 -- READ. After <information> is returned, continue in a fresh native assistant turn "
-        "and assess only the actual returned entries; synthesize all accumulated search results before "
-        "the final answer. Native reasoning is model-owned and not a required reasoning tag; the runtime "
-        "does not supply or enforce reasoning text. Decide whether to search again or answer now based "
+        "PHASE 2 -- READ. After <information> is returned, continue directly in the same assistant "
+        "trajectory and assess only the actual returned entries. Synthesize all accumulated search results "
+        "before the final answer. The runtime does not supply or enforce reasoning text. Decide whether to search again "
+        "or answer now based "
         "on whether the accumulated entries actually establish every part the question requests -- not "
         "on the question's type. Stop and answer once they genuinely do. A plural/list/count/"
         "comparison/two-person/across-time question typically needs evidence from more than one "
@@ -5778,8 +5813,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         """Token-level placement: reward at last response token (SSP convention)."""
         resp_len = batch.batch["responses"].size(1)
         out = torch.zeros((len(vals), resp_len), dtype=torch.float32)
-        mask = batch.batch["response_mask"]
-        last = mask.sum(-1) - 1
+        mask = batch.batch["response_mask"].bool()
+        # A tool-using response is not a contiguous prefix of trainable tokens:
+        # model search text is 1, the inline environment observation is 0, and
+        # resumed model text is 1 again. ``mask.sum() - 1`` therefore points
+        # into the middle of the sequence (often into the masked observation),
+        # silently dropping the outcome reward. Locate the actual final
+        # trainable position instead. This is identical to the old result for
+        # ordinary single-turn roles whose mask is a contiguous prefix.
+        positions = torch.arange(resp_len, device=mask.device).expand_as(mask)
+        last = positions.masked_fill(~mask, -1).amax(dim=-1)
         for i in range(len(vals)):
             p = int(last[i].item())
             if 0 <= p < resp_len:
@@ -5917,7 +5960,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 idx = int(gen_extra[i]["judge_index"])
                 if idx < 0:
                     continue
-                v = parse_self_judge_verdict(extract_answer(response))
+                v = parse_self_judge_verdict(
+                    extract_answer(response),
+                    partial_score=getattr(self, "self_judge_partial_score", 0.5),
+                )
                 if v is not None:
                     ballots.setdefault(idx, []).append(v)
             for idx, vs in ballots.items():

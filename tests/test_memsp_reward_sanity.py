@@ -1406,3 +1406,22 @@ def test_qprop_reward_metrics_are_split_by_qtype():
     assert metrics["qprop/reward_mean_single_hop"] == pytest.approx(float(vals[1]))
     assert metrics["qprop/reward_mean_trainable_temporal"] == pytest.approx(float(vals[0]))
     assert metrics["qprop/n_temporal"] == 1.0
+
+
+def test_literal_information_tag_before_a_real_search_still_counts_as_searched():
+    """2026-10-02: a tag mentioned in prose BEFORE a real tool result used to swallow that
+    result (match from the prose tag to the real closing tag, not JSON, skipped), so a real
+    search scored as 'no search' and its returned ids were lost."""
+    from quarl.memsp.scoring import extract_returned_information_ids
+    from quarl.trainer.ppo.memsp_ray_trainer import accumulated_information_entries
+
+    response = (
+        "<think>I need a real <information> result after searching.</think>"
+        "<search>Doug guitar</search>"
+        '<information>{"result": [{"id": "m3", "fact": "Doug bought a guitar"}]}</information>'
+        'Doug bought a guitar. {"question":"q","answer":"a","evidence_ids":["m3"]}'
+    )
+    assert extract_returned_information_ids(response) == {"m3"}
+    assert [e["id"] for e in accumulated_information_entries(response)] == ["m3"]
+    quoted_only = '<think>no <information> block was returned</think>{"question":""}'
+    assert extract_returned_information_ids(quoted_only) == set()

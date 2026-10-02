@@ -116,6 +116,7 @@ memsp:
   answer_reward_metric: token_f1  # token_f1 | exact_match | llm_judge (OPENAI_API_KEY; experiment only) | self_judge (policy grades its own answer; solver train reward only)
   answer_reward_f1_blend: 0.0  # llm_judge/self_judge only: reward = (1-w)*judge + w*token_f1 (2026-09-30)
   self_judge_votes: 1  # self_judge only: sampled verdicts averaged per answer (2026-09-30)
+  self_judge_partial_score: 0.5  # self_judge only: reward of a PARTIAL verdict (CORRECT 1, INCORRECT 0)
   writer_grounding_self_judge: false  # writer sufficiency probe graded by the policy judge instead of token F1 (2026-09-30)
   # Independent scopes: ladder training may stop after session N while
   # validation rebuilds the complete conversation. Null means no cutoff.

@@ -389,10 +389,12 @@ def test_multihop_live_task_self_selects_current_fact_and_requires_minimal_pair(
     assert "choose exactly ONE concrete, answer-bearing fact" not in live_task
     assert "assigned fact is" not in full
     assert "name it in your thinking" in full or "Name the exact current id you are using in your thinking" in full
-    # 2026-09-21 (user): thinking mode is always ON; nothing turns it off and the
-    # in-context examples show real pre-search and post-search thinking.
+    # Thinking is native before the first search. Post-search work is plain
+    # text in the same assistant trajectory.
     assert "/no_think" not in row["prompt"][0]["content"]
-    assert row["prompt"][0]["content"].count("<think>\n") >= 4
+    # 2026-10-02: one think block per demonstration (before its first search); the
+    # post-search analysis is plain text.
+    assert row["prompt"][0]["content"].count("<think>\n") >= 2
     assert row["prompt"][0]["content"].count(
         "You now have a real search result"
     ) == 1
@@ -416,16 +418,16 @@ def test_multihop_compose_final_allows_more_than_two_citations():
     assert "never a claim that no further instance exists" in MULTIHOP_COMPOSE_AFTER_SEARCH
 
 
-def test_multihop_extractor_survives_a_brace_in_injected_compose_text():
+def test_multihop_extractor_survives_a_brace_in_plain_post_search_text():
     real_json = '{"question":"Where has Dana gone camping?","answer":"lake, forest","evidence_ids":["s1:2","s3:4"]}'
-    injected_with_stray_brace = (
-        'user\nLook only at what the search returned. Example shape: '
-        '{"question":"...", "answer":"...", "evidence_ids":["..."]}\n'
-        "assistant\n<think>\n</think>\n\n"
+    plain_analysis_with_stray_brace = (
+        'The result includes an example-shaped string '
+        '{"question":"...", "answer":"...", "evidence_ids":["..."]}, '
+        "but the final object follows.\n"
     )
     trajectory = (
         "<search>Dana camping</search><information>[]</information>"
-        + injected_with_stray_brace
+        + plain_analysis_with_stray_brace
         + real_json
     )
     extracted = extract_multihop_candidate_json(trajectory)

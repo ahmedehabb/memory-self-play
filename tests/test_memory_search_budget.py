@@ -456,3 +456,25 @@ def test_round_robin_pool_shards_without_broadcasting():
     assert calls == ["a", "b", "c", "d", "a", "b"]
     assert [row["requests"] for row in pool.snapshot_metrics()] == [2, 2, 1, 1]
     assert parse_base_urls(" a, b, a ,c ") == ["a", "b", "c"]
+
+
+def test_multi_query_search_splits_lines_and_reports_over_limit():
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice works."}], [{"id": "m2", "fact": "Alice moved."}]]])
+    tool.max_queries_per_call = 2
+
+    body, _metrics = _execute(tool, ["Alice job\nAlice move\nAlice pets"])
+
+    assert calls[0][1]["queries"] == ["Alice job", "Alice move"]
+    assert body["queries_executed"] == ["Alice job", "Alice move"]
+    assert body["queries_rejected"] == [
+        {"query": "Alice pets", "reason": "over the limit of 2 queries per search call"}
+    ]
+    assert [e["id"] for e in body["result"]] == ["m1", "m2"]
+
+
+def test_single_query_default_keeps_the_whole_body_as_one_query():
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice works."}]]])
+
+    _execute(tool, ["Alice job\nAlice move"])
+
+    assert calls[0][1]["queries"] == ["Alice job\nAlice move"]
