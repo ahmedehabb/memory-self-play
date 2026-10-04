@@ -73,37 +73,6 @@ def prompt_label_leaks(
     return sorted(set(leaked))
 
 
-def gate_b_content_disagreement(gate_b: Optional[dict], answer: str) -> bool:
-    """Whether a failed full-history (gate B) check actually disagrees in content.
-
-    2026-09-29: gate B is shadow-only (a current-solver capability probe over
-    the whole history), but its failure used to quarantine the question from
-    solver/writer/proposer training. Audit of 258 quarantined valid questions
-    (two runs): 48 were content AGREEMENTS the verdict called incorrect
-    (`4 October 2022` vs B `October 4, 2022`; `a Macy's store` vs `Macy's`;
-    a shorter but consistent list) and 57 had no B answer at all (empty or
-    Unknown) -- inconclusive, not evidence against the question. A B answer
-    is released only when ALL of its content already appears in the
-    candidate (B's tokens are a subset of the candidate's): a format variant
-    (`October 4, 2022` / `4 October 2022`), a shorter wording (`Macy's` /
-    `a Macy's store`), or a consistent subset of the candidate's list.
-    Everything else stays quarantined: a partial overlap is a real conflict
-    for dates (`4 November 2021` vs B `4 November 2022`), and the reverse
-    direction -- the candidate contained in a LONGER B answer -- means the
-    full history holds more than the candidate listed; in the audit those
-    were broken lists (`rock concert, rock concert` vs B `local rock
-    concert, epic rock concert`, `painting, painting, painting`).
-    """
-    if not gate_b or gate_b.get("passed") is not False:
-        return False
-    prediction = str(gate_b.get("solver_prediction") or "").strip()
-    if not prediction or normalize_text(prediction) == "unknown":
-        return False
-    b_tokens = set(normalize_tokens(prediction))
-    candidate_tokens = set(normalize_tokens(str(answer or "")))
-    return not (b_tokens and b_tokens <= candidate_tokens)
-
-
 def duplicate_list_items(answer: str) -> list:
     """Items that occur more than once in a comma/semicolon-separated answer.
 
@@ -531,10 +500,8 @@ PROPOSER_OUTPUT_RULES_LIVE_SEARCH = (
 # program.md 2026-09-16.
 SESSION_STATIC_RULES = """{instruction}
 
-The conversation below is shown IN FULL as exact turns. The live user message names FOCUS TURNS:
-ask about a fact stated in those turns, using the rest of the conversation as context (who is
-speaking, what "it" refers to, the dates). If the focus turns state no durable fact of the requested
-type, use the nearest turns that do. If it says `(any)`, choose freely.
+The conversation below is shown IN FULL as exact turns. Choose freely among its durable facts,
+using the whole conversation as context (who is speaking, what "it" refers to, and the dates).
 
 Citable turns carry a short label in square brackets. Turns printed with [--] are context only: read
 them freely, but the answer must not depend on them.
@@ -645,13 +612,34 @@ def proposer_incontext_examples(qtype: str) -> str:
     return text
 
 
-SESSION_TASK_PROMPT = """FOCUS TURNS: {focus}
-REQUIRED EVIDENCE LABELS: {coverage_requirement}
+SESSION_TASK_PROMPT = """REQUIRED EVIDENCE LABELS: {coverage_requirement}
 
 CONVERSATION:
 {pool}
 
 VALID CITATION LABELS FOR THIS CANDIDATE: {valid_labels}
+"""
+
+
+TERMINAL_EPISODE_RULES = """TERMINAL EPISODE EXAM
+
+The question will be asked only after the episode's final session has been processed. The evidence
+view may contain a bounded set of complete sessions rather than the whole episode: turns marked
+CURRENT come from the true final session, and turns marked "from an earlier session" are historical.
+Write a question whose answer remains correct at that final horizon.
+
+- An unqualified present-state word such as "now", "currently", "latest", "still", "lives", or
+  "works" refers to the state after the episode's true final session. Such a question may rely only
+  on evidence marked CURRENT. Never infer that an earlier state is still current merely because a
+  later update is not present in this bounded evidence view.
+- To ask about an older state, event, plan, or belief that later changed, make the historical scope
+  explicit in the question (for example "before moving to Rome", "in March 2022", or "what had she
+  planned at the time"). Never carry an earlier answer forward under an unqualified current-state
+  question.
+- A correction makes the corrected value the final current answer. An earlier value may be asked
+  only as an explicitly historical statement scoped to its cited date/event.
+- The cited evidence_ids are also used to assign delayed reward to writer actions. Cite every turn
+  needed to establish the answer and its temporal scope; do not cite unrelated context.
 """
 
 
@@ -799,62 +787,16 @@ def assign_focus_windows(
     current_spans: list, qtypes: Sequence[str], rng: random.Random, *,
     window: int = 4,
 ) -> list:
-    """Per-slot focus windows over the current session (2026-09-30).
+    """Compatibility hook returning no harness-assigned content focus.
 
-    Every slot still sees the whole session; the window only says WHERE to look.
-    Measured before this: sibling slots of one dialog converged on the same fact
-    (22% of temporal and 8% of single-hop candidates died as same-step
-    duplicates) and multi-hop slots picked no current fact at all and abstained.
-
-    Mechanics, nothing semantic:
-    - single_hop: the session is cut into contiguous ``window``-turn blocks
-      starting at a random offset (so the cut points move between steps) and
-      the blocks are dealt to the slots in shuffled order; a slot beyond the
-      block count wraps around.
-    - temporal: one block centred on each time-bearing turn (question_factory's
-      mechanical time-expression regex), dealt in shuffled order.
-    - multi_hop: one fact-bearing turn (>= FOCUS_MIN_WORDS words) per slot,
-      dealt in shuffled order -- the current side of the cross-time pair.
-    Returns one list of span ids per slot ("" for none available). The prompt
-    treats the window as a preference, never a requirement: nothing is rejected
-    for citing outside it.
+    Every proposer slot chooses its own learning opportunity. Multi-hop must
+    still freely choose one current fact and search for a related historical
+    fact, but the harness no longer chooses that current fact for it. Duplicate
+    control remains downstream (temporal capacity, exact duplicate reward
+    sharing, and same-step Gate D), so diversity is not bought by constraining
+    the model's content choice.
     """
-    from quarl.memsp.question_factory import span_has_event_time
-
-    ids = [str(sp["span_id"]) for sp in current_spans]
-    n = len(ids)
-    if n == 0:
-        return [[] for _ in qtypes]
-    long_idx = [i for i, sp in enumerate(current_spans)
-                if len(str(sp.get("text", "")).split()) >= FOCUS_MIN_WORDS]
-    time_idx = [i for i in long_idx if span_has_event_time(current_spans[i])] or long_idx
-
-    def block_around(i: int) -> list:
-        lo = max(0, i - window // 2)
-        return ids[lo:lo + window]
-
-    offset = rng.randrange(window) if n > window else 0
-    blocks = [ids[b:b + window] for b in range(offset, n, window)] or [ids[:window]]
-    if offset:
-        blocks.append(ids[:offset])
-    deals = {
-        "single_hop": [b for b in blocks if b],
-        "temporal": [block_around(i) for i in time_idx],
-        "multi_hop": [[ids[i]] for i in (long_idx or range(n))],
-    }
-    for pool in deals.values():
-        rng.shuffle(pool)
-    counters: Dict[str, int] = {}
-    out = []
-    for qtype in qtypes:
-        pool = deals.get(qtype)
-        if not pool:
-            out.append([])
-            continue
-        c = counters.get(qtype, 0)
-        out.append(list(pool[c % len(pool)]))
-        counters[qtype] = c + 1
-    return out
+    return [[] for _ in qtypes]
 
 
 def temporal_capacity(current_spans: list) -> int:
@@ -1519,6 +1461,7 @@ def build_proposer_row(
     composition_mode: str = "evidence_driven",
     required_evidence_ids: Optional[list[str]] = None,
     focus_span_ids: Optional[list[str]] = None,
+    terminal_scope: bool = False,
 ) -> dict:
     """RLHFDataset-compatible row for one proposer generation prompt.
 
@@ -1533,9 +1476,9 @@ def build_proposer_row(
     citable subset -- required for every WHOLE_SESSION_QTYPES type. Multi-hop
     builds its own small two-part query-linked view.
 
-    ``focus_span_ids`` (2026-09-30): the slot's FOCUS TURNS, rendered as labels
-    in the task message; a preference for where to look, never a citation
-    requirement (see assign_focus_windows).
+    ``focus_span_ids`` is a deprecated compatibility argument. Single-hop and
+    temporal prompts intentionally ignore it so the proposer can choose freely
+    from the full current session. Multi-hop uses a separate prompt builder.
     """
     required_evidence_ids = list(required_evidence_ids or [])
     available_span_ids = {str(span["span_id"]) for span in spans}
@@ -1555,11 +1498,11 @@ def build_proposer_row(
         system_prompt = PROPOSER_SYSTEM + "\n\n" + SESSION_STATIC_RULES.format(
             instruction=whole_session_instruction(qtype),
             qtype_rules=QTYPE_GENERATION_RULES[qtype],
-        ) + "\n\n" + proposer_incontext_examples(qtype)
-        label_by_span = {span_id: label for label, span_id in labels.items()}
-        focus_labels = [label_by_span[s] for s in (focus_span_ids or []) if s in label_by_span]
+        )
+        if terminal_scope:
+            system_prompt += "\n\n" + TERMINAL_EPISODE_RULES
+        system_prompt += "\n\n" + proposer_incontext_examples(qtype)
         prompt = SESSION_TASK_PROMPT.format(
-            focus=", ".join(f"[{label}]" for label in focus_labels) or "(any)",
             coverage_requirement=_coverage_requirement(required_evidence_ids, labels),
             pool=render_evidence_pool(context_spans, labels) or "(empty)",
             valid_labels=", ".join(f"[{label}]" for label in labels),
@@ -1579,6 +1522,7 @@ def build_proposer_row(
             "qtype": qtype,
             "composition_mode": composition_mode if qtype == "multi_hop" else None,
             "required_evidence_ids": required_evidence_ids,
+            "terminal_scope": bool(terminal_scope),
             "need_tools_kwargs": False,
         },
     }
@@ -1692,7 +1636,7 @@ def parse_candidate(text: str, qtype: Optional[str] = None) -> Tuple[Optional[st
 
 
 def _require_precomputed_gate(name: str, result: Optional[dict]) -> dict:
-    """Gates A/B/C/MH are verified by the CURRENT policy in one batched pass
+    """Gates A/MH are verified by the CURRENT policy in one batched pass
     (memsp_ray_trainer._solver_verify_gates_abc) and handed in. There is no
     other implementation: a missing result is a caller bug, never a reason to
     invent a verdict or call an external model."""
@@ -1716,18 +1660,13 @@ def gate_candidate(
     skip_dedup: bool = False,
     enable_gate_mh: bool = False,
     gate_a_hard_reject: bool = True,
-    gate_b_hard_reject: bool = True,
-    gate_ab_joint_contradiction_hard_reject: bool = False,
     precomputed_gate_a: Optional[dict] = None,
-    precomputed_gate_b: Optional[dict] = None,
-    precomputed_gate_c: Optional[dict] = None,
     precomputed_gate_mh: Optional[dict] = None,
-    gate_c_hard_reject: bool = True,
     candidate_labels: Optional[Iterable[str]] = None,
 ) -> dict:
-    """Apply the format checks and gates A/B/C(/MH) to a parsed candidate.
+    """Apply the format checks and gates A(/MH) to a parsed candidate.
 
-    Gates A, B, C and MH are verified by the current policy (the caller's
+    Gates A and MH are verified by the current policy (the caller's
     batched pass, memsp_ray_trainer._solver_verify_gates_abc) and must be
     passed as ``precomputed_gate_*``; ``ValueError`` if a required one is
     missing. Gate D (exact-text novelty) is separate: shared buffer.
@@ -1743,25 +1682,16 @@ def gate_candidate(
     single-hop question disguised as multi_hop gets solved too easily and
     scores low). Default False as of 2026-08-04; set True to restore it.
 
-    Gate_B's precomputed dict is pass/reject only (``{"passed": bool, ...}``);
-    a verifier-authored correction is not proposer output.
-
     ``gate_a_hard_reject=False`` keeps the current-policy direct-evidence
     attempt as a support audit but does not let one brittle answer-string
     comparison veto the candidate. The proposer's cited spans remain the
-    provenance carried downstream; functional gates B/C/MH and the actual
-    solver reward still evaluate the question in full self-play.
+    provenance carried downstream; gate MH and the actual solver reward still
+    evaluate the question in full self-play.
 
-    ``gate_b_hard_reject=False`` likewise records the current-policy
-    whole-history consistency attempt without letting the same brittle
-    answer-string comparison become a second veto.  This is intentionally
-    independent of gate A so both views remain separately observable.
+    Gates B (whole-history consistency) and C (no-memory prior) were deleted on
+    2026-10-02: shadow-only in every arm since 2026-09-30, never computed, B as a
+    hard gate (c22) rejected 2-4/128 per step with no score gain, C passed 100%.
 
-    When both individual gates are soft, the optional joint-contradiction
-    check retains one narrow hard failure: both evidence views produced
-    contract-valid, mutually matching answers with zero overlap against the
-    proposer's answer.  Empty verifier outputs and merely low-F1 paraphrases
-    are inconclusive, not rejections.
     """
     rec = {
         "valid": False, "q": q, "a": a, "qtype": qtype,
@@ -1854,72 +1784,6 @@ def gate_candidate(
             "passed": None, "skipped": True, "reason": "not_multi_hop"
         }
 
-    # 2026-09-30: gates B and C are verified only when they can reject
-    # (memsp_ray_trainer._solver_verify_gates_staged). A shadow-only gate
-    # has no result and is recorded as not computed -- never as a verdict.
-    rec["gate_b_hard_reject_enabled"] = bool(gate_b_hard_reject)
-    rec["gate_ab_joint_contradiction_hard_reject_enabled"] = bool(
-        gate_ab_joint_contradiction_hard_reject
-    )
-    if precomputed_gate_b is None and not gate_b_hard_reject:
-        rec["gates"]["B_uniqueness"] = {
-            "passed": None, "skipped": True, "reason": "shadow_not_computed",
-        }
-        rec["gate_b_shadow_failed"] = False
-        rec["gate_b_content_disagreement"] = False
-        rec["gate_ab_joint_contradiction"] = False
-        gate_b = {}
-    else:
-        gate_b = dict(_require_precomputed_gate("B", precomputed_gate_b))
-        gate_b.setdefault("semantic_role", "full_corpus_consistency")
-        # Keep the historical artifact key for compatibility with existing ledgers;
-        # the semantic_role above states what the repaired gate actually measures.
-        rec["gates"]["B_uniqueness"] = gate_b
-        rec["gate_b_shadow_failed"] = bool(not gate_b.get("passed"))
-        rec["gate_b_content_disagreement"] = gate_b_content_disagreement(gate_b, a)
-        rec["gate_ab_joint_contradiction"] = bool(
-            gate_b.get("gate_ab_joint_contradiction", False)
-        )
-        rec["gate_b_source"] = "solver_verification"
-    # Empirical self-play check is pass/reject only -- see docstring.
-    if gate_b.get("passed") is None and gate_b_hard_reject:
-        rec["selection_stage"] = "gate_B_verification_inconclusive"
-        rec["verification_inconclusive"] = True
-        rec["verification_inconclusive_stage"] = "gate_B"
-        return rec
-    if gate_b.get("passed") is False and gate_b_hard_reject:
-        rec["reject_stage"] = "gate_B"
-        return rec
-
-    if (
-        gate_ab_joint_contradiction_hard_reject
-        and rec["gate_ab_joint_contradiction"]
-    ):
-        rec["reject_stage"] = "gate_AB_contradiction"
-        return rec
-
-    rec["gate_c_hard_reject_enabled"] = bool(gate_c_hard_reject)
-    if precomputed_gate_c is None and not gate_c_hard_reject:
-        rec["gates"]["C_memory_necessity"] = {
-            "passed": None, "skipped": True, "reason": "shadow_not_computed",
-        }
-        rec["gate_c_shadow_failed"] = False
-        gate_c = {}
-    else:
-        gate_c = dict(_require_precomputed_gate("C", precomputed_gate_c))
-        gate_c.setdefault("semantic_role", "no_memory_public_prior_answerability")
-        rec["gates"]["C_memory_necessity"] = gate_c
-        rec["gate_c_source"] = "solver_verification"
-        rec["gate_c_shadow_failed"] = gate_c.get("passed") is not True
-    if gate_c.get("passed") is None and gate_c_hard_reject:
-        rec["selection_stage"] = "gate_C_verification_inconclusive"
-        rec["verification_inconclusive"] = True
-        rec["verification_inconclusive_stage"] = "gate_C"
-        return rec
-    if gate_c.get("passed") is False and gate_c_hard_reject:
-        rec["reject_stage"] = "gate_C"
-        return rec
-
     if not skip_dedup and not factory.gate_d(stream_id, q):
         rec["gates"]["D_novelty"] = {"passed": False}
         rec["reject_stage"] = "gate_D"
@@ -1932,11 +1796,6 @@ def gate_candidate(
     review_reasons = [
         label for label, failed in (
             ("A_grounding", rec.get("gate_a_shadow_failed", False)),
-            # 2026-09-29: B quarantines only on a real content disagreement
-            # (see gate_b_content_disagreement); gate_b_shadow_failed stays
-            # recorded as the raw verdict.
-            ("B_full_corpus", rec.get("gate_b_content_disagreement", False)),
-            ("C_no_memory", rec.get("gate_c_shadow_failed", False)),
         )
         if failed
     ]

@@ -111,7 +111,7 @@ def test_single_hop_clause_answer_variant_is_flag_gated():
 
 # --- 2026-09-29 gate fixes -------------------------------------------------
 from quarl.memsp.live_proposer import (
-    duplicate_list_items, gate_b_content_disagreement, prompt_label_leaks,
+    duplicate_list_items, prompt_label_leaks,
 )
 from quarl.trainer.ppo.memsp_ray_trainer import _is_well_formed_abstention
 
@@ -128,39 +128,6 @@ def test_prompt_label_leaks_catch_exact_prompt_labels_only():
     assert prompt_label_leaks("What is in [c1]?", "a car", labels) == ["c1"]
     assert prompt_label_leaks("What color are Phil's headphones?", "black", labels) == []
     assert prompt_label_leaks("anything", "x", None) == []
-
-
-def test_gate_b_quarantines_only_real_content_disagreement():
-    # Real audited cases: format / paraphrase agreements and empty answers are not disagreements.
-    assert not gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "October 4, 2022"}, "4 October 2022")
-    assert not gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "Macy's"}, "a Macy's store")
-    assert not gate_b_content_disagreement({"passed": False, "solver_prediction": ""}, "2 March 2022")
-    assert not gate_b_content_disagreement({"passed": False, "solver_prediction": "Unknown"}, "2016")
-    assert gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "Galway, London, Paris, The Cliffs of Moher"},
-        "Ireland, London, NYC")
-    assert gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "30 May 2022"}, "in the past few weeks")
-    # The candidate contained in a LONGER B answer: the full history holds more
-    # than the candidate listed (audited broken lists) -> stays quarantined.
-    assert gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "local rock concert, epic rock concert"},
-        "rock concert, rock concert")
-    # Partial overlap is a real conflict for dates and lists: stays quarantined.
-    assert gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "4 November 2022"}, "4 November 2021")
-    assert gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "Paradise Lake"}, "lake, mountains")
-    # A consistent subset of the candidate's list is released.
-    assert not gate_b_content_disagreement(
-        {"passed": False, "solver_prediction": "The Name of the Wind"},
-        "The Name of the Wind, Harry Potter, Game of Thrones")
-    # A passing or inconclusive B never quarantines.
-    assert not gate_b_content_disagreement({"passed": True, "solver_prediction": "x"}, "y")
-    assert not gate_b_content_disagreement({"passed": None, "solver_prediction": "x"}, "y")
-    assert not gate_b_content_disagreement(None, "y")
 
 
 def test_abstention_exemption_uses_only_the_final_json_object():

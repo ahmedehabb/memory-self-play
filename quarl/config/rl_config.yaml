@@ -109,6 +109,22 @@ self_play:
 memsp:
   enable: false
   stage: 4                        # stage 4 only — earlier stages retired (trainer asserts)
+  # One environment episode carries the writer's own sampled memory through
+  # every session up to the sampled dataset endpoint.  Each writer invocation
+  # remains a separate PPO/GRPO sample; all role updates wait until the final
+  # exam.  horizon=0 is the validation-like full prefix.  A bounded horizon
+  # (>=2) uses the current-policy prefix immediately before its contiguous
+  # suffix; horizon=1 is deliberately invalid because it restores the old
+  # one-session mismatch.
+  multi_session:
+    enable: true
+    horizon: 0
+    episodes_per_step: 1
+    # Complete raw sessions per proposer slot. Full LoCoMo histories reach
+    # ~23k-47k tokens before instructions, so the proposer receives several
+    # complete sessions with no exact fact/span assignment, never a silently
+    # truncated pseudo-full history.
+    proposer_context_sessions: 4
   memory_budget_tokens: 512       # B; sweep {256, 512, 1024}
   # Training-only answer reward. `exact_match` is standard normalized EM and
   # is an explicit sparse-reward ablation; neither option changes canonical
@@ -174,19 +190,6 @@ memsp:
   # envelope parses, malformed child operations are rejected individually and
   # valid siblings are applied; the sampled response remains contract-invalid
   # and receives the existing contract consequence without a new reward term.
-  # Optional bank of previously accepted SELF-PLAY-generated questions.
-  # Provenance is fail-closed: official/labeled dataset QA and legacy banks
-  # without explicit self-play origin are rejected. The builder also requires
-  # a successful post-write memory solver branch, not merely a gate-valid
-  # proposal. Questions stay hidden from the writer and are filtered by exact
-  # stream/evidence-session eligibility. Zero disables cross-run replay; the
-  # in-run reservoir follows the same empirical-solvability contract.
-  writer_hidden_replay_path: null
-  writer_hidden_replay_max_per_dialog: 0
-  # 2026-09-30: coverage probes -- one policy-written recall question per sampled
-  # new-session turn, joined to the writer's question set (quarl/memsp/coverage_probe.py).
-  # The writer is otherwise scored only on the proposer's few difficulty-picked questions.
-  coverage_probes_per_dialog: 0
   writer_adv_estimator: grpo
   # Legacy writer reward = (1-w)*post-write solver token-F1 + w*post-write
   # grounded-memory sufficiency, averaged uniformly across represented types.
@@ -272,10 +275,10 @@ memsp:
   # instead of allowing the final proposer update to overwrite it every step.
   role_update_order: [writer, qproposer, solver]
   rotate_role_update_order: false
-  # Which solver branches reach the optimizer. The requirement is two-sided:
-  # never train on a question the memory cannot answer, and never reject one it
-  # can.
-  #   judge    - (default, reproduces every row in outputs/results.tsv) trust the
+  # Which solver branches reach the optimizer. `none` is the production
+  # default: GRPO receives every group and centers it itself. The other modes
+  # are explicit data-filtering ablations.
+  #   judge    - historical mode (reproduces rows in outputs/results.tsv): trust the
   #              frozen sufficiency judge's prediction. Measured on w2_qprop32
   #              over 60 steps / 9,712 solver GRPO groups, it fails both halves:
   #              it ADMITS 928 all-zero groups (no rollout scored anything, so
@@ -294,20 +297,22 @@ memsp:
   #              Dropping is not redundant with GRPO's zero advantage; per this
   #              project's own writer rule, entropy/KL gradients can still move
   #              the policy on retained rows.
-  #   none     - no filter; explicit control, relies on group centering alone.
-  #   frontier - (default since 2026-08-03) Skill-Self-Play's actual curriculum
-  #              rule, which this codebase previously had no equivalent of: admit
-  #              a group only when its empirical solver success rate falls inside
-  #              [frontier_lo, frontier_hi]. All-zero groups (37.9% of measured
-  #              groups) carry no evidence the question was answerable; all-correct
-  #              groups carry no gradient. Both are dropped rather than left to
-  #              contribute zero advantage, because entropy/KL gradients still move
-  #              the policy on retained rows -- the same reasoning this project
-  #              already applies to the writer. See ANTIPATTERNS.md #2.
-  solver_branch_filter: frontier
-  # Skill-SP uses [0.25, 0.75] with K=10 probes. With rollout_n=5 the realizable
-  # success rates are {0, .2, .4, .6, .8, 1}, so this band keeps .2-.8 and drops
-  # only the fully-saturated ends.
+  #   none     - no filter; default, relies on group centering alone.
+  #   frontier - optional ablation: admit only groups with actual within-group reward
+  #              variance. GRPO is relative within a group: all-wrong,
+  #              all-PARTIAL, and all-correct groups all have zero task advantage.
+  #              The old 5--95% mean-reward band retained 54 equal-reward groups
+  #              at control step 20 (28.7% of everything it kept). Drop them
+  #              rather than allowing entropy/KL-only updates. See
+  #              ANTIPATTERNS.md #2.
+  # Default: no manual question selection. GRPO centers every reward group;
+  # equal self-judge/F1 outcomes have zero correctness advantage. The enabled
+  # KL loss remains an independent regularizer on those rows.
+  solver_branch_filter: none
+  # Deprecated compatibility keys. `frontier` now uses reward variance because
+  # the mean cannot distinguish a useful mixed group from all-PARTIAL rollouts.
+  # Keep the keys so old Hydra launch overrides continue to parse; the trainer
+  # deliberately ignores their values.
   frontier_lo: 0.05
   frontier_hi: 0.95
   # Run the complete self-play data path without changing model weights. Unlike
@@ -506,13 +511,10 @@ memsp:
     n_candidates: 16              # independent proposer prompts per dialog per step, one
                                   # rollout each. Largest-remainder allocation realizes
                                   # the feasible stage4_quota, subject to semantic opportunity
-                                  # capacity (a dialog with one coherent multi-hop plan gets one,
-                                  # not four duplicated/wasted slots), then shuffles slot order. Evidence is
-                                  # qtype-native: current session for atomic/temporal, one
-                                  # provenance-complete memory entry for retention, and one
-                                  # query-linked current/history bundle for multi-hop.
-                                  # Failed raw multi-hop pairs are filtered in a generation-only
-                                  # semantic prepass before final candidate allocation.
+                                  # capacity and then shuffles slot order. In multi-session
+                                  # training every slot sees a bounded set of complete raw
+                                  # sessions and freely chooses its evidence; no focus fact or
+                                  # replay-reservoir question is assigned.
     parse_failure_penalty: 0.0    # extra (negative) reward for unterminated/unparseable proposer output that is not a well-formed abstention; 0 = off
     no_search_penalty: 0.0        # reward for an invalid multi-hop search-proposer candidate that received no real <information> result (2026-09-30); 0 = off
     invalid_penalty: 0.0          # unparseable/gate-rejected candidates.
@@ -542,7 +544,7 @@ memsp:
                                   # the same 0-support case
     writer_gap_lambda: 0.5        # max bonus/floor when no valid writer supports the question
     dedup_buffer: 32              # rolling per-stream novelty window (gate D)
-    gate_a_agreement_f1: {single_hop: 0.0, multi_hop: 0.0, temporal: 0.0, retention: 0.0}
+    gate_a_agreement_f1: {single_hop: 0.0, multi_hop: 0.0, temporal: 0.0}
                                   # opt-in per-qtype floor on the candidate-hidden solver's F1 vs the proposed answer
                                   # (e.g. {multi_hop:0.6,single_hop:0.6}); 0 = gate A verdict only. Keys must pre-exist for Hydra overrides.
     enable_gate_mh: true           # Enforce current-solver leave-one-out necessity for
@@ -567,14 +569,12 @@ memsp:
     enable_solver_verification: true  # Empirical alternative to gates A/B/C's
                                   # LLM-judge calls: have the current solver
                                   # policy actually attempt each candidate
-                                  # (own evidence+distractors for gate_A, the
-                                  # lexically-retrieved early+late consistency corpus for
-                                  # gate_B, a no-memory public-prior probe for gate_C),
-                                  # matching Search Self-Play's real RAG-
+                                  # (own cited evidence for gate_A; MH ablates
+                                  # cited spans), matching Search Self-Play's real RAG-
                                   # verification mechanism (arXiv 2510.18821)
                                   # instead of a frozen judge's opinion.
                                   # Default flipped false->true 2026-08-07
-                                  # once gate_B/gate_C and the writer's dense
+                                  # once the gates and the writer's dense
                                   # reward got self-play equivalents too (see
                                   # program.md's "External LLM judge removed"
                                   # entry) -- self-play is now the standard,
@@ -617,10 +617,6 @@ memsp:
                               # later base (program.md 2026-09-04 gate_a_hard_reject
                               # decision; see program.md V56 entry for the
                               # non-replication).
-    gate_b_hard_reject: false  # current-solver closed-dialog answerability is
-                               # a capability diagnostic, not question
-                               # validity: a solver temporal/reasoning miss
-                               # must not veto a supported frontier question
     # 2026-09-29: qtypes whose candidates fail gate A on an `incorrect`
     # answer-form verdict (bare relative time, recording date as event date,
     # duplicated items, first-person paste). 2026-09-30: the focused policy
@@ -635,14 +631,8 @@ memsp:
     # for clause answers copied from the speaker's own wording (third person)
     # for reason/advice/description facts. Default false = unchanged prompt.
     single_hop_clause_answers: false
-    gate_c_hard_reject: false  # the old empty-evidence verifier always answered Unknown.
-                               # The active public-prior/leakage probe is kept shadow-only
-                               # until its new decisions are calibrated on reviewed examples.
-    gate_ab_joint_contradiction_hard_reject: false
-                               # diagnostic only: even two mutually agreeing
-                               # answers can be a date-format false negative
-                                  # Deprecated shadow compatibility field; the
-                                  # candidate-aware A/B checks supersede this heuristic.
+    # 2026-10-02: gates B (whole-history consistency) and C (no-memory prior)
+    # deleted -- never computed since 2026-09-30; no gain as a hard gate.
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
     reward_type: intermediate_difficulty
                                   # 4*s*(1-s), peaked at s=0.5.
@@ -653,14 +643,15 @@ memsp:
                                   # thing bounding it, and a question can pass the
                                   # judge and still be unanswerable in practice.
                                   # Skill-Self-Play uses 1-2|v-0.5|, peaked at 0.5,
-                                  # for exactly this reason. Both are frontier
-                                  # objectives only if the pool is also filtered;
-                                  # see solver_branch_filter: frontier.
-    # 2026-09-29: how the per-candidate solver success rate `s` in the
-    # difficulty reward is measured. 0 (legacy) = mean lenient token-F1 over
-    # the downstream branches. >0 = fraction of branches whose F1 reaches
-    # this threshold (0.5 = the same comparator as verification_f1_threshold
-    # / the writer sufficiency gate). Motivation, measured on the best run
+                                  # for exactly this reason. This proposer objective
+                                  # is independent of solver_branch_filter; the solver
+                                  # defaults to unfiltered GRPO.
+    # How the per-candidate solver success rate `s` in the difficulty reward is
+    # measured. Inputs always use `answer_reward_metric`: self-judge verdict
+    # scores for self_judge, token overlap for token_f1, and so on. 0 = mean
+    # selected score; >0 = fraction of branches reaching the threshold. Thus
+    # self_judge + 1.0 counts only CORRECT and makes all-PARTIAL earn s=0.
+    # Motivation, originally measured with token F1 on the best run
     # (norules7ctl, steps 20-35, 739 selected questions): 204 of them were
     # "consistently half-right" -- EVERY rollout landed at F1 0.3-0.7
     # ('soccer' vs gold 'playing soccer'; the same wrong date 16/16 times;
@@ -670,10 +661,13 @@ memsp:
     # label error, not difficulty. Binarizing per branch first makes such a
     # question s=0 or s=1 (reward 0) and pays only when rollouts genuinely
     # disagree; mean proposer reward on that data falls 0.566 -> 0.229, i.e.
-    # ~60% of the proposer's reward was this artifact. Default 0.0 keeps
-    # every running arm byte-identical; the canonv6 arm tests 0.5.
+    # ~60% of the proposer's reward was this artifact. The knob never silently
+    # changes metrics; its dimension is controlled by answer_reward_metric.
     difficulty_success_threshold: 0.0
-    stage4_quota: {single_hop: 0.20, multi_hop: 0.40, temporal: 0.20, retention: 0.20}
+    # Retention replay is replaced by terminal exams over the actual causal
+    # episode. Historical preservation is represented by cited evidence age,
+    # not by a separate replay qtype.
+    stage4_quota: {single_hop: 0.25, multi_hop: 0.50, temporal: 0.25}
                                   # 2026-09-01: was equal-weight (0.25 each); boosted multi_hop
                                   # because its real feasibility rate is far below the other
                                   # qtypes' (a genuine cross-time query-linked bundle is much

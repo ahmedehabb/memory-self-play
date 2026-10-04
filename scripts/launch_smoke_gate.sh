@@ -157,8 +157,6 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.verification_f1_threshold=0.5 \
     memsp.m7.gate_a_hard_reject=true \
     memsp.m7.answer_form_shadow="${ANSWER_FORM_SHADOW:-false}" \
-    memsp.m7.gate_b_hard_reject=false \
-    memsp.m7.gate_c_hard_reject=false \
     memsp.m7.parse_failure_penalty="${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}" \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-false}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \

@@ -313,11 +313,14 @@ def test_none_filter_admits_everything():
     assert _FilterHarness("none").select(extra, acc) == list(range(len(extra)))
 
 
-def test_frontier_band_is_configurable():
-    extra = _extra(1)
-    acc = {(0, 0): [1.0, 1.0]}
-    # A band that includes 1.0 must keep the saturated group.
-    assert _FilterHarness("frontier", lo=0.0, hi=1.0).select(extra, acc) == [0, 1]
+def test_deprecated_frontier_band_cannot_admit_zero_signal_groups():
+    extra = _extra(2)
+    acc = {
+        (0, 0): [0.5, 0.5],  # inside the old band, but no GRPO signal
+        (1, 0): [0.0, 0.5],  # actual within-group preference
+    }
+    kept = _FilterHarness("frontier", lo=0.0, hi=1.0).select(extra, acc)
+    assert {extra[k]["writer_idx"] for k in kept} == {1}
 
 
 # --------------------------------------------------------------------------

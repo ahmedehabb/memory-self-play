@@ -90,14 +90,12 @@ def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
     assert "same_step_semantic_dedup: false" in config
 
 
-def test_gate_b_current_solver_capability_check_is_shadow_only_by_default():
-    launcher = OVERFIT_LAUNCHER.read_text(encoding="utf-8")
-    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
-        encoding="utf-8"
-    )
-
-    assert "GATE_B_HARD_REJECT=${GATE_B_HARD_REJECT:-false}" in launcher
-    assert "gate_b_hard_reject: false" in config
+def test_deleted_gates_b_and_c_are_not_configured_anywhere():
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    for launcher in (OVERFIT_LAUNCHER, TRAIN_LAUNCHER):
+        text = launcher.read_text(encoding="utf-8")
+        assert "gate_b_hard_reject" not in text and "gate_c_hard_reject" not in text
+    assert "gate_b_hard_reject:" not in config and "gate_c_hard_reject:" not in config
 
 
 def test_overfit_ladder_uses_exact_small_batch_role_balance():

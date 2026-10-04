@@ -688,142 +688,16 @@ def test_trajectory_dump_preserves_per_row_reward_values(tmp_path):
     assert [record["solver_reward"] for record in records] == [11.0, 15.0]
 
 
-def test_gate_c_equivalence_row_contains_answers_but_no_evidence():
-    trainer = SimpleNamespace(
-        SOLVER_SYSTEM=MemSPRayTrainer.SOLVER_SYSTEM,
-        SOLVER_TEMPLATE=MemSPRayTrainer.SOLVER_TEMPLATE,
-        SOLVER_SEARCH_TEMPLATE=MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE,
-        SOLVER_VERIFICATION_TEMPLATE=MemSPRayTrainer.SOLVER_VERIFICATION_TEMPLATE,
-        SOLVER_CANDIDATE_VERIFICATION_TEMPLATE=(
-            MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
-        ),
-        SOLVER_ANSWER_EQUIVALENCE_TEMPLATE=(
-            MemSPRayTrainer.SOLVER_ANSWER_EQUIVALENCE_TEMPLATE
-        ),
-        solver_search_threshold=0,
-        _last_judge_rationale=None,
-        _judge_rationale_at=lambda _rationales, _writer_idx, _question_idx: "",
-        _prepare_solving_batch_from_data=lambda rows: rows,
-    )
-    trainer._assemble_solver_branches = (
-        MemSPRayTrainer._assemble_solver_branches.__get__(trainer)
-    )
-    _batch, rows = trainer._assemble_solver_branches(
-        [{"episode_id": "gate-c", "memory_text": ""}],
-        [[{"q": "What is the dog's name?", "a": "Rex"}]],
-        [[1]],
-        direct_evidence_jsons=["[]"],
-        direct_verification_candidates=["Rex"],
-        direct_verification_predictions=["Unknown"],
-    )
-    user = rows[0]["prompt"][1]["content"]
-    assert "Reference answer: Rex" in user
-    assert "Observed no-memory answer: Unknown" in user
-    assert "Information:" not in user
-    assert rows[0]["extra_info"]["answer_equivalence_verification"] == 1
-    assert rows[0]["extra_info"]["tools_kwargs"] == {}
-
-
-def test_gate_b_audits_full_corpus_quality_and_gate_c_compares_hidden_answer():
-    calls = []
-    state = {}
-
-    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
-        phase = (
-            "support" if "direct_verification_candidates" in kwargs
-            else "evidence"
-        )
-        state["phase"] = phase
-        state["n"] = len(mem_records)
-        calls.append((phase, kwargs))
-        return object(), []
-
-    def fake_generate(batch, timing_raw, **kwargs):
-        assert state["n"] == 3
-        responses = (
-            [
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>Unknown</answer>",
-            ]
-            if state["phase"] == "evidence"
-            else [
-                "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Incorrect</answer>",
-            ]
-        )
-        return SimpleNamespace(
-            batch={"responses": responses},
-            non_tensor_batch={
-                "extra_info": [{"writer_idx": i} for i in range(3)]
-            },
-        )
-
-    trainer = SimpleNamespace(
-        run_namespace="test",
-        global_steps=1,
-        data_seed=1,
-        qprop_enable_solver_verification=True,
-        qprop_enable_gate_mh=False,
-        qprop_verification_f1_threshold=0.5,
-        qprop_verification_batch_size=8,
-        tokenizer=SimpleNamespace(
-            batch_decode=lambda responses, skip_special_tokens=True: responses
-        ),
-        _assemble_solver_branches=fake_assemble,
-        _generate_solver_trajectories=fake_generate,
-    )
-    trainer._solver_verify_gates_abc = (
-        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
-    )
-    span = {
-        "span_id": "s1:1",
-        "text": "Rex is the dog.",
-        "session_id": "s1",
-        "timestamp": "2023-01-01",
-    }
-    parsed = {0: {
-        "q": "What is the dog's name?",
-        "a": "Rex",
-        "spans": [span],
-        "sessions": [],
-        "stream_id": "stream",
-        "rng": random.Random(0),
-    }}
-
-    gate_a, gate_b, gate_c, gate_mh = trainer._solver_verify_gates_abc(
-        parsed, {}
-    )
-
-    evidence_kwargs = calls[0][1]
-    support_kwargs = calls[1][1]
-    assert evidence_kwargs["direct_question_quality_flags"] == [
-        True, True, False,
-    ]
-    assert support_kwargs["direct_verification_predictions"] == [
-        None, None, "Unknown",
-    ]
-    assert gate_a[0]["verification_mode"] == (
-        "candidate_hidden_quality_plus_direct_support"
-    )
-    assert gate_b[0]["verification_mode"] == (
-        "full_corpus_quality_and_answer_plus_direct_support"
-    )
-    assert gate_b[0]["question_quality_verdict_samples"] == ["valid"]
-    assert gate_c[0]["verification_mode"] == (
-        "candidate_hidden_public_prior_answer_equivalence"
-    )
-    assert gate_a[0]["passed"] is True
-    assert gate_b[0]["passed"] is True
-    assert gate_c[0]["passed"] is True
-    assert gate_mh == {}
-
-
 def _run_single_candidate_gate_verification(
     evidence_responses, support_responses,
 ):
-    """Exercise the exact two-pass gate aggregation without a GPU worker."""
+    """Exercise the exact two-pass gate-A aggregation without a GPU worker.
+
+    Only the first evidence/support response is used: gate A is the single
+    episode per candidate since gates B/C were deleted (2026-10-02).
+    """
+    evidence_responses = list(evidence_responses)[:1]
+    support_responses = list(support_responses)[:1]
     state = {}
 
     def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
@@ -831,7 +705,7 @@ def _run_single_candidate_gate_verification(
             "support" if "direct_verification_candidates" in kwargs
             else "evidence"
         )
-        assert len(mem_records) == 3
+        assert len(mem_records) == 1
         return object(), []
 
     def fake_generate(batch, timing_raw, **kwargs):
@@ -843,7 +717,7 @@ def _run_single_candidate_gate_verification(
         return SimpleNamespace(
             batch={"responses": responses},
             non_tensor_batch={
-                "extra_info": [{"writer_idx": i} for i in range(3)]
+                "extra_info": [{"writer_idx": i} for i in range(1)]
             },
         )
 
@@ -881,7 +755,7 @@ def _run_single_candidate_gate_verification(
 
 
 def test_gate_a_missing_quality_verdict_is_inconclusive_not_a_pass():
-    gate_a, gate_b, gate_c, _ = _run_single_candidate_gate_verification(
+    gate_a, _ = _run_single_candidate_gate_verification(
         evidence_responses=[
             "<answer>Rex</answer>",  # Missing the required quality verdict.
             "<answer>Rex</answer>",
@@ -895,12 +769,10 @@ def test_gate_a_missing_quality_verdict_is_inconclusive_not_a_pass():
     )
     assert gate_a[0]["candidate_verdict"] == "inconclusive"
     assert gate_a[0]["passed"] is None
-    assert gate_b[0]["passed"] is True
-    assert gate_c[0]["passed"] is True
 
 
 def test_gate_a_exact_hidden_answer_rescues_wrong_support_verdict():
-    gate_a, _gate_b, _gate_c, _ = _run_single_candidate_gate_verification(
+    gate_a, _ = _run_single_candidate_gate_verification(
         evidence_responses=[
             "<verdict>Valid</verdict><answer>Rex</answer>",
             "<answer>wrong</answer>",
@@ -921,7 +793,7 @@ def test_gate_a_exact_hidden_answer_rescues_wrong_support_verdict():
 
 
 def test_gate_a_partial_hidden_date_overlap_cannot_rescue_rejection():
-    gate_a, _gate_b, _gate_c, _ = _run_single_candidate_gate_verification(
+    gate_a, _ = _run_single_candidate_gate_verification(
         evidence_responses=[
             # Partial overlap with the reference answer "Rex".
             "<verdict>Valid</verdict><answer>Rex dog</answer>",
@@ -941,64 +813,7 @@ def test_gate_a_partial_hidden_date_overlap_cannot_rescue_rejection():
     assert gate_a[0]["passed"] is False
 
 
-def test_gate_b_exact_hidden_answer_rescues_wrong_support_verdict():
-    _gate_a, gate_b, _gate_c, _ = _run_single_candidate_gate_verification(
-        evidence_responses=[
-            "<verdict>Valid</verdict><answer>Rex</answer>",
-            "<answer>Rex</answer>",
-            "<answer>Unknown</answer>",
-        ],
-        support_responses=[
-            "<answer>Correct</answer>",
-            "<answer>Incorrect</answer>",
-            "<answer>Incorrect</answer>",
-        ],
-    )
-    assert gate_b[0]["empirical_f1"] == pytest.approx(1.0)
-    assert gate_b[0]["candidate_support_verdict_samples"] == ["incorrect"]
-    assert gate_b[0]["candidate_verdict"] == "correct"
-    assert gate_b[0]["passed"] is True
-
-
-def test_gate_b_malformed_support_verdict_is_inconclusive_not_a_pass():
-    gate_a, gate_b, gate_c, _ = _run_single_candidate_gate_verification(
-        evidence_responses=[
-            "<verdict>Valid</verdict><answer>Rex</answer>",
-            "<answer>Rex</answer>",
-            "<answer>Unknown</answer>",
-        ],
-        support_responses=[
-            "<answer>Correct</answer>",
-            "<answer>Maybe</answer>",  # Outside the tiny verdict contract.
-            "<answer>Incorrect</answer>",
-        ],
-    )
-    assert gate_a[0]["passed"] is True
-    assert gate_b[0]["candidate_verdict"] == "inconclusive"
-    assert gate_b[0]["passed"] is None
-    assert gate_c[0]["passed"] is True
-
-
-def test_gate_c_malformed_no_memory_answer_is_inconclusive_not_a_pass():
-    gate_a, gate_b, gate_c, _ = _run_single_candidate_gate_verification(
-        evidence_responses=[
-            "<verdict>Valid</verdict><answer>Rex</answer>",
-            "<answer>Rex</answer>",
-            "malformed response without an answer contract",
-        ],
-        support_responses=[
-            "<answer>Correct</answer>",
-            "<answer>Correct</answer>",
-            "<answer>Incorrect</answer>",
-        ],
-    )
-    assert gate_a[0]["passed"] is True
-    assert gate_b[0]["passed"] is True
-    assert gate_c[0]["solver_answer_contract_valid_samples"] == [False]
-    assert gate_c[0]["passed"] is None
-
-
-@pytest.mark.parametrize("stage", ["A", "B", "C"])
+@pytest.mark.parametrize("stage", ["A"])
 def test_gate_candidate_excludes_inconclusive_verification_neutrally(stage):
     span = {
         "span_id": "s1:1",
@@ -1007,9 +822,7 @@ def test_gate_candidate_excludes_inconclusive_verification_neutrally(stage):
         "timestamp": "2023-01-01",
     }
     gate_a = {"passed": True, "candidate_verdict": "correct"}
-    gate_b = {"passed": True, "candidate_verdict": "correct"}
-    gate_c = {"passed": True}
-    target = {"A": gate_a, "B": gate_b, "C": gate_c}[stage]
+    target = {"A": gate_a}[stage]
     target.update({
         "passed": None,
         "verification_inconclusive": True,
@@ -1026,8 +839,6 @@ def test_gate_candidate_excludes_inconclusive_verification_neutrally(stage):
         rng=random.Random(0),
         skip_dedup=True,
         precomputed_gate_a=gate_a,
-        precomputed_gate_b=gate_b,
-        precomputed_gate_c=gate_c,
     )
     assert rec["valid"] is False
     assert rec["reject_stage"] is None
@@ -1062,14 +873,13 @@ def test_gate_a_agreement_floor_uses_the_hidden_solver_answer(floor, expect_pass
 
     def fake_generate(batch, timing_raw, **kwargs):
         responses = (
-            ["<verdict>Valid</verdict><answer>Rex</answer>"] * 2
-            + ["<answer>Unknown</answer>"]
+            ["<verdict>Valid</verdict><answer>Rex</answer>"]
             if state["phase"] == "evidence"
-            else ["<answer>Correct</answer>"] * 2 + ["<answer>Incorrect</answer>"]
+            else ["<answer>Correct</answer>"]
         )
         return SimpleNamespace(
             batch={"responses": responses},
-            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(3)]},
+            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(1)]},
         )
 
     trainer = SimpleNamespace(
@@ -1116,26 +926,24 @@ def _staged_verification_fixture():
     for k, spec in parsed.items():
         spec.update(sessions=[], stream_id="s", rng=random.Random(k))
     ok = {"passed": True, "candidate_verdict": "correct"}
-    table = {  # per candidate: (A, MH, B, C)
-        0: ({"passed": False, "candidate_verdict": "incorrect"}, None, ok, ok),
-        1: (ok, {"passed": False}, ok, ok),
-        2: (ok, {"passed": True}, ok, ok),
-        3: ({"passed": None, "candidate_verdict": "inconclusive"}, None, ok, ok),
-        4: (ok, None, ok, ok),
+    table = {  # per candidate: (A, MH)
+        0: ({"passed": False, "candidate_verdict": "incorrect"}, None),
+        1: (ok, {"passed": False}),
+        2: (ok, {"passed": True}),
+        3: ({"passed": None, "candidate_verdict": "inconclusive"}, None),
+        4: (ok, None),
     }
     return parsed, table
 
 
-def _run_gate_candidates(parsed, a, b, c, mh, gate_b_hard_reject=True, gate_c_hard_reject=True):
+def _run_gate_candidates(parsed, a, mh):
     out = {}
     for k, spec in parsed.items():
         rec = gate_candidate(
             Factory(), spec["sessions"], spec["stream_id"], spec["q"], spec["a"],
             spec["spans"], spec["qtype"], spec["rng"], skip_dedup=True,
             enable_gate_mh=True,
-            gate_b_hard_reject=gate_b_hard_reject, gate_c_hard_reject=gate_c_hard_reject,
-            precomputed_gate_a=a.get(k), precomputed_gate_b=b.get(k),
-            precomputed_gate_c=c.get(k), precomputed_gate_mh=mh.get(k),
+            precomputed_gate_a=a.get(k), precomputed_gate_mh=mh.get(k),
         )
         out[k] = (rec["valid"], rec["reject_stage"], rec.get("selection_stage"))
     return out
@@ -1147,19 +955,16 @@ def test_staged_gate_verification_matches_full_pass_with_less_work():
 
     def fake_abc(self_, subset, timing, labels=None, prior_a=None):
         calls.append((set(subset), None if labels is None else set(labels)))
-        want = labels or {"a", "b", "c", "mh"}
+        want = labels or {"a", "mh"}
         a = {k: dict(table[k][0]) for k in subset} if "a" in want else {}
         mh = {k: dict(table[k][1]) for k in subset
               if "mh" in want and table[k][1] is not None
               and subset[k]["qtype"] == "multi_hop"}
-        b = {k: dict(table[k][2]) for k in subset} if "b" in want else {}
-        c = {k: dict(table[k][3]) for k in subset} if "c" in want else {}
-        return a, b, c, mh
+        return a, mh
 
     stub = SimpleNamespace(
         qprop_enable_solver_verification=True, qprop_gate_a_hard_reject=True,
         qprop_enable_gate_mh=True, _solver_verify_gates_abc=None,
-        qprop_gate_b_hard_reject=True, qprop_gate_c_hard_reject=True,
     )
     stub._solver_verify_gates_abc = lambda subset, timing, labels=None, prior_a=None: fake_abc(
         stub, subset, timing, labels, prior_a
@@ -1179,51 +984,14 @@ def test_staged_gate_verification_matches_full_pass_with_less_work():
     assert calls == [
         ({0, 1, 2, 3, 4}, {"a"}),      # A on everything
         ({1, 2}, {"mh"}),              # MH only on multi-hop A-survivors
-        ({2, 4}, {"b", "c"}),          # B/C only on candidates that reach them
     ]
-    # Less work than the full pass over all four gates.
+    # Less work than the full pass over both gates.
     def episodes(call_log):
         n = 0
         for subset, labels in call_log:
-            n += len(subset) * len(labels or {"a", "b", "c"})
+            n += len(subset) * len(labels or {"a", "mh"})
         return n
     assert episodes(calls) < episodes(full_calls)
-
-
-def test_shadow_only_gates_b_and_c_are_not_computed():
-    """2026-09-30: a gate runs only when it can reject. With gate_b/c_hard_reject
-    false (every arm so far) B/C were one solver rollout per survivor each and
-    no decision ever read them."""
-    parsed, table = _staged_verification_fixture()
-    calls = []
-
-    def fake_abc(subset, timing, labels=None, prior_a=None):
-        calls.append(set(labels or ()))
-        a = {k: dict(table[k][0]) for k in subset} if "a" in labels else {}
-        mh = {k: dict(table[k][1]) for k in subset
-              if "mh" in labels and table[k][1] is not None
-              and subset[k]["qtype"] == "multi_hop"}
-        return a, {}, {}, mh
-
-    stub = SimpleNamespace(
-        qprop_enable_solver_verification=True, qprop_gate_a_hard_reject=True,
-        qprop_enable_gate_mh=True, qprop_gate_b_hard_reject=False,
-        qprop_gate_c_hard_reject=False, _solver_verify_gates_abc=fake_abc,
-    )
-    gate_a, gate_b, gate_c, gate_mh = MemSPRayTrainer._solver_verify_gates_staged.__get__(stub)(parsed, {})
-    assert calls == [{"a"}, {"mh"}] and gate_b == {} and gate_c == {}
-    assert set(gate_a) == set(parsed)
-    # gate_candidate still resolves every candidate without B/C results, with the
-    # same A/MH outcomes as when B/C were computed in shadow.
-    outcome = _run_gate_candidates(parsed, gate_a, gate_b, gate_c, gate_mh,
-                                   gate_b_hard_reject=False, gate_c_hard_reject=False)
-    assert outcome[0][1] == "gate_A" and outcome[1][1] == "gate_MH"
-    assert outcome[2][0] is True and outcome[4][0] is True
-
-    stub.qprop_gate_b_hard_reject = True
-    calls.clear()
-    MemSPRayTrainer._solver_verify_gates_staged.__get__(stub)(parsed, {})
-    assert calls == [{"a"}, {"mh"}, {"b"}]
 
 
 def test_verify_pass_label_restriction_builds_only_requested_episodes():
@@ -1265,21 +1033,12 @@ def test_verify_pass_label_restriction_builds_only_requested_episodes():
     parsed = {0: {"q": "What is the dog's name?", "a": "Rex", "qtype": "single_hop",
                   "spans": [span], "sessions": [], "stream_id": "s",
                   "rng": random.Random(0)}}
-    a, b, c, mh = trainer._solver_verify_gates_abc(
+    a, mh = trainer._solver_verify_gates_abc(
         parsed, {}, labels=frozenset({"a"})
     )
-    assert set(a) == {0} and b == {} and c == {} and mh == {}
+    assert set(a) == {0} and mh == {}
     assert {x for batch in seen for x in batch} == {"a"}
     assert trainer._verify_episode_counts == {"a": 1}
-    seen.clear()
-    a2, b2, c2, _ = trainer._solver_verify_gates_abc(
-        parsed, {}, labels=frozenset({"b", "c"}), prior_a=a
-    )
-    assert a2 == {} and set(b2) == {0} and set(c2) == {0}
-    assert trainer._verify_episode_counts == {"a": 1, "b": 1, "c": 1}
-    assert {x for batch in seen for x in batch} <= {"b", "c"} and seen
-    # The A/B agreement figure is computed from the earlier A verdict.
-    assert "gate_ab_prediction_f1" in b2[0] and "gate_ab_prediction_f1" in a[0]
 
 
 def test_candidate_support_prompt_rejects_audited_false_accept_patterns():

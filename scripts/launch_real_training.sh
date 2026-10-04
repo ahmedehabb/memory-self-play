@@ -213,7 +213,11 @@ export ROLLOUT_N=${ROLLOUT_N:-4}
 # c31(v29), c30(v30) and c31(v30) short by ~0.5 GB (3.6-3.8 GB requested, 2-3 GB free on GPU 0).
 # With TP=2 the engine holds ~8 GB of weights; 0.20 x 80 GB leaves ~7.5 GB of KV cache per GPU
 # (about nine 22k-token sequences) and frees ~4 GB for the update. No change to training math.
-export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.20}
+# 2026-10-03: 0.20 -> 0.25 now that USE_FUSED_KERNELS (default True) cut peak allocated actor memory 55.8 -> ~42 GB.
+# Arm f2 (canon_v42, 0.25): s0->s5 116 min vs 130 (e1f, 0.20), bootstrap 74 vs 88 min, peak allocated 42.3 GB,
+# reserved 57.2 GB, s5 val clean. 42 + 0.25 x 80 = ~62 GB of 80 vs ~72 GB at the old crash point. With fused kernels
+# off, set ROLLOUT_GPU_MEM_UTIL=0.20 (the OOM history above applies).
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
 export MAX_SEARCH_CALLS=3
 # 2026-09-02: was PREFIX_REFRESH_N_CANDIDATES=3 (best-of-3 by final token
 # count, for both bootstrap and every later refresh alike). Split into
@@ -246,8 +250,6 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.gate_a_hard_reject=true \
     ${ANSWER_FORM_HARD_REJECT_QTYPES:+memsp.m7.answer_form_hard_reject_qtypes=${ANSWER_FORM_HARD_REJECT_QTYPES}} \
     memsp.m7.single_hop_clause_answers="${PROPOSER_CLAUSE_ANSWERS:-false}" \
-    memsp.m7.gate_b_hard_reject="${GATE_B_HARD_REJECT:-false}" \
-    memsp.m7.gate_c_hard_reject=false \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-true}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
     memsp.writer_grounding_gated_f1="${WRITER_GROUNDING_GATED_F1:-true}" \

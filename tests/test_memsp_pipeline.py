@@ -34,10 +34,7 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     _bootstrap_candidate_rejection_reason,
     evidence_session_number,
     grouped_stage4_question_sources,
-    load_hidden_writer_replay_bank,
     prefix_challenger_passes_promotion_gate,
-    prefix_challenger_qa_pass_rate,
-    prefix_question_provenance_pass_rate,
     prefix_history_cited_source_spans,
     prefix_history_retained_source_span_count,
     prefix_retained_source_span_counts,
@@ -47,7 +44,6 @@ from quarl.trainer.ppo.memsp_ray_trainer import (
     role_update_order_for_step,
     select_prefix_candidate,
     select_prefix_candidate_first_valid,
-    select_hidden_writer_replay,
     selfplay_dialog_indices,
     solver_search_messages,
     stable_int_seed,
@@ -1253,6 +1249,87 @@ def test_solver_sufficiency_check_treats_empty_memory_as_insufficient_without_ge
     assert generate_calls == []
 
 
+def test_writer_grounding_self_judge_retries_without_f1_fallback():
+    state = {"judge_calls": 0}
+
+    def fake_assemble(mem_records, questions_per_mem, c, **kwargs):
+        state["n"] = len(mem_records)
+        return object(), []
+
+    def fake_generate(batch, timing_raw, **kwargs):
+        return SimpleNamespace(
+            batch={"responses": ["<answer>Rex</answer>"] * state["n"]},
+            non_tensor_batch={
+                "extra_info": [{"writer_idx": i} for i in range(state["n"])]
+            },
+        )
+
+    def fake_self_judge(items):
+        state["judge_calls"] += 1
+        return [None] * len(items) if state["judge_calls"] == 1 else [0.5] * len(items)
+
+    trainer = SimpleNamespace(
+        run_namespace="test", global_steps=1, data_seed=1,
+        qprop_verification_f1_threshold=0.5,
+        answer_reward_metric="self_judge", writer_grounding_self_judge=True,
+        JUDGE_MAX_RETRIES=2,
+        tokenizer=SimpleNamespace(
+            batch_decode=lambda responses, skip_special_tokens=True: responses
+        ),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=fake_generate,
+        _self_judge_scores=fake_self_judge,
+        _dump_judge_unparsed=lambda: None,
+    )
+    check = MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    verdicts = check(
+        [{"memory_text": "Rex is her dog.", "entries": [{
+            "id": "m1", "fact": "Rex is her dog.",
+            "source_span_ids": ["s1:1"], "history": [],
+        }]}],
+        [[{"q": "What is her dog's name?", "a": "Rex", "evidence_ids": ["s1:1"]}]],
+        {}, store_rationale=True,
+    )
+    assert verdicts == [[1]]
+    assert state["judge_calls"] == 2
+    assert trainer._last_sufficiency_answer_reward == [[0.5]]
+    assert "answer_reward_metric=self_judge" in trainer._last_judge_rationale[0][0]
+
+
+def test_writer_grounding_self_judge_fails_loudly_after_retry_exhaustion():
+    def fake_assemble(mem_records, questions_per_mem, c, **kwargs):
+        return object(), []
+
+    trainer = SimpleNamespace(
+        run_namespace="test", global_steps=1, data_seed=1,
+        qprop_verification_f1_threshold=0.5,
+        answer_reward_metric="self_judge", writer_grounding_self_judge=True,
+        JUDGE_MAX_RETRIES=1,
+        tokenizer=SimpleNamespace(
+            batch_decode=lambda responses, skip_special_tokens=True: responses
+        ),
+        _mem=lambda endpoint, payload: {"ok": True},
+        _assemble_solver_branches=fake_assemble,
+        _generate_solver_trajectories=lambda *args, **kwargs: SimpleNamespace(
+            batch={"responses": ["<answer>Rex</answer>"]},
+            non_tensor_batch={"extra_info": [{"writer_idx": 0}]},
+        ),
+        _self_judge_scores=lambda items: [None] * len(items),
+        _dump_judge_unparsed=lambda: None,
+    )
+    check = MemSPRayTrainer._solver_sufficiency_check.__get__(trainer)
+    with pytest.raises(RuntimeError, match="refusing to substitute token F1"):
+        check(
+            [{"memory_text": "Rex is her dog.", "entries": [{
+                "id": "m1", "fact": "Rex is her dog.",
+                "source_span_ids": ["s1:1"], "history": [],
+            }]}],
+            [[{"q": "What is her dog's name?", "a": "Rex", "evidence_ids": ["s1:1"]}]],
+            {}, store_rationale=False,
+        )
+
+
 def test_solver_sufficiency_check_privileged_containment_marks_terse_answer_sufficient():
     # Diagnosis doc Step 16.82/16.83: writer_semantic_preservation_check
     # compares the memory-hint answer against K privileged (raw-evidence,
@@ -1449,15 +1526,10 @@ def test_solver_sufficiency_check_privileged_rejects_mutual_abstention():
     assert verdicts == [[0]]  # mutual "unknown" must not be counted as agreement
 
 
-def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
-    # 2026-08-07: gates A/B/C used to be three separate sequential
-    # _generate_solver_trajectories calls; merged into _solver_verify_gates_abc
-    # for step-time (one Ray/SGLang round trip instead of three). This test
-    # covers the merge/split logic directly: candidate k=0 gets a CORRECT
-    # answer on all three synthetic episodes (gate_A/B should pass; gate_C
-    # must REJECT since answering right with nothing means the question
-    # doesn't need memory), k=1 gets correct on A/B but WRONG on the empty-
-    # bank episode (gate_C must PASS -- the solver genuinely needed memory).
+def test_solver_verify_gates_abc_batches_gate_a_for_every_candidate():
+    # One gate-A evidence episode per candidate, all in one batched pass; the
+    # candidate-hidden read is followed by the disclosed-candidate support pass.
+    # (Gates B/C were deleted 2026-10-02.)
     state = {}
 
     def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
@@ -1466,44 +1538,22 @@ def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
         )
         if state["phase"] == "evidence":
             direct_evidence = kwargs["direct_evidence_jsons"]
-            assert kwargs["direct_question_quality_flags"] == [
-                True, True, False, True, True, False,
-            ]
+            assert kwargs["direct_question_quality_flags"] == [True, True]
             assert "seed_search_turns" not in kwargs
             assert len(direct_evidence) == len(mem_records)
             for information_json in direct_evidence:
                 json.loads(information_json)
-        else:
-            assert kwargs["direct_verification_predictions"] == [
-                None, None, "Rex", None, None, "Unknown",
-            ]
         state["n"] = len(mem_records)
         return object(), []
 
     def fake_generate(batch, timing_raw, **kwargs):
         state["generation_kwargs"] = kwargs
         n = state["n"]
-        assert n == 6
+        assert n == 2
         if state["phase"] == "evidence":
-            # Per-k order is (a, b, c). A/B answer independently; C is
-            # answerable without evidence only for k=0.
-            responses = [
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>Unknown</answer>",
-            ]
+            responses = ["<verdict>Valid</verdict><answer>Rex</answer>"] * 2
         else:
-            responses = [
-                "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Incorrect</answer>",
-            ]
+            responses = ["<answer>Correct</answer>", "<answer>Incorrect</answer>"]
         return SimpleNamespace(
             batch={"responses": responses},
             non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
@@ -1537,9 +1587,9 @@ def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
             "sessions": [], "stream_id": "stream", "rng": random.Random(1)},
     }
 
-    gate_a, gate_b, gate_c, gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+    gate_a, gate_mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    assert state["n"] == 6
+    assert state["n"] == 2
     assert state["generation_kwargs"] == {
         "rollout_n": 1,
         "do_sample": False,
@@ -1547,13 +1597,10 @@ def test_solver_verify_gates_abc_merges_three_passes_into_one_batch():
     }
     assert gate_a[0]["verification_rollout_n"] == 1
     assert gate_a[0]["candidate_verdict"] == "correct"
-    assert gate_b[0]["candidate_verdict"] == "correct"
-    assert gate_c[0]["candidate_support_verdict_samples"] == ["correct"]
-    assert gate_c[1]["candidate_support_verdict_samples"] == ["incorrect"]
-    assert gate_a[0]["passed"] is True and gate_a[1]["passed"] is True
-    assert gate_b[0]["passed"] is True and gate_b[1]["passed"] is True
-    assert gate_c[0]["passed"] is False  # answered right with nothing -> reject
-    assert gate_c[1]["passed"] is True   # answered wrong with nothing -> pass
+    assert gate_a[0]["passed"] is True
+    # Exact hidden agreement rescues the wrong disclosed-candidate verdict for k=1.
+    assert gate_a[1]["candidate_support_verdict_samples"] == ["incorrect"]
+    assert gate_a[1]["passed"] is True
     assert gate_mh == {}
 
 
@@ -1791,42 +1838,6 @@ def test_candidate_hidden_quality_and_support_rows_are_toolless():
     assert support_rows[0]["extra_info"]["tools_kwargs"] == {}
 
 
-def test_gate_c_compares_hidden_no_memory_answer_without_evidence_leakage():
-    trainer = SimpleNamespace(
-        SOLVER_SYSTEM=MemSPRayTrainer.SOLVER_SYSTEM,
-        SOLVER_TEMPLATE=MemSPRayTrainer.SOLVER_TEMPLATE,
-        SOLVER_SEARCH_TEMPLATE=MemSPRayTrainer.SOLVER_SEARCH_TEMPLATE,
-        SOLVER_VERIFICATION_TEMPLATE=MemSPRayTrainer.SOLVER_VERIFICATION_TEMPLATE,
-        SOLVER_CANDIDATE_VERIFICATION_TEMPLATE=(
-            MemSPRayTrainer.SOLVER_CANDIDATE_VERIFICATION_TEMPLATE
-        ),
-        SOLVER_ANSWER_EQUIVALENCE_TEMPLATE=(
-            MemSPRayTrainer.SOLVER_ANSWER_EQUIVALENCE_TEMPLATE
-        ),
-        solver_search_threshold=0,
-        _last_judge_rationale=None,
-        _judge_rationale_at=lambda _rationales, _writer_idx, _question_idx: "",
-        _prepare_solving_batch_from_data=lambda rows: rows,
-    )
-    trainer._assemble_solver_branches = (
-        MemSPRayTrainer._assemble_solver_branches.__get__(trainer)
-    )
-    _batch, rows = trainer._assemble_solver_branches(
-        [{"episode_id": "gate-c", "memory_text": ""}],
-        [[{"q": "What is the dog's name?", "a": "Rex"}]],
-        [[1]],
-        direct_evidence_jsons=["[]"],
-        direct_verification_candidates=["Rex"],
-        direct_verification_predictions=["Unknown"],
-    )
-    user = rows[0]["prompt"][1]["content"]
-    assert "Reference answer: Rex" in user
-    assert "Observed no-memory answer: Unknown" in user
-    assert "Information:" not in user
-    assert rows[0]["extra_info"]["answer_equivalence_verification"] == 1
-    assert rows[0]["extra_info"]["tools_kwargs"] == {}
-
-
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -1950,19 +1961,19 @@ def test_solver_verify_gates_abc_microbatches_without_losing_global_indices():
             "spans": [span], "sessions": [], "stream_id": f"stream-{k}",
             "rng": random.Random(k),
         }
-        for k in range(3)
+        for k in range(5)
     }
 
-    gate_a, gate_b, gate_c, gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+    gate_a, gate_mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    assert chunk_sizes == [4, 4, 1, 4, 4, 1]
-    assert set(gate_a) == set(gate_b) == set(gate_c) == set(parsed)
+    assert chunk_sizes == [4, 1, 4, 1]
+    assert set(gate_a) == set(parsed)
     assert gate_mh == {}
 
 
 def test_solver_verify_gates_abc_does_not_touch_external_memory_server():
     # Verification evidence is rendered directly in-context. A stale/committed
-    # server episode therefore cannot corrupt Gate A/B/C and the shared dense
+    # server episode therefore cannot corrupt Gate A and the shared dense
     # service is not part of the verifier's critical path.
     state = {"n": None, "write_calls": 0}
 
@@ -2023,11 +2034,11 @@ def test_solver_verify_gates_abc_does_not_touch_external_memory_server():
     }
 
     # Must not call fake_mem at all.
-    gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+    gate_a, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    assert state["n"] == 3
+    assert state["n"] == 1
     assert state["write_calls"] == 0
-    assert 0 in gate_a and 0 in gate_b and 0 in gate_c
+    assert 0 in gate_a
     assert gate_a[0]["passed"] is True
     assert gate_a[0]["gold_evidence_in_prompt"] is True
     assert gate_a[0]["verification_mode"] == (
@@ -2035,10 +2046,8 @@ def test_solver_verify_gates_abc_does_not_touch_external_memory_server():
     )
 
 
-def test_solver_verify_gates_abc_aggregates_candidate_votes_and_keeps_c_best_of_n():
-    # A/B aggregate explicit candidate-correctness labels. A tie is
-    # inconclusive rather than a rejection. C remains a capability check, so
-    # one successful empty-evidence answer is enough to reject the candidate.
+def test_solver_verify_gates_abc_aggregates_gate_a_candidate_votes():
+    # Gate A aggregates explicit candidate-correctness labels over rollouts.
     state = {}
 
     def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
@@ -2049,27 +2058,20 @@ def test_solver_verify_gates_abc_aggregates_candidate_votes_and_keeps_c_best_of_
         return object(), []
 
     def fake_generate(batch, timing_raw, **kwargs):
-        # Two rollouts per gate record, interleaved like DataProto.repeat.
-        # A unanimously accepts; B disagrees; C is wrong then right.
+        # Two rollouts for the gate-A record, interleaved like DataProto.repeat;
+        # A unanimously accepts.
         if state["phase"] == "evidence":
             responses = [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Invalid</verdict><answer>Unknown</answer>",
-                "<answer>wrong</answer>", "<answer>Rex</answer>",
             ]
-            writer_indices = [0, 0, 1, 1, 2, 2]
+            writer_indices = [0, 0]
         else:
             responses = [
                 "<answer>Correct</answer>",
                 "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Incorrect</answer>",
-                "<answer>Incorrect</answer>",
-                "<answer>Correct</answer>",
             ]
-            writer_indices = list(range(6))
+            writer_indices = list(range(2))
         return SimpleNamespace(
             batch={"responses": responses},
             non_tensor_batch={"extra_info": [
@@ -2107,13 +2109,10 @@ def test_solver_verify_gates_abc_aggregates_candidate_votes_and_keeps_c_best_of_
         },
     }
 
-    gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+    gate_a, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
 
     assert gate_a[0]["passed"] is True
-    assert gate_b[0]["passed"] is None
     assert gate_a[0]["candidate_verdict"] == "correct"
-    assert gate_b[0]["candidate_verdict"] == "inconclusive"
-    assert gate_c[0]["passed"] is False
     assert gate_a[0]["empirical_candidate_support_score"] == 1.0
     assert gate_a[0]["empirical_candidate_support_mean"] == 1.0
     assert gate_a[0]["empirical_f1_samples"] == [1.0, 1.0]
@@ -2152,21 +2151,16 @@ def test_solver_verify_multihop_requires_every_cited_span():
         return object(), []
 
     def fake_generate(batch, timing_raw, **kwargs):
-        # A/B accept the candidate, C fails as required, and both leave-one-out
-        # MH reads fail.
+        # A accepts the candidate and both leave-one-out MH reads fail.
         responses = (
             [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>wrong</answer>",
                 "<answer>wrong</answer>",
                 "<answer>wrong</answer>",
             ]
             if state["phase"] == "evidence" else
             [
                 "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Incorrect</answer>",
                 "<answer>Incorrect</answer>",
                 "<answer>Incorrect</answer>",
             ]
@@ -2204,12 +2198,12 @@ def test_solver_verify_multihop_requires_every_cited_span():
         "base": {},
     }}
 
-    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+    _a, mh = trainer._solver_verify_gates_abc(parsed, {})
 
-    # Support rows cover A/B/C plus the two leave-one-out ablations -- no
+    # Support rows cover A plus the two leave-one-out ablations -- no
     # relation_kind/composition audit any more (program.md 2026-09-03
     # "DECISION: remove graph/relation multi-hop machinery").
-    assert len(state["records"]) == 5
+    assert len(state["records"]) == 3
     assert mh[0]["passed"] is True
     assert mh[0]["all_ablation_answer_contracts_valid"] is True
     assert len(mh[0]["ablations"]) == 2
@@ -2236,13 +2230,12 @@ def test_gate_mh_union_support_off_by_default_but_can_veto_ungrounded_necessity(
             responses = (
                 [
                     f"<verdict>Valid</verdict><answer>{gate_a_answer}</answer>",
-                    "<verdict>Valid</verdict><answer>Rex</answer>",
-                    "<answer>wrong</answer>", "<answer>wrong</answer>", "<answer>wrong</answer>",
+                    "<answer>wrong</answer>", "<answer>wrong</answer>",
                 ]
                 if state["phase"] == "evidence" else
                 [
-                    f"<answer>{gate_a_support}</answer>", "<answer>Correct</answer>",
-                    "<answer>Incorrect</answer>", "<answer>Incorrect</answer>", "<answer>Incorrect</answer>",
+                    f"<answer>{gate_a_support}</answer>",
+                    "<answer>Incorrect</answer>", "<answer>Incorrect</answer>",
                 ]
             )
             return SimpleNamespace(
@@ -2279,7 +2272,7 @@ def test_gate_mh_union_support_off_by_default_but_can_veto_ungrounded_necessity(
             "spans": spans, "sessions": [], "stream_id": "stream",
             "rng": random.Random(0), "base": {},
         }}
-        _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+        _a, mh = trainer._solver_verify_gates_abc(parsed, {})
         return _a[0]["candidate_verdict"], mh[0]
 
     # Gate A agrees with the proposed answer ("Rex", "Correct"): the union is
@@ -2319,16 +2312,12 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
         if state["phase"] == "evidence":
             responses = [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>wrong</answer>",
                 "<think>never finished",
                 "<answer>wrong</answer>",
             ]
         else:
             responses = [
                 "<answer>Correct</answer>",
-                "<answer>Correct</answer>",
-                "<answer>Incorrect</answer>",
                 "<answer>malformed</answer>",
                 "<answer>Incorrect</answer>",
             ]
@@ -2365,7 +2354,7 @@ def test_solver_verify_multihop_does_not_treat_malformed_ablation_as_necessity()
         "base": {},
     }}
 
-    _a, _b, _c, mh = trainer._solver_verify_gates_abc(parsed, {})
+    _a, mh = trainer._solver_verify_gates_abc(parsed, {})
 
     assert mh[0]["passed"] is False
     assert mh[0]["all_ablation_answer_contracts_valid"] is False
@@ -2382,18 +2371,14 @@ def test_solver_verify_gate_a_preserves_cited_provenance_when_passed():
 
     def fake_generate(batch, timing_raw, **kwargs):
         responses = (
-            ["<answer>Correct</answer>"] * 3
+            ["<answer>Correct</answer>"]
             if state["phase"] == "support" else [
                 "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<verdict>Valid</verdict><answer>Rex</answer>",
-                "<answer>Rex</answer>",
             ]
         )
         return SimpleNamespace(
             batch={"responses": responses},
-            non_tensor_batch={"extra_info": [
-                {"writer_idx": 0}, {"writer_idx": 1}, {"writer_idx": 2},
-            ]},
+            non_tensor_batch={"extra_info": [{"writer_idx": 0}]},
         )
 
     class FakeTokenizer:
@@ -2424,91 +2409,20 @@ def test_solver_verify_gate_a_preserves_cited_provenance_when_passed():
         "sessions": [], "stream_id": "stream", "rng": random.Random(0),
     }}
 
-    gate_a, _gate_b, _gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
+    gate_a, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
 
     assert gate_a[0]["passed"] is True
     assert gate_a[0]["supporting_span_ids"] == ["s1:1", "s2:4"]
     assert gate_a[0]["verification_span_ids"] == ["s1:1", "s2:4"]
 
 
-def test_solver_verify_gates_abc_ignores_external_memory_budget():
-    # A gate-B audit corpus can exceed an episode's write budget. Direct
-    # in-context verification has no external-store budget and must still
-    # cover the candidate.
-    state = {"n": None}
-
-    def fake_assemble(mem_records, questions_per_mem, c, shuffle_seed=None, **kwargs):
-        state["n"] = len(mem_records)
-        state["phase"] = (
-            "support" if "direct_verification_candidates" in kwargs else "evidence"
-        )
-        return object(), []
-
-    def fake_generate(batch, timing_raw, **kwargs):
-        n = state["n"]
-        return SimpleNamespace(
-            batch={"responses": [
-                (
-                    "<answer>Correct</answer>"
-                    if state["phase"] == "support"
-                    else "<verdict>Valid</verdict><answer>Rex</answer>"
-                )
-                for i in range(n)
-            ]},
-            non_tensor_batch={"extra_info": [{"writer_idx": i} for i in range(n)]},
-        )
-
-    class FakeTokenizer:
-        def batch_decode(self, responses, skip_special_tokens=True):
-            return responses
-
-    def fake_mem(endpoint, payload):
-        # gate_B's write (the second seed() call for k=0) is the only one
-        # that fails, with a non-"committed" reason.
-        if endpoint == "write" and payload["episode_id"].startswith("qpropverifyB::"):
-            return {"ok": False, "error": "budget exceeded"}
-        return {"ok": True}
-
-    trainer = SimpleNamespace(
-        run_namespace="test",
-        global_steps=1,
-        data_seed=1,
-        qprop_enable_solver_verification=True,
-        qprop_verification_distractors=2,
-        qprop_verification_f1_threshold=0.3,
-        tokenizer=FakeTokenizer(),
-        _mem=fake_mem,
-        _assemble_solver_branches=fake_assemble,
-        _generate_solver_trajectories=fake_generate,
-    )
-    trainer._solver_verify_gates_abc = (
-        MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
-    )
-
-    span = {"span_id": "s1:1", "text": "Rex is the dog.", "session_id": "s1", "timestamp": "t"}
-    parsed = {
-        0: {"q": "What is the dog's name?", "a": "Rex", "spans": [span],
-            "sessions": [], "stream_id": "stream", "rng": random.Random(0)},
-    }
-
-    # fake_mem would reject Gate B if the verifier still tried to seed it.
-    gate_a, gate_b, gate_c, _gate_mh = trainer._solver_verify_gates_abc(parsed, {})
-
-    assert state["n"] == 3
-    assert 0 in gate_a and 0 in gate_b and 0 in gate_c  # coverage check: nothing left missing
-    assert gate_b[0]["passed"] is True
-    assert gate_b[0]["verification_mode"] == (
-        "full_corpus_quality_and_answer_plus_direct_support"
-    )
-
-
-def test_solver_verify_gates_abc_disabled_returns_four_empty_dicts():
+def test_solver_verify_gates_abc_disabled_returns_two_empty_dicts():
     trainer = SimpleNamespace(qprop_enable_solver_verification=False)
     trainer._solver_verify_gates_abc = (
         MemSPRayTrainer._solver_verify_gates_abc.__get__(trainer)
     )
-    a, b, c, mh = trainer._solver_verify_gates_abc({0: {}}, {})
-    assert a == {} and b == {} and c == {} and mh == {}
+    a, mh = trainer._solver_verify_gates_abc({0: {}}, {})
+    assert a == {} and mh == {}
 
 
 def test_writer_grpo_alternatives_share_one_sampled_probe_set():
@@ -2564,82 +2478,6 @@ def test_grouped_stage4_degrades_to_full_noop_when_entire_batch_has_zero_valid_q
     extras = [{"questions": json.dumps([])} for _ in range(2)]
     sources = grouped_stage4_question_sources(extras, [[]], writer_n=2)
     assert sources == [[], []]
-
-
-def test_hidden_writer_replay_is_writer_independent_and_temporally_eligible():
-    extras = [
-        {"stream_id": "conv", "k": 4, "j": 1},
-        {"stream_id": "conv", "k": 4, "j": 1},
-    ]
-    bank = {"conv": [
-        {"q": "old?", "a": "yes", "qtype": "retention", "evidence_ids": ["s2:1"],
-         "origin": "self_play_generated", "replay_eligible": True,
-         "verified_solver_f1": 1.0},
-        {"q": "future?", "a": "no", "qtype": "retention", "evidence_ids": ["s6:1"],
-         "origin": "self_play_generated", "replay_eligible": True,
-         "verified_solver_f1": 1.0},
-        {"q": "uncited?", "a": "no", "qtype": "single_hop", "evidence_ids": [],
-         "origin": "self_play_generated", "replay_eligible": True,
-         "verified_solver_f1": 1.0},
-    ]}
-    selected = select_hidden_writer_replay(
-        bank, extras, writer_n=2, max_per_dialog=4, seed=7,
-    )
-    assert selected == [[{
-        "q": "old?", "a": "yes", "qtype": "retention",
-        "evidence_ids": ["s2:1"], "origin": "self_play_generated",
-        "replay_eligible": True, "verified_solver_f1": 1.0, "distance": 3,
-        "kind": "hidden_replay_reward",
-    }]]
-    assert evidence_session_number("s12:9") == 12
-    assert evidence_session_number("bad") is None
-
-
-def test_hidden_writer_replay_rejects_candidate_dependent_group_metadata():
-    with pytest.raises(ValueError, match="disagree"):
-        select_hidden_writer_replay(
-            {},
-            [
-                {"stream_id": "a", "k": 1, "j": 1},
-                {"stream_id": "b", "k": 1, "j": 1},
-            ],
-            writer_n=2, max_per_dialog=1, seed=0,
-        )
-
-
-def test_hidden_writer_replay_bank_loader_groups_valid_jsonl(tmp_path):
-    path = tmp_path / "bank.jsonl"
-    path.write_text(json.dumps({
-        "stream_id": "conv", "q": "q", "a": "a",
-        "qtype": "retention", "evidence_ids": ["s1:1"],
-        "origin": "self_play_generated", "replay_eligible": True,
-        "verified_solver_f1": 0.75,
-    }) + "\n", encoding="utf-8")
-    bank = load_hidden_writer_replay_bank(str(path))
-    assert list(bank) == ["conv"]
-    assert bank["conv"][0]["q"] == "q"
-
-
-def test_hidden_writer_replay_bank_loader_rejects_official_or_unverified_rows(tmp_path):
-    official = tmp_path / "official.jsonl"
-    official.write_text(json.dumps({
-        "stream_id": "conv", "q": "official question", "a": "answer",
-        "qtype": "single_hop", "evidence_ids": ["s1:1"],
-        "origin": "official_locomo", "replay_eligible": True,
-        "verified_solver_f1": 1.0,
-    }) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="self_play_generated"):
-        load_hidden_writer_replay_bank(str(official))
-
-    unverified = tmp_path / "unverified.jsonl"
-    unverified.write_text(json.dumps({
-        "stream_id": "conv", "q": "generated question", "a": "answer",
-        "qtype": "single_hop", "evidence_ids": ["s1:1"],
-        "origin": "self_play_generated", "replay_eligible": False,
-        "verified_solver_f1": 0.0,
-    }) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="replay_eligible"):
-        load_hidden_writer_replay_bank(str(unverified))
 
 
 def test_selfplay_dialog_selection_never_depends_on_legacy_question_pool():
@@ -3505,29 +3343,6 @@ def test_promotion_gate_rejects_empty_memory():
     )
     assert passes is False
     assert reason == "empty_memory"
-
-
-def test_qa_pass_rate_is_open_when_no_probes_harvested_yet():
-    # A stream with nothing in the retention reservoir yet must not be
-    # treated as 0% answerable -- that's "unmeasured," not "failing."
-    assert prefix_challenger_qa_pass_rate([], []) == 1.0
-    assert prefix_challenger_qa_pass_rate(
-        [{"id": "m1", "source_span_ids": ["s1:1"]}], []
-    ) == 1.0
-
-
-def test_qa_pass_rate_scores_structural_evidence_coverage():
-    entries = [
-        {"id": "m1", "source_span_ids": ["s1:1", "s1:2"]},
-        {"id": "m2", "source_span_ids": ["s2:5"]},
-    ]
-    probes = [
-        {"evidence_ids": ["s1:1"]},   # covered by m1
-        {"evidence_ids": ["s2:5"]},   # covered by m2
-        {"evidence_ids": ["s3:9"]},   # not covered by anything
-    ]
-    assert prefix_question_provenance_pass_rate(entries, probes) == pytest.approx(2 / 3)
-    assert prefix_challenger_qa_pass_rate(entries, probes) == pytest.approx(2 / 3)
 
 
 def test_latest_snapshot_entries_picks_the_highest_index():

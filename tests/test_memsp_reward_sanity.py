@@ -291,6 +291,35 @@ def test_exact_match_axis_removes_partial_solver_and_writer_credit():
     assert dense_reward > 0.0
     assert exact_reward == 0.0
 
+
+def test_self_judge_is_the_solver_and_accumulator_dimension_when_selected():
+    stub = _trainer_stub(answer_reward_metric="self_judge")
+    stub.answer_reward_f1_blend = 0.0
+    stub._self_judge_scores = lambda items: [0.5 for _ in items]
+    stub.tokenizer = _StubTokenizer([
+        "<search>capital</search><answer>Paris</answer>"
+    ])
+    extra = {
+        "answer": "Paris", "question": "What is the capital?",
+        "qtype": "single_hop", "writer_idx": 0, "q_idx": 0,
+    }
+    solver_batch = _dp(
+        (1, 4),
+        non_tensor_batch={"extra_info": np.array([extra], dtype=object)},
+    )
+    writer_batch = _dp((1, 4))
+    record = {"n_tokens": 0, "budget": 512, "entries": [], "overflow": False}
+    _, solver_rewards, _, acc = MemSPRayTrainer._compute_memsp_rewards(
+        stub, writer_batch, solver_batch, [record], [[1]],
+        [[{"kind": "new", "qtype": "single_hop"}]],
+    )
+    # Lexical F1 is perfect, but both policy reward and downstream/proposer
+    # accumulator follow the selected PARTIAL self-judge score.
+    assert extra["solver_lexical_token_f1"] == pytest.approx(1.0)
+    assert float(solver_rewards[0, 3]) == pytest.approx(0.5)
+    assert acc[(0, 0)] == pytest.approx([0.5])
+    assert extra["solver_answer_reward_metric"] == "self_judge"
+
 def test_writer_perfect_memory_scores_near_one():
     reward, _ = _writer_reward(
         mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
@@ -660,7 +689,8 @@ def _qprop_reward(
     invalid_penalty=0.0,
 ):
     """cands: list of candidate dicts (valid/reject_stage). per_cand_scores:
-    {k: [solver F1 scores]} for scored (judge-passing) candidates. slotted_ks:
+    {k: [solver answer-reward scores]} for scored candidates. The dimension is
+    selected by answer_reward_metric in production (self-judge, F1, etc.). slotted_ks:
     set of k's that got a live solver slot at all (valid ones not in here are
     the 'never reached a slot' case).
 
@@ -881,13 +911,11 @@ def test_qprop_gate_metrics_exclude_inconclusive_tristate_verdicts():
             "valid": passed is True,
             "reject_stage": None,
             "selection_stage": (
-                None if passed is True else "gate_B_verification_inconclusive"
+                None if passed is True else "gate_A_verification_inconclusive"
             ),
             "verification_inconclusive": passed is None,
             "gate_a_source": "solver_verification",
             "gate_mh_source": "solver_verification",
-            "gate_b_source": "solver_verification",
-            "gate_c_source": "solver_verification",
             "gates": {
                 "A_grounding": {
                     "passed": passed,
@@ -897,14 +925,6 @@ def test_qprop_gate_metrics_exclude_inconclusive_tristate_verdicts():
                     ),
                 },
                 "MH_necessity": {"passed": passed},
-                "B_uniqueness": {
-                    "passed": passed,
-                    "candidate_verdict": verdict,
-                    "verification_mode": (
-                        "candidate_hidden_quality_plus_direct_support"
-                    ),
-                },
-                "C_memory_necessity": {"passed": passed},
             },
         }
 
@@ -913,7 +933,7 @@ def test_qprop_gate_metrics_exclude_inconclusive_tristate_verdicts():
         {},
         slotted_ks=[],
     )
-    for gate in ("a", "mh", "b", "c"):
+    for gate in ("a", "mh"):
         assert metrics[f"qprop/gate_{gate}_conclusive_frac_at_gate"] == 0.5
         assert metrics[f"qprop/gate_{gate}_pass_rate_at_gate"] == 1.0
     assert metrics["qprop/gate_a_shadow_fail_rate_at_gate"] == 0.0
@@ -1065,6 +1085,21 @@ def test_qprop_difficulty_success_threshold_zeroes_consistent_partial_matches():
     assert float(vals[0, 3]) == pytest.approx(0.96)
     assert metrics["qprop/consistent_partial_share"] == pytest.approx(1.0)
     assert metrics["qprop/difficulty_success_threshold"] == pytest.approx(0.0)
+
+
+def test_qprop_threshold_uses_self_judge_dimension_without_f1_fallback():
+    stub = _trainer_stub(reward_type="intermediate_difficulty")
+    stub.answer_reward_metric = "self_judge"
+    stub.qprop_difficulty_success_threshold = 1.0
+    cand = {"valid": True, "reject_stage": None}
+    vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, _dp((1, 4)), [cand], [[{"_prop_k": 0}]], [[1]],
+        {(0, 0): [0.5, 0.5, 0.5, 0.5]},
+    )
+    assert float(vals[0, 3]) == pytest.approx(0.0)
+    assert cand["solver_success_rate_raw"] == pytest.approx(0.5)
+    assert cand["solver_success_rate"] == pytest.approx(0.0)
+    assert cand["proposer_reward_components"]["answer_reward_metric"] == "self_judge"
 
 
 def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questions():
@@ -1272,6 +1307,27 @@ def test_solver_branch_filter_modes_are_two_sided():
     assert solvable == [0, 1, 4, 5]
 
     assert _FilterOnly("none").select(extra, acc) == [0, 1, 2, 3, 4, 5]
+
+    frontier = _FilterOnly("frontier").select(extra, acc)
+    # GRPO needs within-group reward variance. Both mixed groups teach; the
+    # equal all-wrong group does not.
+    assert frontier == [0, 1, 4, 5]
+
+
+def test_solver_frontier_drops_equal_partial_rewards():
+    extra = _solver_extra([(0, 0, 1), (0, 0, 1), (0, 1, 1), (0, 1, 1)])
+    acc = {(0, 0): [0.5, 0.5], (0, 1): [0.0, 0.5]}
+    assert _FilterOnly("frontier").select(extra, acc) == [2, 3]
+
+
+def test_optional_frontier_matches_shaped_solver_policy_reward():
+    extra = _solver_extra([(0, 0, 1), (0, 0, 1)])
+    extra[0]["solver_policy_reward"] = 0.5
+    extra[1]["solver_policy_reward"] = 0.4
+    # Raw self-judge answers are equal, but an explicitly configured shaping
+    # term made the actual GRPO rewards differ. The optional filter must follow
+    # the same scalar as the optimizer, not a stale side channel.
+    assert _FilterOnly("frontier").select(extra, {(0, 0): [0.5, 0.5]}) == [0, 1]
 
 
 def test_solver_branch_filter_solvable_handles_empty_accumulator():

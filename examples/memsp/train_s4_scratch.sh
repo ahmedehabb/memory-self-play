@@ -132,11 +132,10 @@ export WANDB_CACHE_DIR=${WANDB_CACHE_DIR:-$WS/cache/wandb-cache}
 mkdir -p $OUTPUT_DIR/logs $OUTPUT_DIR/val $OUTPUT_DIR/rollout $OUTPUT_DIR/tb \
     "$WANDB_DIR" "$WANDB_DATA_DIR" "$WANDB_CACHE_DIR"
 
-# Frozen external judge -- OPTIONAL as of 2026-08-07. Gates A/B/C and the
+# Frozen external judge -- OPTIONAL as of 2026-08-07. Gates A/MH and the
 # writer's dense reward are all empirical self-play checks against the
 # CURRENT solver policy by default now (see memsp_ray_trainer.py's
-# _solver_verify_candidates / _solver_verify_gate_b_candidates /
-# _solver_verify_gate_c_candidates / _solver_sufficiency_check); a normal
+# _solver_verify_gates_abc / _solver_sufficiency_check); a normal
 # launch needs no judge server at all. Leave JUDGE_BASE_URL unset (the
 # default). Set it explicitly only to fall back to the pre-2026-08-07
 # judge-based gates via memsp.m7.enable_solver_verification=false.
@@ -166,11 +165,10 @@ SELF_JUDGE_PARTIAL_SCORE=${SELF_JUDGE_PARTIAL_SCORE:-0.5}
 WRITER_GROUNDING_SELF_JUDGE=${WRITER_GROUNDING_SELF_JUDGE:-false}
 PROPOSER_PARSE_FAILURE_PENALTY=${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}
 PROPOSER_NO_SEARCH_PENALTY=${PROPOSER_NO_SEARCH_PENALTY:-0.0}
-# 2026-09-29: per-branch success threshold for the proposer's difficulty
-# reward (memsp.m7.difficulty_success_threshold). 0.0 = legacy mean lenient
-# token-F1; 0.5 = fraction of branches at/above the verification comparator,
-# which stops paying the proposer for questions every rollout gets half
-# right (form mismatch / label error). See rl_config.yaml for the numbers.
+# Per-branch success threshold for the proposer's difficulty reward. It
+# operates on ANSWER_REWARD_METRIC, not always F1: with self_judge, 1.0 means
+# only CORRECT counts and an all-PARTIAL group earns no difficulty reward.
+# With token_f1, the same threshold is applied to token F1 instead.
 QPROP_DIFFICULTY_SUCCESS_THRESHOLD=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD:-0.0}
 # 2026-09-29: nucleus/top-k truncation for every SAMPLED generation (training
 # rollouts of all roles, sampled gate verification, sampled validation).
@@ -576,32 +574,28 @@ MULTIHOP_GRAPH_EDGE_MAX_TOKENS=${MULTIHOP_GRAPH_EDGE_MAX_TOKENS:-6144}
 QPROP_REWARD=${QPROP_REWARD:-intermediate_difficulty}  # ANTIPATTERNS.md #4
 QPROP_TEMPERATURE=${QPROP_TEMPERATURE:-0.8}
 # 2026-09-03: QPROP_TEMPERATURE above only reaches self_play.proposer.temperature,
-# which is NOT the sampling temperature the real single_hop/temporal/retention/
-# multi_hop-formatter generation call actually uses -- that call
+# which is NOT the sampling temperature the real terminal proposer generation
+# call actually uses -- that call
 # (memsp_ray_trainer.py:9131, `_generate_role_trajectories(..., temperature=
 # self.qprop_temperature)`) reads `self.qprop_temperature = memsp.m7.get(
 # "temperature", 0.9)`, which had NO launcher exposure at all before this line
 # -- every run silently used the hardcoded 0.9 default with no way to test a
-# different value. Found while diagnosing why temporal/single_hop independent
-# generation attempts repeat the same literal question: their evidence pool is
-# byte-identical on every attempt (no per-attempt rng-driven variation, unlike
-# retention/multi_hop), so ALL diversity has to come from sampling noise at
-# this temperature -- see program.md 2026-09-03 entries. Default kept at 0.9
+# different value. Default kept at 0.9
 # to preserve existing behavior; only takes effect when explicitly overridden.
 M7_TEMPERATURE=${M7_TEMPERATURE:-0.9}
 SOLVER_TEMPERATURE=${SOLVER_TEMPERATURE:-1.0}
 # Requested share of each self-play question type. Empty keeps rl_config.yaml's
 # own default; set it to a Hydra dict literal to make the curriculum an explicit
 # per-arm axis, e.g.
-#   STAGE4_QUOTA='{single_hop:0.25,multi_hop:0.4,temporal:0.25,retention:0.1}'
+#   STAGE4_QUOTA='{single_hop:0.25,multi_hop:0.5,temporal:0.25}'
 # Requested share is not realized share: multi_hop loses ~97% of its candidates
 # to parse/gate attrition, so raising its quota alone does not reach parity.
 STAGE4_QUOTA=${STAGE4_QUOTA:-}
-# judge | solvable | none -- which solver branches reach the optimizer.
-# See memsp.solver_branch_filter in quarl/config/rl_config.yaml.
-SOLVER_BRANCH_FILTER=${SOLVER_BRANCH_FILTER:-frontier}  # ANTIPATTERNS.md #2
-FRONTIER_LO=${FRONTIER_LO:-0.05}
-FRONTIER_HI=${FRONTIER_HI:-0.95}
+# none (default) lets GRPO center every group without manual question
+# selection. frontier/solvable/judge remain explicit ablations and follow the
+# configured ANSWER_REWARD_METRIC (self_judge, token_f1, exact_match, or
+# llm_judge) rather than silently using lexical F1.
+SOLVER_BRANCH_FILTER=${SOLVER_BRANCH_FILTER:-none}  # ANTIPATTERNS.md #2
 QPROP_ADV_ESTIMATOR=${QPROP_ADV_ESTIMATOR:-reinforce_plus_plus}
 INFERENCE_ONLY=${INFERENCE_ONLY:-false}
 TOTAL_STEPS=${TOTAL_STEPS:-60}
@@ -615,7 +609,14 @@ TOTAL_STEPS=${TOTAL_STEPS:-60}
 TOTAL_EPOCHS=${TOTAL_EPOCHS:-10}
 SAVE_FREQ=${SAVE_FREQ:-10}
 TEST_FREQ=${TEST_FREQ:-10}
-BATCH_SIZE=${BATCH_SIZE:-8}
+# Multi-session collection consumes one sampled endpoint and expands it into
+# writer_n persistent branches across the complete causal horizon. Endpoint
+# batch >1 is not variable-length padded yet and would silently waste rows.
+MULTI_SESSION_ENABLE=${MULTI_SESSION_ENABLE:-true}
+MULTI_SESSION_HORIZON=${MULTI_SESSION_HORIZON:-0}
+MULTI_SESSION_EPISODES_PER_STEP=${MULTI_SESSION_EPISODES_PER_STEP:-1}
+MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS=${MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS:-4}
+BATCH_SIZE=${BATCH_SIZE:-1}
 MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
 # 2026-09-25: val_batch_size previously always inherited BATCH_SIZE (no
 # separate override existed), which confounds any train-batch-size
@@ -752,8 +753,6 @@ LOGGER=${LOGGER:-console,tensorboard,wandb}
 # is well below 100%, so the same blind spot plausibly applies there too.
 ALGORITHM_ADV_ESTIMATOR=${ALGORITHM_ADV_ESTIMATOR:-grpo}
 WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
-WRITER_HIDDEN_REPLAY_PATH=${WRITER_HIDDEN_REPLAY_PATH:-null}
-WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG:-0}
 MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
 # 2026-09-08: was -1.0, drifted from the proven -0.5 (see writer_invalid_penalty
 # in quarl/config/rl_config.yaml for the measured GRPO-group-contamination fix).
@@ -836,7 +835,19 @@ QPROP_WRITER_GAP_LAMBDA=${QPROP_WRITER_GAP_LAMBDA:-0.5}
 # cutting solver generation time. A dialog with fewer accepted questions stays
 # shorter; the trainer never repeats questions to fill the cap.
 QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-16}
+# 2026-10-02: eager stays the default. CUDA graphs measured no bootstrap speedup (same arms eager vs graphs: rounds
+# 2-7 = 938 s vs 938 s) and no s0 quality change, while costing part of sglang's small memory share.
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
+# Pack several sequences per actor/log-prob micro-batch up to PPO_MAX_TOKEN_LEN_PER_GPU tokens (gradient-equivalent
+# under seq-mean-token-mean). Default False: e5s OOM'd in the actor backward at its first update (needed 6.17 GiB,
+# 6.14 GiB free) -- packing fills every micro-batch to the 22.5k cap, and the cap cannot go lower because single
+# sequences reach ~22k tokens.
+USE_DYNAMIC_BSZ=${USE_DYNAMIC_BSZ:-False}
+# verl fused linear-cross-entropy log-prob/entropy kernel: never materializes the (tokens x 152k vocab) logits tensor
+# (~6.7 GB bf16 for a 22k-token sequence). Same log-probs. 2026-10-03 default True: e1f peak allocated actor memory
+# 41.5-41.9 GB vs 55.8 GB non-fused (e2) at step 1, no errors; the actor-backward OOMs at ROLLOUT_GPU_MEM_UTIL=0.20
+# (d4 s19, e1 s10) were 0.2 GiB short. Set False to restore the full-logits path.
+USE_FUSED_KERNELS=${USE_FUSED_KERNELS:-True}
 # SGLang's torch_memory_saver sleep/wake path intermittently faults while
 # restoring static state on H200 (CUDA illegal memory access).  The 7B policy
 # plus TP=2 rollout stays within measured device headroom while resident, so
@@ -906,7 +917,8 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
     actor_rollout_ref.actor.ppo_epochs=${PPO_EPOCHS} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.actor.use_dynamic_bsz=False \
+    actor_rollout_ref.actor.use_dynamic_bsz=${USE_DYNAMIC_BSZ} \
+    actor_rollout_ref.model.use_fused_kernels=${USE_FUSED_KERNELS} \
     actor_rollout_ref.actor.use_kl_loss=${USE_KL_LOSS} \
     actor_rollout_ref.actor.kl_loss_coef=${KL_LOSS_COEF} \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
@@ -1028,12 +1040,13 @@ python3 -m quarl.main_rl \
     memsp.questions_per_dialog=${QUESTIONS_PER_DIALOG} \
     memsp.memory_budget_tokens=1024 \
     memsp.stage=4 \
+    memsp.multi_session.enable=${MULTI_SESSION_ENABLE} \
+    memsp.multi_session.horizon=${MULTI_SESSION_HORIZON} \
+    memsp.multi_session.episodes_per_step=${MULTI_SESSION_EPISODES_PER_STEP} \
+    memsp.multi_session.proposer_context_sessions=${MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS} \
     memsp.inference_only=${INFERENCE_ONLY} \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
     memsp.m7.sessions_parquet=${SESSIONS_PARQUET} \
-    memsp.writer_hidden_replay_path=${WRITER_HIDDEN_REPLAY_PATH} \
-    memsp.writer_hidden_replay_max_per_dialog=${WRITER_HIDDEN_REPLAY_MAX_PER_DIALOG} \
-    memsp.coverage_probes_per_dialog=${COVERAGE_PROBES_PER_DIALOG:-0} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.solver_commit_rule=${SOLVER_COMMIT_RULE:-false} \
     memsp.validation_writer_temperature=${VALIDATION_WRITER_TEMPERATURE:-0.0} \
@@ -1107,7 +1120,5 @@ python3 -m quarl.main_rl \
     memsp.judge.workers=${JUDGE_WORKERS} \
     memsp.validation_max_batches=${VALIDATION_MAX_BATCHES} \
     memsp.solver_branch_filter=${SOLVER_BRANCH_FILTER} \
-    memsp.frontier_lo=${FRONTIER_LO} \
-    memsp.frontier_hi=${FRONTIER_HI} \
     ${STAGE4_QUOTA:+memsp.m7.stage4_quota=${STAGE4_QUOTA}} \
     "$@"

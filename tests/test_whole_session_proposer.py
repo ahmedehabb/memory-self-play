@@ -156,9 +156,8 @@ def test_temporal_prompt_demonstrates_shared_natural_date_style():
     assert "Never invent a day, month, year" in prompt
 
 
-def test_focus_turns_render_as_labels_and_default_to_any():
-    """2026-09-30: FOCUS TURNS are a preference line in the task message; every
-    turn stays shown and citable exactly as without a focus."""
+def test_single_and_temporal_prompts_ignore_legacy_focus_windows():
+    """Content choice is free across the full current session."""
     prefix, new, memory = _window()
     citable, context, _ = stage4_evidence_pool(
         prefix, new, "temporal", random.Random(0), memory_entries=memory
@@ -166,37 +165,30 @@ def test_focus_turns_render_as_labels_and_default_to_any():
     baseline = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
     )["prompt"][1]["content"]
-    assert "FOCUS TURNS: (any)" in baseline and "ALREADY PROPOSED" not in baseline
+    assert "FOCUS TURNS" not in baseline and "ALREADY PROPOSED" not in baseline
     focus_ids = [str(sp["span_id"]) for sp in citable[:2]]
     focused_row = build_proposer_row(
         "s2::k1j1", "s2", "temporal", citable, index=0, context_spans=context,
         focus_span_ids=focus_ids,
     )
     focused = focused_row["prompt"][1]["content"]
-    line = focused.splitlines()[0]
-    assert line.startswith("FOCUS TURNS: [") and line.count("[") == 2
-    assert "ask about a fact stated in those turns" in focused_row["prompt"][0]["content"]
-    # the conversation block is identical: nothing is hidden or restricted
-    assert focused.split("CONVERSATION:")[1] == baseline.split("CONVERSATION:")[1]
+    assert "FOCUS TURNS" not in focused
+    assert "ask about a fact stated in those turns" not in focused_row["prompt"][0]["content"]
+    assert "Choose freely among its durable facts" in focused_row["prompt"][0]["content"]
+    assert focused == baseline
 
 
-def test_assign_focus_windows_deals_distinct_windows_and_rotates():
+def test_assign_focus_windows_assigns_no_content_to_any_qtype():
     from quarl.memsp.live_proposer import assign_focus_windows, focus_adherence
     spans = [{"span_id": f"s3:{i}", "text": f"Ana said something long enough number {i} yesterday"
               if i % 3 else "ok", "timestamp": "1 May 2023"} for i in range(1, 13)]
     qtypes = ["single_hop", "single_hop", "temporal", "temporal", "multi_hop", "multi_hop"]
     out = assign_focus_windows(spans, qtypes, random.Random(3))
-    assert len(out) == 6 and all(out)
-    assert out[0] != out[1]                      # sibling single-hop windows differ
-    assert out[2] != out[3]                      # sibling temporal windows differ
-    assert out[4] != out[5] and len(out[4]) == 1 # one current turn per multi-hop slot
-    assert all(len(w) <= 4 for w in out)
-    for w in out[4:]:                            # multi-hop anchors are fact-bearing turns
-        assert spans[int(w[0].split(":")[1]) - 1]["text"] != "ok"
-    # different seeds cut the session at different offsets
+    assert len(out) == 6
+    assert out == [[] for _ in qtypes]
+    # The seed cannot secretly change content assignment.
     other = assign_focus_windows(spans, qtypes, random.Random(4))
-    assert set(map(tuple, out[:2])) != set(map(tuple, other[:2])) or out[0] != other[0]
-    assert focus_adherence(["s3:2", "s3:9"], out[0]) in (True, False)
+    assert other == out
     assert focus_adherence(["s3:2"], []) is None
     assert assign_focus_windows([], qtypes, random.Random(0)) == [[] for _ in qtypes]
 
@@ -435,4 +427,3 @@ def test_temporal_capacity_caps_slots_to_time_bearing_turns():
         capacities={"temporal": max(1, temporal_capacity(spans[1:2] + spans[3:]))},
     )
     assert sched0.count("temporal") == 1
-

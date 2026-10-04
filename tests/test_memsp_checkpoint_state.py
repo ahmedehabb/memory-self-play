@@ -53,8 +53,9 @@ def test_checkpoint_save_no_longer_writes_gate_d_dedup_buffers(tmp_path):
     original._save_checkpoint()
     with open(original._memsp_checkpoint_state_path(), encoding="utf-8") as handle:
         payload = json.load(handle)
-    assert payload["version"] == 6
+    assert payload["version"] == 7
     assert "gate_d_dedup_buffers" not in payload
+    assert "proposer_reservoir" not in payload
 
 
 def test_checkpoint_resume_tolerates_old_gate_d_dedup_buffers_payload(tmp_path):
@@ -80,17 +81,13 @@ def test_checkpoint_resume_tolerates_old_gate_d_dedup_buffers_payload(tmp_path):
     assert resumed.train_dataloader.loaded == {"cursor": 7}
 
 
-def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_5(tmp_path):
-    """Version 5 persists per-stream promotion age plus the version-4 state.
+def test_prefix_state_survives_checkpoint_resume_without_retention_reservoir(tmp_path):
+    """Version 7 persists prefix state but no off-policy question reservoir.
 
     It also verifies that session-index keys inside online_prefixes[sid]
     round-trip as integers, not JSON strings (`max(["9", "10"]) == "9"`).
     """
     original = _checkpoint_trainer(tmp_path, resume_mode="disable")
-    original._proposer_reservoir = {
-        "stream-a": [{"q": "what?", "a": "this", "qtype": "single_hop",
-                      "evidence_ids": ["s1:1"], "support_count": 2}],
-    }
     original._online_prefixes = {
         "stream-a": {0: [{"text": "early fact"}], 9: [{"text": "mid"}],
                      10: [{"text": "latest fact"}]},
@@ -104,7 +101,7 @@ def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_5(tmp_path
     resumed = _checkpoint_trainer(tmp_path, resume_mode="auto")
     resumed._load_checkpoint()
 
-    assert resumed._proposer_reservoir == original._proposer_reservoir
+    assert not hasattr(resumed, "_proposer_reservoir")
     assert resumed._online_prefixes == {
         "stream-a": {0: [{"text": "early fact"}], 9: [{"text": "mid"}],
                      10: [{"text": "latest fact"}]},
@@ -120,7 +117,6 @@ def test_reservoir_and_prefix_state_survive_checkpoint_resume_version_5(tmp_path
 
 def test_version_3_emitted_coverage_is_migrated_from_final_snapshot(tmp_path):
     original = _checkpoint_trainer(tmp_path, resume_mode="disable")
-    original._proposer_reservoir = {}
     original._online_prefixes = {
         "stream-a": {0: [{"text": "kept", "source_span_ids": ["s1:2"]}]},
     }
@@ -154,7 +150,6 @@ def test_version_3_emitted_coverage_is_migrated_from_final_snapshot(tmp_path):
 
 def test_version_4_prefix_age_migrates_from_refresh_attempt(tmp_path):
     original = _checkpoint_trainer(tmp_path, resume_mode="disable")
-    original._proposer_reservoir = {}
     original._online_prefixes = {
         "stream-a": {0: [{"text": "kept", "source_span_ids": ["s1:1"]}]},
     }

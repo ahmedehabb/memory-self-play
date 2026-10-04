@@ -31,7 +31,15 @@ Rules:
 - List answers are strict: exactly the reference items (any order) is CORRECT; some reference items and nothing else is PARTIAL; every reference item plus items the reference does not list is PARTIAL; none of the reference items is INCORRECT.
 - Words that only restate the question (the time period or topic the question itself names) are not required: for "Where is she visiting next year?" with reference "Japan next year", the answer "Japan" is CORRECT.
 
-Think it through, then reply with exactly one label inside answer tags: <answer>CORRECT</answer>, <answer>PARTIAL</answer> or <answer>INCORRECT</answer>.
+Decide in this fixed order and stop at the first step that applies:
+1. Empty, evasive, or says the answer is unknown -> INCORRECT.
+2. A single-answer question answered with more than one candidate -> INCORRECT.
+3. Write down the model's core answer (the thing, person, place, date, count, period or list items it commits to). If it names something different from the reference, or a date or period that differs at all -> INCORRECT.
+4. For a list reference: no reference item -> INCORRECT; only some reference items -> PARTIAL.
+5. The core answer matches but the answer adds facts, events or items the question did not ask for -> PARTIAL.
+6. Otherwise -> CORRECT.
+
+While reasoning, note the model's core answer and the number of the step that decided. Finish your reasoning first; your reply after it is exactly one label inside answer tags: <answer>CORRECT</answer>, <answer>PARTIAL</answer> or <answer>INCORRECT</answer>.
 
 Examples:
 Question: When did Ilse start her sourdough class?

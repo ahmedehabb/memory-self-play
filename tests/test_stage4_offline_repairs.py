@@ -601,14 +601,6 @@ def test_gate_b_bounded_view_keeps_both_ends_of_equal_relevance_history():
     assert "s25:0" in ids
 
 
-def test_gate_c_prior_probe_is_not_the_forced_unknown_evidence_contract():
-    prompt = MemSPRayTrainer.SOLVER_NO_MEMORY_PRIOR_TEMPLATE
-    assert "generally known public knowledge" in prompt
-    assert "information leaked directly" in prompt
-    assert "private episodic facts" in prompt
-    assert "Use ONLY the information above" not in prompt
-
-
 def test_proposer_reward_contract_is_never_model_visible():
     trainer = object.__new__(MemSPRayTrainer)
     trainer.qprop_reward_type = "one_minus_acc"
@@ -617,9 +609,6 @@ def test_proposer_reward_contract_is_never_model_visible():
     trainer.qprop_enable_gate_mh = False
     trainer.qprop_gate_t_hard_reject = False
     trainer.qprop_gate_a_hard_reject = False
-    trainer.qprop_gate_b_hard_reject = False
-    trainer.qprop_gate_c_hard_reject = False
-    trainer.qprop_gate_ab_joint_contradiction_hard_reject = False
     trainer.qprop_same_step_semantic_dedup = False
 
     contract = trainer._qproposer_reward_contract()
@@ -1598,161 +1587,6 @@ def test_multihop_acceptance_probe_never_defaults_to_a_template_fallback():
     assert "enable_thinking=False" not in probe
     assert "enable_thinking=not serialization_only" not in probe
 
-
-def test_live_proposer_runs_multihop_as_one_multiturn_search_trajectory(
-    monkeypatch,
-):
-    """2026-09-08: replaces the old search-plan-then-free-synthesis
-    integration test -- that 2-phase pipeline (a deterministic search-plan
-    JSON call, then a separate composition call) is removed completely per
-    explicit user decision: multi-hop is now trained as ONE multi-turn
-    trajectory, exactly like the solver's own search-then-answer rollout.
-    This exercises `_propose_questions` end to end: it must (1) seed a
-    raw-history memory_server episode via `self._mem` (reset/write/commit,
-    reconstruction_write=True, fact= not text=) instead of running any
-    dense-retrieval search-plan prepass, and (2) route every multi_hop row
-    through the SAME single "qproposer" generation call every other qtype
-    already shares -- no separate "qproposer_search" phase at all.
-    """
-    import quarl.trainer.ppo.memsp_ray_trainer as trainer_module
-
-    class FakeGeneration:
-        def __init__(self, responses):
-            self.batch = {"responses": list(responses)}
-
-        def select_idxs(self, indices):
-            return FakeGeneration([self.batch["responses"][index] for index in indices])
-
-    class FakeDataProto:
-        @staticmethod
-        def concat(rows):
-            return FakeGeneration([
-                response
-                for row in rows
-                for response in row.batch["responses"]
-            ])
-
-    monkeypatch.setattr(trainer_module, "DataProto", FakeDataProto)
-    trainer = MemSPRayTrainer.__new__(MemSPRayTrainer)
-    trainer.stream_sessions = {"stream": [
-        {
-            "session_id": "s1", "timestamp": "1 January 2024",
-            "turns": [{"speaker": "Maria", "text": "I hope to start aerial yoga."}],
-        },
-        {
-            "session_id": "s2", "timestamp": "1 February 2024",
-            "turns": [{"speaker": "Maria", "text": "I watched a yoga documentary."}],
-        },
-        {
-            "session_id": "s3", "timestamp": "1 March 2024",
-            "turns": [{"speaker": "Maria", "text": "I finally started aerial yoga."}],
-        },
-    ]}
-    trainer.multi_hop_cfg = {
-        "generation_architecture": "raw_session_free_synthesis",
-        "global_retrieval_topk": 24,
-        "raw_session_embedding_model": "unused-in-mocked-test",
-        "raw_session_embedding_device": "cpu",
-    }
-    trainer.stage4_quota = {"multi_hop": 1.0}
-    trainer.qprop_n = 2
-    trainer.qprop_temperature = 0.7
-    trainer.qprop_reward_type = "one_minus_acc"
-    trainer.qprop_coverage_gap_enable = False
-    trainer.qprop_coverage_gap_reward = 0.0
-    trainer.qprop_invalid_penalty = 0.0
-    trainer.data_seed = 7
-    trainer.global_steps = 3
-    trainer.run_namespace = "unit_test"
-    trainer.tokenizer = type("Tokenizer", (), {
-        "batch_decode": staticmethod(lambda responses, **_kwargs: list(responses)),
-    })()
-    phases = []
-    phase_temperatures = {}
-    mem_calls = []
-    trainer._prepare_solving_batch_from_data = lambda rows: rows
-
-    def fake_mem(endpoint, payload=None):
-        mem_calls.append((endpoint, dict(payload or {})))
-        if endpoint == "write":
-            return {"ok": True}
-        return {"ok": True}
-
-    trainer._mem = fake_mem
-
-    final_question_jsons = [
-        json.dumps({
-            "question": (
-                "What was Maria's earlier goal involving aerial yoga, and what "
-                "outcome did she report later?"
-            ),
-            "answer": "hoped to start aerial yoga; finally started aerial yoga",
-            "evidence_ids": ["m1", "m2"],
-        }),
-        json.dumps({
-            "question": (
-                "What documentary did Maria watch before finally starting "
-                "aerial yoga?"
-            ),
-            "answer": "a yoga documentary",
-            "evidence_ids": ["m1", "m3"],
-        }),
-    ]
-
-    def generate(rows, _timing, phase, n, temperature):
-        phases.append(phase)
-        phase_temperatures[phase] = temperature
-        assert n == 1
-        if phase == "qproposer":
-            return FakeGeneration([
-                final_question_jsons[index % len(final_question_jsons)]
-                for index in range(len(rows))
-            ])
-        raise AssertionError(phase)
-
-    trainer._generate_role_trajectories = generate
-    batch = type("Batch", (), {
-        "non_tensor_batch": {"extra_info": [{
-            "window_id": "stream::k1j1",
-            "stream_id": "stream",
-            "k": 2,
-            "j": 1,
-            "mk_entries": "[]",
-        }]},
-    })()
-
-    generated, tasks = trainer._propose_questions(batch, {})
-
-    # One combined "qproposer" generation call, same as every other qtype --
-    # no separate search-plan phase at all.
-    assert phases == ["qproposer"]
-    assert phase_temperatures == {"qproposer": 0.7}
-    assert generated.batch["responses"] == final_question_jsons
-
-    # Raw historical turns were seeded into a dialog-scoped, read-only
-    # episode via reset/write(reconstruction_write=True)/commit -- the same
-    # lifecycle writer prefix-restoration already uses -- and released again
-    # once every slot (including any diversity retry) had consumed it.
-    endpoints = [call[0] for call in mem_calls]
-    assert endpoints.count("reset") == 2  # seed-time + final cleanup
-    assert endpoints.count("write") == 1
-    assert endpoints.count("commit") == 1
-    write_payload = next(payload for endpoint, payload in mem_calls if endpoint == "write")
-    assert write_payload["reconstruction_write"] is True
-    assert all("fact" in entry and "text" not in entry for entry in write_payload["entries"])
-
-    assert all(
-        task["generation_architecture"] == "raw_session_multiturn_search"
-        for task in tasks
-    )
-    # No relation_kind/taxonomy vocabulary, and the new mN->span_id label
-    # map used to translate the model's own live citations is present.
-    for task in tasks:
-        assert "literal_plan" not in task
-        assert task["multihop_label_map"]
-        labels = set(task["multihop_label_map"])
-        assert any(label.startswith("c") for label in labels)
-        assert any(label.startswith("m") for label in labels)
 
 
 def test_dual_store_coverage_attributes_historical_and_current_omissions():

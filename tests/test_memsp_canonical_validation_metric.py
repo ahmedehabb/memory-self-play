@@ -29,9 +29,10 @@ def test_validation_distinguishes_emitted_from_final_retained_coverage():
     assert '"val/writer_memory_retained_source_span_coverage_macro"' in source
 
 
-def test_prefix_refresh_persists_accepted_memory_and_honest_probe_metrics():
+def test_prefix_refresh_persists_accepted_memory_without_retention_probe_metrics():
     source = Path("quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
     assert 'f"step_{self.global_steps:04d}_memory.json"' in source
-    assert '"candidate_question_provenance_pass_rate"' in source
-    assert '"incumbent_question_provenance_pass_rate"' in source
-    assert '"memsp/prefix_refresh_question_provenance_regressions"' in source
+    assert '"candidate_question_provenance_pass_rate"' not in source
+    assert '"incumbent_question_provenance_pass_rate"' not in source
+    assert '"memsp/prefix_refresh_question_provenance_regressions"' not in source
+    assert '"memsp/prefix_accepted_cache_coverage"' in source
