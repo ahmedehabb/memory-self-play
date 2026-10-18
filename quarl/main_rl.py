@@ -36,14 +36,44 @@ def main(config):
     run_ppo(config)
 
 
+RAY_OBJECT_STORE_JOB_FRACTION = 0.2
+
+
+def ray_object_store_bytes(env=None):
+    """Plasma store size for ray.init, or None for Ray's default.
+
+    Ray sizes its store from the node's RAM (capped at 200 GB), not from the
+    Slurm job's memory limit. On a 2 TB node inside a 256 GB job the store's
+    touched /dev/shm pages grew to ~100 GB by step 19, and the step-20 FSDP
+    checkpoint save then crossed the job limit and was OOM-killed
+    (ms3 c1, 2026-10-05). Explicit RAY_OBJECT_STORE_MEMORY_BYTES wins;
+    otherwise use a fraction of SLURM_MEM_PER_NODE (MB). Ray spills to disk
+    when the store is full, so a smaller store is slower, never wrong.
+    """
+    env = os.environ if env is None else env
+    explicit = env.get("RAY_OBJECT_STORE_MEMORY_BYTES")
+    if explicit:
+        value = int(explicit)
+        if value <= 0:
+            raise ValueError(f"RAY_OBJECT_STORE_MEMORY_BYTES must be positive; got {explicit!r}")
+        return value
+    job_mem_mb = env.get("SLURM_MEM_PER_NODE")
+    if job_mem_mb and job_mem_mb.isdigit() and int(job_mem_mb) > 0:
+        return int(int(job_mem_mb) * 1024 * 1024 * RAY_OBJECT_STORE_JOB_FRACTION)
+    return None
+
+
 def run_ppo(config) -> None:
     if not ray.is_initialized():
         # this is for local ray cluster
+        object_store_memory = ray_object_store_bytes()
+        print(f"Ray object store memory: {object_store_memory if object_store_memory else 'ray default'}")
         ray.init(
             runtime_env={
                 "env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN", "VLLM_LOGGING_LEVEL": "WARN"}
             },
             num_cpus=config.ray_init.num_cpus,
+            object_store_memory=object_store_memory,
         )
 
     runner = TaskRunner.remote()

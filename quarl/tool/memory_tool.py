@@ -137,15 +137,38 @@ class _MemoryToolBase(BaseTool):
             # episode (one entry per turn); its recall budget is separate from
             # the solver's memory-bank topk (proposer_search_topk below).
             "multihop_proposer_search": bool(kwargs.get("multihop_proposer_search")),
+            # 2026-10-08 (v26): entries the model already sees in its prompt
+            # (the question proposer's shown session) are skipped silently and
+            # the results refilled, so a search returns OTHER sessions. Offline,
+            # the proposer's first hits were its own shown turns, which it then
+            # cited as "another session" (70% of multi-hop slots failed the
+            # two-session rule). Environment-bound, never model-controlled.
+            "hidden_entry_ids": self._hidden_ids(kwargs.get("hidden_entry_ids")),
         }
         if _VerlToolResponse is None:
             return instance_id
         return instance_id, ToolResponse()
 
+    @staticmethod
+    def _hidden_ids(values) -> set:
+        ids = set()
+        for value in values or []:
+            if not isinstance(value, str) or re.fullmatch(r"m[1-9]\d*", value) is None:
+                raise ValueError(f"hidden_entry_ids holds a non-entry id {value!r}")
+            ids.add(value)
+        return ids
+
     def _post(self, endpoint: str, payload: dict) -> dict:
         url = f"{self.memory_service_url.rstrip('/')}/{endpoint}"
         resp = requests.post(url, json=payload, timeout=self.timeout)
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            # Keep the server's detail: a bare raise_for_status() dropped it, so
+            # the 409 that stopped ms22 m1 at step 8 (2026-10-14) could not tell
+            # "store identity changed" from "episode is not committed".
+            raise requests.HTTPError(
+                f"{resp.status_code} from memory {endpoint}: {resp.text[:1000]}",
+                response=resp,
+            )
         body = resp.json()
         if not isinstance(body, dict):
             raise MemoryServiceError(
@@ -318,7 +341,6 @@ class MemorySearchTool(_MemoryToolBase):
         self._dense_tokenizer_lock = threading.Lock()
         if self.backend in ("dense", "hybrid"):
             self._dense_tokenizer, self.max_query_tokens = self._load_dense_tokenizer()
-        self._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
 
     def _load_dense_tokenizer(self):
         try:
@@ -354,16 +376,17 @@ class MemorySearchTool(_MemoryToolBase):
         if state is None:
             raise MemoryServiceError("memory search trajectory is not initialized")
 
-        # Count attempted tool calls, including duplicate/invalid calls.  If
-        # duplicates were free, a policy could loop on them until the outer
-        # assistant-turn cap and once again fail to leave a final-answer turn.
+        # Count attempted tool calls, including repeated/invalid calls, so a
+        # loop of calls cannot run past the budget. 2026-10-05: tool messages
+        # state facts (budget, limits, what ran) and never tell the model what
+        # to do next ("answer now", "use people plus event keywords" removed).
         state["search_calls"] += 1
         call_number = state["search_calls"]
         if call_number > self.max_search_calls:
             text = json.dumps({
                 "result": (
-                    "search budget exhausted; answer now using "
-                    "the information already returned. Do not issue another search."
+                    f"search budget exhausted: all {self.max_search_calls} "
+                    "search calls were used"
                 ),
                 "search_calls_used": self.max_search_calls,
                 "search_calls_limit": self.max_search_calls,
@@ -415,13 +438,9 @@ class MemorySearchTool(_MemoryToolBase):
         for query in query_list:
             query = str(query).strip()
             normalized = self._normalize_query(query)
-            content = [
-                token.lower() for token in re.findall(r"\w+", query)
-                if token.lower() not in self._stopwords
-            ]
-            if not content:
+            if not normalized:
                 invalid += 1
-                rejected_queries.append({"query": query, "reason": "no content words"})
+                rejected_queries.append({"query": query, "reason": "empty query"})
                 continue
             # Reject (never silently truncate or re-rank around) a query that
             # would exceed the memory server's dense encoder's architectural
@@ -437,50 +456,30 @@ class MemorySearchTool(_MemoryToolBase):
                 and self._query_token_count(dense_query) > self.max_query_tokens
             ):
                 too_long += 1
-                rejected_queries.append({"query": query, "reason": "too long"})
+                rejected_queries.append({
+                    "query": query,
+                    "reason": f"longer than the search encoder's {self.max_query_tokens}-token limit",
+                })
                 continue
+            # A repeated query runs like any other (2026-10-05: the "already
+            # searched" rejection is gone); entries an earlier search returned
+            # are omitted below, so a repeat simply finds nothing new.
+            # ``duplicate_queries`` stays as a metric only.
             if (
                 normalized in normalized_this_call
                 or normalized in state["normalized_queries"]
             ):
                 duplicates += 1
-                rejected_queries.append({"query": query, "reason": "already searched"})
-                continue
             normalized_this_call.add(normalized)
             state["normalized_queries"].add(normalized)
             state.setdefault("query_history", []).append(query)
             cleaned.append(query)
         if not cleaned:
             remaining = max(0, self.max_search_calls - call_number)
-            if too_long:
-                result = (
-                    "query too long; use a short, focused query (a few keywords), not a long passage."
-                    if remaining
-                    else "search budget exhausted; answer now using the information already returned."
-                )
-            elif duplicates:
-                result = (
-                    "that normalized query was already searched; "
-                    + (
-                        "use a genuinely different query."
-                        if remaining
-                        else "search budget exhausted; answer now using the information already returned."
-                    )
-                )
-            else:
-                result = (
-                    "invalid search query; use people plus event keywords."
-                    if remaining
-                    else "search budget exhausted; answer now using the information already returned."
-                )
             text = json.dumps({
-                "result": result,
+                "result": "no query was run",
                 "search_calls_remaining": remaining,
                 "queries_rejected": rejected_queries,
-                "queries_already_searched": list(state.get("query_history", [])),
-                **({
-                    "instruction": "do not repeat those queries; answer now from prior evidence"
-                } if remaining == 0 else {}),
             })
             state["reward"].append(text.strip())
             return ToolResponse(text=text), 0.0, {  # memsp computes all rewards itself; no per-call tool reward
@@ -511,7 +510,13 @@ class MemorySearchTool(_MemoryToolBase):
             search_payload = {
                 "episode_id": episode_id,
                 "queries": cleaned,
-                "topk": retrieval_topk,
+                # 2026-10-06: entries already returned by an earlier search of
+                # this rollout are omitted below; ask for enough extra results
+                # to refill to top-k (24% of second searches returned nothing).
+                "topk": (
+                    retrieval_topk + len(state["returned_entry_ids"])
+                    + len(state.get("hidden_entry_ids") or ())
+                ),
                 "source_ledger_topk": source_ledger_topk,
                 "backend": self.backend,
                 "min_score": self.min_score,
@@ -537,9 +542,13 @@ class MemorySearchTool(_MemoryToolBase):
                 raise ValueError("malformed memory search response")
             returned = []
             seen_ids = state["returned_entry_ids"]
+            hidden_ids = state.get("hidden_entry_ids") or set()
             omitted_seen_ids = []
             for q, docs in zip(cleaned, hits):
+                kept_for_query = 0
                 for d in docs:
+                    if kept_for_query >= retrieval_topk:
+                        break
                     entry_id = d.get("id")
                     if not isinstance(entry_id, str) or not re.fullmatch(
                         r"m[1-9]\d*", entry_id
@@ -547,11 +556,14 @@ class MemorySearchTool(_MemoryToolBase):
                         raise ValueError(
                             f"memory search returned invalid entry id {entry_id!r}"
                         )
+                    if entry_id in hidden_ids:
+                        continue  # already in the prompt; never listed
                     if entry_id in seen_ids:
                         if entry_id not in omitted_seen_ids:
                             omitted_seen_ids.append(entry_id)
                         continue
                     seen_ids.add(entry_id)
+                    kept_for_query += 1
                     returned.append({
                         "id": entry_id,
                         "fact": d.get("fact", d.get("contents", d.get("text", ""))),
@@ -562,15 +574,17 @@ class MemorySearchTool(_MemoryToolBase):
                         # error is returning it as the event date. The
                         # memory server's internal field is unchanged.
                         "recorded_at": d.get("timestamps", []),
-                        "history": [
-                            {
-                                "fact": h.get("fact", ""),
-                                "status": h.get("status", "superseded"),
-                                "recorded_at": [s.get("timestamp", "unknown")
-                                               for s in h.get("source_sessions", [])],
-                            }
-                            for h in d.get("history", [])
-                        ],
+                        # 2026-10-13: no "history" list. UPDATE overwrites; an
+                        # entry's earlier versions are server-side provenance
+                        # for metrics only and no role sees them.
+                        # 2026-10-16: for a rewritten entry the server sends
+                        # updated_timestamps under --entry_date_view provenance
+                        # (recorded_at is then its first-recorded date) or
+                        # first_timestamps under last_with_first; never by default.
+                        **({"updated_at": d["updated_timestamps"]}
+                           if d.get("updated_timestamps") else {}),
+                        **({"first_recorded_at": d["first_timestamps"]}
+                           if d.get("first_timestamps") else {}),
                     })
             remaining = max(0, self.max_search_calls - call_number)
             if returned:
@@ -587,9 +601,6 @@ class MemorySearchTool(_MemoryToolBase):
                 **({
                     "previously_returned_ids_omitted": omitted_seen_ids,
                 } if omitted_seen_ids else {}),
-                **({
-                    "instruction": "answer now using the information already returned; do not search again"
-                } if remaining == 0 else {}),
             }, ensure_ascii=False)
             state["reward"].append(text.strip())
             return ToolResponse(text=text), 0.0, {

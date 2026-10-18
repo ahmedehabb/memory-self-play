@@ -37,8 +37,9 @@ def _dp(n):
 
 
 def _stub(writer_gap_credit_enable, writer_gap_lambda, writer_n, qprop_n,
-          reward_type="intermediate_difficulty", coverage_gap_enable=False):
+          reward_type="intermediate_difficulty", coverage_gap_enable=False, all_wrong_neutral=False):
     stub = SimpleNamespace(
+        qprop_all_wrong_neutral=all_wrong_neutral,
         qprop_invalid_penalty=-1.0,
         qprop_reward_type=reward_type,
         qprop_coverage_gap_enable=coverage_gap_enable,
@@ -61,7 +62,7 @@ def _run(
     cands, writer_valid_flags, support, scores,
     qtypes=None, mk_entries=None,
     writer_gap_credit_enable=True, writer_gap_lambda=0.5,
-    reward_type="intermediate_difficulty", coverage_gap_enable=False,
+    reward_type="intermediate_difficulty", coverage_gap_enable=False, all_wrong_neutral=False,
 ):
     """One dialog. cands: list of candidate dicts (len == qprop_n, one
     proposer generation per slot). writer_valid_flags: List[bool], len ==
@@ -79,6 +80,7 @@ def _run(
     stub = _stub(
         writer_gap_credit_enable, writer_gap_lambda, writer_n, n,
         reward_type=reward_type, coverage_gap_enable=coverage_gap_enable,
+        all_wrong_neutral=all_wrong_neutral,
     )
     for k, rec in enumerate(cands):
         rec.setdefault("qtype", qtypes.get(k, "single_hop"))
@@ -392,3 +394,44 @@ def test_support_histogram_diagnostic_logs_regardless_of_flag():
     )
     assert metrics["qprop/support_histogram_2_of_4"] == pytest.approx(0.5)
     assert metrics["qprop/support_histogram_4_of_4"] == pytest.approx(0.5)
+
+
+# ------------------------------------------------- all-wrong downstream (2026-10-10)
+
+def test_all_wrong_question_is_neutral_for_the_proposer_when_enabled():
+    """Every downstream sample failed: mostly a writer or solver failure (14/16 in role attribution), so the
+    proposer gets no gradient instead of 4s(1-s)=0, which pushed it away from facts the writer drops."""
+    support = {0: [True] * 4, 1: [True] * 4}
+    rewards, cands_out, metrics = _run(
+        [{"valid": True}, {"valid": True}], writer_valid_flags=[True] * 4,
+        support=support, scores={0: 0.0, 1: 0.5}, writer_gap_credit_enable=False, all_wrong_neutral=True,
+    )
+    assert cands_out[0]["proposer_trainable"] is False
+    assert cands_out[0]["proposer_reward_reason"] == "excluded_all_wrong_downstream"
+    assert cands_out[0]["solver_success_rate"] == 0.0  # still logged
+    assert rewards[0] == pytest.approx(1.0)  # parked at the scored mean (neutral), not 0
+    assert cands_out[1]["proposer_trainable"] is True and rewards[1] == pytest.approx(1.0)
+    assert metrics["qprop/all_wrong_excluded_count"] == 1
+
+
+def test_all_wrong_question_keeps_the_old_zero_reward_when_disabled():
+    rewards, cands_out, _ = _run(
+        [{"valid": True}, {"valid": True}], writer_valid_flags=[True] * 4,
+        support={0: [True] * 4, 1: [True] * 4}, scores={0: 0.0, 1: 0.5}, writer_gap_credit_enable=False,
+    )
+    assert cands_out[0]["proposer_trainable"] is True and rewards[0] == pytest.approx(0.0)
+
+
+
+def test_choice_question_difficulty_is_chance_corrected():
+    """2026-10-10: a coin flip on "Which came first, A or B?" is not ideal difficulty."""
+    q, a = "Which came first, Nia's trip to Japan or her first marathon?", "her trip to Japan"
+    rewards, cands_out, metrics = _run(
+        [{"valid": True, "q": q, "a": a}, {"valid": True, "q": q.replace("Japan", "Peru"), "a": "her trip to Peru"}],
+        writer_valid_flags=[True] * 4, support={0: [True] * 4, 1: [True] * 4},
+        scores={0: 0.5, 1: 0.75}, writer_gap_credit_enable=False, all_wrong_neutral=True,
+    )
+    assert cands_out[0]["choice_options"] == 2 and cands_out[0]["solver_success_rate"] == pytest.approx(0.0)
+    assert cands_out[0]["proposer_reward_reason"] == "excluded_all_wrong_downstream"  # at chance: neutral
+    assert cands_out[1]["solver_success_rate"] == pytest.approx(0.5)  # (0.75 - 0.5) / 0.5
+    assert rewards[1] == pytest.approx(1.0)

@@ -289,12 +289,10 @@ def best_token_bleu(prediction: str, truths: Iterable[str]) -> float:
     return max((token_bleu(prediction, truth) for truth in truths), default=0.0)
 
 
-# A genuine query is a short phrase, not prose: across ~3,900 real validation
-# queries, well-formed ones never exceeded 53 characters (mean 25, p95 38).
-# Comfortably above that with headroom for legitimate multi-hop queries, far
-# below the multi-hundred/thousand-character spans seen when an unclosed
-# <search> swallows a whole reasoning passage.
-MAX_PLAUSIBLE_QUERY_CHARS = 150
+# 2026-10-05: the 150-character "plausible query" cap is gone (it never fired;
+# the nearest-pair parser below already keeps an unclosed <search> from
+# swallowing reasoning, and the tool reports a query longer than the dense
+# encoder's limit as not run).
 
 # Pair a closing delimiter with the nearest opening delimiter. A plain
 # non-greedy ``.*?`` starts at the first opening tag instead, so native
@@ -364,16 +362,13 @@ def is_valid_search_query(query: str) -> bool:
     this project (two separate hardcoded memory-server timeouts, one fixed
     without the other). Rejects the same way ``extract_answer`` already
     rejects a stray ``<``/``>`` in its own captured span, applied
-    consistently to the other tag the solver contract governs, plus a
-    length cap for the "unclosed <search> swallows a reasoning passage"
-    failure mode a bracket check alone would miss.
+    consistently to the other tag the solver contract governs. No length
+    cap: the search tool reports a query its encoder cannot take.
     """
     qs = query.strip()
     if not qs:
         return False
     if "<" in qs or ">" in qs:
-        return False
-    if len(qs) > MAX_PLAUSIBLE_QUERY_CHARS:
         return False
     return True
 
@@ -448,6 +443,49 @@ def solver_search_evidence_valid(response: str, search_mode: int = 1) -> bool:
     return bool(extract_search_queries(response)) and search_contract_valid(response)
 
 
+# A search call the environment answered: a well-formed pair immediately
+# followed by the tool's <information> block (the rollout stops generation at
+# </search> and appends the answer right there).
+_ANSWERED_SEARCH_RE = re.compile(
+    r"<search>((?:(?!<search>).)*?)</search>\s*<information>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _answered_search_calls(response: str) -> List[re.Match]:
+    return [
+        match for match in _ANSWERED_SEARCH_RE.finditer(str(response or ""))
+        if is_valid_search_query(match.group(1))
+    ]
+
+
+def answered_search_calls(response: str) -> int:
+    """Search calls in the decoded response that the environment answered.
+
+    A metric fallback for rows without the rollout's own record
+    (``executed_tool_calls``). Unlike ``extract_search_queries`` it does not
+    hide native reasoning: the rollout parses each turn on its own, so a call
+    written while ``<think>`` was still open is executed, and masking the
+    later-closed block made those calls vanish from the count (2026-10-16:
+    m3 validation read 0.35 searches per answer for a real 1.19).
+    """
+    return len(_answered_search_calls(response))
+
+
+def search_inside_open_thinking(response: str) -> bool:
+    """Whether an answered search call was written inside an unclosed ``<think>``.
+
+    The solver opened native reasoning and issued the call before ``</think>``
+    (format drift: m3 77-87% of validation answers at s25-s30). The call is
+    executed and scored normally; this flag only measures the form.
+    """
+    text = str(response or "")
+    return any(
+        _inside_open_thinking(text, match.start())
+        for match in _answered_search_calls(text)
+    )
+
+
 def _native_thinking_is_closed_before_first_search(response: str) -> bool:
     """Require native thinking to be balanced when the first real search starts.
 
@@ -493,13 +531,13 @@ def extract_answer(response: str) -> Optional[str]:
         r"</information>", response, re.IGNORECASE
     ))
     if information_closes:
-        # Native thinking belongs only to the pre-search phase.  Validate that
-        # boundary before discarding the earlier trajectory, then treat every
-        # character after the observation as ordinary model-authored synthesis.
-        # In particular, an orphan Qwen-style ``</think>`` immediately before
-        # the final answer is plain text here; it is not a protocol delimiter.
-        if not _native_thinking_is_closed_before_first_search(response):
-            return None
+        # Every character after the last real observation is model-authored
+        # synthesis; an orphan Qwen-style ``</think>`` there is plain text.
+        # 2026-10-05: a search issued inside a still-open think block is
+        # executed by the rollout (sglang_rollout's detector dispatches it), so
+        # the answer that follows its result is scored like any other; zeroing
+        # it contradicted the environment (0.4-2% of solver rows, most of the
+        # unanswered validation questions at step 0).
         response = response[information_closes[-1].end():]
     else:
         # Tool-less solver/verifier responses still use Qwen's native leading
@@ -541,8 +579,8 @@ def extract_multihop_candidate_json(response: str) -> Optional[str]:
         r"</information>", response, re.IGNORECASE
     ))
     if information_closes:
-        if not _native_thinking_is_closed_before_first_search(response):
-            return None
+        # As in extract_answer: the rollout executed the search, so the text
+        # after its result is scored whether or not thinking was closed first.
         response = response[information_closes[-1].end():]
     else:
         response = mask_native_thinking(response)

@@ -54,7 +54,7 @@ def _real_search_tool(config, monkeypatch, status_json=None):
 
 def test_real_init_sets_every_attribute_execute_depends_on(monkeypatch):
     tool = _real_search_tool({"backend": "dense"}, monkeypatch)
-    assert tool._stopwords == {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
+    assert not hasattr(tool, "_stopwords")  # no stopword filter (2026-10-05)
     assert tool.max_query_tokens == 512
     assert tool._dense_tokenizer is not None
     assert tool.dense_query_prefix == ""
@@ -74,7 +74,6 @@ def _tool(results):
     tool._dense_tokenizer = None
     tool.max_query_tokens = None
     tool._dense_tokenizer_lock = threading.Lock()
-    tool._stopwords = {"a", "an", "and", "or", "the", "when", "where", "what", "who"}
     tool._instance_dict = {
         "request": {
             "episode_id": "episode",
@@ -182,6 +181,27 @@ def _execute(tool, queries):
     return json.loads(response.text), metrics
 
 
+def test_hidden_entries_are_skipped_silently_and_refilled():
+    """v26: the proposer's shown session is hidden from its own searches, so results come from
+    other sessions; hidden ids are never listed (not even as omitted) and the request asks the
+    server for extra results to refill top-k."""
+    tool, calls = _tool([[[
+        {"id": "m5", "fact": "Ana: shown turn."},
+        {"id": "m1", "fact": "Ana: earlier session."},
+        {"id": "m6", "fact": "Ana: shown turn two."},
+        {"id": "m9", "fact": "Ana: later session."},
+    ]]])
+    tool.topk = 2
+    tool._instance_dict["request"]["hidden_entry_ids"] = {"m5", "m6"}
+    response, _metrics = _execute(tool, ["Ana plans"])
+    assert calls[0][1]["topk"] == 4  # 2 + 2 hidden
+    assert [entry["id"] for entry in response["result"]] == ["m1", "m9"]
+    assert "previously_returned_ids_omitted" not in response
+    assert MemorySearchTool._hidden_ids(["m3", "m10"]) == {"m3", "m10"}
+    with pytest.raises(ValueError):
+        MemorySearchTool._hidden_ids(["c3"])
+
+
 def test_search_deduplicates_stable_ids_across_different_queries():
     tool, calls = _tool([
         [[{"id": "m1", "fact": "Alice moved."}, {"id": "m2", "fact": "Alice works."}]],
@@ -266,19 +286,35 @@ def test_tool_create_rejects_partial_or_malformed_lifecycle_metadata(monkeypatch
         )
 
 
-def test_repeated_normalized_query_consumes_budget_without_server_call():
+def test_repeated_query_runs_and_finds_nothing_new():
+    """2026-10-05: no "already searched" rejection. A repeated query runs like
+    any other; entries an earlier search returned are omitted, so the repeat
+    reports nothing new. The call still uses budget."""
     tool, calls = _tool([
+        [[{"id": "m1", "fact": "Alice moved."}]],
         [[{"id": "m1", "fact": "Alice moved."}]],
     ])
 
     _execute(tool, ["Alice,   moved!"])
-    duplicate, metrics = _execute(tool, ["alice moved"])
+    repeat, metrics = _execute(tool, ["alice moved"])
 
-    assert "already searched" in duplicate["result"]
+    assert repeat["result"].startswith("no new results")
+    assert repeat["previously_returned_ids_omitted"] == ["m1"]
     assert metrics["duplicate_queries"] == 1
     assert metrics["search_budget_exhausted"] == 1
-    assert metrics["force_answer"] == 1
-    assert len(calls) == 1
+    assert len(calls) == 2
+
+
+def test_stopword_only_query_is_searched_and_empty_query_is_reported():
+    tool, calls = _tool([[[{"id": "m1", "fact": "Alice moved."}]]])
+    body, metrics = _execute(tool, ["when and where"])
+    assert metrics["valid_queries"] == 1 and len(calls) == 1
+
+    tool, calls = _tool([[[]]])
+    body, metrics = _execute(tool, ["  ?! "])
+    assert body["result"] == "no query was run"
+    assert body["queries_rejected"] == [{"query": "?!", "reason": "empty query"}]
+    assert len(calls) == 0
 
 
 # 2026-09-09: the near-duplicate (token-Jaccard) query rejection this test
@@ -291,7 +327,7 @@ def test_repeated_normalized_query_consumes_budget_without_server_call():
 # (see test_repeated_normalized_query_consumes_budget_without_server_call).
 
 
-def test_over_budget_search_returns_answer_now_observation():
+def test_over_budget_search_states_the_budget_without_instructions():
     tool, calls = _tool([
         [[]],
         [[]],
@@ -301,7 +337,8 @@ def test_over_budget_search_returns_answer_now_observation():
     _execute(tool, ["Alice relocation"])
     exhausted, metrics = _execute(tool, ["Alice city"])
 
-    assert "answer now" in exhausted["result"]
+    assert exhausted["result"] == "search budget exhausted: all 2 search calls were used"
+    assert "instruction" not in exhausted
     assert metrics["search_budget_exhausted"] == 1
     assert metrics["force_answer"] == 1
     assert len(calls) == 2
@@ -389,7 +426,8 @@ def test_over_length_query_rejected_with_explicit_message_without_server_call():
 
     rejected, metrics = _execute(tool, [long_query])
 
-    assert "too long" in rejected["result"]
+    assert rejected["result"] == "no query was run"
+    assert "60-token limit" in rejected["queries_rejected"][0]["reason"]
     assert metrics["too_long_queries"] == 1
     assert metrics["valid_queries"] == 0
     assert len(calls) == 0
@@ -478,3 +516,17 @@ def test_single_query_default_keeps_the_whole_body_as_one_query():
     _execute(tool, ["Alice job\nAlice move"])
 
     assert calls[0][1]["queries"] == ["Alice job\nAlice move"]
+
+
+def test_second_search_refills_to_topk_after_omitting_seen_entries():
+    """The tool asks the server for top-k plus the already-returned count and
+    keeps top-k new entries per query (24% of second searches used to return
+    nothing because seen ids were dropped without refilling)."""
+    import re as _re
+    import inspect
+    from quarl.tool import memory_tool
+
+    src = inspect.getsource(memory_tool)
+    assert 'retrieval_topk + len(state["returned_entry_ids"])' in src
+    assert 'len(state.get("hidden_entry_ids") or ())' in src  # v26 hidden entries refill too
+    assert "if kept_for_query >= retrieval_topk" in src

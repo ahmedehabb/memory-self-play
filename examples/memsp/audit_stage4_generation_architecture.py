@@ -92,6 +92,8 @@ def reconstruct_prefix_states(path: Path) -> tuple[str, list[list[dict]], list[d
             ops,
             budget_tokens=10**9,
             next_id_start=next_id,
+            # identity replay with no budget: the counter cannot change a decision here
+            count_tokens=lambda text: len(text.split()),
         )
         expected_entries = int(row["memory_entries"])
         if stats["transaction_rejected"] or len(entries) != expected_entries:

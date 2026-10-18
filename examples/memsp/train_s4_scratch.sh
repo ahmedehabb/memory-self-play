@@ -19,6 +19,12 @@ VERL=$SSP_VERL_ROOT
 # revision.  Launchers that create a snapshot set SSP_CODE_ROOT to it; direct
 # interactive runs retain the historical repository-root behavior.
 CODE_ROOT=${SSP_CODE_ROOT:-${REPO_OVERRIDE:-$SSP_REPO_ROOT}}
+# 2026-10-08: the canonical multi-session recipe sets every tuned value before the
+# legacy defaults below (explicit environment values win; MEMSP_RECIPE=none skips it).
+if [[ -f "$CODE_ROOT/examples/memsp/recipe_multisession.env" ]]; then
+    # shellcheck disable=SC1091
+    source "$CODE_ROOT/examples/memsp/recipe_multisession.env"
+fi
 
 HF_HOME_ROOT=${HF_HOME_ROOT:-$SSP_HF_HOME}
 HF_HUB_ROOT=$HF_HOME_ROOT/hub
@@ -35,15 +41,24 @@ if [[ -z "${ACTOR_PATH:-}" ]]; then
     ACTOR_PATH=${actor_candidates[0]}
 fi
 ACTOR_PATH=${ACTOR_PATH%/}
+# 2026-10-15: the model family is read from the export's config.json as well, so a
+# saved checkpoint (outputs/<run>/ckpt/global_step_N/actor/huggingface, no "Qwen3"
+# in its path) keeps the qwen3_think template and the qwen3 reasoning parser.
+ACTOR_IS_QWEN3=false
+if [[ $ACTOR_PATH == *Qwen3* ]] || grep -qs '"model_type": *"qwen3"' "$ACTOR_PATH/config.json"; then
+    ACTOR_IS_QWEN3=true
+fi
 case "$ACTOR_PATH" in
     "$HF_HUB_ROOT"/*) ;;
-    "$REPO"/outputs/analysis/*)
+    "$REPO"/outputs/analysis/*|"${OUTPUT_ROOT:-$REPO/outputs}"/*/ckpt/global_step_*/actor/huggingface|"$REPO"/outputs/*/ckpt/global_step_*/actor/huggingface|"${OUTPUT_ROOT:-$REPO/outputs}"/*/ckpt/best_step_*/actor/huggingface|"$REPO"/outputs/*/ckpt/best_step_*/actor/huggingface)
         # Inference-only audits may load a fully exported Hugging Face
         # checkpoint directly.  FSDP checkpoints are world-size dependent
         # (for example V93 step 20 has four rank shards), whereas the exported
         # model is the exact same policy in a portable one-GPU layout.  Keep
-        # this narrowly scoped to repository-owned analysis exports and
-        # require the files that distinguish a complete HF model from a
+        # this narrowly scoped to repository-owned analysis exports and the
+        # trainer's own hf_model exports (eval-only checkpoints, 2026-10-15;
+        # the kept best copy ckpt/best_step_N, 2026-10-17)
+        # and require the files that distinguish a complete HF model from a
         # partial/accidental directory.
         if [[ "${VAL_ONLY:-False}" != True && "${VAL_ONLY:-False}" != true ]]; then
             echo "FATAL: repository analysis ACTOR_PATH is allowed only with VAL_ONLY=True" >&2
@@ -61,7 +76,10 @@ case "$ACTOR_PATH" in
         exit 2
         ;;
 esac
-CRITIC_PATH=$ACTOR_PATH   # unused under GRPO but the config requires a valid path
+# Writer critic backbone (2026-10-11, user): the actor's own Qwen3-8B, kept on GPU (H200: ms5/ms6 e3, ms16 a1,
+# ms18 p1 fitted it next to the actor at rollout util 0.25). CPU offload of an fp32 8B critic needs ~128 GB host RAM
+# on top of the actor's ~130 GB and killed ms3 c1 at 256 GB, so it is off by default.
+CRITIC_PATH=${CRITIC_PATH:-$ACTOR_PATH}
 REWARD_PATH=$ACTOR_PATH
 
 TRAIN_FILE=${TRAIN_FILE:-$REPO/data/streams/stage4_simple_writer_train.parquet}
@@ -94,6 +112,21 @@ RESUME_MODE=${RESUME_MODE:-disable}
 # to skip a known-corrupted optimizer shard and let the optimizer
 # reinitialize from scratch rather than losing the run's model weights too.
 CHECKPOINT_LOAD_CONTENTS=${CHECKPOINT_LOAD_CONTENTS:-'[model,optimizer,extra]'}
+# 2026-10-15 (eval-only checkpoints): what each save writes. The recipe sets
+# '[hf_model]' -- only the exported Hugging Face model (config.json, tokenizer,
+# safetensors under global_step_N/actor/huggingface), which a manual VAL_ONLY
+# evaluation can load as ACTOR_PATH; no optimizer/extra shards (the user never resumes) and no
+# world-size-bound FSDP model shards. Legacy default: verl's full resume state.
+# CHECKPOINT_HF_DTYPE=bf16: the export is bf16 (33 GB -> 16 GB for Qwen3-8B); null keeps
+# verl's fp32 export. With exactly '[hf_model]' the actor workers stream the export one
+# FSDP unit at a time already in this dtype (quarl/worker/streaming_hf_export.py, read
+# from the environment, hence the export below; <= one ~5 GB shard of rank-0 host RAM
+# instead of verl's ~49 GB full state dict + bf16 model copy) and the driver's
+# post-save cast is a header-only no-op; any other save contents keep verl's path, whose
+# fp32 export the driver rewrites in bf16 after the save.
+CHECKPOINT_SAVE_CONTENTS=${CHECKPOINT_SAVE_CONTENTS:-'[model,optimizer,extra]'}
+CHECKPOINT_HF_DTYPE=${CHECKPOINT_HF_DTYPE:-null}
+export CHECKPOINT_HF_DTYPE
 # Unbounded by upstream default (verl's max_actor_ckpt_to_keep=null) -- every
 # save_freq interval keeps a full ~92GB checkpoint (model+optimizer+extra x4
 # ranks) forever. 2026-09-02: this filled the shared /mnt/vast filesystem to
@@ -107,6 +140,10 @@ CHECKPOINT_LOAD_CONTENTS=${CHECKPOINT_LOAD_CONTENTS:-'[model,optimizer,extra]'}
 # resume always has a fallback if the very latest save is somehow bad.
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-2}
 MAX_CRITIC_CKPT_TO_KEEP=${MAX_CRITIC_CKPT_TO_KEEP:-2}
+# 2026-10-17 (user): also keep the checkpoint with the best in-loop val/question_micro_f1 as
+# ckpt/best_step_N (hard links; survives the rotation above) + ckpt/best.json. The recipe sets
+# true; the legacy default stays false (a kept full-state save pins ~92 GB).
+KEEP_BEST_CHECKPOINT=${KEEP_BEST_CHECKPOINT:-false}
 case "$RESUME_MODE" in
     disable) RESUME_FROM_PATH= ;;
     resume_path)
@@ -162,7 +199,8 @@ ANSWER_REWARD_METRIC=${ANSWER_REWARD_METRIC:-token_f1}
 ANSWER_REWARD_F1_BLEND=${ANSWER_REWARD_F1_BLEND:-0.0}
 SELF_JUDGE_VOTES=${SELF_JUDGE_VOTES:-1}
 SELF_JUDGE_PARTIAL_SCORE=${SELF_JUDGE_PARTIAL_SCORE:-0.5}
-WRITER_GROUNDING_SELF_JUDGE=${WRITER_GROUNDING_SELF_JUDGE:-false}
+# null = follow ANSWER_REWARD_METRIC (self-judged grounding under self_judge).
+WRITER_GROUNDING_SELF_JUDGE=${WRITER_GROUNDING_SELF_JUDGE:-null}
 PROPOSER_PARSE_FAILURE_PENALTY=${PROPOSER_PARSE_FAILURE_PENALTY:-0.0}
 PROPOSER_NO_SEARCH_PENALTY=${PROPOSER_NO_SEARCH_PENALTY:-0.0}
 # Per-branch success threshold for the proposer's difficulty reward. It
@@ -188,7 +226,7 @@ export QUARK_BASE_URL=$JUDGE_BASE_URL
 export QUARK_BASE_URLS=$JUDGE_BASE_URLS
 export QUARK_MODEL=$JUDGE_MODEL
 if [[ -z ${QUARK_SEARCH_CHAT_TEMPLATE:-} ]]; then
-    if [[ $ACTOR_PATH == *Qwen3* ]]; then
+    if [[ $ACTOR_IS_QWEN3 == true ]]; then
         QUARK_SEARCH_CHAT_TEMPLATE=qwen3_think
     else
         QUARK_SEARCH_CHAT_TEMPLATE=qwen2p5
@@ -515,7 +553,16 @@ PREFIX_KL_THRESHOLD=${PREFIX_KL_THRESHOLD:-0.02}
 PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS:-3}
 PREFIX_REFRESH_CHALLENGER_ATTEMPTS=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS:-1}
 PREFIX_REFRESH_CONTRACT_VALID_FLOOR=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR:-0.7}
-PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
+# 2026-10-15: build only the prefix states the next PREFIX_MAX_AGE_STEPS batches read (see
+# rl_config.yaml memsp.prefix_refresh.demand_driven); false = full rebuild of every stream.
+PREFIX_REFRESH_DEMAND_DRIVEN=${PREFIX_REFRESH_DEMAND_DRIVEN:-true}
+# 2026-10-15: gradient-alignment / post-update probes on step 1 and every N steps (1 = every step).
+MEMSP_DIAGNOSTICS_EVERY=${MEMSP_DIAGNOSTICS_EVERY:-5}
+# 2026-10-13: 2500 -> 400 (see rl_config.yaml memsp.prefix_refresh.budget_base and the
+# recipe): at ratio 0.18 a 2500 floor was flat until ~14k intake tokens, so the memory
+# filled by session 10-13 and later sessions stored almost nothing. 400 only covers
+# sessions 1-2; the ratio takes over from session 3.
+PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-150}
 # Held-out conv42/47/48 replays showed that 0.45 atomically rejected 1/2/2
 # otherwise-valid session transactions. Exact-op dedup plus 0.60 removed every
 # budget rejection and raised complete official-provenance coverage on all
@@ -527,7 +574,7 @@ PREFIX_BUDGET_BASE=${PREFIX_BUDGET_BASE:-2500}
 # date; 0.90: 0.4361, confirming 0.85 is the peak not a monotonic ramp).
 # Proven by repeated trial, so it's the default now -- a proven value must
 # not depend on every future launcher remembering to override it.
-PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.85}
+PREFIX_BUDGET_RATIO=${PREFIX_BUDGET_RATIO:-0.4}  # 2026-10-05: the value every run since ms1 sets explicitly
 # rl_config.yaml's own default is the bare HF repo id "BAAI/bge-small-en-v1.5",
 # which RawSessionDenseRetriever (quarl/memsp/multihop_literal.py) resolves via
 # AutoTokenizer.from_pretrained at the first real training step (not the
@@ -553,6 +600,9 @@ RAW_SESSION_EMBEDDING_MODEL=${RAW_SESSION_EMBEDDING_MODEL:-$SSP_MODEL_ROOT/bge-s
 WRITER_RETRIEVAL_DENSE=${WRITER_RETRIEVAL_DENSE:-true}
 WRITER_RETRIEVAL_EMBEDDING_MODEL=${WRITER_RETRIEVAL_EMBEDDING_MODEL:-$SSP_MODEL_ROOT/bge-small-en-v1.5}
 WRITER_RETRIEVAL_EMBEDDING_DEVICE=${WRITER_RETRIEVAL_EMBEDDING_DEVICE:-cpu}
+# 2026-10-11: the driver (Ray TaskRunner) cannot see a GPU, and Ray gives it one CPU thread; 16 threads made the
+# writer encoder 14x faster on cn18 (43 s -> 3 s per 128 entries) and ~4x on cn37. Capped at half the CPUs.
+WRITER_RETRIEVAL_CPU_THREADS=${WRITER_RETRIEVAL_CPU_THREADS:-16}
 # Expose every inference-time graph opportunity knob to launchers. These do not
 # alter PPO math; they only control how many raw-session search/node/edge
 # attempts precede the trainable answer-hiding formatter. Keeping them as
@@ -609,15 +659,73 @@ TOTAL_STEPS=${TOTAL_STEPS:-60}
 TOTAL_EPOCHS=${TOTAL_EPOCHS:-10}
 SAVE_FREQ=${SAVE_FREQ:-10}
 TEST_FREQ=${TEST_FREQ:-10}
-# Multi-session collection consumes one sampled endpoint and expands it into
-# writer_n persistent branches across the complete causal horizon. Endpoint
-# batch >1 is not variable-length padded yet and would silently waste rows.
-MULTI_SESSION_ENABLE=${MULTI_SESSION_ENABLE:-true}
-MULTI_SESSION_HORIZON=${MULTI_SESSION_HORIZON:-0}
-MULTI_SESSION_EPISODES_PER_STEP=${MULTI_SESSION_EPISODES_PER_STEP:-1}
-MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS=${MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS:-4}
-BATCH_SIZE=${BATCH_SIZE:-1}
+BATCH_SIZE=${BATCH_SIZE:-4}
 MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-8}
+# Multi-session collection consumes every sampled endpoint, executes each
+# variable-length causal episode independently, and concatenates the local
+# role actions only after collection for one shared policy update.
+MULTI_SESSION_ENABLE=${MULTI_SESSION_ENABLE:-true}
+MULTI_SESSION_HORIZONS=${MULTI_SESSION_HORIZONS:-[0,2,4,8]}
+MULTI_SESSION_EPISODES_PER_STEP=${MULTI_SESSION_EPISODES_PER_STEP:-${BATCH_SIZE}}
+MULTI_SESSION_INTERMEDIATE_EXAMS=${MULTI_SESSION_INTERMEDIATE_EXAMS:-1}
+MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS=${MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS:-4}
+MULTI_SESSION_CROSS_EPISODE_BATCHING=${MULTI_SESSION_CROSS_EPISODE_BATCHING:-true}
+MULTI_SESSION_MEMORY_COMMIT_WORKERS=${MULTI_SESSION_MEMORY_COMMIT_WORKERS:-16}
+MULTI_SESSION_WRITER_CREDIT=${MULTI_SESSION_WRITER_CREDIT:-question_delta}
+# 2026-10-13: question_delta credit = discounted return over the branch's later measured credits
+# (G_t = credit_t + gamma G_{t+1} in write order; last write has no future term). 0 = per-write credit only.
+MULTI_SESSION_WRITER_RETURN_GAMMA=${MULTI_SESSION_WRITER_RETURN_GAMMA:-0.5}
+# The writer critic (memory_value credit only) is a separate FSDP Qwen/value-head worker initialized from
+# CRITIC_PATH. Other credit modes keep it disabled.
+if [[ -z ${CRITIC_ENABLE+x} ]]; then
+    if [[ "$MULTI_SESSION_WRITER_CREDIT" == memory_value ]]; then
+        CRITIC_ENABLE=true
+    else
+        CRITIC_ENABLE=false
+    fi
+fi
+CRITIC_LEARNING_RATE=${CRITIC_LEARNING_RATE:-1e-5}
+CRITIC_MINI_BATCH_SIZE=${CRITIC_MINI_BATCH_SIZE:-4}
+CRITIC_PPO_EPOCHS=${CRITIC_PPO_EPOCHS:-2}  # 10-11: the critic was still improving at 1 epoch
+CRITIC_OFFLOAD=${CRITIC_OFFLOAD:-False}
+WRITER_CRITIC_MAX_PROMPT_LENGTH=${WRITER_CRITIC_MAX_PROMPT_LENGTH:-24576}
+WRITER_CRITIC_WARMUP_STEPS=${WRITER_CRITIC_WARMUP_STEPS:-2}  # 2026-10-12 (user): the value loss is already small after 2 steps
+# Critic input ablations (session and reference answers are legal privileged input); questions always on.
+WRITER_CRITIC_INCLUDE_SESSION=${WRITER_CRITIC_INCLUDE_SESSION:-true}
+WRITER_CRITIC_INCLUDE_ANSWERS=${WRITER_CRITIC_INCLUDE_ANSWERS:-true}
+# Shadow (default): the critic is fitted and measured, the writer trains on question_delta credit until the critic
+# beats the branch baseline. Weight of the critic term (untouched facts) next to the measured credit.
+WRITER_CRITIC_SHADOW=${WRITER_CRITIC_SHADOW:-true}
+WRITER_CRITIC_WEIGHT=${WRITER_CRITIC_WEIGHT:-1.0}
+WRITER_CRITIC_MAX_RESPONSE_LENGTH=${WRITER_CRITIC_MAX_RESPONSE_LENGTH:-8192}  # 10-10: was 4096; dense exams overflowed it (ms16 a1)
+WRITER_CRITIC_REPLAY_MAX_AGE_STEPS=${WRITER_CRITIC_REPLAY_MAX_AGE_STEPS:-8}
+WRITER_CRITIC_REPLAY_RATIO=${WRITER_CRITIC_REPLAY_RATIO:-0.0}  # 2026-10-06: replay re-fitted each row 2-5x (in-sample EV 0.7 vs fresh 0.1)
+WRITER_CRITIC_REPLAY_MAX_ROWS=${WRITER_CRITIC_REPLAY_MAX_ROWS:-384}
+MULTI_SESSION_CREDIT_GROUP_BY_CHECKPOINT=${MULTI_SESSION_CREDIT_GROUP_BY_CHECKPOINT:-false}
+MULTI_SESSION_PROPOSER_IN_EPISODE_MIN_FRACTION=${MULTI_SESSION_PROPOSER_IN_EPISODE_MIN_FRACTION:-1.0}
+MULTI_SESSION_PROPOSER_MULTIHOP_ANCHOR_FINAL=${MULTI_SESSION_PROPOSER_MULTIHOP_ANCHOR_FINAL:-false}
+# 2026-10-13 seeded multi-hop generalization (MXS): off until qgen_bench_v9/run_mxs_bench.py passes.
+MULTI_SESSION_PROPOSER_MULTIHOP_SEEDED=${MULTI_SESSION_PROPOSER_MULTIHOP_SEEDED:-false}
+MULTI_SESSION_PROPOSER_MULTIHOP_SEEDS_PER_SLOT=${MULTI_SESSION_PROPOSER_MULTIHOP_SEEDS_PER_SLOT:-3}
+# 2026-10-15 list multi-hop share (aggregate_proposer.py MXE2): the recipe sets 0.5; 0.0 = order task only.
+MULTI_SESSION_MULTIHOP_LIST_SHARE=${MULTI_SESSION_MULTIHOP_LIST_SHARE:-0.0}
+MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES=${MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES:-3}
+MULTI_SESSION_TERMINAL_GATE_UNSEEN_TOPK=${MULTI_SESSION_TERMINAL_GATE_UNSEEN_TOPK:-8}
+# Tool observations are never truncated: veRL's default 256-char middle truncation lives only in
+# its async agent loop (unused here, rollout mode sync); the explicit limit keeps it off everywhere.
+# sessions | search (one shown session + raw-history search, verified by gate V)
+MULTI_SESSION_PROPOSER_MODE=${MULTI_SESSION_PROPOSER_MODE:-sessions}
+MULTI_SESSION_VALID_QUESTIONS_PER_SESSION=${MULTI_SESSION_VALID_QUESTIONS_PER_SESSION:-0}
+MULTI_SESSION_VALID_QUESTIONS_MIN=${MULTI_SESSION_VALID_QUESTIONS_MIN:-0}
+MULTI_SESSION_VALID_QUESTIONS_MAX=${MULTI_SESSION_VALID_QUESTIONS_MAX:-0}
+MULTI_SESSION_VALID_QUESTIONS_MIN_PER_TYPE=${MULTI_SESSION_VALID_QUESTIONS_MIN_PER_TYPE:-0}
+MULTI_SESSION_PROPOSER_MAX_REFILL_ROUNDS=${MULTI_SESSION_PROPOSER_MAX_REFILL_ROUNDS:-0}
+MULTI_SESSION_PROPOSER_REFILL_OVERSAMPLE=${MULTI_SESSION_PROPOSER_REFILL_OVERSAMPLE:-2.0}
+MULTI_SESSION_PROPOSER_REFILL_MAX_SLOTS=${MULTI_SESSION_PROPOSER_REFILL_MAX_SLOTS:-64}
+# Writer advantage scale: batch_std | group_std | none.
+WRITER_ADV_NORM=${WRITER_ADV_NORM:-batch_std}
+# Writer advantage clip after scaling (0 disables); batch_std uses a winsorized std.
+WRITER_ADV_CLIP=${WRITER_ADV_CLIP:-5.0}
 # 2026-09-25: val_batch_size previously always inherited BATCH_SIZE (no
 # separate override existed), which confounds any train-batch-size
 # comparison since validation decoding is itself batch-size-dependent
@@ -689,9 +797,36 @@ WRITER_MAX_NEW_TOKENS=${WRITER_MAX_NEW_TOKENS:-$MAX_RESPONSE_LENGTH}
 # matching comment for the real bank-size measurement and the topk=40
 # crash history that's why this is a conservative step, not 40 itself.
 WRITER_RETRIEVAL_TOPK=${WRITER_RETRIEVAL_TOPK:-32}
-PPO_MAX_TOKEN_LEN_PER_GPU=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
+# Hardware profile controls execution capacity only. It must never silently
+# change trajectory count, rollout count, GRPO groups, horizons, or optimizer
+# semantics. H200 can safely pack more independent sequences into the same
+# actor/old/ref pass; every individual request still has the same prompt and
+# response limits. An explicit launcher value always wins.
+_memsp_gpu_mem_mib=$(nvidia-smi --query-gpu=memory.total \
+    --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)
+_memsp_request_token_cap=$(( MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH ))
+if [[ -z "${PPO_MAX_TOKEN_LEN_PER_GPU:-}" ]]; then
+    if [[ "${_memsp_gpu_mem_mib:-0}" =~ ^[0-9]+$ ]] \
+        && (( _memsp_gpu_mem_mib >= 120000 )) \
+        && (( _memsp_request_token_cap < 32768 )); then
+        PPO_MAX_TOKEN_LEN_PER_GPU=32768
+    else
+        PPO_MAX_TOKEN_LEN_PER_GPU=$_memsp_request_token_cap
+    fi
+fi
+if (( PPO_MAX_TOKEN_LEN_PER_GPU < _memsp_request_token_cap )); then
+    echo "FATAL: PPO_MAX_TOKEN_LEN_PER_GPU=$PPO_MAX_TOKEN_LEN_PER_GPU is below the per-request cap $_memsp_request_token_cap" >&2
+    exit 2
+fi
 ROLLOUT_TP=${ROLLOUT_TP:-2}
-SGLANG_MAX_RUNNING_REQUESTS=${SGLANG_MAX_RUNNING_REQUESTS:-null}
+# Activation (gradient) checkpointing on the actor. True is the memory-safe default
+# measured on H100 (56 GB allocated / 80 GB reserved of 141 GB at step time with the
+# v44 profile). The update path is 14 min of a 58 min step; turning this off trades
+# memory for the recompute (benchmark switch for the update-path memory test, 2026-10-15).
+ACTOR_GRADIENT_CHECKPOINTING=${ACTOR_GRADIENT_CHECKPOINTING:-True}
+# SGLang otherwise defaults to 48 active requests. Cross-exam solver batches
+# routinely exceed that; KV/token limits remain the real admission control.
+SGLANG_MAX_RUNNING_REQUESTS=${SGLANG_MAX_RUNNING_REQUESTS:-128}
 # Solver GRPO group size. The "four writer alternatives already give eight
 # outcomes" argument that justified 2 was wrong: advantage is computed WITHIN a
 # (writer, question) group, so the group size is exactly ROLLOUT_N, and outcomes
@@ -707,7 +842,7 @@ WRITER_N=${WRITER_N:-4}
 # Use SGLang's own reasoning-aware grammar backend. A model-specific parser is
 # explicit and overridable; no custom token masks/log-prob replay are involved.
 if [[ -z ${SGLANG_REASONING_PARSER+x} ]]; then
-    if [[ $ACTOR_PATH == *Qwen3* ]]; then
+    if [[ $ACTOR_IS_QWEN3 == true ]]; then
         SGLANG_REASONING_PARSER=qwen3
     else
         SGLANG_REASONING_PARSER=null
@@ -726,7 +861,7 @@ GRAD_CLIP=${GRAD_CLIP:-1.0}
 # healthy runs stayed under ~4.7 throughout. Empty means off (verl default).
 GRAD_NORM_SKIP_THRESHOLD=${GRAD_NORM_SKIP_THRESHOLD:-}
 ENTROPY_COEFF=${ENTROPY_COEFF:-0}
-LEARNING_RATE=${LEARNING_RATE:-1e-6}
+LEARNING_RATE=${LEARNING_RATE:-4e-6}  # 2026-10-12 (ms18 o1): one step per role at lr 4e-6 is the default
 # MemSP advances the shared scheduler once after all non-empty role updates in
 # one outer self-play iteration, so 5 means five complete iterations (not five
 # writer/solver/proposer calls). All roles in an iteration see the same LR.
@@ -752,8 +887,15 @@ LOGGER=${LOGGER:-console,tensorboard,wandb}
 # silently discarding gradient signal; solver's own contract-valid rate
 # is well below 100%, so the same blind spot plausibly applies there too.
 ALGORITHM_ADV_ESTIMATOR=${ALGORITHM_ADV_ESTIMATOR:-grpo}
-WRITER_ADV_ESTIMATOR=${WRITER_ADV_ESTIMATOR:-grpo}
-MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.1}
+if [[ -z ${WRITER_ADV_ESTIMATOR+x} ]]; then
+    if [[ "$WRITER_CRITIC_SHADOW" != true && "$MULTI_SESSION_WRITER_CREDIT" == memory_value ]]; then
+        WRITER_ADV_ESTIMATOR=actor_critic
+    else
+        WRITER_ADV_ESTIMATOR=grpo
+    fi
+fi
+# 2026-10-05: 0 -- the growth penalty averaged 0.006 of a 0.44 reward and the budget never binds.
+MU_SIZE_PENALTY=${MU_SIZE_PENALTY:-0.0}
 # 2026-09-08: was -1.0, drifted from the proven -0.5 (see writer_invalid_penalty
 # in quarl/config/rl_config.yaml for the measured GRPO-group-contamination fix).
 WRITER_INVALID_PENALTY=${WRITER_INVALID_PENALTY:--0.5}
@@ -763,8 +905,10 @@ WRITER_TEMPERATURE=${WRITER_TEMPERATURE:-null}
 # all use the same ordinary one-pass prompt/generation path. Prefix bootstrap
 # may draw several independent candidates, but it has no review or recovery
 # distribution and no launcher knob that can silently enable one.
-WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.3}
-WRITER_GROUNDING_GATED_F1=${WRITER_GROUNDING_GATED_F1:-true}
+# 2026-10-05: per-question writer score = the solver's answer score; the citation-matched
+# grounding gate zeroed 8-10% of cells the solver answered correctly from that memory.
+WRITER_GROUNDED_CREDIT=${WRITER_GROUNDED_CREDIT:-0.0}
+WRITER_GROUNDING_GATED_F1=${WRITER_GROUNDING_GATED_F1:-false}
 WRITER_TYPE_BALANCED_REWARD=${WRITER_TYPE_BALANCED_REWARD:-true}
 SOLVER_SEARCH_EFFICIENCY_PENALTY=${SOLVER_SEARCH_EFFICIENCY_PENALTY:-0.0}   # ANTIPATTERNS.md #3
 EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
@@ -772,16 +916,17 @@ EQUAL_ROLE_UPDATES=${EQUAL_ROLE_UPDATES:-true}
 # replaying trajectories. Expose the existing trainer controls so ladder runs
 # can request one exact step for every active role instead of claiming equality
 # while the large solver batch silently takes 4--6 times as many steps.
-ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-4}
+# 2026-10-12 (ms18 o1): one step per role at lr 4e-6 is the default (see recipe_multisession.env).
+ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}
 ROLE_OPTIMIZER_STEPS_WRITER=${ROLE_OPTIMIZER_STEPS_WRITER:-$ROLE_OPTIMIZER_STEPS}
 # Solver is the downstream task and recent runs show no stable fixed-validation
 # improvement. Give it twice the default update budget; an explicit environment
 # override still permits equal-step controls.
-ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-8}
+ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-$ROLE_OPTIMIZER_STEPS}
 ROLE_OPTIMIZER_STEPS_QPROPOSER=${ROLE_OPTIMIZER_STEPS_QPROPOSER:-$ROLE_OPTIMIZER_STEPS}
 # All three roles update one shared policy. Keep solver last so the following
 # rollout/validation sees the solver objective after the other role updates.
-ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,qproposer,solver]'}
+ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[solver,qproposer,writer]'}
 ROTATE_ROLE_UPDATE_ORDER=${ROTATE_ROLE_UPDATE_ORDER:-false}
 # Policy-loss knobs, exposed for algorithm-axis experiments (e.g. GSPO, a true
 # symmetric-clip GRPO control). Defaults reproduce the exact fixed values this
@@ -795,7 +940,10 @@ LOSS_MODE=${LOSS_MODE:-vanilla}
 LOSS_MODE_ROLES=${LOSS_MODE_ROLES:-}
 CLIP_RATIO_LOW=${CLIP_RATIO_LOW:-0.2}
 CLIP_RATIO_HIGH=${CLIP_RATIO_HIGH:-0.285}
-LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}
+# Every writer/proposer/solver completion is one sampled policy action. Give
+# each sequence equal update weight instead of letting long reasoning/JSON or
+# tool traces dominate merely because they contain more generated tokens.
+LOSS_AGG_MODE=${LOSS_AGG_MODE:-seq-mean-token-mean}
 GRADIENT_ALIGNMENT_PROBE=${GRADIENT_ALIGNMENT_PROBE:-false}
 GRADIENT_ALIGNMENT_SAMPLES=${GRADIENT_ALIGNMENT_SAMPLES:-8192}
 VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
@@ -804,7 +952,10 @@ VALIDATION_FIXED_MEMORY_PATH=${VALIDATION_FIXED_MEMORY_PATH:-null}
 # nominal "seed" launcher silently fell back to 1 inside main_rl/trainer.
 DATA_SEED=${DATA_SEED:-1}
 QPROP_N=${QPROP_N:-16}
-QPROP_VERIFICATION_BATCH_SIZE=${QPROP_VERIFICATION_BATCH_SIZE:-64}
+# Cross-exam collection now supplies enough independent candidates to fill a
+# larger verifier request. SGLang still enforces its token/KV scheduler, so
+# this is a submission cap rather than an unsafe fixed resident batch.
+QPROP_VERIFICATION_BATCH_SIZE=${QPROP_VERIFICATION_BATCH_SIZE:-128}
 VERIFICATION_ROLLOUT_N=${VERIFICATION_ROLLOUT_N:-1}
 VERIFICATION_TEMPERATURE=${VERIFICATION_TEMPERATURE:-0.0}
 WRITER_SEMANTIC_PRESERVATION_CHECK=${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}
@@ -828,8 +979,10 @@ QPROP_WRITER_GAP_LAMBDA=${QPROP_WRITER_GAP_LAMBDA:-0.5}
 # 2026-07-27: no offline pool anymore (user directive -- self-play only), so
 # both values are caps on unique LIVE questions and there is no longer a second
 # source to reserve slots for. Keep the default proposal supply equal to the 16
-# live slots: no implicit oversampling, refill, retry, or replacement. A launch
-# may explicitly override QPROP_N for a controlled cost/quality experiment.
+# live slots for the first pass. Multi-session accepted-question quotas may add
+# bounded refill attempts only for deficient exams/qtypes; every attempted row
+# remains proposer data and the refill funnel is logged explicitly. A launch
+# may override QPROP_N for a controlled first-pass cost/quality experiment.
 # Cost: each selected question generates WRITER_N*ROLLOUT_N post-write solver
 # trajectories plus ROLLOUT_N baseline ones, so lowering these is the knob for
 # cutting solver generation time. A dialog with fewer accepted questions stays
@@ -838,11 +991,12 @@ QUESTIONS_PER_DIALOG=${QUESTIONS_PER_DIALOG:-16}
 # 2026-10-02: eager stays the default. CUDA graphs measured no bootstrap speedup (same arms eager vs graphs: rounds
 # 2-7 = 938 s vs 938 s) and no s0 quality change, while costing part of sglang's small memory share.
 ROLLOUT_ENFORCE_EAGER=${ROLLOUT_ENFORCE_EAGER:-True}
-# Pack several sequences per actor/log-prob micro-batch up to PPO_MAX_TOKEN_LEN_PER_GPU tokens (gradient-equivalent
-# under seq-mean-token-mean). Default False: e5s OOM'd in the actor backward at its first update (needed 6.17 GiB,
-# 6.14 GiB free) -- packing fills every micro-batch to the 22.5k cap, and the cap cannot go lower because single
-# sequences reach ~22k tokens.
-USE_DYNAMIC_BSZ=${USE_DYNAMIC_BSZ:-False}
+# Pack actor, old-log-prob and reference-log-prob sequences up to the existing
+# per-GPU token cap. The old e5s OOM predated fused log-prob/entropy kernels;
+# fused execution removed ~14 GB/GPU of peak actor allocation. Dynamic packing
+# is therefore the throughput default, while remaining one explicit rollback
+# switch for a model/context configuration that fails its memory smoke test.
+USE_DYNAMIC_BSZ=${USE_DYNAMIC_BSZ:-True}
 # verl fused linear-cross-entropy log-prob/entropy kernel: never materializes the (tokens x 152k vocab) logits tensor
 # (~6.7 GB bf16 for a 22k-token sequence). Same log-probs. 2026-10-03 default True: e1f peak allocated actor memory
 # 41.5-41.9 GB vs 55.8 GB non-fused (e2) at step 1, no errors; the actor-backward OOMs at ROLLOUT_GPU_MEM_UTIL=0.20
@@ -853,6 +1007,31 @@ USE_FUSED_KERNELS=${USE_FUSED_KERNELS:-True}
 # plus TP=2 rollout stays within measured device headroom while resident, so
 # default to the stable no-sleep path; it remains overridable for other hosts.
 FREE_CACHE_ENGINE=${FREE_CACHE_ENGINE:-False}
+# Give SGLang enough KV and prefill capacity to benefit from the larger
+# submitted batches. H200 uses 0.35/65k. H100 stays at the proven 0.20/32k.
+# (The 2026-10-04 "0.25 OOM before step 0" on job 370366 was not memory: that
+# allocation included cn31 GPU IDX 6 / PCI B9:00.0, which fails even
+# torch.cuda.mem_get_info. 0.25 itself was clean on one-session arm f2.)
+# Explicit launcher overrides always win.
+if [[ -z "${ROLLOUT_GPU_MEM_UTIL:-}" ]]; then
+    if [[ "${_memsp_gpu_mem_mib:-0}" =~ ^[0-9]+$ ]] \
+        && (( _memsp_gpu_mem_mib >= 120000 )); then
+        ROLLOUT_GPU_MEM_UTIL=0.35
+    else
+        ROLLOUT_GPU_MEM_UTIL=0.20
+    fi
+fi
+if [[ -z "${ROLLOUT_MAX_BATCHED_TOKENS:-}" ]]; then
+    if [[ "${_memsp_gpu_mem_mib:-0}" =~ ^[0-9]+$ ]] \
+        && (( _memsp_gpu_mem_mib >= 120000 )); then
+        ROLLOUT_MAX_BATCHED_TOKENS=65536
+    elif (( PPO_MAX_TOKEN_LEN_PER_GPU > 32768 )); then
+        ROLLOUT_MAX_BATCHED_TOKENS=$PPO_MAX_TOKEN_LEN_PER_GPU
+    else
+        ROLLOUT_MAX_BATCHED_TOKENS=32768
+    fi
+fi
+unset _memsp_gpu_mem_mib _memsp_request_token_cap
 # This SGLang build loads TorchMemorySaver while constructing its model runner,
 # even when free_cache_engine is disabled. TorchMemorySaver rejects PyTorch's
 # expandable-segments allocator at initialization, so it must stay unset for
@@ -908,12 +1087,14 @@ python3 -m quarl.main_rl \
     data.custom_cls.name=null \
     actor_rollout_ref.model.path=${ACTOR_PATH} \
     actor_rollout_ref.actor.optim.lr=${LEARNING_RATE} \
+    ++actor_rollout_ref.actor.optim.betas=${ADAM_BETAS:-[0.0,0.999]} \
     actor_rollout_ref.actor.optim.lr_warmup_steps=${LR_WARMUP_STEPS} \
     actor_rollout_ref.actor.grad_clip=${GRAD_CLIP} \
     $( [ -n "${GRAD_NORM_SKIP_THRESHOLD}" ] && echo "actor_rollout_ref.actor.grad_norm_skip_threshold=${GRAD_NORM_SKIP_THRESHOLD}" ) \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.strategy=${FSDP_TYPE} \
     actor_rollout_ref.actor.checkpoint.load_contents=${CHECKPOINT_LOAD_CONTENTS} \
+    actor_rollout_ref.actor.checkpoint.save_contents=${CHECKPOINT_SAVE_CONTENTS} \
     actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BATCH_SIZE} \
     actor_rollout_ref.actor.ppo_epochs=${PPO_EPOCHS} \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
@@ -926,13 +1107,15 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
     ++actor_rollout_ref.actor.entropy_from_logits_with_chunking=True \
     ++actor_rollout_ref.actor.entropy_checkpointing=True \
-    actor_rollout_ref.model.enable_gradient_checkpointing=True \
+    actor_rollout_ref.model.enable_gradient_checkpointing=${ACTOR_GRADIENT_CHECKPOINTING} \
     actor_rollout_ref.actor.fsdp_config.param_offload=${ACTOR_PARAM_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.offload_policy=${ACTOR_FSDP_OFFLOAD_POLICY} \
     +actor_rollout_ref.actor.fsdp_config.model_dtype=${FSDP_MODEL_DTYPE} \
     actor_rollout_ref.actor.policy_loss.loss_mode=${LOSS_MODE} \
     actor_rollout_ref.actor.policy_loss.loss_mode_roles=${LOSS_MODE_ROLES} \
+    actor_rollout_ref.actor.policy_loss.gspo_clip_ratio_low=${GSPO_CLIP_RATIO_LOW:-null} \
+    actor_rollout_ref.actor.policy_loss.gspo_clip_ratio_high=${GSPO_CLIP_RATIO_HIGH:-null} \
     actor_rollout_ref.actor.clip_ratio_low=${CLIP_RATIO_LOW} \
     actor_rollout_ref.actor.clip_ratio_high=${CLIP_RATIO_HIGH} \
     actor_rollout_ref.actor.loss_agg_mode=${LOSS_AGG_MODE} \
@@ -943,31 +1126,44 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.multi_turn.format=quark \
     actor_rollout_ref.rollout.multi_turn.enable=True \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=${MAX_TURNS} \
+    actor_rollout_ref.rollout.multi_turn.max_tool_response_length=1000000 \
+    actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side=right \
     actor_rollout_ref.rollout.multi_turn.use_inference_chat_template=${USE_INFERENCE_CHAT_TEMPLATE} \
     actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode=disable \
     actor_rollout_ref.hybrid_engine=True \
-    actor_rollout_ref.rollout.max_num_batched_tokens=$PPO_MAX_TOKEN_LEN_PER_GPU \
+    actor_rollout_ref.rollout.max_num_batched_tokens=${ROLLOUT_MAX_BATCHED_TOKENS} \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
-    actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL:-0.6} \
+    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${USE_DYNAMIC_BSZ} \
+    actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
+    actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL} \
     actor_rollout_ref.rollout.n=${ROLLOUT_N} \
     actor_rollout_ref.rollout.engine_kwargs.sglang.reasoning_parser=${SGLANG_REASONING_PARSER} \
     actor_rollout_ref.rollout.engine_kwargs.sglang.max_running_requests=${SGLANG_MAX_RUNNING_REQUESTS} \
     actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
     actor_rollout_ref.ref.strategy=${FSDP_TYPE} \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
+    actor_rollout_ref.ref.log_prob_use_dynamic_bsz=${USE_DYNAMIC_BSZ} \
+    actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
     actor_rollout_ref.ref.fsdp_config.param_offload=${REF_PARAM_OFFLOAD} \
     algorithm.use_kl_in_reward=False \
     algorithm.kl_ctrl.kl_coef=0.001 \
     algorithm.kl_penalty='low_var_kl' \
     algorithm.gamma=1.0 \
-    critic.optim.lr=1e-5 \
+    critic.enable=${CRITIC_ENABLE} \
+    critic.optim.lr=${CRITIC_LEARNING_RATE} \
+    critic.ppo_mini_batch_size=${CRITIC_MINI_BATCH_SIZE} \
     critic.ppo_micro_batch_size_per_gpu=1 \
+    critic.ppo_epochs=${CRITIC_PPO_EPOCHS} \
+    critic.cliprange_value=${CRITIC_CLIPRANGE_VALUE:-100.0} \
+    critic.use_dynamic_bsz=${USE_DYNAMIC_BSZ} \
+    critic.ppo_max_token_len_per_gpu=${CRITIC_PPO_MAX_TOKEN_LEN_PER_GPU:-$PPO_MAX_TOKEN_LEN_PER_GPU} \
+    critic.forward_max_token_len_per_gpu=${CRITIC_PPO_MAX_TOKEN_LEN_PER_GPU:-$PPO_MAX_TOKEN_LEN_PER_GPU} \
     critic.strategy=${FSDP_TYPE} \
     critic.model.use_remove_padding=True \
     critic.model.path=${CRITIC_PATH} \
     critic.model.enable_gradient_checkpointing=True \
-    critic.model.fsdp_config.param_offload=True \
-    critic.model.fsdp_config.optimizer_offload=True \
+    critic.model.fsdp_config.param_offload=${CRITIC_OFFLOAD} \
+    critic.model.fsdp_config.optimizer_offload=${CRITIC_OFFLOAD} \
     reward_model.enable=False \
     reward_model.strategy=${FSDP_TYPE} \
     reward_model.model.type=default \
@@ -981,9 +1177,9 @@ python3 -m quarl.main_rl \
     +custom_reward_functions.quark_score.integration=sum \
     trainer.critic_warmup=0 \
     "trainer.logger=[$(echo "$LOGGER" | sed "s/,/','/g" | sed "s/^/'/;s/\$/'/")]" \
-    trainer.project_name=memsp \
+    trainer.project_name=${WANDB_PROJECT:-memsp_multisession_v3} \
     trainer.experiment_name=${EXPERIMENT_NAME} \
-    trainer.val_before_train=True \
+    trainer.val_before_train=${VAL_BEFORE_TRAIN:-True} \
     trainer.val_only=${VAL_ONLY:-False} \
     trainer.n_gpus_per_node=${N_GPUS_PER_NODE} \
     trainer.nnodes=1 \
@@ -1041,20 +1237,87 @@ python3 -m quarl.main_rl \
     memsp.memory_budget_tokens=1024 \
     memsp.stage=4 \
     memsp.multi_session.enable=${MULTI_SESSION_ENABLE} \
-    memsp.multi_session.horizon=${MULTI_SESSION_HORIZON} \
+    memsp.multi_session.horizon_lengths=${MULTI_SESSION_HORIZONS} \
+    memsp.multi_session.horizon_schedule=${MULTI_SESSION_HORIZON_SCHEDULE:-[]} \
     memsp.multi_session.episodes_per_step=${MULTI_SESSION_EPISODES_PER_STEP} \
+    memsp.multi_session.intermediate_exams_per_episode=${MULTI_SESSION_INTERMEDIATE_EXAMS} \
     memsp.multi_session.proposer_context_sessions=${MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS} \
+    memsp.multi_session.cross_episode_batching=${MULTI_SESSION_CROSS_EPISODE_BATCHING} \
+    memsp.multi_session.memory_commit_workers=${MULTI_SESSION_MEMORY_COMMIT_WORKERS} \
+    memsp.multi_session.writer_credit=${MULTI_SESSION_WRITER_CREDIT} \
+    memsp.multi_session.writer_return_gamma=${MULTI_SESSION_WRITER_RETURN_GAMMA:-0.5} \
+    memsp.multi_session.writer_room_credit=${MULTI_SESSION_WRITER_ROOM_CREDIT:-false} \
+    memsp.multi_session.potential_probe_rollout_n=${MULTI_SESSION_POTENTIAL_PROBE_N:-2} \
+    memsp.multi_session.exam_adaptive_samples=${MULTI_SESSION_EXAM_ADAPTIVE_SAMPLES:-true} \
+    memsp.multi_session.exam_first_samples=${MULTI_SESSION_EXAM_FIRST_SAMPLES:-3} \
+    memsp.multi_session.question_delta_drift_probe_fraction=${MULTI_SESSION_DRIFT_PROBE_FRACTION:-0.05} \
+    memsp.multi_session.writer_critic_max_prompt_length=${WRITER_CRITIC_MAX_PROMPT_LENGTH} \
+    memsp.multi_session.writer_critic_warmup_steps=${WRITER_CRITIC_WARMUP_STEPS} \
+    memsp.multi_session.writer_critic_include_session=${WRITER_CRITIC_INCLUDE_SESSION} \
+    memsp.multi_session.writer_critic_include_answers=${WRITER_CRITIC_INCLUDE_ANSWERS} \
+    memsp.multi_session.writer_critic_max_response_length=${WRITER_CRITIC_MAX_RESPONSE_LENGTH} \
+    memsp.multi_session.writer_critic_weight=${WRITER_CRITIC_WEIGHT} \
+    memsp.multi_session.writer_critic_shadow=${WRITER_CRITIC_SHADOW} \
+    memsp.multi_session.writer_critic_replay_max_age_steps=${WRITER_CRITIC_REPLAY_MAX_AGE_STEPS} \
+    memsp.multi_session.writer_critic_replay_ratio=${WRITER_CRITIC_REPLAY_RATIO} \
+    memsp.multi_session.writer_critic_replay_max_rows=${WRITER_CRITIC_REPLAY_MAX_ROWS} \
+    memsp.multi_session.credit_group_by_checkpoint=${MULTI_SESSION_CREDIT_GROUP_BY_CHECKPOINT} \
+    memsp.multi_session.proposer_in_episode_min_fraction=${MULTI_SESSION_PROPOSER_IN_EPISODE_MIN_FRACTION} \
+    memsp.multi_session.proposer_multihop_anchor_final=${MULTI_SESSION_PROPOSER_MULTIHOP_ANCHOR_FINAL} \
+    memsp.multi_session.terminal_gate_unseen_topk=${MULTI_SESSION_TERMINAL_GATE_UNSEEN_TOPK} \
+    memsp.multi_session.proposer_mode=${MULTI_SESSION_PROPOSER_MODE} \
+    memsp.multi_session.full_prefix_from_depth=${MULTI_SESSION_FULL_PREFIX_FROM_DEPTH:-0.0} \
+    memsp.multi_session.end_anchor_fraction=${MULTI_SESSION_END_ANCHOR_FRACTION:-0.0} \
+    memsp.multi_session.credit_grouping=${MULTI_SESSION_CREDIT_GROUPING:-fact} \
+    memsp.multi_session.search_proposer_gates=${MULTI_SESSION_SEARCH_PROPOSER_GATES:-correctness} \
+    memsp.multi_session.gate_v_samples=${MULTI_SESSION_GATE_V_SAMPLES:-0} \
+    memsp.multi_session.gate_v_rule=${MULTI_SESSION_GATE_V_RULE:-mean_half} \
+    memsp.multi_session.gate_adjudication_qtypes=${MULTI_SESSION_GATE_ADJUDICATION_QTYPES:-[multi_hop]} \
+    memsp.multi_session.gate_adjudication_votes=${MULTI_SESSION_GATE_ADJUDICATION_VOTES:-3} \
+    memsp.multi_session.correctness_gate_qtypes=${MULTI_SESSION_CORRECTNESS_GATE_QTYPES:-[single_hop,temporal,multi_hop]} \
+    memsp.multi_session.gate_v_qtypes=${MULTI_SESSION_GATE_V_QTYPES:-[multi_hop]} \
+    memsp.multi_session.correctness_gate_votes=${MULTI_SESSION_CORRECTNESS_GATE_VOTES:-1} \
+    memsp.multi_session.uniqueness_gate_qtypes=${MULTI_SESSION_UNIQUENESS_GATE_QTYPES:-[single_hop,temporal,multi_hop]} \
+    memsp.multi_session.uniqueness_gate_votes=${MULTI_SESSION_UNIQUENESS_GATE_VOTES:-1} \
+    memsp.multi_session.multihop_one_session_check=${MULTI_SESSION_MULTIHOP_ONE_SESSION_CHECK:-true} \
+    memsp.multi_session.one_hop_relabel_min_correct=${MULTI_SESSION_ONE_HOP_RELABEL_MIN_CORRECT:-2} \
+    memsp.multi_session.proposer_multihop_seeded=${MULTI_SESSION_PROPOSER_MULTIHOP_SEEDED} \
+    memsp.multi_session.proposer_multihop_seeds_per_slot=${MULTI_SESSION_PROPOSER_MULTIHOP_SEEDS_PER_SLOT} \
+    memsp.multi_session.multihop_list_share=${MULTI_SESSION_MULTIHOP_LIST_SHARE} \
+    memsp.multi_session.multihop_list_gate_votes=${MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES} \
+    memsp.multi_session.writer_informative_questions=${MULTI_SESSION_WRITER_INFORMATIVE_QUESTIONS:-true} \
+    memsp.multi_session.writer_invalid_no_credit=${MULTI_SESSION_WRITER_INVALID_NO_CREDIT:-true} \
+    memsp.multi_session.proposer_slots_per_written_session=${MULTI_SESSION_PROPOSER_SLOTS_PER_SESSION:-8} \
+    memsp.multi_session.proposer_max_slots=${MULTI_SESSION_PROPOSER_MAX_SLOTS:-192} \
+    memsp.multi_session.valid_questions_per_written_session=${MULTI_SESSION_VALID_QUESTIONS_PER_SESSION} \
+    memsp.multi_session.valid_questions_min=${MULTI_SESSION_VALID_QUESTIONS_MIN} \
+    memsp.multi_session.valid_questions_max=${MULTI_SESSION_VALID_QUESTIONS_MAX} \
+    memsp.multi_session.valid_questions_min_per_type=${MULTI_SESSION_VALID_QUESTIONS_MIN_PER_TYPE} \
+    memsp.multi_session.proposer_max_refill_rounds=${MULTI_SESSION_PROPOSER_MAX_REFILL_ROUNDS} \
+    memsp.multi_session.proposer_refill_oversample=${MULTI_SESSION_PROPOSER_REFILL_OVERSAMPLE} \
+    memsp.multi_session.proposer_refill_max_slots=${MULTI_SESSION_PROPOSER_REFILL_MAX_SLOTS} \
+    memsp.writer_adv_norm=${WRITER_ADV_NORM} \
+    memsp.writer_adv_clip=${WRITER_ADV_CLIP:-5.0} \
     memsp.inference_only=${INFERENCE_ONLY} \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
     memsp.m7.sessions_parquet=${SESSIONS_PARQUET} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
     memsp.solver_commit_rule=${SOLVER_COMMIT_RULE:-false} \
+    memsp.solver_time_aid_rule=${SOLVER_TIME_AID_RULE:-false} \
+    memsp.entry_date_view=${ENTRY_DATE_VIEW:-last} \
+    memsp.solver_prompt_style=${SOLVER_PROMPT_STYLE:-full} \
+    memsp.writer_prompt_style=${WRITER_PROMPT_STYLE:-full} \
+    memsp.single_hop_task=${SINGLE_HOP_TASK:-scope} \
     memsp.validation_writer_temperature=${VALIDATION_WRITER_TEMPERATURE:-0.0} \
     memsp.validation_solver_temperature=${VALIDATION_SOLVER_TEMPERATURE} \
     memsp.writer_invalid_penalty=${WRITER_INVALID_PENALTY} \
+    memsp.writer_invalid_override=${WRITER_INVALID_OVERRIDE:-false} \
+    memsp.writer_working_set=${WRITER_WORKING_SET:-full} \
     memsp.writer_transaction_rejected_penalty=${WRITER_TRANSACTION_REJECTED_PENALTY} \
     memsp.trainable_max_new_tokens=${TRAINABLE_MAX_NEW_TOKENS} \
     memsp.writer_max_new_tokens=${WRITER_MAX_NEW_TOKENS} \
+    memsp.writer_feedback_retries=${WRITER_FEEDBACK_RETRIES:-1} \
+    memsp.writer_feedback_turn=${WRITER_FEEDBACK_TURN:-inline} \
     memsp.writer_retrieval_topk=${WRITER_RETRIEVAL_TOPK} \
     memsp.writer_temperature=${WRITER_TEMPERATURE} \
     memsp.writer_grounded_credit=${WRITER_GROUNDED_CREDIT} \
@@ -1063,6 +1326,8 @@ python3 -m quarl.main_rl \
     memsp.solver_search_efficiency_penalty=${SOLVER_SEARCH_EFFICIENCY_PENALTY} \
     memsp.equal_role_optimizer_steps=${EQUAL_ROLE_UPDATES} \
     memsp.role_optimizer_steps=${ROLE_OPTIMIZER_STEPS} \
+    memsp.post_update_probe_rows=${POST_UPDATE_PROBE_ROWS:-16} \
+    memsp.diagnostics_every=${MEMSP_DIAGNOSTICS_EVERY} \
     memsp.role_optimizer_steps_writer=${ROLE_OPTIMIZER_STEPS_WRITER} \
     memsp.role_optimizer_steps_solver=${ROLE_OPTIMIZER_STEPS_SOLVER} \
     memsp.role_optimizer_steps_qproposer=${ROLE_OPTIMIZER_STEPS_QPROPOSER} \
@@ -1073,8 +1338,16 @@ python3 -m quarl.main_rl \
     memsp.validation_fixed_memory_path=${VALIDATION_FIXED_MEMORY_PATH} \
     memsp.validation_post_retrieval_synthesis=${VALIDATION_POST_RETRIEVAL_SYNTHESIS} \
     memsp.validation_evidence_mode=${VALIDATION_EVIDENCE_MODE} \
+    memsp.validation_reference_budget_ratio=${VALIDATION_REFERENCE_BUDGET_RATIO:-0.0} \
+    memsp.validation_reference_budget_every=${VALIDATION_REFERENCE_BUDGET_EVERY:-10} \
+    memsp.require_full_training_windows=${MEMSP_REQUIRE_FULL_TRAINING_WINDOWS:-true} \
+    memsp.validation_train_monitor_every=${VALIDATION_TRAIN_MONITOR_EVERY:-10} \
+    memsp.validation_merged_passes=${VALIDATION_MERGED_PASSES:-false} \
+    memsp.checkpoint_hf_dtype=${CHECKPOINT_HF_DTYPE} \
+    memsp.keep_best_checkpoint=${KEEP_BEST_CHECKPOINT} \
     memsp.answer_reward_metric=${ANSWER_REWARD_METRIC} \
     memsp.answer_reward_f1_blend=${ANSWER_REWARD_F1_BLEND} \
+    memsp.answer_reward_judge_gated_f1=${ANSWER_REWARD_JUDGE_GATED_F1:-false} \
     memsp.self_judge_votes=${SELF_JUDGE_VOTES} \
     memsp.self_judge_partial_score=${SELF_JUDGE_PARTIAL_SCORE} \
     memsp.writer_grounding_self_judge=${WRITER_GROUNDING_SELF_JUDGE} \
@@ -1083,16 +1356,19 @@ python3 -m quarl.main_rl \
     memsp.m7.difficulty_success_threshold=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD} \
     ${GATE_A_AGREEMENT_F1:+memsp.m7.gate_a_agreement_f1=${GATE_A_AGREEMENT_F1}} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
+    memsp.prefix_refresh.demand_driven=${PREFIX_REFRESH_DEMAND_DRIVEN} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.bootstrap_max_attempts=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS} \
     memsp.prefix_refresh.challenger_attempts=${PREFIX_REFRESH_CHALLENGER_ATTEMPTS} \
     memsp.prefix_refresh.contract_valid_floor=${PREFIX_REFRESH_CONTRACT_VALID_FLOOR} \
+    memsp.prefix_refresh.install_as_sampled=${PREFIX_REFRESH_INSTALL_AS_SAMPLED:-true} \
     memsp.prefix_refresh.budget_base=${PREFIX_BUDGET_BASE} \
     memsp.prefix_refresh.budget_ratio=${PREFIX_BUDGET_RATIO} \
     memsp.m7.multi_hop.raw_session_embedding_model=${RAW_SESSION_EMBEDDING_MODEL} \
     memsp.writer_retrieval_dense=${WRITER_RETRIEVAL_DENSE} \
     memsp.writer_retrieval_embedding_model=${WRITER_RETRIEVAL_EMBEDDING_MODEL} \
     memsp.writer_retrieval_embedding_device=${WRITER_RETRIEVAL_EMBEDDING_DEVICE} \
+    memsp.writer_retrieval_cpu_threads=${WRITER_RETRIEVAL_CPU_THREADS} \
     memsp.m7.multi_hop.generation_architecture=${MULTIHOP_GENERATION_ARCHITECTURE} \
     memsp.m7.multi_hop.graph_node_retries=${MULTIHOP_GRAPH_NODE_RETRIES} \
     memsp.m7.multi_hop.graph_edge_retries=${MULTIHOP_GRAPH_EDGE_RETRIES} \
@@ -1103,10 +1379,13 @@ python3 -m quarl.main_rl \
     memsp.m7.temperature=${M7_TEMPERATURE} \
     memsp.m7.train_updates=${TRAIN_PROPOSER_UPDATES} \
     memsp.m7.adv_estimator=${QPROP_ADV_ESTIMATOR} \
+    memsp.m7.adv_norm=${QPROP_ADV_NORM:-batch_std} \
+    memsp.m7.choice_chance_correction=${QPROP_CHOICE_CHANCE_CORRECTION:-true} \
     memsp.m7.reward_type=${QPROP_REWARD} \
     memsp.m7.coverage_gap_enable=${COVERAGE_GAP_ENABLE} \
     memsp.m7.coverage_gap_reward=${COVERAGE_GAP_REWARD} \
     memsp.m7.writer_gap_credit_enable=${QPROP_WRITER_GAP_CREDIT} \
+    memsp.m7.all_wrong_neutral=${QPROP_ALL_WRONG_NEUTRAL:-true} \
     memsp.m7.writer_gap_lambda=${QPROP_WRITER_GAP_LAMBDA} \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.verification_batch_size=${QPROP_VERIFICATION_BATCH_SIZE} \

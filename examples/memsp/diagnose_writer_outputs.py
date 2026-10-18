@@ -14,7 +14,11 @@ from openai import OpenAI
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from quarl.memsp.memory_budget import (  # noqa: E402
+    default_actor_tokenizer_path, load_actor_tokenizer, token_counter,
+)
 from quarl.memsp.stage2_prompts import apply_ops_locally, parse_ops, solver_view  # noqa: E402
+from quarl.memsp.writer_env import strip_leading_think  # noqa: E402
 
 
 def plain(value):
@@ -33,7 +37,11 @@ def main():
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--output", required=True)
+    p.add_argument("--tokenizer", default=default_actor_tokenizer_path(),
+                   help="the actor checkpoint whose tokenizer the memory store counts with")
     args = p.parse_args()
+    # 2026-10-16 (memory store audit): the store's count, never word counts.
+    count_tokens = token_counter(load_actor_tokenizer(args.tokenizer))
 
     frame = pd.read_parquet(args.data).sample(
         n=min(args.samples, len(pd.read_parquet(args.data))), random_state=args.seed
@@ -47,7 +55,8 @@ def main():
             model=args.model, messages=messages, temperature=args.temperature, max_tokens=1536
         )
         raw = (response.choices[0].message.content or "").strip()
-        ops, diagnostics = parse_ops(raw, return_diagnostics=True)
+        # thinking is always on: the JSON follows the reasoning (as the trainer parses it)
+        ops, diagnostics = parse_ops(strip_leading_think(raw), return_diagnostics=True)
         prompt_text = messages[-1]["content"]
         span_text = {
             span_id: text for span_id, text in re.findall(
@@ -70,8 +79,10 @@ def main():
             ops = []
         info = row["extra_info"]
         initial = json.loads(info["mk_entries"])
+        # the budget the row's prompt states, counted like the memory store
         memory, _, stats = apply_ops_locally(
-            initial, ops, int(info["memory_target_tokens"]), int(info["next_id_start"])
+            initial, ops, int(info["memory_target_tokens"]), int(info["next_id_start"]),
+            count_tokens=count_tokens,
         )
         return {
             "stream_id": info["stream_id"], "window_id": info["window_id"],

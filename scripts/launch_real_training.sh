@@ -70,6 +70,14 @@ fi
 # extension's stricter check.
 export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
 
+# 2026-10-08: canonical multi-session recipe from the code snapshot being launched, before
+# this script's own defaults (TOTAL_STEPS, SAVE_FREQ, ...); explicit environment values win,
+# MEMSP_RECIPE=none skips it. Snapshots older than v20 have no recipe file.
+if [[ -f "$STAGED_REPO/examples/memsp/recipe_multisession.env" ]]; then
+    # shellcheck disable=SC1091
+    source "$STAGED_REPO/examples/memsp/recipe_multisession.env"
+fi
+
 export PYTHONPATH="$SSP_VERL_ROOT:$STAGED_REPO"
 export HF_HOME=$SSP_HF_HOME
 export HF_HUB_OFFLINE=1
@@ -94,10 +102,15 @@ if ! mkdir "$ALLOCATION_LOCK"; then
 fi
 ALLOCATION_LOCK_HELD=true
 
-python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
+# 2026-10-12: MEMORY_EMBEDDING_DEVICE=cuda runs the server's dense encoder on a GPU. On cn18 (CPU cores ~13x
+# slower than cn37) CPU embedding made a solver search exceed the 90 s tool timeout and killed k1 at step 2.
+# 2026-10-08: cap glibc malloc arenas for the threaded memory server (277 threads kept
+# freed memory per arena: 65 GB RSS with no live store; the 256 GB step was OOM-killed).
+MALLOC_ARENA_MAX=${MEMORY_SERVER_MALLOC_ARENA_MAX:-4} python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
     --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
     --tokenizer "$ACTOR_PATH" --embedding_model "$SSP_MODEL_ROOT/bge-small-en-v1.5" \
-    --embedding_device cpu --embedding_provider hf \
+    --embedding_device "${MEMORY_EMBEDDING_DEVICE:-cpu}" --embedding_provider hf \
+    --entry_date_view "${ENTRY_DATE_VIEW:-last}" \
     >"$SERVICE_LOG" 2>&1 &
 MEMORY_PID=$!
 cleanup() {
@@ -171,6 +184,10 @@ export EXPERIMENT_NAME=${RUN_NAME#train_}
 #               conv-41/44/50 and are not comparable on those streams.)
 # Rebuild the train file with examples/memsp/build_hist25_training_data.py.
 # Rationale and audit: docs/locomo_data_provenance_and_replay.md.
+# 2026-10-14: the recipe (sourced above) already defaults TRAIN_FILE to the
+# k >= 7 endpoint subset (locomo_train_conv30_43_hist25_kge7.parquet, 304 rows,
+# scripts/filter_endpoint_rows.py) so every horizon-8 episode has a full chain
+# on a cached prefix; this line is the MEMSP_RECIPE=none fallback (all 493 rows).
 export TRAIN_FILE=${TRAIN_FILE:-$CANONICAL_REPO/data/streams/locomo_train_conv30_43_hist25.parquet}
 export SESSIONS_PARQUET=${SESSIONS_PARQUET:-$CANONICAL_REPO/data/streams/locomo_sessions_with_hist25.parquet}
 export VAL_FILE=${VAL_FILE:-$CANONICAL_REPO/data/streams/stage4_small_writer_val.parquet}
@@ -217,7 +234,9 @@ export ROLLOUT_N=${ROLLOUT_N:-4}
 # Arm f2 (canon_v42, 0.25): s0->s5 116 min vs 130 (e1f, 0.20), bootstrap 74 vs 88 min, peak allocated 42.3 GB,
 # reserved 57.2 GB, s5 val clean. 42 + 0.25 x 80 = ~62 GB of 80 vs ~72 GB at the old crash point. With fused kernels
 # off, set ROLLOUT_GPU_MEM_UTIL=0.20 (the OOM history above applies).
-export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.25}
+# 2026-10-05: no default here any more. examples/memsp/train_s4_scratch.sh owns the hardware profile (H100 0.20 /
+# H200 0.35); exporting 0.25 here silently overrode it (ms3 c0/c1 ran 0.25 on both). Explicit launcher values still win.
+if [[ -n "${ROLLOUT_GPU_MEM_UTIL:-}" ]]; then export ROLLOUT_GPU_MEM_UTIL; fi
 export MAX_SEARCH_CALLS=3
 # 2026-09-02: was PREFIX_REFRESH_N_CANDIDATES=3 (best-of-3 by final token
 # count, for both bootstrap and every later refresh alike). Split into
@@ -252,7 +271,7 @@ bash "$STAGED_REPO/examples/memsp/train_s4_scratch.sh" \
     memsp.m7.single_hop_clause_answers="${PROPOSER_CLAUSE_ANSWERS:-false}" \
     memsp.m7.enable_gate_mh="${ENABLE_GATE_MH:-true}" \
     memsp.m7.gate_mh_require_union_support="${GATE_MH_REQUIRE_UNION_SUPPORT:-false}" \
-    memsp.writer_grounding_gated_f1="${WRITER_GROUNDING_GATED_F1:-true}" \
+    memsp.writer_grounding_gated_f1="${WRITER_GROUNDING_GATED_F1:-false}" \
     memsp.m7.writer_semantic_preservation_check="${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}" \
     memsp.gates.same_step_semantic_dedup="${GATE_D_SAME_STEP_SEMANTIC_DEDUP:-false}" \
     memsp.validation_max_batches="${VALIDATION_MAX_BATCHES:-999}" \

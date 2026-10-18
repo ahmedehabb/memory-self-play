@@ -87,6 +87,45 @@ def maybe_pause_scheduler_step(scheduler, *, advance: bool):
             del scheduler.step
 
 
+def policy_distance_metrics(
+    old_log_probs: torch.Tensor,
+    new_log_probs: torch.Tensor,
+    response_mask: torch.Tensor,
+    *,
+    token_clip: tuple = (0.2, 0.285),
+    seq_clip: tuple = (3e-4, 4e-4),
+) -> dict:
+    """Distance of the updated policy from the behavior policy on stored rows (2026-10-11).
+
+    ``old_log_probs`` are the behavior (rollout) log-probs captured before any
+    update; ``new_log_probs`` the same tokens recomputed after the role's own
+    optimizer step(s). Returns per-token sums and counts (so ranks can be reduced
+    exactly) plus per-sequence mean log-ratios: k1 = old - new, k3 = (r - 1) - log r
+    (r = new/old; low-variance KL(old || new)), the token share outside the PPO
+    ratio window and the sequence share outside the GSPO window.
+    """
+    mask = response_mask.to(new_log_probs.dtype)
+    log_ratio = (new_log_probs - old_log_probs) * mask
+    ratio = torch.exp(log_ratio)
+    tokens = mask.sum()
+    k1 = ((old_log_probs - new_log_probs) * mask).sum()
+    k3 = (((ratio - 1.0) - log_ratio) * mask).sum()
+    outside = ((ratio < 1.0 - token_clip[0]) | (ratio > 1.0 + token_clip[1])).to(mask.dtype) * mask
+    lengths = mask.sum(-1).clamp(min=1.0)
+    seq_log_ratio = log_ratio.sum(-1) / lengths
+    seq_ratio = torch.exp(seq_log_ratio)
+    seq_out = ((seq_ratio < 1.0 - seq_clip[0]) | (seq_ratio > 1.0 + seq_clip[1])).to(mask.dtype)
+    return {
+        "tokens": float(tokens),
+        "k1_sum": float(k1),
+        "k3_sum": float(k3),
+        "token_clip_sum": float(outside.sum()),
+        "seq_clip_sum": float(seq_out.sum()),
+        "seqs": float(seq_log_ratio.numel()),
+        "seq_abs_log_ratio": seq_log_ratio.abs().detach().float().cpu().tolist(),
+    }
+
+
 def role_update_minibatch_size(
     local_batch_size: int,
     configured_minibatch_size: int,
@@ -128,6 +167,25 @@ def role_update_minibatch_size(
     n_micro = local_batch_size // micro_batch_size
     micro_per_step = max(1, math.ceil(n_micro / steps))
     return micro_per_step * micro_batch_size
+
+
+_ROLE_SHUFFLE_SEED = {"writer": 1, "qproposer": 2, "solver": 3}
+
+
+def shuffle_role_rows(data, outer_step: int, role: str, rank: int = 0) -> None:
+    """Shuffle a rank's role rows in place before they are split into optimizer steps.
+
+    2026-10-10: veRL splits the role batch into contiguous mini-batches and the
+    role batch is concatenated episode by episode, so each of a role's optimizer
+    steps saw only a few episodes. Advantages are already computed per row, so
+    the order is free; a deterministic seed per (step, role, rank) keeps runs
+    reproducible.
+    """
+    n = len(data)
+    if n < 2:
+        return
+    seed = max(0, int(outer_step)) * 1009 + _ROLE_SHUFFLE_SEED.get(str(role), 0) * 101 + int(rank)
+    data.reorder(torch.randperm(n, generator=torch.Generator().manual_seed(seed)))
 
 
 def count_applied_optimizer_steps(grad_norms, skip_threshold=None) -> int:
@@ -273,6 +331,12 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             f"Before update_actor (role={role}, rows={len(data)})",
             logger=logger, level=logging.INFO, rank=None,
         )
+        shuffle_role_rows(
+            data, outer_step, role,
+            rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+        )
+        probe_rows = int(data.meta_info.get("post_update_probe_rows", 0) or 0)
+        param_sample_before = self._sample_parameters() if probe_rows > 0 else None
         try:
             with maybe_pause_scheduler_step(
                 getattr(self, "actor_lr_scheduler", None),
@@ -287,6 +351,14 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
                 logger=logger, level=logging.INFO, rank=None,
             )
             self.actor.config.ppo_mini_batch_size = configured
+        if probe_rows > 0:
+            try:
+                output.meta_info["metrics"].update(
+                    self._post_update_distance(data, probe_rows, param_sample_before)
+                )
+            except Exception as error:  # a diagnostic must never break training
+                logger.warning(f"post-update distance probe failed for role={role}: {error!r}")
+                output.meta_info["metrics"]["actor/post_update_probe_failed"] = 1.0
         grad_norms = output.meta_info["metrics"].get("actor/grad_norm")
         output.meta_info["metrics"]["actor/optimizer_step_attempts"] = (
             count_optimizer_step_attempts(grad_norms)
@@ -333,6 +405,155 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             previous[role] = fingerprint
             self._memsp_gradient_fingerprints = previous
         return output
+
+    def _sample_parameters(self, n_params: int = 8, n_coords: int = 1024):
+        """Fixed coordinates of a few local parameter shards (relative-update probe)."""
+        samples = []
+        for parameter in self.actor.actor_module.parameters():
+            flat = parameter.detach().view(-1)
+            if flat.numel() < n_coords:
+                continue
+            generator = torch.Generator(device="cpu").manual_seed(len(samples))
+            index = torch.randint(0, flat.numel(), (n_coords,), generator=generator).to(flat.device)
+            samples.append((parameter, index, flat[index].float().clone()))
+            if len(samples) >= n_params:
+                break
+        return samples
+
+    def _post_update_distance(self, data, probe_rows: int, param_sample_before) -> dict:
+        """Behavior-policy distance after this role's update (2026-10-11).
+
+        Recomputes log-probs on up to ``probe_rows`` of the role's own (already
+        shuffled) rows with the updated weights and compares them with the stored
+        rollout log-probs: the movement a role's trajectories actually experienced,
+        including drift inherited from roles that updated before it. The logged
+        ppo_kl cannot show this for a single-step role (its only micro-batch is
+        computed before the step) and actor/kl_loss compares with the reference.
+        """
+        if getattr(self, "_is_offload_param", False) or int(
+            getattr(self, "ulysses_sequence_parallel_size", 1) or 1
+        ) > 1:
+            return {}
+        from verl import DataProto
+
+        n = min(int(probe_rows), len(data))
+        if n <= 0:
+            return {}
+        keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "response_mask"]
+        sample = DataProto.from_dict(
+            tensors={key: data.batch[key][:n] for key in keys},
+            meta_info={
+                "micro_batch_size": self.config.rollout.log_prob_micro_batch_size_per_gpu,
+                "max_token_len": self.config.rollout.log_prob_max_token_len_per_gpu,
+                "use_dynamic_bsz": self.config.rollout.log_prob_use_dynamic_bsz,
+                "temperature": data.meta_info.get("temperature", 1.0),
+            },
+        )
+        with torch.no_grad():
+            new_log_probs, _ = self.actor.compute_log_prob(data=sample, calculate_entropy=False)
+        policy_loss = getattr(self.actor.config, "policy_loss", None)
+        seq_low = seq_high = None
+        if policy_loss is not None and hasattr(policy_loss, "get"):
+            seq_low = policy_loss.get("gspo_clip_ratio_low", None)
+            seq_high = policy_loss.get("gspo_clip_ratio_high", None)
+        parts = policy_distance_metrics(
+            sample.batch["old_log_probs"].to(new_log_probs.device), new_log_probs,
+            sample.batch["response_mask"].to(new_log_probs.device),
+            token_clip=(float(self.actor.config.clip_ratio_low), float(self.actor.config.clip_ratio_high)),
+            seq_clip=(float(seq_low or 3e-4), float(seq_high or 4e-4)),
+        )
+        device = new_log_probs.device
+        sums = [parts["tokens"], parts["k1_sum"], parts["k3_sum"], parts["token_clip_sum"],
+                parts["seq_clip_sum"], parts["seqs"], 0.0, 0.0]
+        for parameter, index, before in param_sample_before or []:
+            after = parameter.detach().view(-1)[index].float()
+            sums[6] += float(((after - before) ** 2).sum())
+            sums[7] += float((before ** 2).sum())
+        reduced = torch.tensor(sums, dtype=torch.float64, device=device)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM)
+        tokens, k1, k3, token_clip, seq_clip, seqs, delta_sq, param_sq = reduced.tolist()
+        abs_lr = sorted(parts["seq_abs_log_ratio"])
+        out = {
+            "actor/post_update_kl_k1": k1 / max(tokens, 1.0),
+            "actor/post_update_kl_k3": k3 / max(tokens, 1.0),
+            "actor/post_update_token_clipfrac": token_clip / max(tokens, 1.0),
+            "actor/post_update_seq_clipfrac": seq_clip / max(seqs, 1.0),
+            "actor/post_update_rows": seqs,
+        }
+        if abs_lr:
+            out["actor/post_update_seq_abs_log_ratio_p50"] = abs_lr[len(abs_lr) // 2]
+            out["actor/post_update_seq_abs_log_ratio_p90"] = abs_lr[min(len(abs_lr) - 1, int(0.9 * len(abs_lr)))]
+        if param_sq > 0:
+            out["actor/post_update_param_rel_change"] = math.sqrt(delta_sq / param_sq)
+        return out
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
+        """Model-only HF saves stream the export unit by unit (2026-10-15).
+
+        With ``save_contents == [hf_model]`` (the recipe's eval-only checkpoints)
+        verl's path gathers the whole fp32 state dict into rank 0's host RAM
+        (~33 GB for Qwen3-8B) and builds a bf16 model next to it (~16 GB): up to
+        ~49 GB on top of a training job that already peaks at 200-240 GB of its
+        256 GB cap. Here verl's checkpoint manager still does everything except
+        the weights (rotation of old steps, config + tokenizer + generation
+        config, fsdp_config.json, bookkeeping), and
+        :mod:`quarl.worker.streaming_hf_export` writes the weights one FSDP unit
+        at a time in ``CHECKPOINT_HF_DTYPE`` (bf16 in the recipe; unset keeps the
+        fp32 masters), holding at most one ~5 GB shard on rank 0's host. Any
+        other ``save_contents`` (resume checkpoints, LoRA, non-FSDP actors) keeps
+        verl's path; ``QUARL_STREAMING_HF_EXPORT=0`` forces it.
+        """
+        from quarl.worker import streaming_hf_export as hf_export
+
+        manager = getattr(self, "checkpoint_manager", None)
+        contents = [str(item) for item in (getattr(manager, "checkpoint_save_contents", None) or [])]
+        reason = hf_export.streaming_export_skip_reason(
+            contents, getattr(self, "actor_module_fsdp", None), is_lora=bool(getattr(self, "_is_lora", False))
+        )
+        if reason is None and not getattr(self, "_is_actor", False):
+            reason = "not an actor worker"
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        if reason is not None:
+            if "hf_model" in contents and rank == 0:
+                print(f"[QuarkActorRolloutRefWorker] verl hf_model checkpoint path: {reason}")
+            return super().save_checkpoint(
+                local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
+            )
+        try:
+            dtype = hf_export.resolve_export_dtype(os.environ.get(hf_export.ENV_DTYPE))
+        except ValueError as error:  # the trainer's cast reports the same bad value; export fp32 masters
+            if rank == 0:
+                print(f"[QuarkActorRolloutRefWorker] {error}; exporting the master dtype")
+            dtype = None
+        from verl.utils.fsdp_utils import load_fsdp_model_to_gpu, offload_fsdp_model_to_cpu
+
+        offload = bool(getattr(self, "_is_offload_param", False))
+        if offload:
+            load_fsdp_model_to_gpu(self.actor_module_fsdp)
+        try:
+            saved_contents = manager.checkpoint_save_contents
+            manager.checkpoint_save_contents = [item for item in contents if item != "hf_model"]
+            try:
+                manager.save_checkpoint(
+                    local_path=local_path, hdfs_path=hdfs_path, global_step=global_step,
+                    max_ckpt_to_keep=max_ckpt_to_keep,
+                )
+            finally:
+                manager.checkpoint_save_contents = saved_contents
+            hf_export.export_fsdp_model_streaming(
+                self.actor_module_fsdp,
+                os.path.join(local_path, "huggingface"),
+                dtype=dtype,
+                max_shard_bytes=hf_export.max_shard_bytes_from_env(),
+                rank=rank,
+            )
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()  # rank 0 has renamed the shards into place
+        finally:
+            if offload:
+                offload_fsdp_model_to_cpu(self.actor_module_fsdp)
 
     def _switch_tokenizer_chat_template(self):
         from quarl.utils.chat_template import QuarkChatTemplate

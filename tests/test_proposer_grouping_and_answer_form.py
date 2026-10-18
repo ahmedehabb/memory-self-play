@@ -110,9 +110,7 @@ def test_single_hop_clause_answer_variant_is_flag_gated():
 
 
 # --- 2026-09-29 gate fixes -------------------------------------------------
-from quarl.memsp.live_proposer import (
-    duplicate_list_items, prompt_label_leaks,
-)
+from quarl.memsp.live_proposer import prompt_label_leaks
 from quarl.trainer.ppo.memsp_ray_trainer import _is_well_formed_abstention
 
 
@@ -123,11 +121,28 @@ def test_prompt_label_leaks_catch_exact_prompt_labels_only():
     ) == ["C7d3c_3"]
     assert prompt_label_leaks("What did Phil say in C7d3c_1", "x", labels) == ["C7d3c_1"]
     assert prompt_label_leaks("Where was entry m185 recorded?", "x", labels) == ["m185"]
-    # short ids count only when bracketed; ordinary words never match
-    assert prompt_label_leaks("What did the c1 driver buy?", "a car", labels) == []
     assert prompt_label_leaks("What is in [c1]?", "a car", labels) == ["c1"]
     assert prompt_label_leaks("What color are Phil's headphones?", "black", labels) == []
     assert prompt_label_leaks("anything", "x", None) == []
+
+
+def test_prompt_label_leaks_catch_short_live_search_ids():
+    # 2026-10-18: the live search proposer prints c/m ids; 580 accepted ms23 questions
+    # pointed at a turn by its bare short id
+    labels = ["c1", "c8", "c13", "c17", "m7", "m101"]
+    assert prompt_label_leaks("What does the photo shared in turn c13 show?", "a beach", labels) == ["c13"]
+    assert prompt_label_leaks("What did Joan mention in c8?", "her cheeseboard", labels) == ["c8"]
+    assert prompt_label_leaks(
+        "What book did Ellen recommend between c1 and c17?", "Dune", labels
+    ) == ["c1", "c17"]
+    assert prompt_label_leaks(
+        "Which came first, Charlie's repair or his restoration in session m101?", "the repair", labels
+    ) == ["m101"]
+    assert prompt_label_leaks("Where did Dana camp?", "the lake (c8)", labels) == ["c8"]
+    # exact printed label only: other case, longer tokens, or ids not printed in this prompt never match
+    assert prompt_label_leaks("Which car did Tom restore?", "a Corvette C8", labels) == []
+    assert prompt_label_leaks("What did Mia name her robot?", "c13x", labels) == []
+    assert prompt_label_leaks("What did Mia say in c99?", "x", labels) == []
 
 
 def test_abstention_exemption_uses_only_the_final_json_object():
@@ -139,13 +154,11 @@ def test_abstention_exemption_uses_only_the_final_json_object():
     assert not _is_well_formed_abstention("no json at all")
 
 
-def test_duplicate_list_items_are_exact_repeats_only():
-    assert duplicate_list_items("forest, mountains, forest") == ["forest"]
-    assert duplicate_list_items("painting, painting, painting") == ["painting"]
-    assert duplicate_list_items("Doll; doll") == ["doll"]
-    assert duplicate_list_items("rock concert, jazz concert") == []
-    assert duplicate_list_items("7 May 2023") == []
-    assert duplicate_list_items("") == []
+def test_repeated_list_items_are_not_rejected_mechanically():
+    """2026-10-05: the duplicate-items rule is gone (0.1% fire rate, mostly false
+    positives such as the song title 'Sing, Sing, Sing')."""
+    import quarl.memsp.live_proposer as live_proposer
+    assert not hasattr(live_proposer, "duplicate_list_items")
 
 
 def test_search_results_label_recording_time_as_recorded_at():
@@ -160,3 +173,21 @@ def test_search_results_label_recording_time_as_recorded_at():
     from quarl.tool import memory_tool
     source = inspect.getsource(memory_tool)
     assert '"recorded_at": d.get("timestamps", [])' in source
+
+
+def test_update_indices_trim_takes_single_rows_from_the_largest_groups():
+    from quarl.trainer.ppo.memsp_ray_trainer import qproposer_update_indices
+
+    # one exam of 16 trainable rows: 8 single_hop, 4 temporal, 3 multi_hop + 1 untrainable
+    cands = ([{"proposer_trainable": True, "qtype": "single_hop"}] * 8
+             + [{"proposer_trainable": True, "qtype": "temporal"}] * 4
+             + [{"proposer_trainable": True, "qtype": "multi_hop"}] * 3
+             + [{"proposer_trainable": False, "qtype": "multi_hop"}])
+    kept = qproposer_update_indices(cands, qprop_n=16, world_size=4, adv_estimator="reinforce_plus_plus_baseline")
+    assert len(kept) == 12 and len(kept) % 4 == 0
+    by = {}
+    for i in kept:
+        by.setdefault(cands[i]["qtype"], 0)
+        by[cands[i]["qtype"]] += 1
+    # 3 rows trimmed from the largest group only; temporal and multi-hop untouched
+    assert by == {"single_hop": 5, "temporal": 4, "multi_hop": 3}

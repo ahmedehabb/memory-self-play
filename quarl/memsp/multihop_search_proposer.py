@@ -181,8 +181,7 @@ MULTIHOP_SEARCH_STATIC_RULES = (
     "you wrote them), 'queries_rejected' (any query not run, with its reason), "
     "'previously_returned_ids_omitted' (hits an earlier search already returned, not "
     "repeated), 'search_calls_remaining' (or 'search_calls_used'/'search_calls_limit' "
-    "once the budget is spent), 'queries_already_searched' (when none of your queries "
-    "could run) and 'instruction' (when no searches remain). Each query returns only a "
+    "once the budget is spent). Each query returns only a "
     "limited number of the best-matching hits, not every relevant one, and every search call "
     "uses one of your searches even when all of its queries are rejected.\n\n"
     "Think briefly first (a few short lines): which current id you are using and "
@@ -455,7 +454,7 @@ def _demo_results(rows, query: str) -> str:
     """Render a demo search exactly like a live <information> block (the whole tool object)."""
     payload = {
         "result": [
-            {"id": i, "fact": fact, "recorded_at": [ts], "history": []}
+            {"id": i, "fact": fact, "recorded_at": [ts]}  # 2026-10-13: no history list (live tool format)
             for i, fact, ts in rows
         ],
         "search_calls_remaining": 2,

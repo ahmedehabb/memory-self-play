@@ -160,7 +160,7 @@ Answer the given question based on the provided materials. You should first cond
 Answer the question using ONLY the memory entries below.
 
 Rules:
-- Entries may begin with a bracketed session timestamp like "[1:56 pm on 8 May, 2023]". Resolve any relative time expressions in the entries ("yesterday", "next month", "last summer") into absolute dates using that entry's timestamp, and answer with the absolute date.
+- Entries may begin with a bracketed session timestamp like "[3:20 pm on 19 April, 2021]". Resolve any relative time expressions in the entries ("yesterday", "next month", "last summer") into absolute dates using that entry's timestamp, and answer with the absolute date.
 - If the question asks for multiple items, list ALL items supported by the memory.
 - Check every entry carefully, including descriptions of shared photos. Reasonable inference from what the entries say is allowed.
 - Only if, after checking every entry, the needed fact is genuinely absent, reply exactly: insufficient information

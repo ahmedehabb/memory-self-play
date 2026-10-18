@@ -73,6 +73,83 @@ def test_launcher_uses_standard_sglang_backend():
     assert "actor_rollout_ref.rollout.name=sglang \\" in launcher
     assert "actor_rollout_ref.rollout.name=sglang_async" not in launcher
     assert "ROLLOUT_TP=${ROLLOUT_TP:-2}" in launcher
+    assert "SGLANG_MAX_RUNNING_REQUESTS=${SGLANG_MAX_RUNNING_REQUESTS:-128}" in launcher
+
+
+def test_actor_gradient_checkpointing_is_a_launcher_switch_defaulting_on():
+    # 2026-10-15 update-path memory benchmark: activation checkpointing stays the
+    # memory-safe default; ACTOR_GRADIENT_CHECKPOINTING=False is the measured arm.
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "ACTOR_GRADIENT_CHECKPOINTING=${ACTOR_GRADIENT_CHECKPOINTING:-True}" in launcher
+    assert (
+        "actor_rollout_ref.model.enable_gradient_checkpointing=${ACTOR_GRADIENT_CHECKPOINTING}"
+        in launcher
+    )
+    assert "actor_rollout_ref.model.enable_gradient_checkpointing=True" not in launcher
+
+
+def test_throughput_defaults_pack_all_policy_passes_and_size_kv_by_gpu():
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "USE_DYNAMIC_BSZ=${USE_DYNAMIC_BSZ:-True}" in launcher
+    assert "actor_rollout_ref.actor.use_dynamic_bsz=${USE_DYNAMIC_BSZ}" in launcher
+    assert "actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${USE_DYNAMIC_BSZ}" in launcher
+    assert "actor_rollout_ref.ref.log_prob_use_dynamic_bsz=${USE_DYNAMIC_BSZ}" in launcher
+    assert "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU" in launcher
+    assert launcher.count(
+        "log_prob_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU"
+    ) == 2
+    assert "_memsp_gpu_mem_mib >= 120000" in launcher
+    assert "PPO_MAX_TOKEN_LEN_PER_GPU=32768" in launcher
+    assert "ROLLOUT_GPU_MEM_UTIL=0.35" in launcher
+    assert "ROLLOUT_GPU_MEM_UTIL=0.20" in launcher
+    assert "gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL}" in launcher
+    assert "ROLLOUT_MAX_BATCHED_TOKENS=65536" in launcher
+    assert "ROLLOUT_MAX_BATCHED_TOKENS=32768" in launcher
+    assert "max_num_batched_tokens=${ROLLOUT_MAX_BATCHED_TOKENS}" in launcher
+    assert "QPROP_VERIFICATION_BATCH_SIZE=${QPROP_VERIFICATION_BATCH_SIZE:-128}" in launcher
+    assert "cross_episode_batching: true" in config
+    assert "memory_commit_workers: 16" in config
+    assert "MULTI_SESSION_MEMORY_COMMIT_WORKERS=${MULTI_SESSION_MEMORY_COMMIT_WORKERS:-16}" in launcher
+
+
+def test_memory_value_mode_enables_a_shadow_8b_critic_worker():
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert "MULTI_SESSION_WRITER_CREDIT=${MULTI_SESSION_WRITER_CREDIT:-question_delta}" in launcher
+    assert 'if [[ "$MULTI_SESSION_WRITER_CREDIT" == memory_value ]]; then' in launcher
+    assert "CRITIC_ENABLE=true" in launcher
+    assert "CRITIC_PATH=${CRITIC_PATH:-$ACTOR_PATH}" in launcher         # the actor's own 8B
+    assert "CRITIC_OFFLOAD=${CRITIC_OFFLOAD:-False}" in launcher
+    assert "WRITER_CRITIC_SHADOW=${WRITER_CRITIC_SHADOW:-true}" in launcher
+    assert (
+        'if [[ "$WRITER_CRITIC_SHADOW" != true && "$MULTI_SESSION_WRITER_CREDIT" == memory_value ]]; then'
+    ) in launcher
+    assert "WRITER_ADV_ESTIMATOR=actor_critic" in launcher
+    assert "critic.enable=${CRITIC_ENABLE}" in launcher
+    assert "critic.model.path=${CRITIC_PATH}" in launcher
+    assert "critic.optim.lr=${CRITIC_LEARNING_RATE}" in launcher
+    assert "critic.use_dynamic_bsz=${USE_DYNAMIC_BSZ}" in launcher
+    # 2026-10-10: no value clipping by default (it blocked 25-31% of value tokens early in ms16 a1)
+    assert "critic.cliprange_value=${CRITIC_CLIPRANGE_VALUE:-100.0}" in launcher
+    assert "memsp.multi_session.writer_critic_weight=${WRITER_CRITIC_WEIGHT}" in launcher
+    assert "memsp.multi_session.writer_credit=${MULTI_SESSION_WRITER_CREDIT}" in launcher
+    assert "memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR}" in launcher
+    for removed in ("writer_critic_lambda", "writer_critic_window", "writer_critic_causal_only",
+                    "writer_critic_terminal_bootstrap", "writer_critic_untouched_weight"):
+        assert removed not in launcher
+
+def test_role_actions_default_to_equal_sequence_weight():
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+
+    assert (
+        "LOSS_AGG_MODE=${LOSS_AGG_MODE:-seq-mean-token-mean}" in launcher
+    )
+    assert "LOSS_AGG_MODE=${LOSS_AGG_MODE:-token-mean}" not in launcher
 
 
 def test_overfit_ladder_keeps_non_parity_writer_gate_disabled_by_default():
@@ -105,14 +182,15 @@ def test_overfit_ladder_uses_exact_small_batch_role_balance():
         encoding="utf-8"
     )
 
-    assert "ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-4}" in train_launcher
+    assert "ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}" in train_launcher  # 2026-10-12 o1 default
     assert "memsp.role_optimizer_steps=${ROLE_OPTIMIZER_STEPS}" in train_launcher
-    assert "role_optimizer_steps_writer: 4" in config
-    assert "role_optimizer_steps_solver: 8" in config
-    assert "role_optimizer_steps_qproposer: 4" in config
-    assert "ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-8}" in train_launcher
-    assert "ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[writer,qproposer,solver]'}" in train_launcher
-    assert "role_update_order: [writer, qproposer, solver]" in config
+    assert "role_optimizer_steps_writer: 1" in config
+    assert "role_optimizer_steps_solver: 1" in config
+    assert "role_optimizer_steps_qproposer: 1" in config
+    assert "ROLE_OPTIMIZER_STEPS_SOLVER=${ROLE_OPTIMIZER_STEPS_SOLVER:-$ROLE_OPTIMIZER_STEPS}" in train_launcher
+    assert "LEARNING_RATE=${LEARNING_RATE:-4e-6}" in train_launcher
+    assert "ROLE_UPDATE_ORDER=${ROLE_UPDATE_ORDER:-'[solver,qproposer,writer]'}" in train_launcher  # 10-10: tightest trust region first
+    assert "role_update_order: [solver, qproposer, writer]" in config
     assert "ROLE_OPTIMIZER_STEPS=${ROLE_OPTIMIZER_STEPS:-1}" in ladder
 
 
@@ -203,7 +281,10 @@ def test_standalone_writer_tools_use_system_data_split_without_schema_forcing():
 
     for source in sources:
         assert "WRITER_STATIC_RULES" in source
-        assert "WRITER_TASK_TEMPLATE" in source
+        # 2026-10-13: the data message comes from writer_task_prompt (it adds the
+        # room for this write), never from formatting the template by hand.
+        assert "writer_task_prompt(" in source
+        assert "WRITER_TASK_TEMPLATE.format(" not in source
         assert "writer_ops_messages(" in source
         assert "WRITER_OPS_TEMPLATE.format(" not in source
         assert "writer_update_guidance_text(False)" not in source
@@ -416,3 +497,123 @@ def test_real_training_launcher_exposes_validation_evidence_ladder_only_by_opt_i
         'memsp.validation_evidence_mode="${VALIDATION_EVIDENCE_MODE:-writer_search}"'
         in launcher
     )
+
+
+def test_step_time_knobs_adaptive_exam_sampling_and_monitor_cadence():
+    """2026-10-13: adaptive exam sampling (2 answers first, the other
+    ROLLOUT_N - 2 only for groups whose first answers disagree) and the
+    train-side transfer monitor on its own cadence are wired config ->
+    launcher -> recipe with matching defaults."""
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    recipe = (REPO_ROOT / "examples" / "memsp" / "recipe_multisession.env").read_text(encoding="utf-8")
+
+    assert "memsp.multi_session.exam_adaptive_samples=${MULTI_SESSION_EXAM_ADAPTIVE_SAMPLES:-true}" in launcher
+    assert "memsp.multi_session.exam_first_samples=${MULTI_SESSION_EXAM_FIRST_SAMPLES:-3}" in launcher
+    assert "memsp.validation_train_monitor_every=${VALIDATION_TRAIN_MONITOR_EVERY:-10}" in launcher
+    assert "exam_adaptive_samples: true" in config
+    assert "exam_first_samples: 3" in config
+    assert "validation_train_monitor_every: 10" in config
+    assert "export MULTI_SESSION_EXAM_ADAPTIVE_SAMPLES=${MULTI_SESSION_EXAM_ADAPTIVE_SAMPLES:-true}" in recipe
+    assert "export MULTI_SESSION_EXAM_FIRST_SAMPLES=${MULTI_SESSION_EXAM_FIRST_SAMPLES:-3}" in recipe
+    assert "export VALIDATION_TRAIN_MONITOR_EVERY=${VALIDATION_TRAIN_MONITOR_EVERY:-10}" in recipe
+
+
+def test_eval_only_checkpoints_and_in_loop_validation_are_wired_recipe_launcher_config():
+    """2026-10-15: eval-only HF checkpoints every 5 steps (no optimizer state, last 3 kept) are
+    wired recipe -> launcher -> config; without the recipe the launcher keeps full resume saves.
+    2026-10-17 (user): runs are self-contained -- validation is in-loop only (every TEST_FREQ
+    steps); the asynchronous-validation switches are gone from recipe, launcher and config."""
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    recipe = (REPO_ROOT / "examples" / "memsp" / "recipe_multisession.env").read_text(encoding="utf-8")
+
+    assert "export SAVE_FREQ=${SAVE_FREQ:-5}" in recipe
+    assert "export CHECKPOINT_SAVE_CONTENTS=${CHECKPOINT_SAVE_CONTENTS:-'[hf_model]'}" in recipe
+    assert "export CHECKPOINT_HF_DTYPE=${CHECKPOINT_HF_DTYPE:-bf16}" in recipe
+    assert "export MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-3}" in recipe
+    assert "TEST_FREQ=${TEST_FREQ:-5}" in recipe
+    assert "CHECKPOINT_SAVE_CONTENTS=${CHECKPOINT_SAVE_CONTENTS:-'[model,optimizer,extra]'}" in launcher
+    assert "actor_rollout_ref.actor.checkpoint.save_contents=${CHECKPOINT_SAVE_CONTENTS}" in launcher
+    assert "memsp.checkpoint_hf_dtype=${CHECKPOINT_HF_DTYPE}" in launcher
+    assert "trainer.test_freq=${TEST_FREQ}" in launcher
+    assert "checkpoint_hf_dtype: null" in config
+    # 2026-10-17 (user): keep the best checkpoint (recipe on; legacy launcher/config default off)
+    assert "export KEEP_BEST_CHECKPOINT=${KEEP_BEST_CHECKPOINT:-true}" in recipe
+    assert "KEEP_BEST_CHECKPOINT=${KEEP_BEST_CHECKPOINT:-false}" in launcher
+    assert "memsp.keep_best_checkpoint=${KEEP_BEST_CHECKPOINT}" in launcher
+    assert "keep_best_checkpoint: false" in config
+    assert '"${OUTPUT_ROOT:-$REPO/outputs}"/*/ckpt/best_step_*/actor/huggingface' in launcher
+    for text in (recipe, launcher, config):
+        for removed in ("VALIDATION_ASYNC", "validation_async", "VALIDATION_STEP_OVERRIDE",
+                        "validation_step_override", "async_validation"):
+            assert removed not in text, removed
+
+
+def test_demand_driven_prefix_refresh_and_diagnostics_cadence_are_wired():
+    """2026-10-15 (step time): the demand-driven prefix refresh and the cadence of the
+    gradient-alignment / post-update probes are wired config -> launcher -> recipe with
+    matching defaults (true / 5; false and 1 restore the former behaviour)."""
+    import re
+
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    recipe = (REPO_ROOT / "examples" / "memsp" / "recipe_multisession.env").read_text(encoding="utf-8")
+
+    assert "PREFIX_REFRESH_DEMAND_DRIVEN=${PREFIX_REFRESH_DEMAND_DRIVEN:-true}" in launcher
+    assert "memsp.prefix_refresh.demand_driven=${PREFIX_REFRESH_DEMAND_DRIVEN}" in launcher
+    assert "MEMSP_DIAGNOSTICS_EVERY=${MEMSP_DIAGNOSTICS_EVERY:-5}" in launcher
+    assert "memsp.diagnostics_every=${MEMSP_DIAGNOSTICS_EVERY}" in launcher
+    assert re.search(r"^\s*demand_driven:\s*true\b", config, re.M)
+    assert re.search(r"^\s*diagnostics_every:\s*5\b", config, re.M)
+    assert "export PREFIX_REFRESH_DEMAND_DRIVEN=${PREFIX_REFRESH_DEMAND_DRIVEN:-true}" in recipe
+    assert "export MEMSP_DIAGNOSTICS_EVERY=${MEMSP_DIAGNOSTICS_EVERY:-5}" in recipe
+
+
+def test_writer_room_credit_is_wired_config_launcher_recipe_and_off_by_default():
+    """2026-10-15: the measured room credit of freeing writes is wired config -> launcher ->
+    recipe -> trainer, OFF everywhere: the offline replay on ms22 m1/m2/m3 steps 10-22 left
+    freeing writes' centred credit negative in all three runs."""
+    import re
+
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    recipe = (REPO_ROOT / "examples" / "memsp" / "recipe_multisession.env").read_text(encoding="utf-8")
+    trainer = (REPO_ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text(encoding="utf-8")
+
+    assert "memsp.multi_session.writer_room_credit=${MULTI_SESSION_WRITER_ROOM_CREDIT:-false}" in launcher
+    assert re.search(r"^\s*writer_room_credit:\s*false\b", config, re.M)
+    assert "export MULTI_SESSION_WRITER_ROOM_CREDIT=${MULTI_SESSION_WRITER_ROOM_CREDIT:-false}" in recipe
+    assert 'episode_cfg.get("writer_room_credit", False)' in trainer
+    # the room credit rides on the question_delta path only, like the discounted return
+    assert 'and writer_credit == "question_delta"' in trainer
+
+
+def test_list_multihop_share_is_launch_controlled():
+    """2026-10-15: the list multi-hop share and its gate votes reach the trainer config; the launcher's own
+    default keeps the order task only (the recipe sets 0.5)."""
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    assert "MULTI_SESSION_MULTIHOP_LIST_SHARE=${MULTI_SESSION_MULTIHOP_LIST_SHARE:-0.0}" in launcher
+    assert "memsp.multi_session.multihop_list_share=${MULTI_SESSION_MULTIHOP_LIST_SHARE}" in launcher
+    assert "MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES=${MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES:-3}" in launcher
+    assert "memsp.multi_session.multihop_list_gate_votes=${MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES}" in launcher
+
+
+def test_writer_prompt_style_is_launch_controlled_and_the_recipe_uses_full_v3_all():
+    """2026-10-16: the writer prompt style reaches the trainer from the recipe; the recipe default is full_v3_all (the
+    full rulebook with room-making refusal guidance, no conversation-style or "shared a photo" prescriptions, dated
+    examples), the launcher's own fallback and the config default stay full, and the trainer accepts every style the
+    prompts module renders."""
+    launcher = TRAIN_LAUNCHER.read_text(encoding="utf-8")
+    recipe = (REPO_ROOT / "examples" / "memsp" / "recipe_multisession.env").read_text(encoding="utf-8")
+    config = (REPO_ROOT / "quarl" / "config" / "rl_config.yaml").read_text(encoding="utf-8")
+    trainer = (REPO_ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text(encoding="utf-8")
+    assert "memsp.writer_prompt_style=${WRITER_PROMPT_STYLE:-full}" in launcher
+    assert "export WRITER_PROMPT_STYLE=${WRITER_PROMPT_STYLE:-full_v3_all}" in recipe
+    import quarl.memsp.stage2_prompts as prompts
+
+    for style in ("full", "full_v2", "full_v3", "full_v3_dated", "full_v3_all", "protocol", "budget"):
+        assert f'"{style}"' in trainer                                # every rendered style is accepted
+    assert set(prompts.FULL_V2_STYLES) >= {"full_v2", "full_v3", "full_v3_dated", "full_v3_all"}
+    assert "writer_prompt_style: full " in config
+    assert '"full", "full_v2", "full_v3", "full_v3_dated", "full_v3_all", "protocol", "budget",' in trainer

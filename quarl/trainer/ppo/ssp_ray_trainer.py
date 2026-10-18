@@ -30,6 +30,7 @@ from omegaconf import OmegaConf, open_dict
 from tqdm import tqdm
 
 from quarl.memsp.batching import resolve_role_optimizer_steps, solver_metrics_by_qtype
+from quarl.memsp.multisession import robust_writer_advantages
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.trainer.ppo import core_algos
@@ -71,6 +72,114 @@ def unalias_repeated_dicts(batch, key: str) -> None:
         [deepcopy(value) if isinstance(value, dict) else value for value in values],
         dtype=object,
     )
+
+
+def scale_advantages_by_batch_std(
+    advantages: torch.Tensor, response_mask: torch.Tensor
+) -> Tuple[torch.Tensor, float]:
+    """Divide sequence-level advantages by one std over the whole batch.
+
+    Unlike GRPO's per-group std this neither amplifies a near-tied group's
+    noise to unit scale nor shrinks a decisive group; the estimator's own
+    centering is untouched. Returns (scaled advantages, std used).
+    """
+    mask = response_mask.to(advantages.dtype)
+    lengths = mask.sum(-1).clamp(min=1.0)
+    rows = (advantages * mask).sum(-1) / lengths
+    if rows.numel() < 2:
+        return advantages, 0.0
+    std = float(rows.std(unbiased=False))
+    if std <= 1e-6:
+        return advantages, std
+    return advantages / std, std
+
+
+def proposer_slot_advantages(
+    scores: List[float], uids: List[str], slots: List[str], lengths: List[float],
+) -> Tuple[List[float], Dict[str, float]]:
+    """Per-row proposer advantages when one proposer SLOT may span several rows (2026-10-16).
+
+    A list multi-hop slot (memsp.multi_session.multihop_list_share) is one two-turn trajectory stored as two rows:
+    the stage-A draft and the stage-B composed question, both carrying the composed question's reward. Counted as
+    rows, such a slot entered its group's mean twice, the batch std twice and the loss twice. Here every statistic
+    sees one value per slot, and the slot's rows split one sequence's weight:
+
+    - group baseline: the mean over the SLOTS of the row's ``uid`` group (a single-slot group has mean 0, as
+      verl's GRPO gives a singleton group);
+    - batch std: one population std over the slots' centred values (as ``scale_advantages_by_batch_std``; no
+      scaling below 1e-6 or with fewer than two slots);
+    - loss weight: with ``loss_agg_mode=seq-mean-token-mean`` a row's loss is the token mean of its clipped PPO
+      surrogate and the batch loss the mean over rows. The vanilla (dual-clip) surrogate is positively homogeneous
+      in the advantage (each branch is linear in A and scaling A by c > 0 keeps the max/min and the A < 0 branch),
+      so multiplying a row's advantage by w multiplies its loss by exactly w. A row of a k-row slot gets
+      w = (its response tokens / the slot's response tokens) x (rows / slots): every token of the slot then weighs
+      exactly as in ONE row holding all of the slot's turns, and every slot weighs 1 / slots, as it would in a
+      batch of one row per slot. With one row per slot w = 1 and the result equals verl's GRPO centring followed by
+      ``scale_advantages_by_batch_std``. The KL-loss term (kl_loss_coef) is not advantage-weighted and still sees
+      each row.
+
+    Returns the per-row scalar advantages and metrics.
+    """
+    n = len(scores)
+    if not (len(uids) == len(slots) == len(lengths) == n):
+        raise ValueError("scores, uids, slots and lengths must align")
+    slot_rows: Dict[str, List[int]] = {}
+    for row, slot in enumerate(slots):
+        slot_rows.setdefault(str(slot), []).append(row)
+    slot_score: Dict[str, float] = {}
+    slot_uid: Dict[str, str] = {}
+    for slot, rows in slot_rows.items():
+        group = {str(uids[row]) for row in rows}
+        values = [float(scores[row]) for row in rows]
+        if len(group) != 1:
+            raise ValueError(f"rows of proposer slot {slot} are in different groups: {sorted(group)}")
+        if max(values) - min(values) > 1e-6:
+            raise ValueError(f"rows of proposer slot {slot} carry different rewards: {values}")
+        slot_score[slot] = values[0]
+        slot_uid[slot] = next(iter(group))
+    by_group: Dict[str, List[float]] = defaultdict(list)
+    for slot, score in slot_score.items():
+        by_group[slot_uid[slot]].append(score)
+    mean = {uid: (float(np.mean(values)) if len(values) > 1 else 0.0) for uid, values in by_group.items()}
+    centred = {slot: score - mean[slot_uid[slot]] for slot, score in slot_score.items()}
+    std = float(np.std(list(centred.values()))) if len(centred) >= 2 else 0.0
+    scale = std if std > 1e-6 else 1.0
+    rows_per_slot = n / max(1, len(slot_rows))
+    out = [0.0] * n
+    for slot, rows in slot_rows.items():
+        tokens = sum(max(0.0, float(lengths[row])) for row in rows)
+        for row in rows:
+            share = float(lengths[row]) / tokens if tokens > 0 else 1.0 / len(rows)
+            out[row] = centred[slot] / scale * share * rows_per_slot
+    return out, {
+        "slots": float(len(slot_rows)),
+        "multi_row_slots": float(sum(1 for rows in slot_rows.values() if len(rows) > 1)),
+        "rows_per_slot": float(rows_per_slot),
+        "advantage_batch_std": std,
+    }
+
+
+def apply_proposer_slot_advantages(batch: DataProto) -> Dict[str, float]:
+    """Replace a proposer batch's advantages by ``proposer_slot_advantages`` (rows carry ``uid`` and
+    ``proposer_slot``; rewards from ``token_level_rewards``). Returns the metrics."""
+    rewards = batch.batch["token_level_rewards"]
+    mask = batch.batch["response_mask"]
+    values, slot_metrics = proposer_slot_advantages(
+        rewards.sum(-1).tolist(),
+        [str(uid) for uid in batch.non_tensor_batch["uid"]],
+        [str(slot) for slot in batch.non_tensor_batch["proposer_slot"]],
+        mask.sum(-1).tolist(),
+    )
+    batch.batch["advantages"] = (
+        torch.tensor(values, dtype=rewards.dtype, device=rewards.device).unsqueeze(-1) * mask.to(rewards.dtype)
+    )
+    return slot_metrics
+
+
+def proposer_slots_span_rows(batch: DataProto) -> bool:
+    """True when some proposer slot of ``batch`` has more than one row (a list multi-hop draft + composed pair)."""
+    slots = batch.non_tensor_batch.get("proposer_slot") if batch.non_tensor_batch is not None else None
+    return slots is not None and len({str(slot) for slot in slots}) < len(slots)
 
 
 class SSPRayPPOTrainer(RayPPOTrainer):
@@ -1538,10 +1647,129 @@ class SSPRayPPOTrainer(RayPPOTrainer):
 
         return proposer_rewards
 
-    def _update_on_trajectories(self, gen_batch: DataProto, role: str, timing_raw: Dict) -> Dict[str, Any]:
+    @staticmethod
+    def _assert_policy_action_mask(gen_batch: DataProto, role: str) -> None:
+        """Fail closed if context/environment tokens could enter policy loss."""
+        # PPO is allowed to optimize policy actions only.  Prompts can contain
+        # raw sessions, prior policy-produced memory, earlier environment
+        # state, and role instructions; solver responses can additionally
+        # contain inline tool observations.  veRL's actor loss is defined over
+        # the response-width tensors below, so assert the representation
+        # contract before any balancing/splitting can make a malformed row
+        # harder to diagnose.
+        required = {
+            "prompts", "responses", "input_ids", "attention_mask",
+            "response_mask",
+        }
+        missing = required - set(gen_batch.batch.keys())
+        if missing:
+            raise RuntimeError(
+                f"{role}: generated policy batch is missing mask-contract "
+                f"tensor(s): {sorted(missing)}"
+            )
+        prompts = gen_batch.batch["prompts"]
+        responses = gen_batch.batch["responses"]
+        input_ids = gen_batch.batch["input_ids"]
+        attention_mask = gen_batch.batch["attention_mask"]
+        response_mask = gen_batch.batch["response_mask"]
+        response_width = responses.shape[-1]
+        if response_mask.shape != responses.shape:
+            raise RuntimeError(
+                f"{role}: response_mask shape {tuple(response_mask.shape)} "
+                f"does not match responses {tuple(responses.shape)}"
+            )
+        if input_ids.shape[-1] != prompts.shape[-1] + response_width:
+            raise RuntimeError(
+                f"{role}: input_ids do not split exactly into masked prompt "
+                "context followed by the response region"
+            )
+        if attention_mask.shape != input_ids.shape:
+            raise RuntimeError(
+                f"{role}: attention_mask shape {tuple(attention_mask.shape)} "
+                f"does not match input_ids {tuple(input_ids.shape)}"
+            )
+        if response_width and not torch.equal(
+            input_ids[:, -response_width:], responses
+        ):
+            raise RuntimeError(
+                f"{role}: responses are not the final response-width region "
+                "of input_ids; refusing a potentially prompt-shifted loss"
+            )
+        response_attention = attention_mask[:, -response_width:]
+        if bool((response_mask > response_attention).any()):
+            raise RuntimeError(
+                f"{role}: response_mask trains a padding/non-attended token"
+            )
+        if role in {"writer", "qproposer"}:
+            # Rows that call a tool (the search proposer), and writer rows
+            # whose memory store can return corrective feedback, legitimately
+            # carry masked environment results inside the response. Every
+            # other writer or proposer row must be pure model output.
+            extra = gen_batch.non_tensor_batch.get("extra_info")
+            environment_rows = torch.tensor(
+                [
+                    bool((row or {}).get("need_tools_kwargs"))
+                    or (
+                        role == "writer"
+                        and bool((row or {}).get("writer_env"))
+                    )
+                    for row in extra
+                ]
+                if extra is not None else [False] * response_mask.shape[0],
+                dtype=torch.bool,
+            )
+            masked_env = (
+                response_mask.bool() != response_attention.bool()
+            ).any(dim=-1).cpu()
+            if bool((masked_env & ~environment_rows).any()):
+                raise RuntimeError(
+                    f"{role}: a non-tool row contains masked environment tokens "
+                    "inside its response region"
+                )
+
+    def _diagnostics_due(self) -> bool:
+        """Do the per-update diagnostics (gradient alignment, post-update distance) run this step?
+
+        ``diagnostics_every`` (MemSP: ``memsp.diagnostics_every``; 1 = every
+        step, the former behaviour) gates them to step 1 and to steps that are
+        a multiple of it.
+        """
+        every = int(getattr(self, "diagnostics_every", 1) or 1)
+        step = int(getattr(self, "global_steps", 0) or 0)
+        return every <= 1 or step == 1 or step % every == 0
+
+    def _update_on_trajectories(
+        self,
+        gen_batch: DataProto,
+        role: str,
+        timing_raw: Dict,
+        *,
+        critic_batch: Optional[List[dict]] = None,
+    ) -> Dict[str, Any]:
         print(f"=== Step 5: {role.title()} Update at step {self.global_steps} ===")
+        # Counts policy updates: anything generated before an update (a stashed
+        # writer pass) is stale after it.
+        self._policy_update_count = int(getattr(self, "_policy_update_count", 0)) + 1
 
         metrics = {}
+        self._assert_policy_action_mask(gen_batch, role)
+
+        # ``critic_batch`` holds the tokenized per-question value rows of the
+        # MemSP writer critic, one per actor row, matched by critic_row_id
+        # (actor sequence balancing may reorder the actor rows freely).
+        writer_actor_critic = critic_batch is not None
+        if writer_actor_critic:
+            if role != "writer":
+                raise ValueError("a privileged critic batch is valid only for writer updates")
+            if not self.use_critic:
+                raise ValueError("writer critic batch supplied while critic is disabled")
+            if len(critic_batch) != len(gen_batch.batch) or not len(
+                gen_batch.non_tensor_batch.get("critic_row_id", [])
+            ):
+                raise ValueError(
+                    "writer actor/critic row counts differ: "
+                    f"{len(gen_batch.batch)} vs {len(critic_batch)}"
+                )
 
         if self.config.trainer.balance_batch:
             self._balance_batch(gen_batch, metrics=metrics)
@@ -1655,7 +1883,14 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(gen_batch)
                 gen_batch = gen_batch.union(ref_log_prob)
 
-        if self.use_critic:
+        # Generic PPO/GAE keeps the historical same-sequence critic path.
+        # MemSP writer actor-critic uses a separate privileged PRE-action
+        # prompt, handled below; proposer and solver must not accidentally be
+        # routed through that writer critic merely because critic.enable=true.
+        standard_role_critic = self.use_critic and not bool(
+            getattr(self, "writer_actor_critic_enabled", False)
+        )
+        if standard_role_critic:
             with marked_timer(f"{role}_values", timing_raw, color="cyan"):
                 values = self.critic_wg.compute_values(gen_batch)
                 gen_batch = gen_batch.union(values)
@@ -1669,35 +1904,122 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             else:
                 gen_batch.batch["token_level_rewards"] = gen_batch.batch["token_level_scores"]
 
-            norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
-            if role == "solver":
-                num_repeat = self.rollout_n
-                adv_estimator = self.config.algorithm.adv_estimator
-            elif role == "writer" and getattr(self, "writer_adv_estimator", None):
-                num_repeat = getattr(self, "writer_n", self.sp_config.proposer.n)
-                adv_estimator = self.writer_adv_estimator
-            elif role == "qproposer" and getattr(self, "qprop_adv_estimator", None):
-                # MemSP follows SSP's role split: question proposer uses
-                # REINFORCE++, while writer and solver use GRPO. A uniformly
-                # rewarded all-rejected batch still has zero centered advantage;
-                # fail-loud collapse handling is separate from this estimator.
-                num_repeat = getattr(self, "qprop_n", self.sp_config.proposer.n)
-                adv_estimator = self.qprop_adv_estimator
+            writer_shadow = bool(writer_actor_critic and getattr(self, "writer_critic_shadow", False))
+            if writer_shadow:
+                # Shadow critic: fit and measure it, but the writer's advantage is
+                # the measured per-write credit with the branch baseline (below).
+                _shadow_adv, _shadow_values, _shadow_targets, critic_metrics = (
+                    self._writer_critic_update(
+                        list(gen_batch.non_tensor_batch["critic_row_id"]),
+                        critic_batch,
+                        timing_raw,
+                    )
+                )
+                metrics.update(critic_metrics)
+                metrics["critic/shadow"] = 1.0
+            if writer_actor_critic and not writer_shadow:
+                # Values (pre-update, out-of-sample), per-question GAE
+                # advantages, batch-std scaling and the critic fit itself.
+                scalar_advantages, values, targets, critic_metrics = (
+                    self._writer_critic_update(
+                        list(gen_batch.non_tensor_batch["critic_row_id"]),
+                        critic_batch,
+                        timing_raw,
+                    )
+                )
+                metrics.update(critic_metrics)
+                response_mask = gen_batch.batch["response_mask"]
+                gen_batch.batch["values"] = values.unsqueeze(-1) * response_mask
+                gen_batch.batch["returns"] = targets.unsqueeze(-1) * response_mask
+                gen_batch.batch["advantages"] = (
+                    scalar_advantages.unsqueeze(-1) * response_mask
+                )
             else:
-                num_repeat = self.sp_config.proposer.n
-                if num_repeat == 1:
-                    adv_estimator = self.sp_config.proposer.adv_estimator
-                else:
+                norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)
+                if role == "solver":
+                    num_repeat = self.rollout_n
                     adv_estimator = self.config.algorithm.adv_estimator
-            gen_batch = compute_advantage(
-                gen_batch,
-                adv_estimator=adv_estimator,
-                gamma=self.config.algorithm.gamma,
-                lam=self.config.algorithm.lam,
-                num_repeat=num_repeat,
-                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                config=self.config.algorithm,
-            )
+                elif role == "writer" and getattr(self, "writer_adv_estimator", None):
+                    num_repeat = getattr(self, "writer_n", self.sp_config.proposer.n)
+                    adv_estimator = self.writer_adv_estimator
+                elif role == "qproposer" and getattr(self, "qprop_adv_estimator", None):
+                    # MemSP follows SSP's role split: question proposer uses
+                    # REINFORCE++, while writer and solver use GRPO. A uniformly
+                    # rewarded all-rejected batch still has zero centered advantage;
+                    # fail-loud collapse handling is separate from this estimator.
+                    num_repeat = getattr(self, "qprop_n", self.sp_config.proposer.n)
+                    adv_estimator = self.qprop_adv_estimator
+                    if getattr(self, "qprop_adv_norm", "batch_std") == "batch_std":
+                        # 2026-10-10: group-mean centering, then one batch std (below), as the
+                        # writer. REINFORCE++-baseline whitened AGAIN with the token-weighted batch
+                        # mean, which is not zero when response lengths differ: rejected proposals
+                        # (often long) ended with positive advantages.
+                        adv_estimator = "grpo"
+                else:
+                    num_repeat = self.sp_config.proposer.n
+                    if num_repeat == 1:
+                        adv_estimator = self.sp_config.proposer.adv_estimator
+                    else:
+                        adv_estimator = self.config.algorithm.adv_estimator
+                writer_norm = (
+                    str(getattr(self, "writer_adv_norm", "group_std"))
+                    if role == "writer" else
+                    "batch_std" if role == "qproposer"
+                    and getattr(self, "qprop_adv_norm", "batch_std") == "batch_std"
+                    else "group_std"
+                )
+                if writer_norm != "group_std":
+                    norm_adv_by_std_in_grpo = False
+                gen_batch = compute_advantage(
+                    gen_batch,
+                    adv_estimator=adv_estimator,
+                    gamma=self.config.algorithm.gamma,
+                    lam=self.config.algorithm.lam,
+                    num_repeat=num_repeat,
+                    norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                    config=self.config.algorithm,
+                )
+                if role == "writer":
+                    # 2026-10-13: robust batch std (winsorized) + clip for every
+                    # writer norm; the per-row scalar is the masked token mean of
+                    # the outcome advantage (robust_writer_advantages).
+                    adv = gen_batch.batch["advantages"]
+                    mask = gen_batch.batch["response_mask"].to(adv.dtype)
+                    rows = (adv * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
+                    scaled, adv_norm_metrics = robust_writer_advantages(
+                        rows.tolist(),
+                        norm=writer_norm,
+                        clip=float(getattr(self, "writer_adv_clip", 5.0)),
+                    )
+                    gen_batch.batch["advantages"] = (
+                        torch.tensor(scaled, dtype=adv.dtype, device=adv.device)
+                        .unsqueeze(-1) * mask
+                    )
+                    metrics.update(adv_norm_metrics)
+                    if writer_norm == "batch_std":
+                        metrics[f"{role}/advantage_batch_std"] = float(
+                            adv_norm_metrics["memsp/writer_credit/scale_robust"]
+                        )
+                elif role == "qproposer" and proposer_slots_span_rows(gen_batch):
+                    # 2026-10-16: a list multi-hop slot is two rows (draft + composed question); its
+                    # group mean, batch std and loss weight count the SLOT once (proposer_slot_advantages).
+                    if writer_norm != "batch_std":
+                        raise ValueError(
+                            "proposer slots spanning several rows need memsp.m7.adv_norm=batch_std"
+                        )
+                    slot_metrics = apply_proposer_slot_advantages(gen_batch)
+                    metrics[f"{role}/advantage_batch_std"] = slot_metrics["advantage_batch_std"]
+                    metrics[f"{role}/slots"] = slot_metrics["slots"]
+                    metrics[f"{role}/multi_row_slots"] = slot_metrics["multi_row_slots"]
+                    metrics[f"{role}/rows_per_slot"] = slot_metrics["rows_per_slot"]
+                elif writer_norm == "batch_std":
+                    gen_batch.batch["advantages"], writer_scale = (
+                        scale_advantages_by_batch_std(
+                            gen_batch.batch["advantages"],
+                            gen_batch.batch["response_mask"],
+                        )
+                    )
+                    metrics[f"{role}/advantage_batch_std"] = writer_scale
             response_mask = gen_batch.batch["response_mask"].bool()
             advantage = gen_batch.batch["advantages"]
             nonzero_rows = ((advantage.abs() * response_mask).sum(-1) > 0)
@@ -1720,13 +2042,26 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     solver_metrics_by_qtype(qtypes, nonzero_list, reward_sums)
                 )
 
-        if self.use_critic:
+        if standard_role_critic:
             with marked_timer(f"{role}_update_critic", timing_raw, color="pink"):
                 critic_output = self.critic_wg.update_critic(gen_batch)
             critic_metrics = reduce_metrics(critic_output.meta_info["metrics"])
             metrics.update({f"{role}_critic_{k}": v for k, v in critic_metrics.items()})
 
-        if self.config.trainer.critic_warmup <= self.global_steps:
+        writer_critic_warming = bool(
+            writer_actor_critic
+            and not getattr(self, "writer_critic_shadow", False)
+            and self.global_steps
+            <= int(getattr(self, "writer_critic_warmup_steps", 0))
+        )
+        if writer_actor_critic:
+            metrics["critic/writer_actor_update_skipped_for_warmup"] = float(
+                writer_critic_warming
+            )
+        if (
+            self.config.trainer.critic_warmup <= self.global_steps
+            and not writer_critic_warming
+        ):
             with marked_timer(f"{role}_update_actor", timing_raw, color="red"):
                 gen_batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                 gen_batch.meta_info["full_role_batch_update"] = bool(
@@ -1739,14 +2074,48 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     getattr(self, "role_optimizer_steps", 1),
                     role,
                 )
+                # 2026-10-15: both probes are diagnostics on a cadence
+                # (memsp.diagnostics_every); off-cadence steps send the flags
+                # off, so the worker runs no extra pass and logs no metric.
+                diagnostics_due = self._diagnostics_due()
                 gen_batch.meta_info["gradient_alignment_probe"] = bool(
                     getattr(self, "gradient_alignment_probe", False)
-                )
+                ) and diagnostics_due
                 gen_batch.meta_info["gradient_alignment_samples"] = int(
                     getattr(self, "gradient_alignment_samples", 8192)
                 )
+                # 2026-10-11: recompute log-probs on a few of the role's rows after
+                # its update (actor/post_update_*): the real behavior-policy distance
+                gen_batch.meta_info["post_update_probe_rows"] = (
+                    int(getattr(self, "post_update_probe_rows", 0) or 0)
+                    if diagnostics_due else 0
+                )
                 actor_output = self.actor_rollout_wg.update_actor(gen_batch)
+            # 2026-10-10: the role's first micro-batch is computed before any of its own
+            # optimizer steps, so its KL/clip measure only the drift inherited from the
+            # roles (and momentum) that updated before it. Read it BEFORE reduce_metrics,
+            # which replaces every list with its mean in place (ms16 v24 logged the mean as
+            # "_first"). The worker returns arrays as well as lists.
+            first_values = {}
+            # actor/pg_loss on the first micro-batch = -mean(A * ratio) before the role's
+            # own steps: with centred advantages, > 0 means the roles that updated
+            # before it moved the policy AGAINST this role's advantages (2026-10-11:
+            # writer-solver gradient cosines -0.2..-0.6 in 5 of q1's 10 steps).
+            for _key in ("actor/ppo_kl", "actor/pg_clipfrac", "actor/pg_loss"):
+                _values = actor_output.meta_info["metrics"].get(_key)
+                try:
+                    _flat = np.asarray(_values, dtype=float).ravel() if _values is not None else None
+                except (TypeError, ValueError):
+                    _flat = None
+                if _flat is not None and _flat.size:
+                    first_values[f"{_key}_first"] = float(_flat[0])
+                    # 2026-10-11: the last micro-batch comes after the role's own
+                    # optimizer steps, so last - first is the role's own movement
+                    # (the mean mixes it with drift inherited from the roles that
+                    # updated before it and with recompute noise).
+                    first_values[f"{_key}_last"] = float(_flat[-1])
             actor_metrics = reduce_metrics(actor_output.meta_info["metrics"])
+            actor_metrics.update(first_values)
             metrics.update({f"{role}_actor_{k}": v for k, v in actor_metrics.items()})
 
         scores = gen_batch.batch["token_level_scores"].sum(-1).cpu().tolist()
@@ -1800,7 +2169,12 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         except Exception as e:
             logger.warning(f"Failed to dump {role} trajectories for step {step}: {e}")
 
-    def _prepare_solving_batch_from_data(self, solving_data: List[Dict]) -> DataProto:
+    def _prepare_solving_batch_from_data(
+        self, solving_data: List[Dict], max_prompt_length: Optional[int] = None
+    ) -> DataProto:
+        """``max_prompt_length`` overrides ``data.max_prompt_length`` for one
+        batch (the writer critic's privileged prompt); truncation stays
+        ``data.truncation`` (``error``), so an overlong row still fails loudly."""
         assert solving_data is not None, "No solving data available"
 
         import datasets
@@ -1832,7 +2206,11 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         temp_dataset.prompt_key = temp_config.get("prompt_key", "prompt")
         temp_dataset.image_key = temp_config.get("image_key", "images")
         temp_dataset.video_key = temp_config.get("video_key", "videos")
-        temp_dataset.max_prompt_length = temp_config.get("max_prompt_length", 1024)
+        temp_dataset.max_prompt_length = (
+            int(max_prompt_length)
+            if max_prompt_length is not None
+            else temp_config.get("max_prompt_length", 1024)
+        )
         temp_dataset.return_raw_chat = temp_config.get("return_raw_chat", False)
         temp_dataset.return_full_prompt = temp_config.get("return_full_prompt", False)
         temp_dataset.truncation = temp_config.get("truncation", "error")

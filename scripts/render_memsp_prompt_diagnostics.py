@@ -11,8 +11,8 @@ from quarl.memsp.multihop_search_proposer import build_multihop_search_row
 from quarl.memsp.stage2_prompts import (
     WRITER_OPS_SYSTEM,
     WRITER_STATIC_RULES,
-    WRITER_TASK_TEMPLATE,
     writer_ops_messages,
+    writer_task_prompt,
     writer_output_contract_text,
     writer_update_guidance_text,
 )
@@ -67,7 +67,7 @@ def main() -> None:
         output_contract=writer_output_contract_text(),
         update_guidance=writer_update_guidance_text(),
     )
-    writer_task = WRITER_TASK_TEMPLATE.format(
+    writer_task = writer_task_prompt(
         bank_tokens=40,
         budget=512,
         bank_entries=2,

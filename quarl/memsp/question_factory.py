@@ -17,8 +17,8 @@ QTYPES = ("single_hop", "multi_hop", "temporal", "retention")
 
 # An event-time expression a speaker states about something that happened, as
 # opposed to the session's own recording timestamp. These are exactly the spans
-# LoCoMo's own temporal answers are derived from: "I went to a LGBTQ support
-# group yesterday" recorded 8 May 2023 becomes the gold "7 May 2023". They occur
+# LoCoMo's own temporal answers are derived from: "I went to the pottery fair
+# yesterday" recorded on day D becomes the gold "the day before D". They occur
 # in 9.4% of turns and 22.6% of three-turn windows across the corpus.
 EVENT_TIME_RE = re.compile(
     r"\b("
@@ -201,7 +201,8 @@ def render_search_result_json(
                 "id": f"m{i + 1}",
                 "fact": sp["text"],
                 "recorded_at": [sp.get("timestamp", "unknown")],
-                "history": [],
+                # 2026-10-13: no "history" list -- the live tool (memory_tool) no
+                # longer returns one; UPDATE overwrites.
             }
             if include_provenance:
                 # The composition verifier receives no proposer question,
@@ -211,14 +212,12 @@ def render_search_result_json(
                 item["source_kind"] = sp.get("source_kind", "unknown")
                 item["source_span_id"] = sp.get("span_id", "unknown")
             result.append(item)
+    # Same shape as the live search tool, which states the remaining budget
+    # and nothing else (no "answer now" instruction since 2026-10-05).
     payload = {
         "result": result,
         "search_calls_remaining": int(search_calls_remaining),
     }
-    if search_calls_remaining == 0:
-        payload["instruction"] = (
-            "answer now using the information already returned; do not search again"
-        )
     return json.dumps(payload, ensure_ascii=False)
 
 

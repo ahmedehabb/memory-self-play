@@ -48,9 +48,18 @@ def prompt_label_leaks(
     in [C7d3c_3]?" reached the solver (12 valid, 6 selected, over two runs).
     A label is an opaque handle printed only in THIS prompt, so its exact
     appearance in the question/answer is a provable interface leak, not a
-    semantic judgement. Bracketed labels always count; bare labels count only
-    when they are handle-shaped (contain ``_`` or are >=4 chars mixing letters
-    and digits), so ordinary words and short tokens cannot collide.
+    semantic judgement. Bracketed labels always count; bare labels count when
+    they are handle-shaped (contain ``_`` or mix letters and digits) and appear
+    as a whole token with the exact printed case, so ordinary words cannot
+    collide.
+
+    2026-10-18: the >=4-character floor is gone. The live search proposer
+    prints short ids ("c17" for current-session turns, "m7" for search
+    results), so "What does the photo shared in turn c13 show?" passed the
+    check: 580 such questions were accepted across the four ms23 runs (n2 s34:
+    10 of 318). In all 82,506 ms23 candidates, every whole-token occurrence of
+    a printed c/m id was a pointer at a turn ("in turn c10", "between c9 and
+    c16", "in session m101"); none was an ordinary word.
     """
     text = f"{question or ''}\n{answer or ''}"
     leaked = []
@@ -62,9 +71,7 @@ def prompt_label_leaks(
             leaked.append(label)
             continue
         handle_shaped = "_" in label or (
-            len(label) >= 4
-            and any(ch.isdigit() for ch in label)
-            and any(ch.isalpha() for ch in label)
+            any(ch.isdigit() for ch in label) and any(ch.isalpha() for ch in label)
         )
         if handle_shaped and re.search(
             rf"(?<![\w]){re.escape(label)}(?![\w])", text
@@ -72,27 +79,6 @@ def prompt_label_leaks(
             leaked.append(label)
     return sorted(set(leaked))
 
-
-def duplicate_list_items(answer: str) -> list:
-    """Items that occur more than once in a comma/semicolon-separated answer.
-
-    2026-09-29: gate A (a policy verdict) accepted multi-hop answers such as
-    `forest, mountains, forest`, `truck breakdown, truck breakdown` and
-    `painting, painting, painting` (1-3% of valid multi-hop, several reached
-    the solver) although its own template marks a repeated item Incorrect.
-    An exact repeat after normalisation is provable, not a semantic
-    judgement, so it is rejected mechanically like a prompt-label leak.
-    """
-    items = [
-        normalize_text(part) for part in re.split(r"[;,]", str(answer or ""))
-    ]
-    items = [item for item in items if item]
-    seen, repeated = set(), []
-    for item in items:
-        if item in seen and item not in repeated:
-            repeated.append(item)
-        seen.add(item)
-    return repeated
 
 PROPOSER_SYSTEM = (
     "You are the question proposer: your job is to write a single grounded question, testable "
@@ -638,8 +624,8 @@ Write a question whose answer remains correct at that final horizon.
   question.
 - A correction makes the corrected value the final current answer. An earlier value may be asked
   only as an explicitly historical statement scoped to its cited date/event.
-- The cited evidence_ids are also used to assign delayed reward to writer actions. Cite every turn
-  needed to establish the answer and its temporal scope; do not cite unrelated context.
+- Cite every turn needed to establish the answer and its temporal scope; do not cite unrelated
+  context.
 """
 
 
@@ -792,25 +778,11 @@ def assign_focus_windows(
     Every proposer slot chooses its own learning opportunity. Multi-hop must
     still freely choose one current fact and search for a related historical
     fact, but the harness no longer chooses that current fact for it. Duplicate
-    control remains downstream (temporal capacity, exact duplicate reward
-    sharing, and same-step Gate D), so diversity is not bought by constraining
+    control remains downstream (per-exam exact-duplicate rejection and
+    same-step Gate D), so diversity is not bought by constraining
     the model's content choice.
     """
     return [[] for _ in qtypes]
-
-
-def temporal_capacity(current_spans: list) -> int:
-    """How many distinct temporal questions a session can carry: its time-bearing
-    fact-bearing turns (2026-10-01). Measured over 717 sessions: median 2, 99% have
-    fewer than 6, while the quota handed each dialog ~6 temporal slots -- so 22-48%
-    of temporal candidates were same-step duplicates whatever the slots focused on.
-    Passed to allocate_stage4_qtypes as a capacity; surplus slots go to other types."""
-    from quarl.memsp.question_factory import span_has_event_time
-
-    return sum(
-        1 for sp in current_spans
-        if len(str(sp.get("text", "")).split()) >= FOCUS_MIN_WORDS and span_has_event_time(sp)
-    )
 
 
 def focus_adherence(evidence_ids: Iterable[str], focus_ids: Iterable[str]) -> Optional[bool]:
@@ -1534,6 +1506,7 @@ def parse_candidate_details(
     allowed_evidence_ids: Optional[set] = None,
     evidence_label_map: Optional[Dict[str, str]] = None,
     require_evidence: Optional[bool] = None,
+    min_evidence: Optional[int] = None,
 ) -> Tuple[Optional[str], Optional[str], list]:
     """Accept only the exact prompted JSON object; never extract or coerce it.
 
@@ -1548,7 +1521,9 @@ def parse_candidate_details(
     multi-hop only, so the offline factory's excerpt prompts (which ask for two
     fields) keep parsing unchanged; the whole-session prompts pass it
     explicitly. Multi-hop still needs two citations, everything else one --
-    see `min_evidence_ids`.
+    see `min_evidence_ids` -- unless ``min_evidence`` says otherwise (the search
+    proposer passes 1: its one-session multi-hop candidates are kept as
+    single-hop data downstream, so the parser must not discard them first).
     """
     if require_evidence is None:
         require_evidence = qtype == "multi_hop"
@@ -1563,7 +1538,8 @@ def parse_candidate_details(
         if set(obj) != {"evidence_ids", "question", "answer"}:
             return None, None, []
         raw_ids = obj.get("evidence_ids")
-        if not isinstance(raw_ids, list) or len(raw_ids) < min_evidence_ids(qtype):
+        needed = min_evidence_ids(qtype) if min_evidence is None else int(min_evidence)
+        if not isinstance(raw_ids, list) or len(raw_ids) < needed:
             return None, None, []
         if any(not isinstance(value, str) or not value.strip() for value in raw_ids):
             return None, None, []
@@ -1585,9 +1561,54 @@ def parse_candidate_details(
     if not isinstance(q, str) or not isinstance(a, str):
         return None, None, []
     q, a = q.strip(), a.strip()
-    if q and a and not answer_phrase_occurs_in_question(q, a):
+    if q and a and (not answer_phrase_occurs_in_question(q, a) or answer_is_an_offered_choice(q, a)):
         return q, a, evidence_ids
     return None, None, []
+
+
+def answer_is_an_offered_choice(question: str, answer: str) -> bool:
+    """A choice question names its answer among alternatives joined by 'or' ("Which came first, Nia's
+    move or her first marathon?" -> "her move"): naming the options is not an answer copy. v35: the
+    multi-hop task asks for this form; the copy rule rejected 105 of 234 offline proposals (bench v8
+    round 30) that the gate and the session readers had kept."""
+    normalized_question = " ".join(str(question or "").casefold().split())
+    return answer_phrase_occurs_in_question(question, answer) and bool(
+        re.search(r"(?<!\w)or(?!\w)", normalized_question)
+    )
+
+
+_CHOICE_STOP = frozenset(
+    "a an the of to in on at for and or with his her their its my your our is was were be been did do does "
+    "which what who first last came come before after".split()
+)
+
+
+def _choice_words(text: str) -> set:
+    words = {w for w in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(w) > 1 and w not in _CHOICE_STOP}
+    return {w[:-1] if w.endswith("s") and len(w) > 3 else w for w in words}
+
+
+def choice_option_count(question: str, answer: str) -> int:
+    """Options of a choice question whose gold is one of them, else 0.
+
+    2026-10-10: the solver answers a two-option question ("Which came first,
+    Joan's trip to Japan or her first marathon?") right half the time by
+    guessing, and the proposer's 4s(1-s) peaks exactly there; its difficulty is
+    chance-corrected with this count. The options are what follows the first
+    comma when there is one, else the whole question, split on commas and "or".
+    The gold paraphrases its option ("her trip to Japan"), so it counts as
+    chosen when most of its content words belong to one option.
+    """
+    text = str(question or "").strip().rstrip("?").strip()
+    tail = text.split(",", 1)[1] if "," in text else text
+    if not re.search(r"(?<!\w)or(?!\w)", tail, re.I):
+        return 0
+    options = [part for part in re.split(r",\s*(?:or\s+)?|\s+or\s+", tail, flags=re.I) if part.strip()]
+    gold = _choice_words(answer)
+    if len(options) < 2 or not gold:
+        return 0
+    best = max(len(gold & _choice_words(option)) / len(gold) for option in options)
+    return len(options) if best >= 0.5 else 0
 
 
 def answer_phrase_occurs_in_question(question: str, answer: str) -> bool:
@@ -1702,11 +1723,6 @@ def gate_candidate(
     if leaked_labels:
         rec["reject_stage"] = "format_label_leak"
         rec["leaked_labels"] = leaked_labels
-        return rec
-    repeated_items = duplicate_list_items(a)
-    if repeated_items:
-        rec["reject_stage"] = "format_duplicate_item"
-        rec["duplicate_items"] = repeated_items
         return rec
 
     # precomputed_gate_a (2026-08-04): an empirical alternative to the LLM-judge

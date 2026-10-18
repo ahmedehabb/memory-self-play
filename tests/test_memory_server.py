@@ -237,32 +237,101 @@ def test_dense_encoder_cls_pooling_uses_first_token():
 
 
 def test_budget_enforced(client):
+    # 2026-10-12: an ADD that does not fit the budget is not applied (reported, never truncated)
     long_entry = " ".join(["tok"] * 600)  # 600 whitespace tokens > default 512
     r = client.post("/write", json={"episode_id": "e1", "entries": [long_entry]}).json()
-    assert r["ok"] is False and "budget" in r["error"]
-    # rejected write must leave the store untouched
+    assert r["ok"] is True and r["results"] == []
+    assert r["not_applied"] == [{"index": 0, "op": "add", "reason": "budget", "tokens": 600}]
     d = client.post("/dump", json={"episode_id": "e1"}).json()
     assert d["entries"] == []
 
 
-def test_budget_partial_batch_atomic(client):
+def test_budget_applies_operations_in_order_until_the_memory_is_full(client):
     # Distinct vocabulary in each entry is deliberate: identical repeated-word
     # filler (e.g. two entries of just "tok") would trigger the near-duplicate
     # gate (Jaccard 1.0 on a one-word token set) before the budget check ever
     # runs, testing the wrong mechanism.
     ok_entry = " ".join(["alpha"] * 400)
     over_entry = " ".join(["zeta"] * 200)
-    r = client.post("/write", json={"episode_id": "e2", "entries": [ok_entry, over_entry]}).json()
-    assert r["ok"] is False
-    assert client.post("/dump", json={"episode_id": "e2"}).json()["entries"] == []
+    small_entry = "beta gamma"
+    r = client.post("/write", json={"episode_id": "e2", "entries": [ok_entry, over_entry, small_entry]}).json()
+    # the first fits; the second does not, and the later ADD is not applied either
+    assert r["ok"] is True and [x["id"] for x in r["results"]] == ["m1"]
+    assert [(x["index"], x["reason"], x["tokens"]) for x in r["not_applied"]] == [
+        (1, "budget", 200), (2, "budget", 2),
+    ]
+    assert r["total_tokens"] == 400
+    entries = client.post("/dump", json={"episode_id": "e2"}).json()["entries"]
+    assert [e["id"] for e in entries] == ["m1"]
+    # a delete always applies and frees the space for what follows it
+    r = client.post("/write", json={"episode_id": "e2", "entries": [
+        {"op": "delete", "id": "m1"}, over_entry,
+    ]}).json()
+    assert r["not_applied"] == [] and r["total_tokens"] == 200 and r["freed_tokens"] == 400
 
 
-def test_rejected_batch_does_not_consume_add_ids(client):
+def test_update_overwrites_the_charged_text_and_the_local_apply_agrees(client):
+    """2026-10-13: UPDATE overwrites. The old text stays on the entry as provenance
+    (``history``) but is neither charged nor rendered: a lengthening UPDATE costs only
+    the difference, a shortening one always applies and frees tokens, and search results
+    carry no earlier version. ``apply_ops_locally`` gives the same numbers."""
+    from quarl.memsp.stage2_prompts import charged_text, normalize_entry, solver_view
+
+    long_text = " ".join(f"w{i}" for i in range(10))       # 10 tokens
+    too_long = " ".join(f"v{i}" for i in range(13))        # 13 tokens: +3 over a 12 budget
+    short = "cat dog bird"                                  # 3 tokens: frees 7
+    filler = " ".join(f"n{i}" for i in range(9))           # 9 tokens: fits only after the shortening
+    r = client.post("/write", json={"episode_id": "ow", "budget_tokens": 12, "entries": [long_text]}).json()
+    assert r["ok"] and r["total_tokens"] == 10
+    r = client.post("/write", json={"episode_id": "ow", "entries": [
+        {"op": "update", "id": "m1", "text": too_long},
+    ]}).json()
+    assert r["results"] == [] and r["not_applied"] == [
+        {"index": 0, "op": "update", "id": "m1", "reason": "budget", "tokens": 3},
+    ]
+    r = client.post("/write", json={"episode_id": "ow", "entries": [
+        {"op": "update", "id": "m1", "text": short}, filler,
+    ]}).json()
+    assert r["results"] == [{"op": "update", "id": "m1"}, {"op": "add", "id": "m2"}]
+    assert r["freed_tokens"] == 7 and r["total_tokens"] == 12
+    dump = client.post("/dump", json={"episode_id": "ow"}).json()
+    assert dump["total_tokens"] == 12                      # the superseded text is not charged
+    m1 = next(e for e in dump["entries"] if e["id"] == "m1")
+    assert [h["fact"] for h in m1["history"]] == [long_text]   # ... but kept as provenance
+    assert memory_server.solver_view(m1) == "CURRENT: cat dog bird"
+    client.post("/commit", json={"episode_id": "ow"})
+    hits = client.post("/search", json={"episode_id": "ow", "queries": ["cat dog"], "topk": 5}).json()["result"][0]
+    assert [h["id"] for h in hits] == ["m1"]
+    assert "history" not in hits[0] and "SUPERSEDED" not in hits[0]["text"] and "w0" not in hits[0]["text"]
+
+    # the python-side store: same charge, same growth, same freed tokens
+    entries = [normalize_entry({"id": "m1", "fact": long_text})]
+    _bank, _next, stats = apply_ops_locally(entries, [{"op": "update", "id": "m1", "fact": too_long}], 12, 1, count_tokens=lambda text: len(text.split()))
+    assert stats["skipped_budget"] == 1 and stats["op_results"][0]["tokens"] == 3
+    bank, next_id, stats = apply_ops_locally(
+        entries, [{"op": "update", "id": "m1", "fact": short}, {"op": "add", "fact": filler}], 12, 1, count_tokens=lambda text: len(text.split()),
+    )
+    assert stats["applied"] == 2 and stats["freed_tokens"] == 7 and next_id == 2
+    assert sum(len(charged_text(e).split()) for e in bank) == 12
+    assert [h["fact"] for h in bank[0]["history"]] == [long_text]
+    assert solver_view(bank[0]) == "CURRENT: cat dog bird"
+
+
+def test_reconstruction_writes_stay_all_or_nothing(client):
+    # a cached memory must never be seeded partially
+    r = client.post("/write", json={"episode_id": "e2r", "reconstruction_write": True, "entries": [
+        " ".join(["alpha"] * 400), " ".join(["zeta"] * 200),
+    ]}).json()
+    assert r["ok"] is False and "budget" in r["error"] and r["would_be_tokens"] == 600
+    assert client.post("/dump", json={"episode_id": "e2r"}).json()["entries"] == []
+
+
+def test_an_unapplied_add_does_not_consume_an_id(client):
     oversized = " ".join(["tok"] * 600)
-    rejected = client.post("/write", json={
-        "episode_id": "id-rollback", "entries": ["temporary", oversized],
+    first = client.post("/write", json={
+        "episode_id": "id-rollback", "entries": [oversized, "temporary"],
     }).json()
-    assert rejected["ok"] is False
+    assert first["ok"] is True and first["results"] == [] and len(first["not_applied"]) == 2
     accepted = client.post("/write", json={
         "episode_id": "id-rollback", "entries": ["permanent"],
     }).json()
@@ -883,9 +952,9 @@ def test_correction_is_an_ordinary_update_with_superseded_history(client):
 
 def test_per_episode_budget_override(client):
     r = client.post("/write", json={"episode_id": "e5", "budget_tokens": 5, "entries": ["one two three four five six"]}).json()
-    assert r["ok"] is False
+    assert r["ok"] is True and r["results"] == [] and r["not_applied"][0]["reason"] == "budget"
     r = client.post("/write", json={"episode_id": "e5", "entries": ["one two three"]}).json()
-    assert r["ok"] is True and r["budget_tokens"] == 5
+    assert r["ok"] is True and r["budget_tokens"] == 5 and r["not_applied"] == []
 
 
 def test_reset(client):
@@ -1120,7 +1189,7 @@ class _ChunkingFixedMaxPositionsDenseEncoder(_FixedMaxPositionsDenseEncoder):
         return [[[1.0, 0.0]] for _ in texts]
 
 
-def test_write_rejects_entry_too_large_for_dense_encoder(client, monkeypatch):
+def test_write_does_not_apply_an_entry_too_large_for_dense_encoder(client, monkeypatch):
     # Regression test: before this fix, an oversized entry was accepted at
     # write time (only the *total* store budget was checked, using the
     # trainer's Qwen tokenizer, not the dense encoder's own tokenizer/limit)
@@ -1129,14 +1198,19 @@ def test_write_rejects_entry_too_large_for_dense_encoder(client, monkeypatch):
     monkeypatch.setattr(memory_server, "_dense_encoder", _FixedMaxPositionsDenseEncoder())
     huge_entry = " ".join(["tok"] * 600)  # 600 "tokens" > the fake encoder's 512 max
     r = client.post("/write", json={
-        "episode_id": "dense-oversized", "entries": [huge_entry], "budget_tokens": 4096,
+        "episode_id": "dense-oversized", "entries": [huge_entry, "a short fact"], "budget_tokens": 4096,
     }).json()
-    assert r["ok"] is False
-    assert r["error"] == "entry too large for dense encoder"
-    # Rejected write must leave the store untouched, same guarantee as an
-    # ordinary budget rejection.
+    # 2026-10-12: only that operation is not applied; its sibling is
+    assert r["ok"] is True and [x["id"] for x in r["results"]] == ["m1"]
+    assert r["not_applied"][0]["reason"] == "entry_limit" and r["not_applied"][0]["index"] == 0
     d = client.post("/dump", json={"episode_id": "dense-oversized"}).json()
-    assert d["entries"] == []
+    assert [e["fact"] for e in d["entries"]] == ["a short fact"]
+    # seeding a cached memory with such an entry still fails as a whole
+    r = client.post("/write", json={
+        "episode_id": "dense-oversized-seed", "entries": [huge_entry], "budget_tokens": 4096,
+        "reconstruction_write": True,
+    }).json()
+    assert r["ok"] is False and r["error"] == "entry too large for dense encoder"
 
 
 def test_write_accepts_entry_within_dense_encoder_limit(client, monkeypatch):
@@ -1233,3 +1307,38 @@ def test_status_reports_budget_counter(client, monkeypatch):
     status = client.get("/status").json()
     assert status["tokenizer_enabled"] is True
     assert status["tokenizer_name"] == "tiny-test"
+
+
+def test_text_embedding_cache_embeds_identical_prefix_text_once_across_stores(monkeypatch):
+    """2026-10-14: the per-store cache re-embedded every inherited prefix entry once per
+    branch store and once per episode; a text-keyed process-wide cache embeds it once."""
+    from quarl.tool import memory_server as ms
+
+    calls = []
+
+    class FakeEncoder:
+        supports_document_chunking = False
+
+        def encode(self, texts):
+            calls.append(list(texts))
+            return [[float(len(t)), 1.0] for t in texts]
+
+    monkeypatch.setattr(ms, "_dense_encoder", FakeEncoder())
+    monkeypatch.setattr(ms, "_TEXT_EMBEDDING_CACHE", type(ms._TEXT_EMBEDDING_CACHE)())
+    monkeypatch.setattr(ms, "_text_embedding_stats", {"hits": 0, "misses": 0})
+    prefix = ["Ilse adopted a greyhound named Pip", "Tomas repaired his sailboat"]
+    branch_a, branch_b = ms.EpisodeStore(500), ms.EpisodeStore(500)
+    out_a = ms._cached_entry_embeddings(branch_a, ["m1", "m2"], prefix)
+    out_b = ms._cached_entry_embeddings(branch_b, ["m1", "m2"], prefix)
+    assert len(calls) == 1 and calls[0] == prefix, "the second store must not re-embed the shared prefix"
+    assert [c[0].tolist() for c in out_a] == [c[0].tolist() for c in out_b]
+    # a changed text in one store is embedded again, once, and the other store keeps its vector
+    ms._cached_entry_embeddings(branch_a, ["m1", "m2"], [prefix[0], "Tomas sold his sailboat"])
+    assert len(calls) == 2 and calls[1] == ["Tomas sold his sailboat"]
+    ms._cached_entry_embeddings(branch_b, ["m1", "m2"], [prefix[0], "Tomas sold his sailboat"])
+    assert len(calls) == 2, "the changed text is already in the process-wide cache"
+    assert ms._text_embedding_stats["hits"] == 3 and ms._text_embedding_stats["misses"] == 3
+    # the LRU bound holds
+    monkeypatch.setattr(ms, "_TEXT_EMBEDDING_CACHE_MAX", 2)
+    ms._cached_entry_embeddings(ms.EpisodeStore(500), ["m1", "m2", "m3"], ["a", "b", "c"])
+    assert len(ms._TEXT_EMBEDDING_CACHE) == 2

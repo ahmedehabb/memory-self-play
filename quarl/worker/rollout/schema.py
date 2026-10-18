@@ -18,6 +18,17 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
     ground_truth: Optional[dict] = None
     timing_info: Optional[Dict[str, float]] = None
     last_generation_output: Optional[Dict[str, Any]] = None
+    # 2026-10-12: writer rows carry the memory store's state (quarl.memsp.writer_env);
+    # a rejected transaction is answered with loss-masked feedback and one retry.
+    writer_env: Optional[Dict[str, Any]] = None
+    writer_env_log: Optional[list] = None
+    # 2026-10-12: per-row sampling overrides ({"temperature": t}), so rows that must be
+    # sampled differently (validation and training streams of one writer pass) share a call.
+    row_sampling: Optional[Dict[str, Any]] = None
+    # 2026-10-16: tool calls the rollout executed for this row, by tool name (calls to a
+    # tool the row does not bind are answered with an error and not counted). Metrics read
+    # this instead of re-parsing the decoded text.
+    executed_tool_calls: Optional[Dict[str, int]] = None
 
     def _update_input_ids(
         self,
@@ -165,3 +176,23 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
         # )[..., base_conv_with_gen_prompt_end_pos:]
 
         self._update_input_ids(processing_class, content_ids, attention_mask=True, loss_mask=True)
+
+    def add_environment_turn(
+        self,
+        processing_class: Union[PreTrainedTokenizer, PreTrainedTokenizerFast, ProcessorMixin],
+        content: str,
+    ) -> None:
+        """Close the open assistant turn and add ``content`` as a new user message (loss-masked).
+
+        2026-10-17 (memsp.writer_feedback_turn=new_turn): the memory store's answer to a
+        writer transaction. The next generation opens a fresh assistant turn through the
+        ordinary generation prompt (``get_generation_prompt_ids``, as after any user
+        message), so the model starts its follow-up the way the template starts every
+        reply; nothing is prefilled. The tokens equal the full rendering of the messages.
+        """
+        if not self.messages or self.messages[-1].role != "assistant":
+            raise ValueError("an environment turn follows an assistant message")
+        text = QSCT.environment_turn(content)
+        self.messages.append(Message(role="user", content=content))
+        content_ids = processing_class(text=[text], return_tensors="pt")["input_ids"]
+        self._update_input_ids(processing_class, content_ids, attention_mask=True, loss_mask=False)

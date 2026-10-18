@@ -24,10 +24,12 @@ def test_charge_counts_only_authored_text_not_metadata():
                  {"fact": "Ivo trained for a half-marathon", "status": "superseded",
                   "source_sessions": [{"session_id": "s0", "timestamp": "1 May, 2023"}]}]}
     view = solver_view(entry)
-    assert "CURRENT:" in view and "[recorded:" in view and "SUPERSEDED:" in view
+    # 2026-10-13: UPDATE overwrites -- the superseded version is provenance only
+    assert "CURRENT:" in view and "[recorded:" in view and "SUPERSEDED" not in view
+    assert "trained for" not in view
     charged = charged_text(entry)
     assert "CURRENT" not in charged and "recorded" not in charged and "SUPERSEDED" not in charged
-    assert charged == "Ivo trained for a half-marathon\nIvo ran the half-marathon last Sunday"
+    assert charged == "Ivo ran the half-marathon last Sunday"
 
 
 def test_writer_ops_reject_unknown_fields_and_server_charges_authored_text_only():

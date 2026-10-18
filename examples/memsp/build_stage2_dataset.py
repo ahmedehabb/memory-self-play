@@ -29,8 +29,12 @@ import pandas as pd
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+from quarl.memsp.memory_budget import (  # noqa: E402
+    RECIPE_BUDGET_BASE, RECIPE_BUDGET_RATIO, default_actor_tokenizer_path, load_actor_tokenizer,
+    memory_budget_tokens, token_counter,
+)
 from quarl.memsp.stage2_prompts import (  # noqa: E402
-    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE,
+    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, writer_task_prompt,
     charged_text,
     render_memory, render_sessions, retrieve_entries_multiquery, session_turn_queries,
     validate_memory_state, writer_ops_messages, writer_output_contract_text,
@@ -101,9 +105,15 @@ def main():
     p.add_argument("--sessions-parquet", default=str(REPO / "data/streams/locomo_sessions.parquet"))
     p.add_argument("--pool", default=str(REPO / "data/question_pools/stage2_session_pool.jsonl"))
     p.add_argument("--prefix-cache", default=str(REPO / "data/prefix_cache"))
-    p.add_argument("--budget-base", type=int, default=128)
-    p.add_argument("--budget-per-session", type=int, default=100)
-    p.add_argument("--budget-cap", type=int, default=4096)
+    p.add_argument("--budget-base", type=int, default=RECIPE_BUDGET_BASE)
+    p.add_argument("--budget-ratio", type=float, default=RECIPE_BUDGET_RATIO,
+                   help="budget = base + ceil(ratio x tokens of the sessions so far as the writer "
+                        "reads them), the trainer's _prefix_budget")
+    p.add_argument("--budget-per-session", type=int, default=0,
+                   help="only when --budget-ratio is 0 (legacy schedule)")
+    p.add_argument("--budget-cap", type=int, default=0, help="0 = uncapped, as in training")
+    p.add_argument("--tokenizer", default=default_actor_tokenizer_path(),
+                   help="the actor checkpoint whose tokenizer the memory store counts with")
     p.add_argument("--writer-topk", type=int, default=24)
     p.add_argument("--n-new", type=int, default=2, help="minimum new-session questions required for an episode to be included")
     p.add_argument("--n-retention", type=int, default=2, help="minimum retention questions required for an episode to be included")
@@ -130,6 +140,7 @@ def main():
     args = p.parse_args()
 
     rng = random.Random(args.seed)
+    count_tokens = token_counter(load_actor_tokenizer(args.tokenizer))
 
     # per-(stream, session) question pool
     pool = {}
@@ -175,7 +186,6 @@ def main():
         # the cache mandatory only for the legacy stored-probe mode.
         cache = json.load(open(cache_file)) if cache_file.exists() else {}
         snapshots = {int(k): v for k, v in cache.get("snapshots", {}).items()}
-        cached_stats = {int(k): v for k, v in cache.get("session_stats", {}).items()}
         grp = grp.sort_values("session_idx")
         sessions = {int(r.session_idx): json.loads(r.sessions)[0] for r in grp.itertuples()}
         n = max(sessions) + 1
@@ -209,32 +219,29 @@ def main():
             # prompt or the allocator metadata.  The old max-only scan could
             # silently accept duplicate IDs and malformed spellings.
             _, next_id_start = validate_memory_state(mk)
-            # per-episode budget: constant per-session compression pressure
-            last_new = k + j - 1
-            if last_new in cached_stats:
-                memory_target_tokens = int(cached_stats[last_new]["budget_tokens"])
-                budget_words = int(cached_stats[last_new].get(
-                    "capacity_tokens", memory_target_tokens
-                ))
-            else:
-                scheduled = args.budget_base + args.budget_per_session * (k + j)
-                budget_words = min(args.budget_cap, scheduled) if args.budget_cap > 0 else scheduled
-                memory_target_tokens = budget_words
+            # 2026-10-16 (memory store audit): the trainer's budget for this write
+            # (memory_budget_tokens over the sessions so far, the written ones included)
+            # and the bank status counted with the actor tokenizer, so the rows a
+            # standalone tool replays (diagnose_writer_outputs) state the numbers the
+            # store enforces. Was base + 100 x (k + j) capped at 4096 and word counts.
+            ordered_sessions = [sessions[i] for i in sorted(sessions)]
+            memory_target_tokens = memory_budget_tokens(
+                ordered_sessions, k + j, ratio=args.budget_ratio, base=args.budget_base,
+                count_tokens=count_tokens, per_session=args.budget_per_session,
+                cap=args.budget_cap,
+            )
+            budget_words = memory_target_tokens
             new_sessions = [sessions[i] for i in new_idx]
             working = retrieve_entries_multiquery(
                 mk, session_turn_queries(new_sessions), args.writer_topk
             )
-            # No tokenizer available in this offline dataset builder; word count
-            # is an approximation consistent with the budget schedule's own
-            # naming ("budget_words") -- the trainer recomputes the real
-            # token-based bank status online at each step regardless.
-            bank_tokens_est = sum(len(charged_text(e).split()) for e in mk)
+            bank_tokens_est = sum(count_tokens(charged_text(e)) for e in mk)
             system_prompt = WRITER_OPS_SYSTEM + "\n\n" + WRITER_STATIC_RULES.format(
                 budget=memory_target_tokens,
                 output_contract=writer_output_contract_text(),
                 update_guidance=writer_update_guidance_text(),
             )
-            prompt_user = WRITER_TASK_TEMPLATE.format(
+            prompt_user = writer_task_prompt(
                 budget=memory_target_tokens,
                 bank_tokens=bank_tokens_est,
                 bank_entries=len(mk),

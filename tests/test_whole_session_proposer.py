@@ -407,23 +407,13 @@ def test_whole_session_qtypes_no_longer_includes_retention():
     assert set(WHOLE_SESSION_QTYPES) == {"single_hop", "temporal"}
 
 
-def test_temporal_capacity_caps_slots_to_time_bearing_turns():
-    from quarl.memsp.live_proposer import allocate_stage4_qtypes, temporal_capacity
-    spans = [{"span_id": f"s1:{i}", "text": t} for i, t in enumerate([
-        "Mara adopted a greyhound named Pip last Sunday after months of searching",
-        "ok", "Mara's brother moved to Oslo two weeks ago for a new job",
-        "Mara likes rye bread and swims most mornings at the harbor pool",
-    ], 1)]
-    assert temporal_capacity(spans) == 2
-    quota = {"single_hop": 0.3, "multi_hop": 0.3, "temporal": 0.3, "retention": 0.1}
+def test_temporal_slots_are_not_capped_by_a_time_word_regex():
+    """2026-10-05: every session is dated, so temporal slots follow the quota."""
+    import quarl.memsp.live_proposer as live_proposer
+    from quarl.memsp.live_proposer import allocate_stage4_qtypes
+    assert not hasattr(live_proposer, "temporal_capacity")
+    quota = {"single_hop": 0.25, "multi_hop": 0.5, "temporal": 0.25}
     sched = allocate_stage4_qtypes(
         quota, {"single_hop", "temporal", "multi_hop"}, 16, random.Random(0),
-        capacities={"temporal": max(1, temporal_capacity(spans))},
     )
-    assert sched.count("temporal") == 2 and len(sched) == 16
-    # a session with no regex-visible time keeps exactly one temporal slot
-    sched0 = allocate_stage4_qtypes(
-        quota, {"single_hop", "temporal", "multi_hop"}, 16, random.Random(0),
-        capacities={"temporal": max(1, temporal_capacity(spans[1:2] + spans[3:]))},
-    )
-    assert sched0.count("temporal") == 1
+    assert sched.count("temporal") == 4 and len(sched) == 16

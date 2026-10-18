@@ -45,6 +45,16 @@ def test_exam_schedule_has_varying_delay_and_always_terminal():
     assert all(index >= 1 for index in indices)
 
 
+def test_one_session_episode_gets_its_terminal_exam():
+    """2026-10-08: horizon 1 (one write on a seeded memory) is the ladder's bottom rung; its only
+    exam is the terminal one at checkpoint 0, whatever the intermediate-exam setting."""
+    assert exam_session_indices(1, intermediate_exams=0, seed=3) == [0]
+    assert exam_session_indices(1, intermediate_exams=2, seed=3) == [0]
+    assert exam_session_indices(0, intermediate_exams=0, seed=3) == []
+    with pytest.raises(ValueError):
+        exam_session_indices(1, intermediate_exams=-1, seed=3)
+
+
 def test_intermediate_exam_never_credits_later_writer_actions():
     question = annotate_terminal_question({
         "q": "Where did Maya live then?", "a": "Paris",
@@ -153,3 +163,25 @@ def test_invalid_and_rejected_writer_actions_override_terminal_success():
     assert rewards == [[-1.0, -.75]]
     assert components[0][0]["reason"] == "invalid_contract_override"
     assert components[0][1]["reason"] == "transaction_rejected_override"
+
+
+
+def test_writer_scored_over_the_questions_on_which_branches_differ():
+    """2026-10-10: a question every branch scores the same moves no branch relative to another; with
+    informative_only it no longer shrinks the real differences. None differs -> all questions (today)."""
+    qs = [{"q": f"q{i}", "qtype": "single_hop", "evidence_ids": [f"s0:{i}"],
+           "first_evidence_session_index": 0, "evaluation_session_index": 0, "terminal_session_index": 0}
+          for i in range(3)]
+    records = [[{"n_tokens": 10, "pre_memory_n_tokens": 0, "budget": 100, "contract_valid": True}] * 2]
+    kwargs = dict(questions=qs, action_session_indices=[0], records_by_action=records,
+                  size_penalty_coefficient=0.0, invalid_penalty=-0.5, transaction_rejected_penalty=-0.5)
+    scores = [[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]]  # only q1 differs
+    old, _, _ = writer_action_terminal_rewards(terminal_scores_by_branch=scores, **kwargs)
+    new, trainable, comps = writer_action_terminal_rewards(terminal_scores_by_branch=scores, informative_only=True, **kwargs)
+    assert old[0] == pytest.approx([2 / 3, 1 / 3])  # diluted by the two identical questions
+    assert new[0] == pytest.approx([1.0, 0.0]) and all(trainable[0])
+    assert comps[0][0]["informative_questions"] == 1
+    same = [[1.0, 0.0, 1.0], [1.0, 0.0, 1.0]]
+    fallback, trainable, comps = writer_action_terminal_rewards(terminal_scores_by_branch=same, informative_only=True, **kwargs)
+    assert fallback[0] == pytest.approx([2 / 3, 2 / 3]) and all(trainable[0])
+    assert comps[0][0]["informative_questions"] is None

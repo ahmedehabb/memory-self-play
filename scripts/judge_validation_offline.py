@@ -93,7 +93,13 @@ def parse_j(text: str):
 
 def parse_strict(text: str):
     word = (text or "").strip().upper().strip(".")
-    return {"CORRECT": 1.0, "PARTIAL": 0.5, "INCORRECT": 0.0}.get(word)
+    labels = {"CORRECT": 1.0, "PARTIAL": 0.5, "INCORRECT": 0.0}
+    if word in labels:
+        return labels[word]
+    # a local judge may wrap the word (markdown, a trailing sentence): take the last label word
+    import re
+    found = re.findall(r"\b(INCORRECT|PARTIAL|CORRECT)\b", word)
+    return labels[found[-1]] if found else None
 
 
 def main() -> None:
@@ -103,11 +109,27 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--save-rows", action="store_true",
                     help="write <file>.judged.jsonl with per-row J/strict next to each input")
+    # 2026-10-15 (user rule: no automated paid judging): a local OpenAI-compatible server
+    # (SGLang serving a frozen Qwen3-32B) is the default use; the paid OpenAI API is only
+    # reachable with an explicit --allow-paid-api.
+    ap.add_argument("--base-url", default=None,
+                    help="OpenAI-compatible endpoint of a local judge server, e.g. http://cn19:30000/v1")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="completion budget; a thinking judge needs room for its reasoning (default 200/4 "
+                         "for the paid API, 4096 for a local server)")
+    ap.add_argument("--allow-paid-api", action="store_true",
+                    help="required to call the paid OpenAI API (no --base-url)")
     args = ap.parse_args()
-    load_key()
     from openai import OpenAI
 
-    client = OpenAI()
+    if args.base_url:
+        client = OpenAI(base_url=args.base_url, api_key=os.environ.get("LOCAL_JUDGE_API_KEY", "EMPTY"))
+    else:
+        if not args.allow_paid_api:
+            sys.exit("refusing to call the paid OpenAI API without --allow-paid-api (use --base-url for a local judge)")
+        load_key()
+        client = OpenAI()
+    local = bool(args.base_url)
     cache = {}
     if CACHE.exists():
         for line in CACHE.open():
@@ -123,11 +145,15 @@ def main() -> None:
         parse = parse_j if kind == "J" else parse_strict
         for attempt in range(5):
             try:
+                budget = args.max_tokens or (4096 if local else (200 if kind == "J" else 4))
                 resp = client.chat.completions.create(
-                    model=args.model, temperature=0, max_tokens=200 if kind == "J" else 4,
+                    model=args.model, temperature=0, max_tokens=budget,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                v = parse(resp.choices[0].message.content or "")
+                text = resp.choices[0].message.content or ""
+                if "</think>" in text:  # server without a reasoning parser: drop the thinking
+                    text = text.rsplit("</think>", 1)[1]
+                v = parse(text.strip())
                 if v is not None:
                     cache[k] = v
                     cache_out.write(json.dumps({"k": k, "v": v}) + "\n"); cache_out.flush()

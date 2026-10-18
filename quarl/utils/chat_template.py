@@ -228,6 +228,17 @@ class QuarkChatTemplate:
 
                         prompt += cls.search_prefix + str(search_query) + cls.search_suffix
                     # ToDO: non_search_calls not implemented
+                # 2026-10-09: an assistant turn that a new user/system turn follows is closed like
+                # Qwen3's own template does ("...<|im_end|>\n<|im_start|>user"); before, a
+                # demonstration's answer ran straight into "<|im_start|>user". Only templates with
+                # a turn terminator (qwen3_think) change; a tool observation still continues the
+                # same assistant trajectory, and the last message (the one generated) stays open.
+                if (
+                    cls.turn_end
+                    and i + 1 < len(messages)
+                    and messages[i + 1]["role"] in {"user", "system"}
+                ):
+                    prompt += cls.turn_end
 
             elif msg["role"] == "tool":
                 content = msg["content"]
@@ -263,6 +274,27 @@ class QuarkChatTemplate:
             prompt = prompt + cls.assist_prefix
 
         return prompt
+
+    @classmethod
+    def environment_turn(cls, content):
+        """The text that closes an open assistant turn and adds ``content`` as a new user message.
+
+        2026-10-17 (memsp.writer_feedback_turn=new_turn): the memory store's answer to a
+        writer transaction becomes its own input message, as Qwen3's native multi-turn tool
+        use renders a tool result (a user turn), and the follow-up is a new assistant turn.
+        Derived from ``apply_chat_template`` itself, so the incremental rollout tokens equal
+        the full rendering of [..., assistant, user]; the next assistant header is the
+        generation prompt (added by the rollout like for any user message). Every character
+        is environment text. A template without a turn terminator cannot close the turn.
+        """
+        if not cls.turn_end:
+            raise ValueError(
+                f"chat template {cls._current_template!r} does not close turns; "
+                "an environment message cannot start a new turn"
+            )
+        head = [{"role": "user", "content": ""}, {"role": "assistant", "content": ""}]
+        rendered = cls.apply_chat_template([*head, {"role": "user", "content": content}])
+        return rendered[len(cls.apply_chat_template(head)):]
 
 QuarkChatTemplate._update_class_attributes()
 

@@ -82,7 +82,9 @@ def test_bank_helpers_include_history_and_cited_spans():
         {"text": "legacy text entry", "source_span_ids": ["s3:2"]},
         "not an entry",
     ]
-    assert bank_answer_texts(entries) == ["Omar has 3 dogs", "Omar has 2 dogs", "legacy text entry"]
+    # 2026-10-13: UPDATE overwrites -- the solver never sees "Omar has 2 dogs", so it is
+    # not answer-bearing; its cited span still counts as provenance (metrics).
+    assert bank_answer_texts(entries) == ["Omar has 3 dogs", "legacy text entry"]
     assert bank_cited_span_ids(entries) == {"s2:1", "s1:4", "s3:2"}
 
 

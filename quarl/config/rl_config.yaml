@@ -11,6 +11,12 @@ reward_model:
     type: default
 
 actor_rollout_ref:
+  actor:
+    optim:
+      # 2026-10-10: beta1=0. One AdamW serves writer, proposer and solver, updated in role blocks; with
+      # beta1=0.9 ~77% of a role's gradient was applied during the other roles' steps, outside their
+      # PPO/GSPO trust regions. beta1=0 applies each gradient in its own step (same total movement).
+      betas: [0.0, 0.999]
   rollout:
     engine_kwargs:
       sglang:
@@ -118,22 +124,167 @@ memsp:
   # one-session mismatch.
   multi_session:
     enable: true
-    horizon: 0
-    episodes_per_step: 1
+    # 0 gives 0:H from empty memory; positive values give H:H+N suffixes
+    # seeded from a current-policy prefix. Assignment is round-robin over the
+    # endpoint batch and training steps, providing horizon and conversation
+    # diversity without splitting any individual causal episode.
+    horizon_lengths: [0, 2, 4, 8]
+    # Curriculum arm (2026-10-10): [[from_step, [horizons]], ...] replaces
+    # horizon_lengths from each step on; [] = no curriculum.
+    horizon_schedule: []
+    episodes_per_step: 4
+    # One randomly located delayed exam plus the terminal exam. Short
+    # two-session episodes naturally have only the terminal exam.
+    intermediate_exams_per_episode: 1
+    # Execute independent episodes in depth-wise lockstep and batch proposer,
+    # gate, writer, solver and judge work across them. This changes request
+    # grouping only; each episode retains its own causal memory state.
+    cross_episode_batching: true
+    # Independent writer branches use independent memory-server episode IDs;
+    # overlap their reset/write/commit/dump HTTP lifecycles on the CPU.
+    memory_commit_workers: 16
+    # Writer credit: question_delta (2026-10-10 default: each write gets the exam
+    # value it added to the questions it touched, measured where that value
+    # changes; quarl/memsp/multisession.py); memory_value (2026-10-11: the same
+    # measured credit for touched facts + a learned memory-value critic's
+    # one-step change V(after) - V(before) for every untouched fact; needs
+    # critic.enable=true); terminal (copy each exam score onto every causally
+    # eligible write); or the potential_delta/potential_return probe ablations.
+    # actor_critic / critic_difference / critic_td were removed 2026-10-11.
+    writer_credit: question_delta
+    # 2026-10-13: question_delta credit is the discounted return over the branch's
+    # later measured credits in write order (G_t = credit_t + gamma G_{t+1}; the
+    # last write has no future term; every term stays centred across the
+    # position's branches). Under the binding budget (0.18) a DELETE or shortening
+    # UPDATE was measured only as the value it lost now while the room it made was
+    # credited to the later writes (ms20 ac3: DELETE-containing writes centred
+    # -1.47, DELETE share 0-0.05%). 0 = per-write credit only. question_delta only.
+    writer_return_gamma: 0.5
+    # 2026-10-15: room credit. A write that frees room (applied DELETE, shortening
+    # UPDATE) also gets the measured question_delta terms of the later ops of its
+    # branch that the freed tokens enabled (counterfactual replay of the store's
+    # in-order budget rules on each write's op trace; shared by citation precision;
+    # undiscounted; centred like the rest). OFF: on ms22 m1/m2/m3 steps 10-22 it moved
+    # freeing writes' centred credit by +0.026 / +0.007 / 0 (credit std 0.50-0.57; 4 of 472 m1 signs flip)
+    # and left it negative in all three runs (offline room replay 10-15). question_delta only.
+    writer_room_credit: false
+    potential_probe_rollout_n: 2  # solver samples per probed snapshot value (= the exam's; 2026-10-12: 2, was 4)
+    # 2026-10-13 (step time): adaptive exam sampling. Each (memory, question) group first
+    # gets exam_first_samples solver answers, judged; only groups whose first answers are
+    # not unanimous (a verdict missing or the scores differ) get the remaining
+    # rollout.n - exam_first_samples in a second round. A unanimous group keeps its first
+    # samples (their mean is its writer value; the frontier filter drops it anyway).
+    # Measured on ms20: 73% of groups unanimous after two samples -> ~37% fewer exam rollouts.
+    exam_adaptive_samples: true
+    exam_first_samples: 3
+    probe_memories_per_call: 32  # 2026-10-13: snapshot memories per probe solver call (all in one call overloaded the memory server at ms20 step 8)
+    question_delta_drift_probe_fraction: 0.05  # carried values also probed to log untouched drift (metrics only)
+    # memory_value critic (quarl/memsp/writer_critic.py): value of the memory per
+    # fact (final exam score centred across the branches), every exam question at
+    # every write and at the exam memory. Own prompt limit (data.truncation=error
+    # still applies); warm-up steps apply only when the critic has authority.
+    writer_critic_max_prompt_length: 24576
+    writer_critic_warmup_steps: 2  # 2026-10-12 (user): was 3; the value loss is already small after 2 steps
+    writer_critic_shadow: true   # fit + measure the critic, train the writer on question_delta credit (writer_adv_estimator=grpo) until it beats the branch baseline
+    writer_critic_weight: 1.0    # weight of the critic term (untouched facts) next to the measured credit
+    writer_critic_include_session: true
+    writer_critic_include_answers: true
+    writer_critic_max_response_length: 8192  # 10-10: exams scale with the horizon (96 questions ~4.3k tokens); 8192 + 24576 prompt = 32768 per-GPU budget
+    # Critic data: replay of this run's recent steps' rows. The critic never
+    # trains on earlier runs' data; it starts from the base model each run.
+    writer_critic_replay_max_age_steps: 8
+    writer_critic_replay_ratio: 2.0
+    writer_critic_replay_max_rows: 384
+    # Writer credit groups: qtype pooled over the episode's exams (false) or
+    # (checkpoint, qtype) (true; 19% single-question groups in ms3).
+    credit_group_by_checkpoint: false
+    # Exam construction: share of each suffix proposer slot drawn from the
+    # sessions the episode's writer processed; whether multi-hop slots are
+    # forced to contain the checkpoint session; unseen later turns added to
+    # gate T's terminal-consistency check.
+    proposer_in_episode_min_fraction: 1.0  # 1.0: an episode examines only its own writes
+    proposer_multihop_anchor_final: false
+    terminal_gate_unseen_topk: 8
+    # Exam proposer: sessions = bounded multi-session view + gate T; search = one shown
+    # session per slot + search over every raw turn up to the checkpoint, verified by a
+    # solver with the same search access (gate V). No time/wording rules in search mode.
+    proposer_mode: sessions
+    full_prefix_from_depth: 0.0  # >0: endpoints at least this far through their conversation become full-conversation episodes; earlier ones rotate the bounded horizons
+    # 2026-10-14 (distribution audit): share of each endpoint batch moved to the last session of its conversation
+    # (k = n-1; batch positions i % round(1/fraction) == 0, 0.5 = every other row) before the horizons are assigned,
+    # so those exams are asked at the end of the conversation like every validation question (sampled endpoints
+    # gave a mean exam depth of 0.53, 6% at the end). Logged as memsp/multisession_end_anchored_episodes. 0 = off;
+    # the recipe sets 0.5.
+    end_anchor_fraction: 0.0
+    credit_grouping: fact        # 2026-10-10: one unit per (cited turns, normalized gold): repeats of a fact count once, distinct questions about one turn fully (evidence merged 178 different-answer pairs on ms15); none = per question; qtype = per type
+    search_proposer_gates: correctness  # 2026-10-05: outcome = gate V only (solver searching the raw conversation reaches the answer); full = gate A + MH + V; 2026-10-10 correctness = gate C (correct from what the proposer saw) for correctness_gate_qtypes, gate V only for gate_v_qtypes
+    gate_v_samples: 0            # 0 = memsp.m7.verification_rollout_n
+    gate_v_rule: mean_half       # correct_majority = pass on a CORRECT majority, fail on none, split = inconclusive
+    gate_adjudication_qtypes: [multi_hop]  # v29: kinds whose gate-V fails/splits the policy adjudicates; 2026-10-12 multi-hop (user: a list gold fails gate V when the reader over- or under-lists under the strict judge)
+    gate_adjudication_votes: 3    # majority of A/SAME votes accepts
+    correctness_gate_qtypes: [single_hop, temporal, multi_hop]  # 2026-10-10 gate C kinds (search_proposer_gates=correctness): is the answer correct, judged from the turns the proposer saw
+    gate_v_qtypes: [multi_hop]    # correctness mode: kinds that still go through gate V first (the one-session check builds on it)
+    writer_informative_questions: true  # 2026-10-10: score writer branches over the questions on which they differ (none differ -> all)
+    writer_invalid_no_credit: true  # 2026-10-10: invalid/rejected writes get their action's valid-branch mean (zero own advantage)
+    correctness_gate_votes: 1     # majority of parsed CORRECT/WRONG votes; none parsed = inconclusive
+    uniqueness_gate_qtypes: [single_hop, temporal, multi_hop]  # 2026-10-13 gate U, after gate C: the policy WITH the raw-conversation search checks the question has exactly one right answer in the whole conversation (gate C sees only the shown session + cited turns; 20% of hand-checked accepted questions were ambiguous, paid more by 4s(1-s)); [] disables
+    uniqueness_gate_votes: 1      # majority of parsed UNIQUE/AMBIGUOUS votes; none parsed = inconclusive (kept, no proposer credit)
+    multihop_one_session_check: true  # v31; per hop 2026-10-12 (user: a hop is a span): one reader per cited turn (its session without the other cited turns); one answers -> single-hop data, no multi-hop credit
+    one_hop_relabel_min_correct: 2  # 2026-10-13: a hop "answers" only when >= this many of its 3 readers are CORRECT (one guess of 3 relabelled 17% of ms20's exam); a CHOICE question one hop answers is rejected (gate_MH1H_choice_one_hop), never single-hop data
+    # 2026-10-13 seeded multi-hop generalization (MXS; quarl/memsp/search_proposer.py SEED_PROPOSER_SYSTEM,
+    # design deep_dive_20261012/multihop_distractor_design.md section 2). OFF until the offline bench passes
+    # (outputs/hourly_monitor/qgen_bench_v9/run_mxs_bench.py: >= 12% real & right per slot, >= 60% list/count/
+    # change, conjunctions <= 10%). On: the single-hop/temporal slots run first; each multi-hop slot is then shown
+    # proposer_multihop_seeds_per_slot of the exam's accepted facts and asks the question one of them answers only
+    # in part (every instance, how many, what changed), searching the raw store; same gates, rewards and quota.
+    proposer_multihop_seeded: false
+    proposer_multihop_seeds_per_slot: 3
+    # 2026-10-15 list multi-hop share (ledger 113/114; quarl/memsp/aggregate_proposer.py MXE2): this fraction of
+    # each exam's multi-hop slots drafts "all the things of one kind in one person's life" from the shown session,
+    # the environment searches the raw store with the draft question and a second proposer call composes the list
+    # from the matching turns (input side only); the rest keep the order task. Slot counts and quota unchanged.
+    # List candidates pass the multi-hop gates + item support v2 + completeness (quarl/memsp/list_item_gate.py,
+    # multihop_list_gate_votes each). Code default 0.0 (order task only); the recipe sets 0.5.
+    multihop_list_share: 0.0
+    multihop_list_gate_votes: 3
     # Complete raw sessions per proposer slot. Full LoCoMo histories reach
     # ~23k-47k tokens before instructions, so the proposer receives several
     # complete sessions with no exact fact/span assignment, never a silently
     # truncated pseudo-full history.
     proposer_context_sessions: 4
+    # 2026-10-08: exam density per WRITTEN session (search proposer). Slots per exam =
+    # max(memsp.m7.n_candidates, k * sessions the episode's writer wrote up to the exam),
+    # rounded up to a multiple of 8, capped at proposer_max_slots. 0 = fixed n_candidates
+    # (16 slots over up to 9 writes gave <1 valid question per written session; single-
+    # session training had 16 per session). The run recipe (examples/memsp/train_s4_scratch.sh)
+    # sets k = 8; this file keeps the unit-test default.
+    proposer_slots_per_written_session: 8  # 2026-10-10 default (was 0 = fixed exam; run b left up to 81% of writes untested); episodes are bounded to proposer_max_slots // this many writes
+    proposer_max_slots: 192  # 2026-10-12: episodes up to 24 writes (validation-sized memories)
+    # Generate-to-VALID quota. Candidate slots are attempts, not data: rejected
+    # questions cannot supervise the writer or solver. When enabled, an exam
+    # keeps sampling (with a bounded number of refill rounds) until it has this
+    # many gate-passing, role-eligible questions. The per-type floor prevents a
+    # high-pass-rate type from hiding collapse of a harder type. All limits are
+    # per exam; zero valid_questions_per_written_session disables refilling and
+    # exactly preserves the one-pass behavior above.
+    valid_questions_per_written_session: 0.0
+    valid_questions_min: 0
+    valid_questions_max: 0       # 0 = no separate cap
+    valid_questions_min_per_type: 0
+    proposer_max_refill_rounds: 0
+    proposer_refill_oversample: 2.0
+    proposer_refill_max_slots: 64  # maximum ADDITIONAL attempts per exam
   memory_budget_tokens: 512       # B; sweep {256, 512, 1024}
   # Training-only answer reward. `exact_match` is standard normalized EM and
   # is an explicit sparse-reward ablation; neither option changes canonical
   # validation token-F1 or the token-F1 gate comparator.
   answer_reward_metric: token_f1  # token_f1 | exact_match | llm_judge (OPENAI_API_KEY; experiment only) | self_judge (policy grades its own answer; solver train reward only)
   answer_reward_f1_blend: 0.0  # llm_judge/self_judge only: reward = (1-w)*judge + w*token_f1 (2026-09-30)
+  answer_reward_judge_gated_f1: false  # 2026-10-12 arm: judged-correct answers worth their token F1 (filter/proposer stay on the verdict)
   self_judge_votes: 1  # self_judge only: sampled verdicts averaged per answer (2026-09-30)
+  self_judge_batch_size: 1024  # 2026-10-12: grading prompts per generation call (was the gate bound, 64-256: 8 calls per exam)
   self_judge_partial_score: 0.5  # self_judge only: reward of a PARTIAL verdict (CORRECT 1, INCORRECT 0)
-  writer_grounding_self_judge: false  # writer sufficiency probe graded by the policy judge instead of token F1 (2026-09-30)
+  writer_grounding_self_judge: null  # null = follow answer_reward_metric (self-judged grounding under self_judge); true/false force it
   # Independent scopes: ladder training may stop after session N while
   # validation rebuilds the complete conversation. Null means no cutoff.
   training_session_cutoff: null
@@ -146,7 +297,7 @@ memsp:
   # which is why writer_adv_estimator is an explicit GRPO/REINFORCE++ ablation.
   # General compactness objective: one complete budget of net growth costs
   # 0.1 reward, a meaningful scale beside solver/grounded delta-F1.
-  mu_size_penalty: 0.1
+  mu_size_penalty: 0.0  # 2026-10-05: no size penalty (it never bound; the budget is the environment limit)
   # 2026-09-08: was -1.0, contradicting this file's own applied fix for the
   # identical antipattern on the proposer (ANTIPATTERNS.md #3/#4: a small
   # consistent penalty/reward mismatch dominates a large noisy one after GRPO
@@ -164,6 +315,8 @@ memsp:
   # -0.15, since writer_quality_penalty_cap=0.1) without being a multiple
   # large enough to swamp the content signal within a group.
   writer_invalid_penalty: -0.5   # invalid writer contracts cannot inherit reward from cached old memory
+  writer_invalid_override: false  # 2026-10-05: no fixed penalty in multi-session credit; a failed transaction applies nothing and the exams see it
+  writer_working_set: full        # 2026-10-05: the writer sees its whole memory when the prompt fits (retrieved = top-k related entries only)
   # A valid-looking transaction can still be atomically rejected by the exact
   # budget/entry limits shown in the prompt. It applies zero operations and must
   # not look like a neutral deliberate no-op to PPO. Same -0.5 fix as
@@ -175,9 +328,12 @@ memsp:
   trainable_max_new_tokens: 0
   # Writer JSON is much larger than a solver answer/proposer object. Live w8
   # showed 60--67% invalid_json because the closing brace was truncated at the
-  # shared 4096-token cap. Zero inherits rollout response_length; production
-  # launchers reserve 6144 for writer while keeping other roles at 4096.
+  # shared 4096-token cap. Zero inherits rollout response_length; the current
+  # multisession recipe reserves 12288 for writer while keeping
+  # the ordinary trainable-role cap at 4096.
   writer_max_new_tokens: 0
+  writer_feedback_retries: 1  # 2026-10-12: the store applies a write operation by operation; what it did not apply is answered as loss-masked feedback and the writer sends a follow-up in the same response (0 = no answer; the store rule is the same)
+  writer_feedback_turn: inline  # 2026-10-17: inline = the store's answer is inserted in the open assistant turn and the follow-up continues it; new_turn = the turn ends, the answer is a new loss-masked user message and the follow-up a new assistant turn (quarl/memsp/writer_env.py)
   # Train-time writer sampling is independent from question-proposer sampling.
   # Null preserves the historical fallback to self_play.proposer.temperature;
   # launchers can lower only the writer temperature when exact JSON is the
@@ -191,9 +347,17 @@ memsp:
   # valid siblings are applied; the sampled response remains contract-invalid
   # and receives the existing contract consequence without a new reward term.
   writer_adv_estimator: grpo
+  # Writer advantage scale: batch_std (one std over the writer batch), group_std
+  # (GRPO per-group std; amplified near-tied suffix groups ~30x), or none.
+  writer_adv_norm: batch_std
+  # 2026-10-13: bound on every writer advantage after scaling (0 disables);
+  # batch_std takes its std from the 1st/99th-percentile winsorized batch. On
+  # ac3 one mass-delete write (question_delta sum -22.75, others within +-1)
+  # set the step's std and shrank every other write's advantage toward 0.
+  writer_adv_clip: 5.0
   # Legacy writer reward = (1-w)*post-write solver token-F1 + w*post-write
   # grounded-memory sufficiency, averaged uniformly across represented types.
-  writer_grounded_credit: 0.3
+  writer_grounded_credit: 0.0  # 2026-10-05: per-question writer score = solver answer score (the citation-matched grounding gate zeroed 8-10% of correctly answered cells)
   # Measured correction: when true, grounded sufficiency gates the full
   # answer utility, c * [w + (1-w)*F1]. This leaves every c=1 reward
   # unchanged but stops c=0 guesses/unsupported facts earning F1 credit.
@@ -207,7 +371,7 @@ memsp:
   # Memory-token usage was consistently lower, while grounding pass rate and
   # duplication did not replicate (diagnosis doc Steps 16.83/16.85). Set false
   # to reproduce pre-2026-09-07 behavior or as the control in confirmation runs.
-  writer_grounding_gated_f1: true
+  writer_grounding_gated_f1: false
   # 2026-10-01: writer_exact_duplicate_penalty, writer_quality_penalty_cap and
   # writer_bad_reference_penalty removed (hand-made reward terms; a duplicate costs
   # budget, an invented reference is charged by the proportional invalid penalty).
@@ -215,7 +379,12 @@ memsp:
   # Greedy Qwen3 thinking loops; >0 samples with actor_rollout_ref.rollout.top_p/top_k.
   validation_solver_temperature: 0.0
   validation_writer_temperature: 0.0  # 0 = greedy val writer (degenerates in thinking mode); set to writer_temperature to validate the sampled policy
+  solver_time_aid_rule: false  # 2026-10-12 A/B: parenthesised date = answer for day offsets, anchored form for weekdays/weeks
+  entry_date_view: last  # 2026-10-16: last = an entry shows the date of its last write; provenance = a rewritten entry also shows its first-recorded date (recorded_at=first, updated_at=later); last_with_first = recorded_at stays the last write plus first_recorded_at; solver-facing only; memory_server.py --entry_date_view must match
   solver_commit_rule: false  # 2026-09-29: default OFF -- no benefit after step 0 over 4 evals (nocommit arm); true = norules9 sentence
+  solver_prompt_style: full  # 2026-10-05: protocol = situation + tool/answer syntax + memory format + one interface example (no rulebook)
+  writer_prompt_style: full  # 2026-10-05: protocol = memory format + op semantics + budget + JSON contract + examples 1-4 (no content rules); 2026-10-15: budget = environment description (reader, op costs, one event per entry allowed, citations, refusal/room) + content guidance + 3 examples (consolidation, UPDATE, refusal follow-up that makes room); 2026-10-16: full_v2 = full with room-making refusal guidance + Example 10; full_v3 = full_v2 without the conversation-style rule sentences; full_v3_dated = full_v3 with dated examples; full_v3_all = full_v3_dated without "shared a photo" demonstrations (the recipe default)
+  single_hop_task: scope  # 2026-10-06: search-proposer single-hop line (scope = one thing or several from the shown session; fact = "one fact about a person")
   # 2026-09-30: writer_semantic_warning_penalty, writer_unused_add_penalty and
   # writer_consolidation_credit removed -- measured at 0 firings over 3,264
   # writer rewards (c18); the reward is grounded * (credit + (1-credit) * solver
@@ -256,15 +425,20 @@ memsp:
   # Was hardcoded to 1 until 2026-08-03, which capped a full 60-step run at 60
   # updates per role and produced the flat warm-start curves in the archived
   # ledger. Equal steps and enough steps are separate requirements.
-  role_optimizer_steps: 4
+  role_optimizer_steps: 1  # 2026-10-12 (ms18 o1): one step per role at lr 4e-6 is the default
+  post_update_probe_rows: 16  # rows/GPU recomputed after each role update: behavior-policy distance (actor/post_update_*), 0 = off
+  # 2026-10-15 (step time): the gradient-alignment and post-update probes ran for every role on every
+  # step. They run on step 1 and on steps that are a multiple of this (1 = every step); on the other steps
+  # the worker gets both flags off (no extra pass, no actor/post_update_* or gradient_cosine metrics).
+  diagnostics_every: 5
   # Explicit per-role targets. The solver gets twice the writer/proposer
   # update budget because fixed-probe/validation F1 has remained flat while
   # the other roles can overwrite the same shared policy. This is still a
   # ceiling: a retained batch that cannot form eight distinct mini-batches
   # degrades to the largest valid count rather than replaying trajectories.
-  role_optimizer_steps_writer: 4
-  role_optimizer_steps_solver: 8
-  role_optimizer_steps_qproposer: 4
+  role_optimizer_steps_writer: 1
+  role_optimizer_steps_solver: 1
+  role_optimizer_steps_qproposer: 1
   # Standing hill-climb decision (2026-09-20): do not raise writer or
   # qproposer to 8 again under the current rollout geometry. Those axes were
   # already tested and only split their relatively small retained batches into
@@ -273,7 +447,7 @@ memsp:
   # All roles share one policy, so put the solver last. This makes the policy
   # evaluated at the next rollout/validation closest to the solver objective
   # instead of allowing the final proposer update to overwrite it every step.
-  role_update_order: [writer, qproposer, solver]
+  role_update_order: [solver, qproposer, writer]  # 2026-10-10: the tightest trust region (solver GSPO) first
   rotate_role_update_order: false
   # Which solver branches reach the optimizer. `none` is the production
   # default: GRPO receives every group and centers it itself. The other modes
@@ -338,6 +512,11 @@ memsp:
   # Disabled in the reference to avoid the extra collective until an explicit
   # interference arm is launched.
   gradient_alignment_probe: false
+  # 2026-10-12: W&B/TensorBoard names put each category's headline series in its own
+  # section (val/, writer/, solver/, proposer/, critic/, train/) and diagnostics in
+  # <category>_diag/ (quarl/memsp/metric_names.py). The console log and curves.csv keep
+  # the canonical keys; <run>/dashboard_metric_names.json maps one to the other.
+  dashboard_metric_names: true
   gradient_alignment_samples: 8192
   validation_max_batches: 999     # max merged 32-question solver rounds; 999 evaluates every validation conversation fully
   # 2026-09-29: writer_native_thinking removed entirely; native thinking is always on
@@ -364,6 +543,26 @@ memsp:
   # path. Other modes isolate answerability, retrieval, and writer retention
   # during val-only inference and never alter a training trajectory.
   validation_evidence_mode: writer_search  # writer_search|writer_oracle|gold_direct|gold_session_direct|gold_memory_search|full_raw_search
+  # Budget arms: also validate at this budget ratio every N steps and at the last step (val/ref_budget/*); 0 = off.
+  validation_reference_budget_ratio: 0.0
+  validation_reference_budget_every: 10
+  # 2026-10-13 (step time): the train-side transfer monitor (valtrain/*, conv-30/43) runs on the
+  # validation steps that are a multiple of this (step 0 included); 0 = off. A pass costs a full validation.
+  validation_train_monitor_every: 10
+  # 2026-10-15: the reference-budget copies (<stream>@ref<ratio>) and the train-monitor conversations
+  # (<stream>@valtrain) run as aliased extra streams of the ONE validation writer pass and solver batch;
+  # same metric names (val/ref_budget/*, valtrain/*) and split dirs. false = three separate passes.
+  validation_merged_passes: false
+  # dtype the exported actor/huggingface weights are rewritten in after verl's fp32 hf_model save
+  # (bf16 halves the 33 GB export of an 8B model); null keeps verl's export unchanged.
+  checkpoint_hf_dtype: null
+  # 2026-10-17 (user): keep the checkpoint with the best in-loop val/question_micro_f1 (strictly higher
+  # replaces it) as ckpt/best_step_N -- a hard-linked copy of global_step_N that survives the rotation
+  # (max_actor_ckpt_to_keep) -- plus ckpt/best.json {step, f1, se, path}; no early stopping. Only steps
+  # with BOTH an in-loop validation and a complete checkpoint qualify (test_freq != save_freq: the common
+  # multiples and the last step). false here keeps the legacy full-state saves from pinning ~92 GB;
+  # the recipe (KEEP_BEST_CHECKPOINT) turns it on for its eval-only HF exports.
+  keep_best_checkpoint: false
   validation_post_retrieval_synthesis: false  # optional deterministic tool-less answer pass over evidence already retrieved
   # Optional second frozen bank; its artifacts are isolated under val_fixedmem.
   validation_secondary_fixed_memory_path: null
@@ -417,6 +616,16 @@ memsp:
     # (never a rejected transaction, never an empty memory) still gates
     # promotion now.
     contract_valid_floor: 0.7
+    install_as_sampled: true      # 2026-10-05: install seeds as the policy wrote them (no validity/rejection/empty admission)
+    # 2026-10-15: build only the prefix states the next max_age_steps batches will read. Measured on
+    # ms22 m3: every refresh rewrote all 486 states of 26 streams (chains up to 32 writes, ~20 min)
+    # while the 5 x 8 episodes of a window read 31-32 states on 20-23 streams, chains <= 22 writes.
+    # The trainer peeks the coming batches with a shadow of its own dataloader (same sampler and
+    # seed; quarl/memsp/prefix_demand.py), applies the end-anchoring and horizon rules, and writes
+    # each needed stream only up to its deepest needed position (memsp/prefix_refresh/*). A state an
+    # episode asks for that is not cached is built on the spot (on_demand_builds), never served
+    # stale or empty. Freshness is unchanged. false = the full rebuild of every stream.
+    demand_driven: true
     # Real intake measurements (locomo_sessions.parquet, policy tokenizer) show
     # the old base=1024/ratio=0.25 floor was binding almost immediately (by
     # session ~5, well before any real redundancy exists to consolidate) and
@@ -425,7 +634,15 @@ memsp:
     # budget was just too tight to hold what atomic decomposition produces.
     # mem_budget_frac correlated POSITIVELY with judge_pass_rate (fuller
     # memory -> better outcomes), so raising this is a real fix, not a stopgap.
-    budget_base: 2500              # minimum storage target; not an agent prompt limit
+    # 2026-10-13: 2500 -> 400. At ratio 0.18 the budget is max(base, 0.18 x intake
+    # tokens): a 2500 floor was flat until ~14k intake tokens (session 14-16 of a
+    # 19-25-session LoCoMo conversation), so the memory filled by session 10-13
+    # and sessions 11-16 stored almost nothing (F1 .04 on questions whose
+    # evidence is only there). 400 covers sessions 1-2 only (policy tokenizer:
+    # 0.18 x 1.4-1.8k cumulative = 253-332 tokens) and the ratio takes over
+    # from session 3 (0.18 x 2.3-3.3k = 420-585) on every conversation; no
+    # mid-conversation cliff. Pinned in tests/test_memsp_recipe_defaults.py.
+    budget_base: 150               # 2026-10-14: ADDED to ratio x intake (not a floor): a one-time allowance (~5 entries) so the first write can store; every session then adds ratio x its tokens. max(floor, ratio x intake) made a cliff at the session where the floor ran out (2,500: session 10-13; 400: sessions 2-3).
     budget_per_session: 0          # fallback only when budget_ratio is zero
     # 2026-08-31/09-01: real 20/20-completion training established 0.85 as
     # the actual peak (val F1 0.4551, best full-completion run to date;
@@ -465,8 +682,11 @@ memsp:
   writer_retrieval_dense: true
   writer_retrieval_embedding_model: BAAI/bge-small-en-v1.5
   writer_retrieval_embedding_device: cpu
+  # torch threads of that CPU encoder in the driver (Ray gives it OMP_NUM_THREADS=1;
+  # 2026-10-11: 13x slower cores on cn18 stalled the prefix refresh). Capped at half the CPUs.
+  writer_retrieval_cpu_threads: 16
   memory_server_url: http://localhost:8100
-  memory_server_timeout_s: 90.0   # trainer's own direct write/commit/reset/dump/search
+  memory_server_timeout_s: 600.0   # trainer's own direct write/commit/reset/dump/search (2026-10-13: was 90; a busy server must not kill a 10-hour run)
                                    # calls to the memory server (_mem in memsp_ray_trainer.py)
                                    # -- separate from the solver search-tool's own timeout
                                    # (examples/sglang_multiturn/config/tool_config/
@@ -476,7 +696,8 @@ memsp:
   require_memory_tokenizer: true # fail fast unless server uses the policy tokenizer
   questions_per_dialog: 16        # ceiling on post-gate, type/evidence-diverse probes;
                                    # the default proposer supply is also 16 and rejected
-                                   # slots remain empty (no refill/replacement)
+                                   # slots remain empty unless the multi-session
+                                   # accepted-question quota enables bounded refills
   solver_search_threshold_words: 0     # 0 = solver ALWAYS searches (uniform modality
                                        # across memory sizes — no in-context/search
                                        # confound along the stream's temporal axis)
@@ -538,6 +759,7 @@ memsp:
     reject_closeness_scale: 0.0   # bounded reward for near-miss gate-A/B rejects
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
                                   # memory supports an otherwise valid, slotted question
+    all_wrong_neutral: true  # 2026-10-10: a gate-accepted question every downstream solver sample fails gets no proposer gradient (14/16 such were writer/solver failures)
     writer_gap_credit_enable: false  # 2026-09-04: additive bounded writer-gap
                                   # credit (R = d + lambda*(1-z)*(1-d)), an
                                   # alternate arm to coverage_gap_enable for
@@ -634,6 +856,8 @@ memsp:
     # 2026-10-02: gates B (whole-history consistency) and C (no-memory prior)
     # deleted -- never computed since 2026-09-30; no gain as a hard gate.
     adv_estimator: reinforce_plus_plus  # SSP paper: proposer=REINFORCE, solver=GRPO
+    adv_norm: batch_std  # 2026-10-10 batch_std = group-mean centering + one batch std, never re-centered (REINFORCE++ whitening flipped rejected proposals positive)
+    choice_chance_correction: true  # 2026-10-10 proposer difficulty on choice questions uses max(0,(s-1/k)/(1-1/k))
     reward_type: intermediate_difficulty
                                   # 4*s*(1-s), peaked at s=0.5.
                                   # CHANGED 2026-08-03 from one_minus_acc (1-s).

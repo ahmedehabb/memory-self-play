@@ -498,6 +498,8 @@ def test_prefix_refresh_uses_only_normal_policy_generation():
         ),
         _review_writer_trajectories=fail_if_review_called,
     )
+    trainer._writer_messages = MemSPRayTrainer._writer_messages.__get__(trainer)
+    trainer._writer_transaction_text = MemSPRayTrainer._writer_transaction_text.__get__(trainer)
     run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
 
     snapshots, _totals, records, _stats = run(0.0, 1)[0]
@@ -551,6 +553,8 @@ def test_prefix_refresh_does_not_recover_invalid_normal_policy_generation():
         ),
         _review_writer_trajectories=fail_if_review_called,
     )
+    trainer._writer_messages = MemSPRayTrainer._writer_messages.__get__(trainer)
+    trainer._writer_transaction_text = MemSPRayTrainer._writer_transaction_text.__get__(trainer)
     run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
 
     snapshots, _totals, records, _stats = run(0.0, 1)[0]
@@ -612,6 +616,8 @@ def test_prefix_candidates_share_padded_dispatch_but_keep_independent_state():
         _prepare_solving_batch_from_data=prepare,
         _generate_role_trajectories=generate,
     )
+    trainer._writer_messages = MemSPRayTrainer._writer_messages.__get__(trainer)
+    trainer._writer_transaction_text = MemSPRayTrainer._writer_transaction_text.__get__(trainer)
     run = MemSPRayTrainer._run_prefix_refresh_candidates.__get__(trainer)
 
     candidates = run(0.7, 3)

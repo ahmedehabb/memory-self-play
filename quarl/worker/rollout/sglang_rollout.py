@@ -136,6 +136,26 @@ def restore_confirmed_matched_stop(output: dict) -> dict:
     return output
 
 
+def record_executed_tool_calls(req, tool_calls) -> None:
+    """Count the calls just executed against a tool this row binds, by tool name.
+
+    A call to a tool the row does not bind gets an error answer and is not counted.
+    """
+    counts = dict(getattr(req, "executed_tool_calls", None) or {})
+    for tool_call in tool_calls:
+        name = tool_call.function.name
+        if name in (req.tools_kwargs or {}):
+            counts[name] = counts.get(name, 0) + 1
+    req.executed_tool_calls = counts
+
+
+def executed_tool_calls_column(requests) -> np.ndarray:
+    """One {tool name: executed calls} dict per completed request (object column)."""
+    column = np.empty(len(requests), dtype=object)
+    column[:] = [dict(getattr(req, "executed_tool_calls", None) or {}) for req in requests]
+    return column
+
+
 def unpad_prompt_tensors(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -296,16 +316,45 @@ class QuarkFunctionCallParser(FunctionCallParser):
     }
 
 
+_DENSE_TOKENIZERS: Dict[str, Any] = {}
+
+
+def _dense_token_counter(path: Optional[str]):
+    """Token counter of the memory server's dense encoder (the search-index entry limit)."""
+    if not path:
+        return None
+    if path not in _DENSE_TOKENIZERS:
+        from transformers import AutoTokenizer
+
+        _DENSE_TOKENIZERS[path] = AutoTokenizer.from_pretrained(path, use_fast=True, trust_remote_code=True)
+    tokenizer = _DENSE_TOKENIZERS[path]
+    return lambda text: len(tokenizer(text, truncation=False)["input_ids"])
+
+
 class QuarkSGLangRollout(SGLangRollout):
     def generate_sequences(self, prompts: DataProto, **kwargs) -> DataProto:
-        """Forward only the trainer-selected per-role token cap to SGLang.
+        """Forward the trainer-selected per-call token cap and temperature.
 
         MemSP deliberately uses unconstrained generation for every role; a
         schema or regex must never be forwarded as a decoding grammar.
+
+        The trainer computes old log-probs at each call's own temperature
+        (writer, proposer, verification and validation differ), so sampling
+        must use that same temperature. Before 2026-10-05 only the token cap
+        was forwarded and every call sampled at the rollout-wide default
+        (1.0), so writer/proposer updates were off-policy and the 0.6
+        verification/judge/validation calls ran at 1.0.
         """
         max_new_tokens = prompts.meta_info.get("max_new_tokens")
         if max_new_tokens is not None:
             kwargs = {**kwargs, "max_new_tokens": int(max_new_tokens)}
+        temperature = prompts.meta_info.get("temperature")
+        if (
+            temperature is not None
+            and prompts.meta_info.get("do_sample", True)
+            and not prompts.meta_info.get("validate", False)
+        ):
+            kwargs = {**kwargs, "temperature": float(temperature)}
         return super().generate_sequences(prompts, **kwargs)
 
     async def _handle_engine_generate(self, generation_prompt_ids, sampling_params, image_data=None):
@@ -337,6 +386,84 @@ class QuarkSGLangRollout(SGLangRollout):
             return_logprob=False,
             image_data=image_data,
         )
+
+    def _writer_env_feedback(self, _req, content: str, sampling_params: dict):
+        """(feedback, max_new_tokens) when the store did not apply everything and a follow-up fits, else (None, 0).
+
+        The store answers at most ``writer_env["retries"]`` times per response and
+        only when the remaining response budget (the row's token cap minus every
+        token already in the response, the answer included) still holds
+        ``min_retry_tokens``. Each transaction is judged on top of the operations
+        the store applied from the response's earlier ones (``carried_ops``).
+        """
+        from quarl.memsp.writer_env import (
+            review_writer_transaction,
+            writer_feedback_text,
+            writer_feedback_turn,
+            writer_store_message,
+        )
+
+        env = _req.writer_env
+        log = _req.writer_env_log if _req.writer_env_log is not None else []
+        tokenizer = self.processing_class
+        review = review_writer_transaction(
+            content,
+            entries=env.get("entries") or [],
+            sessions=env.get("sessions") or [],
+            budget_tokens=int(env["budget_tokens"]),
+            next_id=int(env.get("next_id", 0) or 0),
+            count_tokens=lambda text: len(tokenizer.encode(text, add_special_tokens=False)),
+            entry_token_limit=env.get("entry_token_limit"),
+            count_entry_tokens=_dense_token_counter(env.get("dense_tokenizer_path")),
+            carried_ops=env.get("carried_ops") or [],
+            addressable_ids=env.get("addressable_ids"),
+        )
+        env["carried_ops"] = review["applied_ops"]
+        event = {
+            "ok": bool(review["ok"]), "applied": int(review["applied"]),
+            "not_applied": len(review["not_applied"]), "readable": bool(review["readable"]),
+            "not_applied_items": list(review.get("not_applied") or []),
+            "memory_tokens": int(review["memory_tokens"]),
+            "budget_tokens": int(review["budget_tokens"]),
+            "feedback_sent": False,
+        }
+        log.append(event)
+        _req.writer_env_log = log
+        retries_used = len(log) - 1
+        if review["ok"] or retries_used >= int(env.get("retries", 0) or 0):
+            return None, 0
+        feedback = writer_feedback_text(review)
+        # ``sampling_params['max_new_tokens']`` is replaced by the remaining
+        # allowance after the first store answer. Keep the original per-row
+        # cap separately or a second retry subtracts all previously used
+        # tokens twice.
+        if "response_token_cap" not in env:
+            env["response_token_cap"] = min(
+                int(sampling_params.get("max_new_tokens", self.config.response_length)),
+                int(self.config.response_length),
+            )
+        cap = int(env["response_token_cap"])
+        used = int(_req.input_ids.shape[-1] - _req.prompt_ids.shape[-1])
+        if writer_feedback_turn(env) == "new_turn":
+            # 2026-10-17: exactly the tokens the environment adds (the closed turn, the store's
+            # message and the next assistant header); the inline allowance below is unchanged.
+            feedback_tokens = len(tokenizer.encode(
+                QSCT.environment_turn(writer_store_message(feedback)) + QSCT.assist_prefix,
+                add_special_tokens=False,
+            ))
+            event["feedback_turn"] = "new_turn"
+        else:
+            feedback_tokens = len(tokenizer.encode(feedback, add_special_tokens=False)) + 16
+        remaining = cap - used - feedback_tokens
+        event["response_tokens_used_before_feedback"] = used
+        event["feedback_token_allowance"] = feedback_tokens
+        event["response_tokens_remaining"] = max(0, remaining)
+        if remaining < int(env.get("min_retry_tokens", 512) or 512):
+            event["no_room_for_retry"] = True
+            return None, 0
+        event["feedback_sent"] = True
+        event["feedback_text"] = feedback
+        return feedback, remaining
 
     def _init_sampling_params(self, **kwargs):
         super()._init_sampling_params(**kwargs)
@@ -465,6 +592,17 @@ class QuarkSGLangRollout(SGLangRollout):
             else:
                 _interaction_kwargs = {}
 
+            # the trainer sends the store state as its own column (extra_info is not forwarded)
+            env_column = prompts.non_tensor_batch.get("writer_env")
+            _writer_env = env_column[data_idx] if env_column is not None else None
+            if isinstance(_writer_env, str):
+                # carried as a JSON string like the writer's mk_entries (dataset-safe)
+                _writer_env = json.loads(_writer_env) if _writer_env else None
+            sampling_column = prompts.non_tensor_batch.get("row_sampling")
+            _row_sampling = sampling_column[data_idx] if sampling_column is not None else None
+            if isinstance(_row_sampling, str):
+                _row_sampling = json.loads(_row_sampling) if _row_sampling else None
+
             if _tools_kwargs:
                 ground_truth = (
                     _tools_kwargs
@@ -503,6 +641,9 @@ class QuarkSGLangRollout(SGLangRollout):
                 processing_class=self.processing_class,
                 ground_truth=ground_truth,
                 last_generation_output=None,
+                writer_env=_writer_env or None,
+                writer_env_log=[] if _writer_env else None,
+                row_sampling=_row_sampling or None,
             )
             error_message = f"""Request {req.request_id} has mismatched lengths:
             input_ids={req.input_ids.shape[-1]},
@@ -518,6 +659,26 @@ class QuarkSGLangRollout(SGLangRollout):
             req_list.append(req)
 
         return req_list
+
+    def _greedy_sampling_params(self) -> dict:
+        """Sampling parameters of a greedy request."""
+        return {
+            "n": 1,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            # Greedy decoding has no randomness to break a token-repeat loop
+            # (observed: writer validation rebuild looping inside an
+            # unclosed <think> block until the budget ran out, 0 ops emitted).
+            "repetition_penalty": 1.1,
+            "temperature": 0,
+            "top_p": 1,
+            "top_k": -1,
+            "ignore_eos": False,
+            "min_new_tokens": 0,
+            "max_new_tokens": self.config.response_length,
+            "skip_special_tokens": True,
+            "spaces_between_special_tokens": True,
+        }
 
     async def _async_rollout_a_request(
         self,
@@ -555,25 +716,7 @@ class QuarkSGLangRollout(SGLangRollout):
         # Create request-level sampling parameters
         request_sampling_params = self.sampling_params.copy()
         if not do_sample:
-            request_sampling_params.update(
-                {
-                    "n": 1,
-                    "presence_penalty": 0.0,
-                    "frequency_penalty": 0.0,
-                    # Greedy decoding has no randomness to break a token-repeat loop
-                    # (observed: writer validation rebuild looping inside an
-                    # unclosed <think> block until the budget ran out, 0 ops emitted).
-                    "repetition_penalty": 1.1,
-                    "temperature": 0,
-                    "top_p": 1,
-                    "top_k": -1,
-                    "ignore_eos": False,
-                    "min_new_tokens": 0,
-                    "max_new_tokens": self.config.response_length,
-                    "skip_special_tokens": True,
-                    "spaces_between_special_tokens": True,
-                }
-            )
+            request_sampling_params.update(self._greedy_sampling_params())
         elif is_validate:
             request_sampling_params.update(
                 {
@@ -586,6 +729,16 @@ class QuarkSGLangRollout(SGLangRollout):
 
         # Update with any additional kwargs
         request_sampling_params.update(kwargs)
+        # 2026-10-12: a row's own temperature wins over the call's, so rows sampled
+        # differently can share one call (one writer pass for validation + training streams).
+        row_sampling = getattr(_req, "row_sampling", None)
+        if row_sampling and row_sampling.get("temperature") is not None:
+            if float(row_sampling["temperature"]) <= 0.0:
+                request_sampling_params.update(self._greedy_sampling_params())
+                if "max_new_tokens" in kwargs:  # the call's token cap still applies
+                    request_sampling_params["max_new_tokens"] = kwargs["max_new_tokens"]
+            else:
+                request_sampling_params["temperature"] = float(row_sampling["temperature"])
 
         while current_turns < self.config.multi_turn.max_assistant_turns:
             if _req.state == AsyncRolloutRequestStateEnum.PENDING:
@@ -651,6 +804,7 @@ class QuarkSGLangRollout(SGLangRollout):
                     _req.add_tool_response_messages(self.processing_class, [resp for resp, _, _ in tool_call_results])
                     for tool_call, (resp, reward, metrics) in zip(parsed_tool_calls, tool_call_results):
                         _req.update_metrics(metrics, tool_call.function.name)
+                    record_executed_tool_calls(_req, parsed_tool_calls)
                     if len(_req.input_ids) >= self.config.max_model_len:
                         finish_reason_type = FinishReasonTypeEnum.STOP
                         break
@@ -741,6 +895,30 @@ class QuarkSGLangRollout(SGLangRollout):
                             self.processing_class,
                             content,
                         )
+
+                        # 2026-10-12: the memory store answers a writer transaction it
+                        # cannot apply as written; the answer is a loss-masked tool
+                        # message and the writer continues the same response.
+                        # 2026-10-17 (memsp.writer_feedback_turn=new_turn): the answer is
+                        # instead a new loss-masked user message and the follow-up a new
+                        # assistant turn, opened by the generation prompt like every reply.
+                        if getattr(_req, "writer_env", None):
+                            feedback, remaining = self._writer_env_feedback(_req, content, request_sampling_params)
+                            if feedback is not None:
+                                from quarl.memsp.writer_env import writer_feedback_turn, writer_store_message
+                                from quarl.tool.memory_tool import ToolResponse as _QuarkToolResponse
+
+                                if writer_feedback_turn(_req.writer_env) == "new_turn":
+                                    _req.add_environment_turn(
+                                        self.processing_class, writer_store_message(feedback)
+                                    )
+                                else:
+                                    _req.add_tool_response_messages(
+                                        self.processing_class, [_QuarkToolResponse(text=feedback)]
+                                    )
+                                request_sampling_params["max_new_tokens"] = remaining
+                                _req.state = AsyncRolloutRequestStateEnum.RUNNING
+                                continue
 
                         # A non-tool completion is final unless the generic
                         # interaction framework explicitly requests a user
@@ -916,6 +1094,7 @@ class QuarkSGLangRollout(SGLangRollout):
         prompt_position_ids, response_position_ids = [], []
         prompt_loss_mask, response_loss_mask = [], []
         messages = []
+        writer_env_logs = []
         reward_scores = []
         multi_modal_inputs = []
         request_ids = []
@@ -974,6 +1153,7 @@ class QuarkSGLangRollout(SGLangRollout):
             prompt_loss_mask.append(req.prompt_loss_mask.to(tgt_device).squeeze(0))
             response_loss_mask.append(req.response_loss_mask.to(tgt_device).squeeze(0))
             messages.append({"messages": req.messages})
+            writer_env_logs.append(req.writer_env_log)
             reward_scores.append(req.reward_scores)
             multi_modal_inputs.append(req.multi_modal_inputs)
             request_ids.append(req.request_id)
@@ -1073,6 +1253,14 @@ class QuarkSGLangRollout(SGLangRollout):
             "reward_scores": np.array(reward_scores),
             "request_id": np.array(request_ids),
         }
+        # Keep the authoritative environment-event trace. Decoded assistant
+        # text is policy-controlled and must not be trusted to claim that an
+        # <information> block came from the memory store.
+        writer_env_log_column = np.empty(len(writer_env_logs), dtype=object)
+        writer_env_log_column[:] = writer_env_logs
+        non_tensor_batch["writer_env_log"] = writer_env_log_column
+        # The rollout's own count of executed tool calls per row (search-count metrics).
+        non_tensor_batch["executed_tool_calls"] = executed_tool_calls_column(sorted_output_req_list)
 
         is_multimodal = isinstance(self.processing_class, ProcessorMixin) and (
             hasattr(self.processing_class, "image_processor") or hasattr(self.model_hf_config, "vision_config")

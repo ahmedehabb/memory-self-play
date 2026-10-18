@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quarl.memsp.question_factory import Factory, render_search_result_json, render_spans
 from quarl.memsp.live_proposer import (gate_candidate, parse_candidate)
-from quarl.memsp.stage2_prompts import (WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, drop_invalid_target_ops, entry_to_add_seed_op, merge_structured_entry, normalize_entry, parse_ops, retrieve_entries, solver_view, update_retention_score, validate_operation_targets, writer_ops_messages, writer_output_contract_text, writer_update_guidance_text)
+from quarl.memsp.stage2_prompts import (WRITER_OPS_DEMO_ASSISTANT, WRITER_OPS_INCONTEXT_EXAMPLES, WRITER_OPS_JSON_SCHEMA, WRITER_OPS_TEMPLATE, apply_ops_locally, attach_provenance, charged_text, drop_invalid_target_ops, entry_to_add_seed_op, merge_structured_entry, normalize_entry, parse_ops, render_memory, retrieve_entries, solver_view, update_retention_score, validate_operation_targets, writer_ops_messages, writer_output_contract_text, writer_update_guidance_text)
 from quarl.memsp.scoring import (
     extract_answer, normalize_text, token_f1, token_f1_lenient,
 )
@@ -579,7 +579,7 @@ def test_local_ops_delete_without_absorbed_into_is_unchanged_hard_delete():
         old,
         [{"op": "delete", "id": "m40"}],
         budget_tokens=100,
-        next_id_start=40,
+        next_id_start=40, count_tokens=lambda text: len(text.split()),
     )
     assert [entry["id"] for entry in entries] == ["m9"]
     assert entries[0]["history"] == []
@@ -2582,14 +2582,16 @@ def test_unclosed_native_thinking_cannot_execute_a_protocol_tag():
     ) is None
 
 
-def test_answer_parser_rejects_native_thinking_left_open_across_first_search():
+def test_answer_after_a_search_issued_inside_open_thinking_is_scored():
+    # The rollout executes a search written inside a still-open think block,
+    # so the answer that follows its result is scored (2026-10-05).
     response = (
         "<think>I need evidence <search>John politics</search>"
         "<information>[{\"fact\":\"John focuses on education\"}]</information>"
         "\nThe evidence answers it. "
         "<answer>education</answer>"
     )
-    assert extract_answer(response) is None
+    assert extract_answer(response) == "education"
 
 
 def test_post_search_think_tags_are_plain_text_not_protocol():
@@ -2610,7 +2612,7 @@ def test_post_search_think_tags_are_plain_text_not_protocol():
     assert extract_multihop_candidate_json(prefix + "</think>" + candidate) == candidate
 
 
-def test_post_search_plain_text_does_not_rescue_unclosed_pre_search_thinking():
+def test_text_after_a_search_from_open_thinking_is_the_final_output():
     from quarl.memsp.scoring import extract_multihop_candidate_json
 
     prefix = (
@@ -2618,11 +2620,10 @@ def test_post_search_plain_text_does_not_rescue_unclosed_pre_search_thinking():
         "<information>[{\"id\":\"m1\",\"fact\":\"John focuses on education\"}]"
         "</information>The evidence answers it. "
     )
-    # A later closing token cannot retroactively make a search issued inside an
-    # unclosed native-think phase conform to the one-think boundary.
-    assert extract_answer(prefix + "</think><answer>education</answer>") is None
+    # The search was executed, so what follows its result is the model's output.
+    assert extract_answer(prefix + "</think><answer>education</answer>") == "education"
     candidate = '{"question":"What does John focus on?","answer":"education","evidence_ids":["c1","m1"]}'
-    assert extract_multihop_candidate_json(prefix + "</think>" + candidate) is None
+    assert extract_multihop_candidate_json(prefix + "</think>" + candidate) == candidate
 
 
 def test_unclosed_native_thinking_uses_nearest_opening_tag_for_real_call():
@@ -2645,21 +2646,16 @@ def test_search_extraction_rejects_a_doubled_closing_tag_leaking_into_the_query(
     ) == []
 
 
-def test_search_extraction_rejects_an_implausibly_long_swallowed_passage():
-    # An unclosed <search> occasionally absorbs an entire reasoning passage
-    # before matching a much later </search> elsewhere in the response.
-    # Genuine queries never exceeded 53 characters in ~3,900 real samples.
-    long_passage = (
-        "Let me think about this carefully. The user is asking about several "
-        "different events across multiple sessions, so I need to consider "
-        "the timeline and cross-reference multiple facts before I can search "
-        "for the right information here" * 2
-    )
-    assert extract_search_queries(f"<search>{long_passage}</search>") == []
-    # A genuine, moderately long multi-hop query should still survive.
+def test_search_extraction_keeps_a_long_query_the_model_wrote():
+    # 2026-10-05: no 150-character cap. A long query between well-formed tags
+    # is the model's own call; the search tool reports one its encoder cannot
+    # take. The nearest-pair parser still keeps prose that merely mentions
+    # <search> out of the query.
+    long_passage = "Melanie camping trip and the accident her children had " * 4
+    assert extract_search_queries(f"<search>{long_passage}</search>") == [long_passage.strip()]
     assert extract_search_queries(
-        "<search>Melanie camping trip roadtrip children accident last year</search>"
-    ) == ["Melanie camping trip roadtrip children accident last year"]
+        "use <search> tags; now <search>Melanie camping trip</search>"
+    ) == ["Melanie camping trip"]
 
 
 def test_local_ops_accept_exact_token_counter():
@@ -2679,18 +2675,22 @@ def test_local_ops_accept_exact_token_counter():
     assert stats["skipped_budget"] == 1 and not entries
 
 
-def test_local_ops_reject_entry_above_retrieval_encoder_limit():
+def test_local_ops_do_not_apply_an_entry_above_retrieval_encoder_limit():
+    # 2026-10-12: only that operation is not applied; its sibling is
     entries, next_id, stats = apply_ops_locally(
-        [], [{"op": "add", "text": "one two three four"}],
+        [], [{"op": "add", "text": "one two three four"}, {"op": "add", "text": "one two"}],
         budget_tokens=100, next_id_start=0,
         entry_token_limit=3,
-        count_entry_tokens=lambda text: len(text.split()),
+        count_entry_tokens=lambda text: len(text.split()), count_tokens=lambda text: len(text.split()),
     )
-    assert entries == []
-    assert next_id == 0
-    assert stats["applied"] == 0
+    assert [entry["fact"] for entry in entries] == ["one two"]
+    assert next_id == 1
+    assert stats["applied"] == 1
     assert stats["skipped_entry_limit"] == 1
-    assert stats["transaction_rejected"] == 1
+    assert stats["transaction_rejected"] == 0
+    assert [(r["applied"], r.get("reason")) for r in stats["op_results"]] == [
+        (False, "entry_limit"), (True, None),
+    ]
 
 
 def test_local_ops_advance_stale_allocator_past_reconstructed_ids():
@@ -2702,7 +2702,7 @@ def test_local_ops_advance_stale_allocator_past_reconstructed_ids():
         old,
         [{"op": "add", "text": "new fact"}],
         budget_tokens=100,
-        next_id_start=0,
+        next_id_start=0, count_tokens=lambda text: len(text.split()),
     )
     assert stats["applied"] == 1
     assert next_id == 8
@@ -2713,12 +2713,12 @@ def test_local_ops_reject_duplicate_or_noncanonical_initial_ids():
     with pytest.raises(ValueError, match="duplicate memory id"):
         apply_ops_locally(
             [{"id": "m1", "text": "first"}, {"id": "m1", "text": "replacement"}],
-            [], budget_tokens=100, next_id_start=1,
+            [], budget_tokens=100, next_id_start=1, count_tokens=lambda text: len(text.split()),
         )
     with pytest.raises(ValueError, match="non-canonical memory id"):
         apply_ops_locally(
             [{"id": "m01", "text": "ambiguous"}],
-            [], budget_tokens=100, next_id_start=1,
+            [], budget_tokens=100, next_id_start=1, count_tokens=lambda text: len(text.split()),
         )
 
 
@@ -2737,7 +2737,7 @@ def test_local_ops_drops_only_the_self_referential_ops_not_the_sibling_add():
             {"op": "delete", "id": "m1"},
         ],
         budget_tokens=100,
-        next_id_start=0,
+        next_id_start=0, count_tokens=lambda text: len(text.split()),
     )
     assert next_id == 1
     assert [entry["fact"] for entry in entries] == ["Alice moved to Munich."]
@@ -2812,7 +2812,7 @@ def test_local_ops_applies_valid_update_and_add_when_a_different_op_has_a_bad_id
             {"op": "delete", "id": "m404"},
         ],
         budget_tokens=100,
-        next_id_start=1,
+        next_id_start=1, count_tokens=lambda text: len(text.split()),
     )
     facts = sorted(entry["fact"] for entry in entries)
     assert facts == ["Alice has 3 cats.", "Bob lives in Paris."]
@@ -2821,21 +2821,26 @@ def test_local_ops_applies_valid_update_and_add_when_a_different_op_has_a_bad_id
     assert stats["transaction_rejected"] == 0
 
 
-def test_local_ops_check_final_budget_after_delete_and_add_atomically():
+def test_local_ops_check_the_budget_operation_by_operation_in_order():
+    # 2026-10-12: operations apply in the order written. A delete frees space for
+    # the operations after it, not for the ones before it.
     old = [{"id": "m1", "text": "one two three four five six"}]
+    add = {"op": "add", "text": "Alice moved to Munich."}
     entries, next_id, stats = apply_ops_locally(
-        old,
-        [
-            {"op": "add", "text": "Alice moved to Munich."},
-            {"op": "delete", "id": "m1"},
-        ],
-        budget_tokens=5,
-        next_id_start=1,
+        old, [{"op": "delete", "id": "m1"}, add], budget_tokens=5, next_id_start=1, count_tokens=lambda text: len(text.split()),
     )
     assert next_id == 2
     assert [entry["fact"] for entry in entries] == ["Alice moved to Munich."]
     assert stats["applied"] == 2
     assert stats["skipped_budget"] == 0
+
+    entries, next_id, stats = apply_ops_locally(
+        old, [add, {"op": "delete", "id": "m1"}], budget_tokens=5, next_id_start=1, count_tokens=lambda text: len(text.split()),
+    )
+    assert next_id == 1 and entries == []
+    assert stats["applied"] == 1 and stats["skipped_budget"] == 1
+    assert stats["transaction_rejected"] == 0
+    assert stats["would_be_tokens"] == 4 and stats["current_tokens"] == 6
 
 
 def test_writer_target_validation_rejects_unknown_and_already_deleted_edits():
@@ -2878,7 +2883,7 @@ def test_update_kind_never_gates_whether_content_is_applied_in_place():
     )
     new, _, stats = apply_ops_locally(old, [{
         "op": "update", "id": "m1", "fact": proposed_fact,
-    }], budget_tokens=200, next_id_start=1)
+    }], budget_tokens=200, next_id_start=1, count_tokens=lambda text: len(text.split()))
     assert stats["applied"] == 1
     assert len(new) == 1
     assert new[0]["id"] == "m1"
@@ -2892,7 +2897,7 @@ def test_numeric_slot_correction_applies_in_place():
         "op": "update", "id": "m1", "fact": "Alice is 35",
     }
     applied, _, stats = apply_ops_locally(
-        [old], [new], budget_tokens=100, next_id_start=1
+        [old], [new], budget_tokens=100, next_id_start=1, count_tokens=lambda text: len(text.split())
     )
     assert [entry["fact"] for entry in applied] == ["Alice is 35"]
 
@@ -2907,18 +2912,19 @@ def test_trust_content_update_applies_genuine_enrichment_directly():
         "op": "update", "id": "m1", "fact": "Emily loves to play cricket with friends",
     }
     applied, _, stats = apply_ops_locally(
-        [old], [new], budget_tokens=100, next_id_start=1,
+        [old], [new], budget_tokens=100, next_id_start=1, count_tokens=lambda text: len(text.split()),
     )
     assert len(applied) == 1
     assert applied[0]["id"] == "m1"
     assert applied[0]["fact"] == "Emily loves to play cricket with friends"
-    # The old fact is not destroyed: it is in the entry's own history and
-    # renders to the solver as a prior state, not silently gone.
+    # The old fact stays in the entry's own history as provenance for the
+    # history metrics. 2026-10-13: UPDATE overwrites what roles see -- the
+    # rendered entry is the CURRENT text only.
     assert len(applied[0]["history"]) == 1
     assert applied[0]["history"][0]["fact"] == "Emily likes to play cricket"
     rendered = solver_view(applied[0])
-    assert "Emily likes to play cricket" in rendered
-    assert "CURRENT: Emily loves to play cricket with friends" in rendered
+    assert "Emily likes to play cricket" not in rendered
+    assert rendered == "CURRENT: Emily loves to play cricket with friends"
 
 
 def test_merge_structured_entry_keeps_every_prior_state():
@@ -2939,10 +2945,51 @@ def test_merge_structured_entry_keeps_every_prior_state():
     assert [h["fact"] for h in entry["history"]] == [
         "Alice lives in Boston", "Alice lives in Denver",
     ]
-    rendered = solver_view(entry)
-    assert "SUPERSEDED: Alice lives in Boston" in rendered
-    assert "SUPERSEDED: Alice lives in Denver" in rendered
-    assert "CURRENT: Alice lives in Seattle" in rendered
+    # 2026-10-13: provenance only -- neither rendered, nor charged, nor searched
+    assert solver_view(entry) == "CURRENT: Alice lives in Seattle"
+    assert render_memory([entry]) == "- [m1] CURRENT: Alice lives in Seattle"
+    assert charged_text(entry) == "Alice lives in Seattle"
+
+
+def test_update_overwrites_what_every_role_sees_and_pays_for():
+    """2026-10-13 (user): the memory is a real bounded store. An UPDATE replaces the
+    entry's text: the old text is kept on the entry as server-side provenance for the
+    writer_history_* metrics, but nothing a role sees (writer view, solver search, dense
+    index) or pays for (charged_text) includes it."""
+    entry = {"id": "m1", "fact": "Alice lives in Boston",
+             "source_sessions": [{"session_id": "s1", "timestamp": "1 May, 2023"}],
+             "source_span_ids": ["s1:1"], "history": []}
+    entry = merge_structured_entry(entry, {
+        "op": "update", "id": "m1", "fact": "Alice lives in Denver",
+        "source_sessions": [{"session_id": "s2", "timestamp": "2 June, 2023"}], "source_span_ids": ["s2:1"],
+    })
+    assert [h["fact"] for h in entry["history"]] == ["Alice lives in Boston"]
+    assert charged_text(entry) == "Alice lives in Denver"
+    assert solver_view(entry) == "CURRENT: Alice lives in Denver [recorded: 2 June, 2023]"
+    assert render_memory([entry]) == "- [m1] CURRENT: Alice lives in Denver [recorded: 2 June, 2023]"
+    for text in (charged_text(entry), solver_view(entry), render_memory([entry])):
+        assert "SUPERSEDED" not in text and "Boston" not in text
+
+
+def test_writer_task_header_states_the_room_for_this_write(monkeypatch):
+    """2026-10-13: the budget of a write already includes the session being written, so
+    budget - bank_tokens is exactly the room; shown as state in both prompt styles."""
+    import quarl.memsp.stage2_prompts as sp
+
+    text = sp.writer_task_prompt(budget=500, bank_tokens=380, bank_entries=3, shown_entries=3,
+                                 memory="(m)", sessions="(s)")
+    assert "380 of 500 tokens already used (76% full); room for this write: 120 tokens" in text
+    over = sp.writer_task_prompt(budget=500, bank_tokens=520, bank_entries=3, shown_entries=3,
+                                 memory="(m)", sessions="(s)")
+    assert "(104% full); room for this write: 0 tokens" in over   # never negative
+    assert sp.writer_room_for_write(500, 380) == (120, 76) and sp.writer_room_for_write(0, 0) == (0, 0)
+    monkeypatch.setattr(sp, "WRITER_PROMPT_STYLE", "protocol")
+    proto = sp.writer_task_prompt(budget=500, bank_tokens=380, bank_entries=3, shown_entries=2,
+                                  memory="(m)", sessions="(s)")
+    assert proto.startswith(
+        "MEMORY (3 entries, 380 of 500 tokens used, 76% full; room for this write: 120 tokens; "
+        "the 2 most related to the new session are shown):\n(m)"
+    )
 
 
 def test_trust_content_update_still_rejects_empty_content():
@@ -3105,7 +3152,7 @@ def test_writer_prompt_and_schema_define_only_bare_json():
     # The output contract contains schema rules only. Realistic demonstrations
     # are maintained once in the system-only example block.
     rendered = WRITER_OPS_TEMPLATE.format(
-        bank_tokens=0, budget=100, bank_entries=0, shown_entries=0,
+        bank_tokens=0, budget=100, bank_entries=0, shown_entries=0, pct_full=0, room=100,
         memory="- (empty)", sessions="[span_id=s1:1] Alice: I moved.",
         output_contract=writer_output_contract_text(),
         update_guidance=writer_update_guidance_text(),
@@ -3412,7 +3459,7 @@ def test_writer_ops_parser_rejects_obsolete_xml_wrapper():
     )
     ops, diagnostics = parse_ops(wrapped, return_diagnostics=True)
     assert ops == []
-    assert diagnostics["error"] == "unexpected_markup"
+    assert diagnostics["error"] == "invalid_json"
 
 
 def test_writer_ops_parser_rejects_truncated_json_atomically():
@@ -3541,7 +3588,7 @@ def test_writer_ops_parser_rejects_xml_operations():
 
 
 
-def test_writer_cannot_copy_or_invent_provenance():
+def test_writer_text_is_stored_as_written_and_provenance_is_environment_owned():
     sessions = [{"session_id": "s3", "timestamp": "26 May 2022", "turns": [
         {"speaker": "Gina", "text": "I adopted Max."}
     ]}]
@@ -3556,7 +3603,8 @@ def test_writer_cannot_copy_or_invent_provenance():
         },
         sessions,
     )
-    assert op["text"] == "Gina adopted Max."
+    # the text is not rewritten; the attached provenance is the cited span's
+    assert op["text"] == "[source_sessions: s1@24 May 2022, s2@25 May 2022] Gina adopted Max."
     assert op["source_sessions"] == [
         {"session_id": "s3", "timestamp": "26 May 2022"}
     ]
@@ -3789,14 +3837,13 @@ def test_live_rollout_parser_ignores_search_mentions_inside_native_thinking():
 # see sglang_rollout.py's module-level comment and program.md 2026-09-16.
 
 
-def test_is_valid_search_query_rejects_stray_brackets_and_implausible_length():
+def test_is_valid_search_query_rejects_stray_brackets_but_not_length():
     assert is_valid_search_query("Alice Munich") is True
     assert is_valid_search_query("") is False
     assert is_valid_search_query("   ") is False
     assert is_valid_search_query("Alice Munich</search") is False
     assert is_valid_search_query("Alice <information>x</information>") is False
-    assert is_valid_search_query("x" * 151) is False
-    assert is_valid_search_query("x" * 150) is True
+    assert is_valid_search_query("x " * 200) is True
 
 
 def test_search_contract_valid_is_vacuously_true_with_no_search_attempt():
@@ -3823,7 +3870,7 @@ def test_search_contract_valid_rejects_unpaired_tag_counts():
 
 def test_search_contract_valid_rejects_one_bad_search_even_alongside_a_good_one():
     assert search_contract_valid(
-        "<search>Alice Munich</search> and <search>" + ("x" * 200) + "</search>"
+        "<search>Alice Munich</search> and <search>Bob <b>Berlin</search>"
     ) is False
 
 
@@ -3854,7 +3901,7 @@ def test_history_is_never_evicted_by_repeated_updates():
         {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
          "source_span_ids": ["s9:2"]},
     ]
-    new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=1)
+    new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=1, count_tokens=lambda text: len(text.split()))
     assert new[0]["source_span_ids"] == ["s9:2"]
     assert [h["source_span_ids"] for h in new[0]["history"]] == [["s1:3"], ["s5:4"]]
     assert stats["history_evicted_versions"] == 0
@@ -3890,7 +3937,7 @@ def test_history_evicted_span_ids_stay_empty_and_every_span_remains_cited():
         {"op": "update", "id": "m1", "fact": "Omar has 4 dogs",
          "source_span_ids": ["s9:2"]},
     ]
-    new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=2)
+    new, _, stats = apply_ops_locally(old, ops, budget_tokens=400, next_id_start=2, count_tokens=lambda text: len(text.split()))
     assert stats["history_evicted_span_ids"] == []
     assert stats["history_evicted_source_spans"] == 0
     sessions = [
@@ -3904,7 +3951,7 @@ def test_history_evicted_span_ids_stay_empty_and_every_span_remains_cited():
     assert {"s1:3", "s5:4", "s9:2"} <= cited
 
 
-def test_rejected_transaction_reports_no_committed_history_eviction():
+def test_an_unapplied_update_reports_no_committed_history_eviction():
     old = [{
         "id": "m1", "fact": "Omar has 3 dogs", "source_sessions": [],
         "source_span_ids": ["s5:4"],
@@ -3913,15 +3960,16 @@ def test_rejected_transaction_reports_no_committed_history_eviction():
             "source_span_ids": ["s1:3"], "status": "superseded",
         }],
     }]
-    # The tiny budget rejects the complete staged transaction. The original bank and
+    # The tiny budget does not admit the lengthening update. The original bank and
     # its history therefore survive, and committed-eviction diagnostics must
     # remain zero.
     new, _, stats = apply_ops_locally(old, [{
         "op": "update", "id": "m1", "text": "Omar now has 4 dogs and adopted another dog yesterday",
         "source_span_ids": ["s9:2"],
-    }], budget_tokens=1, next_id_start=1)
+    }], budget_tokens=1, next_id_start=1, count_tokens=lambda text: len(text.split()))
     assert new == old
-    assert stats["transaction_rejected"] == 1
+    assert stats["skipped_budget"] == 1 and stats["applied"] == 0
+    assert stats["transaction_rejected"] == 0
     assert stats["history_evicted_versions"] == 0
     assert stats["history_evicted_source_spans"] == 0
     assert stats["history_evicted_span_ids"] == []

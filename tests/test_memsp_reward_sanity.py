@@ -320,6 +320,37 @@ def test_self_judge_is_the_solver_and_accumulator_dimension_when_selected():
     assert acc[(0, 0)] == pytest.approx([0.5])
     assert extra["solver_answer_reward_metric"] == "self_judge"
 
+
+def test_precomputed_self_judge_keeps_reward_without_a_second_judge_call():
+    stub = _trainer_stub(answer_reward_metric="self_judge")
+    stub.answer_reward_f1_blend = 0.0
+    stub._self_judge_scores = lambda items: (_ for _ in ()).throw(
+        AssertionError("batched judge must not run again per exam")
+    )
+    stub.tokenizer = _StubTokenizer([
+        "<search>capital</search><answer>Paris</answer>"
+    ])
+    extra = {
+        "answer": "Paris", "question": "What is the capital?",
+        "qtype": "single_hop", "writer_idx": 0, "q_idx": 0,
+    }
+    solver_batch = _dp(
+        (1, 4),
+        non_tensor_batch={"extra_info": np.array([extra], dtype=object)},
+    )
+    writer_batch = _dp((1, 4))
+    record = {"n_tokens": 0, "budget": 512, "entries": [], "overflow": False}
+
+    _, solver_rewards, _, acc = MemSPRayTrainer._compute_memsp_rewards(
+        stub, writer_batch, solver_batch, [record], [[1]],
+        [[{"kind": "new", "qtype": "single_hop"}]],
+        precomputed_answer_judges=([0.5], 0),
+    )
+
+    assert float(solver_rewards.sum()) == pytest.approx(0.5)
+    assert acc[(0, 0)] == pytest.approx([0.5])
+
+
 def test_writer_perfect_memory_scores_near_one():
     reward, _ = _writer_reward(
         mem_records=[{"n_tokens": 50, "budget": 512, "entries": [{"fact": "x"}], "overflow": False}],
@@ -573,11 +604,14 @@ def test_writer_reward_no_longer_weights_retention_over_new():
 
 # --------------------------------------------------------------- solver reward
 
-def test_solver_no_search_call_scores_zero_even_with_correct_looking_answer():
-    """A solver that never issued a <search> call has, by the environment's
-    own rule, no grounded evidence -- must be zero regardless of answer text."""
-    score = _solver_score("<answer>Paris</answer>", gold="Paris")
-    assert score == 0.0
+def test_solver_answer_without_search_is_scored_like_validation():
+    """2026-10-05: no "must search" rule. Validation and test score an answer
+    given without searching like any other, so training does too; only a
+    malformed search attempt zeroes the answer (protocol)."""
+    assert _solver_score("<answer>Paris</answer>", gold="Paris") == pytest.approx(1.0)
+    assert _solver_score(
+        "<search>Paris</search</search><answer>Paris</answer>", gold="Paris"
+    ) == 0.0
 
 
 def test_solver_correct_answer_with_search_scores_full_f1():
@@ -686,7 +720,7 @@ def test_solver_temporal_reward_uses_the_same_token_f1_as_other_types(answer, go
 
 def _qprop_reward(
     cands, per_cand_scores, slotted_ks, reward_type="intermediate_difficulty",
-    invalid_penalty=0.0,
+    invalid_penalty=0.0, all_wrong_neutral=False,
 ):
     """cands: list of candidate dicts (valid/reject_stage). per_cand_scores:
     {k: [solver answer-reward scores]} for scored candidates. The dimension is
@@ -703,6 +737,7 @@ def _qprop_reward(
     negative penalty pass invalid_penalty=-1.0 explicitly.
     """
     stub = _trainer_stub(reward_type=reward_type, invalid_penalty=invalid_penalty)
+    stub.qprop_all_wrong_neutral = all_wrong_neutral  # the reward mechanism alone; production default is True
     n = len(cands)
     questions_per_mem = [[
         {"_prop_k": k} for k in slotted_ks
@@ -1119,6 +1154,12 @@ def test_qprop_one_minus_acc_REWARD_HACKING_maximally_rewards_unsolvable_questio
     assert r_unsolvable[0] == pytest.approx(1.0)
     assert r_calibrated[0] == pytest.approx(0.5)
     assert r_unsolvable[0] > r_calibrated[0]
+    # 2026-10-10: with all-wrong neutrality (the production default) the unsolvable
+    # question earns the proposer nothing either way, which closes this hole
+    cands = [{"valid": True, "reject_stage": None}]
+    _qprop_reward(cands, {0: [0.0]}, slotted_ks=[0], reward_type="one_minus_acc", all_wrong_neutral=True)
+    assert cands[0]["proposer_trainable"] is False
+    assert cands[0]["proposer_reward_reason"] == "excluded_all_wrong_downstream"
 
 
 def test_no_role_exposes_exact_reward_formula_or_coefficients():
@@ -1198,16 +1239,15 @@ def test_qprop_never_slotted_valid_candidate_filled_to_scored_mean_not_penalized
     assert float(vals[1, 3]) == pytest.approx(difficulty_k0)  # filled to scored mean, not 0
 
 
-def test_qprop_duplicate_reward_split_shares_credit_and_makes_loser_trainable():
-    """Two exact-text copies of one dialog's question: only one gets a solver
-    slot (k=0, s=0.8 -> difficulty 0.64). The split is unconditional
-    (2026-09-25: no flag -- the collapse it fixes is confirmed, not a
-    hypothesis), so both must land at 0.64/2=0.32 and both must be
-    trainable -- neither rollout is penalized below the other, but the pair
-    no longer earns 2x a unique question's reward mass."""
+def test_qprop_duplicate_copies_share_the_first_copy_reward():
+    """Two exact copies of one dialog's question: the gate rejects the second
+    ("duplicate_question", the solver answers the question once) and both
+    copies get the first copy's reward divided by two, whatever their order,
+    so the pair earns no more than one question and neither is penalized."""
     cands = [
-        {"valid": True, "reject_stage": None, "question": "same question"},
-        {"valid": True, "reject_stage": None, "question": "same question"},
+        {"valid": True, "reject_stage": None, "q": "Same question?", "question_norm": "same question"},
+        {"valid": False, "reject_stage": "duplicate_question", "q": "same question",
+         "question_norm": "same question"},
     ]
     questions_per_mem = [[{"_prop_k": 0}]]
     c = [[1]]
@@ -1222,8 +1262,8 @@ def test_qprop_duplicate_reward_split_shares_credit_and_makes_loser_trainable():
     assert float(vals[1, 3]) == pytest.approx(split_val)
     assert cands[0]["proposer_trainable"] is True
     assert cands[1]["proposer_trainable"] is True
-    assert "duplicate_reward_split:2" in cands[1]["proposer_reward_reason"]
-    assert "duplicate_reward_split:2" in cands[0]["proposer_reward_reason"]
+    assert "duplicate_share:2" in cands[0]["proposer_reward_reason"]
+    assert "duplicate_share:2" in cands[1]["proposer_reward_reason"]
 
 
 def test_qprop_duplicate_reward_split_ignores_distinct_questions():
@@ -1250,26 +1290,28 @@ def test_qprop_duplicate_reward_split_ignores_distinct_questions():
     assert cands[1]["proposer_reward_reason"] == "excluded_no_solver_slot"
 
 
-def test_qprop_duplicate_reward_split_scoped_per_dialog_not_cross_dialog():
-    """Identical question text in TWO DIFFERENT dialogs is coincidence, not a
-    wasted-rollout duplicate within one dialog's 16 siblings -- must not be
-    merged into one cluster across dialogs."""
+def test_qprop_duplicate_share_is_scoped_per_dialog():
+    """A copy is matched to the first occurrence in its own dialog, never to the
+    same text in another dialog."""
     cands = [
-        {"valid": True, "reject_stage": None, "question": "same question"},  # dialog 0
-        {"valid": True, "reject_stage": None, "question": "same question"},  # dialog 1
+        {"valid": True, "reject_stage": None, "q": "same question", "question_norm": "same question"},  # dialog 0
+        {"valid": True, "reject_stage": None, "q": "other", "question_norm": "other"},  # dialog 0
+        {"valid": True, "reject_stage": None, "q": "same question", "question_norm": "same question"},  # dialog 1
+        {"valid": False, "reject_stage": "duplicate_question", "q": "same question",
+         "question_norm": "same question"},  # dialog 1 copy
     ]
-    questions_per_mem = [[{"_prop_k": 0}], [{"_prop_k": 1}]]
-    c = [[1], [1]]
-    acc = {(0, 0): [0.8], (1, 0): [0.6]}
-    prop_gen = _dp((2, 4))
-    stub = _trainer_stub(qprop_n=1)
+    questions_per_mem = [[{"_prop_k": 0}, {"_prop_k": 2}]]
+    c = [[1, 1]]
+    acc = {(0, 0): [0.8], (0, 1): [0.6]}
+    prop_gen = _dp((4, 4))
+    stub = _trainer_stub(qprop_n=2)
     vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
         stub, prop_gen, cands, questions_per_mem, c, acc
     )
     assert float(vals[0, 3]) == pytest.approx(4.0 * 0.8 * 0.2)
-    assert float(vals[1, 3]) == pytest.approx(4.0 * 0.6 * 0.4)
-    assert "duplicate_reward_split" not in cands[0]["proposer_reward_reason"]
-    assert "duplicate_reward_split" not in cands[1]["proposer_reward_reason"]
+    assert "duplicate_share" not in cands[0]["proposer_reward_reason"]
+    assert float(vals[2, 3]) == pytest.approx(4.0 * 0.6 * 0.4 / 2)
+    assert float(vals[3, 3]) == pytest.approx(4.0 * 0.6 * 0.4 / 2)
 
 
 def _solver_extra(rows):
@@ -1481,3 +1523,92 @@ def test_literal_information_tag_before_a_real_search_still_counts_as_searched()
     assert [e["id"] for e in accumulated_information_entries(response)] == ["m3"]
     quoted_only = '<think>no <information> block was returned</think>{"question":""}'
     assert extract_returned_information_ids(quoted_only) == set()
+
+
+def test_qprop_questions_citing_the_same_evidence_share_their_reward():
+    cands = [
+        {"valid": True, "reject_stage": None, "q": "What did Mia organize?", "qtype": "single_hop",
+         "a": "A bake sale", "selected_evidence_ids": ["s5:1"]},
+        {"valid": True, "reject_stage": None, "q": "What event did Mia put together?", "qtype": "single_hop",
+         "a": "a bake sale.", "selected_evidence_ids": ["s5:1"]},
+        {"valid": True, "reject_stage": None, "q": "What is Mia's job?", "qtype": "single_hop",
+         "a": "nurse", "selected_evidence_ids": ["s2:3"]},
+    ]
+    questions_per_mem = [[{"_prop_k": 0}, {"_prop_k": 1}, {"_prop_k": 2}]]
+    c = [[1, 1, 1]]
+    acc = {(0, 0): [0.5], (0, 1): [0.5], (0, 2): [0.5]}
+    stub = _trainer_stub(qprop_n=3)
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(stub, _dp((3, 4)), cands, questions_per_mem, c, acc)
+    assert float(vals[0, 3]) == pytest.approx(0.5) and float(vals[1, 3]) == pytest.approx(0.5)
+    assert float(vals[2, 3]) == pytest.approx(1.0)
+    assert "evidence_share:2" in cands[0]["proposer_reward_reason"]
+
+
+def test_qprop_distinct_facts_from_one_turn_keep_their_own_reward():
+    """2026-10-10: sharing is keyed by (cited turns, normalized gold): two different facts asked
+    about one rich turn are two real questions, not a paraphrase."""
+    cands = [
+        {"valid": True, "reject_stage": None, "q": "What did Mia buy?", "qtype": "single_hop",
+         "a": "a red bike", "selected_evidence_ids": ["s5:1"]},
+        {"valid": True, "reject_stage": None, "q": "Where did Mia go after work?", "qtype": "single_hop",
+         "a": "the pottery studio", "selected_evidence_ids": ["s5:1"]},
+    ]
+    questions_per_mem = [[{"_prop_k": 0}, {"_prop_k": 1}]]
+    acc = {(0, 0): [0.5], (0, 1): [0.5]}
+    stub = _trainer_stub(qprop_n=2)
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(stub, _dp((2, 4)), cands, questions_per_mem, [[1, 1]], acc)
+    assert float(vals[0, 3]) == pytest.approx(1.0) and float(vals[1, 3]) == pytest.approx(1.0)
+    assert "evidence_share" not in cands[0]["proposer_reward_reason"]
+
+
+def test_qprop_evidence_share_spans_the_whole_variable_size_exam():
+    """2026-10-08: v20 exams hold more slots than the configured qprop_n. Paraphrases of one fact
+    sitting in different qprop_n-sized blocks of the same exam must still share their reward."""
+    other = {"valid": True, "reject_stage": None, "q": "What is Mia's job?", "qtype": "single_hop",
+             "selected_evidence_ids": ["s2:3"]}
+    cands = [dict(other, q=f"Other question {i}", selected_evidence_ids=[f"s2:{i}"]) for i in range(6)]
+    cands[1] = {"valid": True, "reject_stage": None, "q": "What did Mia organize?", "qtype": "single_hop",
+                "a": "a bake sale", "selected_evidence_ids": ["s5:1"]}
+    cands[4] = {"valid": True, "reject_stage": None, "q": "What event did Mia put together?",
+                "qtype": "single_hop", "a": "A bake sale", "selected_evidence_ids": ["s5:1"]}
+    questions_per_mem = [[{"_prop_k": k} for k in range(6)]]
+    c = [[1] * 6]
+    acc = {(0, k): [0.5] for k in range(6)}
+    stub = _trainer_stub(qprop_n=3)  # configured block size smaller than this exam
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, _dp((6, 4)), cands, questions_per_mem, c, acc, group_size=6
+    )
+    assert float(vals[1, 3]) == pytest.approx(0.5) and float(vals[4, 3]) == pytest.approx(0.5)
+    assert float(vals[0, 3]) == pytest.approx(1.0)
+    assert "evidence_share:2" in cands[4]["proposer_reward_reason"]
+
+
+def test_salvaged_multi_hop_question_earns_the_proposer_no_credit():
+    """v30: a multi-hop slot whose question cites only the shown session is kept as single-hop
+    data, but its proposer sample earns the invalid value, however easy or hard it was."""
+    cands = [
+        {"valid": True, "reject_stage": None, "q": "Where did Nia buy her bike?", "qtype": "single_hop",
+         "slot_qtype": "multi_hop", "relabeled": True, "relabeled_from": "multi_hop",
+         "proposer_credit": False, "selected_evidence_ids": ["s5:1"]},
+        {"valid": True, "reject_stage": None, "q": "Who gave Nia the guitar?", "qtype": "multi_hop",
+         "selected_evidence_ids": ["s5:2", "s2:1"]},
+    ]
+    questions_per_mem = [[{"_prop_k": 0}, {"_prop_k": 1}]]
+    c = [[1, 1]]
+    acc = {(0, 0): [0.5], (0, 1): [0.5]}
+    stub = _trainer_stub(qprop_n=2, invalid_penalty=0.0)
+    vals, _ = MemSPRayTrainer._compute_qproposer_rewards(stub, _dp((2, 4)), cands, questions_per_mem, c, acc)
+    assert float(vals[0, 3]) == pytest.approx(0.0)
+    assert cands[0]["proposer_reward_reason"] == "salvaged_as_single_hop_no_credit"
+    assert cands[0]["proposer_trainable"] is True
+    assert float(vals[1, 3]) == pytest.approx(1.0)  # a real multi-hop question at s=0.5 earns 4s(1-s)
+
+
+def test_proposer_groups_follow_the_slot_kind_not_the_salvaged_question_kind():
+    from quarl.trainer.ppo.memsp_ray_trainer import proposer_group_uids
+
+    cands = [{"qtype": "single_hop", "slot_qtype": "multi_hop"}, {"qtype": "multi_hop"},
+             {"qtype": "single_hop"}, {"qtype": "temporal"}]
+    uids = proposer_group_uids(cands, 4, "exam")
+    assert uids[0] == uids[1] == "exam::dialog0::multi_hop"
+    assert uids[2] == "exam::dialog0::single_hop"

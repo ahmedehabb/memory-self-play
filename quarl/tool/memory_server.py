@@ -25,15 +25,18 @@ import json
 import os
 import re
 import threading
+from collections import OrderedDict
 import uuid
 from typing import Dict, List, Literal, Optional, Union
 
+import numpy as np
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from quarl.memsp import stage2_prompts as _stage2_prompts
 from quarl.memsp.stage2_prompts import (
     charged_text, history_evicted_by_merge, merge_structured_entry,
-    normalize_entry, solver_view, validate_memory_state,
+    normalize_entry, search_hit_dates, solver_view, validate_memory_state,
 )
 
 _WORD_RE = re.compile(r"\S+")
@@ -181,9 +184,10 @@ class WriteRequest(BaseModel):
     # like numbers update!! we need real update? so we dont need bool and
     # its always on?"). Any UPDATE with a genuinely different, non-empty new
     # fact is now always trusted and applied via merge_structured_entry,
-    # which always preserves the OLD fact in the entry's own history
-    # (rendered to the solver, never silently dropped) rather than
-    # discarding it.
+    # which keeps the OLD fact in the entry's own history. 2026-10-13: that
+    # history is server-side provenance for metrics only -- it is neither
+    # rendered to any role nor charged; UPDATE overwrites (the old text no
+    # longer counts) and DELETE frees the entry's charge.
 
 
 class EpisodeRequest(BaseModel):
@@ -253,9 +257,9 @@ class DenseEncoder:
         # for example, explicitly selects CLS pooling; mean-pooling it changes
         # the embedding function and therefore every retrieval ranking.
         self.pooling_modes = self._load_pooling_modes(model_path)
-        # Long memory entries include environment-owned UPDATE history. Blaming
-        # the writer when that rendered document crosses the encoder limit is
-        # incorrect; embed every token in bounded overlapping chunks instead.
+        # A rendered entry is its CURRENT text plus the environment's recorded
+        # date (2026-10-13: no UPDATE history). Embed every token of a long
+        # document in bounded overlapping chunks instead of truncating it.
         self.supports_document_chunking = bool(self.max_positions)
         # HF "fast" (Rust-backed) tokenizers are not safe to call concurrently
         # on the same instance -- distinct requests for distinct episodes each
@@ -565,7 +569,46 @@ def write(req: WriteRequest):
         # when it happens (see history_evicted_by_merge).
         history_evicted_versions = 0
         history_evicted_source_spans = 0
-        for raw in req.entries:
+        # 2026-10-12: operations apply one by one in the order written. A DELETE, and an
+        # UPDATE that does not make its entry longer, always applies. An ADD or lengthening
+        # UPDATE applies when the memory stays within the budget after it; the first one
+        # that would not fit is not applied, and neither is any later one. An entry too
+        # long for the dense encoder is not applied either. (A growth transaction over the
+        # budget used to apply nothing, which lost a whole session for a few tokens.)
+        # 2026-10-13: charged_text is the CURRENT text only, so an UPDATE's growth is
+        # new minus old current tokens (a shortening UPDATE frees tokens) and a DELETE
+        # frees the entry's whole charge; ``freed_tokens`` reports both.
+        # Same rule as stage2_prompts.apply_ops_locally. Reconstruction writes stay
+        # all-or-nothing: a cached memory must never be seeded partially.
+        staged_tokens = {key: count_tokens(charged_text(v)) for key, v in initial_entries.items()}
+        current = sum(staged_tokens.values())
+        total = current
+        budget_full = False
+        freed_tokens = 0
+        not_applied = []
+        check_entry_size = (
+            _dense_encoder is not None
+            and getattr(_dense_encoder, "max_positions", 0)
+            and not getattr(_dense_encoder, "supports_document_chunking", False)
+        )
+
+        def refusal(index, kind, entry, old_tokens):
+            """Why this ADD/UPDATE result is not applied (None when it is)."""
+            nonlocal budget_full
+            if check_entry_size:
+                n = _dense_encoder.token_length(solver_view(entry))
+                if n > _dense_encoder.max_positions:
+                    return {
+                        "index": index, "op": kind, "reason": "entry_limit",
+                        "entry_tokens": n, "encoder_max_tokens": _dense_encoder.max_positions,
+                    }
+            growth = count_tokens(charged_text(entry)) - old_tokens
+            if growth > 0 and (budget_full or total + growth > store.budget_tokens):
+                budget_full = True
+                return {"index": index, "op": kind, "reason": "budget", "tokens": growth}
+            return None
+
+        for index, raw in enumerate(req.entries):
             e = WriteEntry(text=raw) if isinstance(raw, str) else raw
             op = e.op
             if op == "add":
@@ -608,8 +651,18 @@ def write(req: WriteRequest):
                         })
                     store.observe_id(eid)
                 else:
+                    id_cursor = store._next_id
                     eid = store.new_id(staged)
-                staged[eid] = normalize_entry({**e.model_dump(), "id": eid})
+                entry = normalize_entry({**e.model_dump(), "id": eid})
+                refused = refusal(index, "add", entry, 0)
+                if refused is not None:
+                    if not e.id:
+                        store._next_id = id_cursor  # an ADD that is not applied consumes no id
+                    not_applied.append(refused)
+                    continue
+                staged[eid] = entry
+                staged_tokens[eid] = count_tokens(charged_text(entry))
+                total += staged_tokens[eid]
                 results.append({"op": "add", "id": eid})
                 touched_ids.append(eid)
             elif op == "update":
@@ -649,10 +702,18 @@ def write(req: WriteRequest):
                 # guard that silently stored a disjoint-name UPDATE as a new ADD (and
                 # never told the writer) was deleted.
                 merged = merge_structured_entry(staged[e.id], operation)
+                refused = refusal(index, "update", merged, staged_tokens[e.id])
+                if refused is not None:
+                    not_applied.append({**refused, "id": e.id})
+                    continue
                 n_versions, n_spans = history_evicted_by_merge(staged[e.id], merged)
                 history_evicted_versions += n_versions
                 history_evicted_source_spans += n_spans
                 staged[e.id] = merged
+                merged_tokens = count_tokens(charged_text(merged))
+                total += merged_tokens - staged_tokens[e.id]
+                freed_tokens += max(0, staged_tokens[e.id] - merged_tokens)
+                staged_tokens[e.id] = merged_tokens
                 results.append({"op": "update", "id": e.id})
                 touched_ids.append(e.id)
             elif op == "delete":
@@ -677,43 +738,26 @@ def write(req: WriteRequest):
                         "error": "delete contains ignored content fields",
                     })
                 del staged[e.id]
+                deleted_tokens = staged_tokens.pop(e.id)
+                total -= deleted_tokens
+                freed_tokens += deleted_tokens
                 deleted_ids.add(e.id)
                 results.append({"op": "delete", "id": e.id})
 
-        # Reject (never truncate) an add/update whose rendered document text
-        # would exceed the dense encoder's own architectural limit -- the
-        # same check encode() makes later, done here instead so the failure
-        # is attributed to the writer that caused it, not to an unrelated
-        # solver trajectory's /search call minutes or steps later.
-        if (
-            _dense_encoder is not None
-            and getattr(_dense_encoder, "max_positions", 0)
-            and not getattr(_dense_encoder, "supports_document_chunking", False)
-        ):
-            for eid in touched_ids:
-                # Nothing remains to size-check if a touched entry is absent.
-                if eid not in staged:
-                    continue
-                n = _dense_encoder.token_length(solver_view(staged[eid]))
-                if n > _dense_encoder.max_positions:
-                    return reject({
-                        "ok": False,
-                        "error": "entry too large for dense encoder",
-                        "entry_id": eid,
-                        "entry_tokens": n,
-                        "encoder_max_tokens": _dense_encoder.max_positions,
-                    })
-
-        total = sum(count_tokens(charged_text(e)) for e in staged.values())
-        current = store.total_tokens()
-        # reject growth past the budget, but always allow shrinking ops —
-        # otherwise a store that arrives full can never be consolidated
-        if total > store.budget_tokens and total >= current:
+        if req.reconstruction_write and not_applied:
+            first = not_applied[0]
+            if first["reason"] == "entry_limit":
+                return reject({
+                    "ok": False,
+                    "error": "entry too large for dense encoder",
+                    "entry_tokens": first["entry_tokens"],
+                    "encoder_max_tokens": first["encoder_max_tokens"],
+                })
             return reject({
                 "ok": False,
                 "error": "budget exceeded",
                 "budget_tokens": store.budget_tokens,
-                "would_be_tokens": total,
+                "would_be_tokens": total + sum(item.get("tokens", 0) for item in not_applied),
                 "current_tokens": current,
             })
 
@@ -724,7 +768,10 @@ def write(req: WriteRequest):
         return {
             "ok": True,
             "results": results,
+            "not_applied": not_applied,
             "total_tokens": total,
+            "current_tokens": current,
+            "freed_tokens": freed_tokens,
             "bad_target_ids_skipped": skipped_bad_target_ids,
             "history_evicted_versions": history_evicted_versions,
             "history_evicted_source_spans": history_evicted_source_spans,
@@ -749,10 +796,70 @@ def commit(req: EpisodeRequest):
 
 
 def _cosine(a, b):
-    dot = sum(x * y for x, y in zip(a, b))
-    na = sum(x * x for x in a) ** 0.5
-    nb = sum(y * y for y in b) ** 0.5
-    return dot / (na * nb) if na and nb else 0.0
+    # float64 math as before (the cache now holds float32 arrays, 2026-10-08)
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    na = float(np.sqrt(a @ a))
+    nb = float(np.sqrt(b @ b))
+    return float(a @ b) / (na * nb) if na and nb else 0.0
+
+
+def _as_float32_chunks(chunks):
+    """One float32 array per chunk embedding.
+
+    2026-10-08: the cache held every embedding as a Python list of floats
+    (~12 KB per 384-dim vector instead of 1.5 KB). Across a training run the
+    server reached 65 GB RSS with zero live stores (freed lists fragment the
+    heap; ~277 threads each keep a glibc arena), and the 256 GB allocation
+    was OOM-killed (ms10 g, step ~50).
+    """
+    return [np.asarray(chunk, dtype=np.float32) for chunk in chunks]
+
+
+_resets_since_trim = 0
+
+
+def _release_freed_memory() -> None:
+    """Return freed heap pages to the OS (glibc malloc_trim; no-op elsewhere)."""
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+# 2026-10-14: process-wide embedding cache keyed by the rendered entry text. The per-store
+# cache below re-embedded every inherited prefix entry once per branch store and once per
+# episode (4 branches x 8 episodes x hundreds of entries per step): that queue on the CPU
+# encoder is what pushed searches past the 90 s timeout and killed ms20 AC1/AC2 at step 8.
+# Identical text has an identical embedding, so a text-keyed LRU shared by all stores
+# embeds each prefix entry once per process. Bounded (entries x ~1.5 KB for bge-small).
+_TEXT_EMBEDDING_CACHE: "OrderedDict[str, list]" = OrderedDict()
+_TEXT_EMBEDDING_CACHE_MAX = int(os.environ.get("MEMORY_TEXT_EMBEDDING_CACHE_MAX", "200000"))
+_text_embedding_lock = threading.Lock()
+_text_embedding_stats = {"hits": 0, "misses": 0}
+
+
+def _text_cache_get(text):
+    with _text_embedding_lock:
+        chunks = _TEXT_EMBEDDING_CACHE.get(text)
+        if chunks is not None:
+            _TEXT_EMBEDDING_CACHE.move_to_end(text)
+            _text_embedding_stats["hits"] += 1
+        else:
+            _text_embedding_stats["misses"] += 1
+        return chunks
+
+
+def _text_cache_put(text, chunks):
+    with _text_embedding_lock:
+        _TEXT_EMBEDDING_CACHE[text] = chunks
+        _TEXT_EMBEDDING_CACHE.move_to_end(text)
+        while len(_TEXT_EMBEDDING_CACHE) > _TEXT_EMBEDDING_CACHE_MAX:
+            _TEXT_EMBEDDING_CACHE.popitem(last=False)
 
 
 def _cached_entry_embeddings(store, ids, texts):
@@ -760,12 +867,22 @@ def _cached_entry_embeddings(store, ids, texts):
     changed (or that were never embedded) since the last call. Without this,
     every /search call re-embeds the entire bank -- negligible for a tiny
     local encoder but prohibitive in latency/cost against an API encoder
-    (OpenAI) as bank size and search volume grow."""
+    (OpenAI) as bank size and search volume grow. Texts already embedded by
+    ANY store in this process (the shared prefix of an episode's branches)
+    come from ``_TEXT_EMBEDDING_CACHE`` without touching the encoder."""
     with store.cache_lock:
         to_embed_idx = [
             i for i, (eid, text) in enumerate(zip(ids, texts))
             if store.dense_cache.get(eid, (None, None))[0] != text
         ]
+        still_missing = []
+        for i in to_embed_idx:
+            chunks = _text_cache_get(texts[i])
+            if chunks is not None:
+                store.dense_cache[ids[i]] = (texts[i], chunks)
+            else:
+                still_missing.append(i)
+        to_embed_idx = still_missing
         if to_embed_idx:
             fresh_texts = [texts[i] for i in to_embed_idx]
             if getattr(_dense_encoder, "supports_document_chunking", False):
@@ -778,7 +895,9 @@ def _cached_entry_embeddings(store, ids, texts):
                 )
                 fresh_groups = [[embedding] for embedding in fresh_embs]
             for i, embeddings in zip(to_embed_idx, fresh_groups):
-                store.dense_cache[ids[i]] = (texts[i], embeddings)
+                chunks = _as_float32_chunks(embeddings)
+                store.dense_cache[ids[i]] = (texts[i], chunks)
+                _text_cache_put(texts[i], chunks)
         # Drop cache entries for ids no longer in the bank (deleted/superseded).
         stale = set(store.dense_cache) - set(ids)
         for eid in stale:
@@ -972,9 +1091,14 @@ def search(req: SearchRequest):
                 "id": ids[i], "title": ids[i], "fact": entry["fact"],
                 "timestamps": [s.get("timestamp", "unknown")
                                for s in entry.get("source_sessions", [])],
-                "history": entry.get("history", []),
+                # 2026-10-13: earlier versions are not returned (UPDATE
+                # overwrites; ``history`` is metrics-only provenance).
                 "text": texts[i], "contents": texts[i],
             }
+            if _stage2_prompts.ENTRY_DATE_VIEW != "last":
+                # 2026-10-16 (--entry_date_view provenance / last_with_first): a rewritten
+                # entry's first-recorded and rewrite dates (stage2_prompts.search_hit_dates).
+                doc.update(search_hit_dates(entry))
             hits.append({"document": doc, "score": float(scores[i])} if req.return_scores else doc)
         resp.append(hits)
     return {"ok": True, "result": resp, **metadata}
@@ -999,6 +1123,7 @@ def dump(req: EpisodeRequest):
 
 @app.post("/reset")
 def reset(req: ResetRequest):
+    global _resets_since_trim
     with _lock:
         current = _stores.get(req.episode_id)
         if current is not None:
@@ -1010,10 +1135,20 @@ def reset(req: ResetRequest):
             )
         n = int(req.episode_id in _stores)
         removed = _stores.pop(req.episode_id, None)
+        removed_store_id = removed.store_id if removed is not None else None
+        # 2026-10-08: hand freed memory back to the OS once the server is idle
+        # (no live store) or every 256 resets; done outside the lock.
+        _resets_since_trim += int(removed is not None)
+        trim = removed is not None and (not _stores or _resets_since_trim >= 256)
+        if trim:
+            _resets_since_trim = 0
+    del removed, current
+    if trim:
+        _release_freed_memory()
     return {
         "ok": True,
         "cleared": n,
-        "removed_store_id": removed.store_id if removed is not None else None,
+        "removed_store_id": removed_store_id,
     }
 
 
@@ -1031,6 +1166,9 @@ def status():
         "tokenizer_name": _tokenizer_name,
         "default_budget_tokens": DEFAULT_BUDGET,
         "dense_retrieval_enabled": _dense_encoder is not None,
+        "text_embedding_cache_size": len(_TEXT_EMBEDDING_CACHE),
+        "text_embedding_cache_hits": _text_embedding_stats["hits"],
+        "text_embedding_cache_misses": _text_embedding_stats["misses"],
         # Local HF encoders (DenseEncoder) have a fixed architectural cap and
         # a loadable tokenizer path; API-based encoders (OpenAIDenseEncoder)
         # expose neither the same way. Clients (quarl/tool/memory_tool.py)
@@ -1045,6 +1183,9 @@ def status():
         "dense_document_chunking_enabled": bool(getattr(
             _dense_encoder, "supports_document_chunking", False
         )),
+        # 2026-10-16: which dates entries are shown with (stage2_prompts.ENTRY_DATE_VIEW);
+        # the trainer refuses to run when its memsp.entry_date_view differs.
+        "entry_date_view": _stage2_prompts.ENTRY_DATE_VIEW,
     }
 
 
@@ -1064,7 +1205,13 @@ if __name__ == "__main__":
                         help="hf: local HF encoder, free, no network dependency. "
                              "openai: OpenAI embeddings API, re-embeds the full episode "
                              "bank on every /search call -- real per-call latency/cost.")
+    parser.add_argument("--entry_date_view", type=str, default="last",
+                        choices=list(_stage2_prompts.ENTRY_DATE_VIEWS),
+                        help="last: an entry shows the date of the session that last wrote it "
+                             "(default). provenance / last_with_first: a rewritten entry also "
+                             "shows when it was first recorded (stage2_prompts.entry_date_groups).")
     args = parser.parse_args()
+    _stage2_prompts.ENTRY_DATE_VIEW = args.entry_date_view
 
     if args.default_budget <= 0:
         parser.error("--default_budget must be positive")

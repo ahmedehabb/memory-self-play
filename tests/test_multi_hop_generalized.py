@@ -406,6 +406,28 @@ def test_candidate_answer_leakage_uses_phrase_boundaries_not_stems():
     ) == (None, None, [])
 
 
+def test_choice_question_may_name_its_answer_among_the_options():
+    """v35: "Which came first, X or Y?" names its answer as one option; the copy rule still applies otherwise."""
+    choice = json.dumps({
+        "evidence_ids": ["E1", "E2"],
+        "question": "Which came first, Nia's trip to Japan or her first marathon?",
+        "answer": "her first marathon",
+    })
+    assert parse_candidate_details(
+        choice, qtype="multi_hop", allowed_evidence_ids={"s1:1", "s2:1"},
+        evidence_label_map={"E1": "s1:1", "E2": "s2:1"}, require_evidence=True,
+    )[:2] == ("Which came first, Nia's trip to Japan or her first marathon?", "her first marathon")
+    copied = json.dumps({
+        "evidence_ids": ["E1", "E2"],
+        "question": "When did Nia run her first marathon?",
+        "answer": "her first marathon",
+    })
+    assert parse_candidate_details(
+        copied, qtype="multi_hop", allowed_evidence_ids={"s1:1", "s2:1"},
+        evidence_label_map={"E1": "s1:1", "E2": "s2:1"}, require_evidence=True,
+    ) == (None, None, [])
+
+
 def test_candidate_parser_preserves_answer_articles_verbatim():
     raw = json.dumps({
         "evidence_ids": ["E1"],

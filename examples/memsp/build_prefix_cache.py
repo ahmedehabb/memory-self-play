@@ -20,53 +20,51 @@ from openai import OpenAI
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+from quarl.memsp.memory_budget import (  # noqa: E402
+    RECIPE_BUDGET_BASE, RECIPE_BUDGET_RATIO, default_actor_tokenizer_path, load_actor_tokenizer,
+    memory_budget_tokens, token_counter,
+)
 from quarl.memsp.stage2_prompts import (  # noqa: E402
-    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE,
-    apply_ops_locally, attach_provenance, parse_ops,
-    charged_text, render_memory, render_sessions, retrieve_entries_multiquery,
+    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, writer_task_prompt,
+    apply_ops_locally, attach_provenance, drop_invalid_provenance_ops, drop_invalid_target_ops,
+    parse_ops, charged_text, render_memory, render_sessions, retrieve_entries_multiquery,
     session_turn_queries, writer_ops_messages, writer_output_contract_text,
     writer_update_guidance_text,
 )
-
-
-def session_budget(k, base, per_session, cap, intake_tokens=0, ratio=0.0):
-    """Budget after ingesting k sessions: constant per-session compression
-    pressure, or a fraction of the exact tokenized intake seen so far."""
-    scheduled = base + per_session * k
-    if ratio > 0:
-        scheduled = max(base, round(intake_tokens * ratio))
-    return min(cap, scheduled) if cap > 0 else scheduled
+from quarl.memsp.writer_env import strip_leading_think  # noqa: E402
 
 
 def roll_stream(client, model, stream_id, sessions, budget_cfg, max_tokens, tokenizer,
-                budget_ratio=0.0, capacity_ratio=1.0, writer_topk=24):
+                budget_ratio=RECIPE_BUDGET_RATIO, writer_topk=24):
+    """2026-10-16 (memory store audit): every write is held to the trainer's budget
+    (memory_budget_tokens: base + ceil(ratio x the sessions so far as the writer reads them),
+    counted with the actor tokenizer) -- one number, shown and enforced. This tool used
+    max(base, ratio x intake) and enforced a separate, larger "capacity" (default: the whole
+    intake); invalid citations voided a whole session and edits could target unshown ids."""
+    base, per_session, cap = budget_cfg
+    count = token_counter(tokenizer)
     entries, next_id = [], 0
     snapshots = {}
     session_stats = {}
-    intake_tokens = 0
     stats_total = {"applied": 0, "skipped_unknown_id": 0, "skipped_budget": 0}
     for t, sess in enumerate(sessions):
-        new_tokens = len(tokenizer.encode(render_sessions([sess]), add_special_tokens=False))
-        intake_tokens += new_tokens
-        budget_words = session_budget(
-            t + 1, *budget_cfg, intake_tokens=intake_tokens, ratio=budget_ratio
+        new_tokens = count(render_sessions([sess]))
+        intake_tokens = count(render_sessions(sessions[: t + 1]))
+        budget_words = memory_budget_tokens(
+            sessions, t + 1, ratio=budget_ratio, base=base, count_tokens=count,
+            per_session=per_session, cap=cap,
         )
-        capacity_tokens = max(
-            budget_words, round(intake_tokens * capacity_ratio)
-        ) if capacity_ratio > 0 else budget_words
         rendered_session = render_sessions([sess])
         working = retrieve_entries_multiquery(
             entries, session_turn_queries([sess]), writer_topk
         )
-        bank_tokens = sum(
-            len(tokenizer.encode(charged_text(e), add_special_tokens=False)) for e in entries
-        )
+        bank_tokens = sum(count(charged_text(e)) for e in entries)
         system_prompt = WRITER_OPS_SYSTEM + "\n\n" + WRITER_STATIC_RULES.format(
             budget=budget_words,
             output_contract=writer_output_contract_text(),
             update_guidance=writer_update_guidance_text(),
         )
-        prompt = WRITER_TASK_TEMPLATE.format(
+        prompt = writer_task_prompt(
             budget=budget_words, bank_tokens=bank_tokens, bank_entries=len(entries),
             shown_entries=len(working), memory=render_memory(working), sessions=rendered_session,
         )
@@ -79,26 +77,27 @@ def roll_stream(client, model, stream_id, sessions, budget_cfg, max_tokens, toke
                 temperature=0.0, max_tokens=max_tokens,
             )
             raw_response = r.choices[0].message.content
-            ops = [attach_provenance(op, [sess]) for op in parse_ops(raw_response)]
+            # thinking is always on: the JSON follows the reasoning (as the trainer parses it)
+            ops, _bad_citations = drop_invalid_provenance_ops(
+                parse_ops(strip_leading_think(raw_response or "")), [sess],
+            )
+            ops = [attach_provenance(op, [sess]) for op in ops]
+            ops, _unshown = drop_invalid_target_ops(ops, [e["id"] for e in working])
         except Exception as e:
             print(f"[{stream_id}] session {t}: writer call failed ({e}); carrying memory forward")
             ops = []
             raw_response = ""
         entries, next_id, stats = apply_ops_locally(
-            entries, ops, capacity_tokens, next_id,
-            count_tokens=lambda text: len(tokenizer.encode(text, add_special_tokens=False)),
+            entries, ops, budget_words, next_id, count_tokens=count,
         )
         for k in stats_total:
             stats_total[k] += stats[k]
         snapshots[t] = [dict(e) for e in entries]
-        entry_tokens = [
-            len(tokenizer.encode(charged_text(e), add_special_tokens=False)) for e in entries
-        ]
+        entry_tokens = [count(charged_text(e)) for e in entries]
         session_stats[t] = {
             "intake_tokens": intake_tokens,
             "new_session_tokens": new_tokens,
             "budget_tokens": budget_words,
-            "capacity_tokens": capacity_tokens,
             "memory_tokens": sum(entry_tokens),
             "n_entries": len(entries),
             "working_entries": len(working),
@@ -115,17 +114,18 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--tokenizer", default="Qwen/Qwen2.5-7B-Instruct")
+    p.add_argument("--tokenizer", default=default_actor_tokenizer_path(),
+                   help="the actor checkpoint whose tokenizer the memory store counts with")
     p.add_argument("--sessions-parquet", default=str(REPO / "data/streams/locomo_sessions.parquet"))
-    p.add_argument("--budget-base", type=int, default=128)
-    p.add_argument("--budget-per-session", type=int, default=100)
-    p.add_argument("--budget-cap", type=int, default=4096)
-    p.add_argument("--budget-ratio", type=float, default=0.0,
-                   help="If >0, budget is this fraction of exact cumulative input tokens.")
+    p.add_argument("--budget-base", type=int, default=RECIPE_BUDGET_BASE)
+    p.add_argument("--budget-per-session", type=int, default=0,
+                   help="only when --budget-ratio is 0 (legacy schedule)")
+    p.add_argument("--budget-cap", type=int, default=0, help="0 = uncapped, as in training")
+    p.add_argument("--budget-ratio", type=float, default=RECIPE_BUDGET_RATIO,
+                   help="budget = base + ceil(ratio x tokens of the sessions so far as the writer "
+                        "reads them), the trainer's _prefix_budget")
     p.add_argument("--writer-topk", type=int, default=24,
                    help="Maximum existing entries exposed to each writer decision.")
-    p.add_argument("--capacity-ratio", type=float, default=1.0,
-                   help="Mechanical capacity as cumulative-intake fraction; target may be exceeded.")
     p.add_argument("--stream-ids", default="",
                    help="Optional comma-separated stream ids to evaluate.")
     p.add_argument("--max-tokens", type=int, default=900)
@@ -134,8 +134,7 @@ def main():
     args = p.parse_args()
 
     client = OpenAI(base_url=args.base_url, api_key="none", timeout=180, max_retries=2)
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True, trust_remote_code=True)
+    tokenizer = load_actor_tokenizer(args.tokenizer)
     df = pd.read_parquet(args.sessions_parquet)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -155,8 +154,7 @@ def main():
         sid, sessions = item
         snaps, stats, session_stats = roll_stream(
             client, args.model, sid, sessions, budget_cfg, args.max_tokens, tokenizer,
-            budget_ratio=args.budget_ratio, capacity_ratio=args.capacity_ratio,
-            writer_topk=args.writer_topk,
+            budget_ratio=args.budget_ratio, writer_topk=args.writer_topk,
         )
         with open(out / f"{sid}.json", "w") as f:
             json.dump({"stream_id": sid,
@@ -164,7 +162,6 @@ def main():
                                            "per_session": args.budget_per_session,
                                            "cap": args.budget_cap,
                                            "intake_ratio": args.budget_ratio,
-                                           "capacity_ratio": args.capacity_ratio,
                                            "writer_topk": args.writer_topk},
                        "n_sessions": len(sessions), "snapshots": snaps,
                        "session_stats": session_stats}, f, ensure_ascii=False)

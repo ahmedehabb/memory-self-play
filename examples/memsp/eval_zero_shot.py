@@ -18,7 +18,6 @@ Usage:
 
 import argparse
 import json
-import math
 import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -31,9 +30,13 @@ REPO = Path(__file__).resolve().parents[2]
 import sys
 
 sys.path.insert(0, str(REPO))
+from quarl.memsp.memory_budget import (  # noqa: E402
+    RECIPE_BUDGET_BASE, RECIPE_BUDGET_RATIO, default_actor_tokenizer_path, load_actor_tokenizer,
+    memory_budget_tokens, token_counter,
+)
 from quarl.memsp.stage2_prompts import (  # noqa: E402
-    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, WRITER_TASK_TEMPLATE, apply_ops_locally,
-    attach_provenance, charged_text, drop_invalid_provenance_ops,
+    WRITER_OPS_SYSTEM, WRITER_STATIC_RULES, writer_task_prompt, apply_ops_locally,
+    attach_provenance, charged_text, drop_invalid_provenance_ops, entry_to_add_seed_op,
     drop_invalid_target_ops, render_memory, render_sessions,
     retrieve_entries_multiquery, session_turn_queries,
     writer_ops_messages, writer_output_contract_text,
@@ -189,58 +192,39 @@ class Runner:
         )
         return r.choices[0].message.content.strip()
 
-    def write_memory(self, sessions, episode_id, budget_base=2500, budget_ratio=0.60,
-                     budget_cap=0):
-        """Stage-4 protocol (matches training): maintain ONE store across the
-        stream via ADD/UPDATE/DELETE ops under the per-session budget schedule.
+    def write_memory(self, sessions, episode_id, budget_base=RECIPE_BUDGET_BASE,
+                     budget_ratio=RECIPE_BUDGET_RATIO, budget_cap=0):
+        """Stage-4 protocol as the trainer's validation rebuild runs it: ONE memory carried
+        through the conversation via ADD/UPDATE/DELETE ops, each session written under the
+        trainer's budget for that point and applied operation by operation like the store.
 
-        budget = max(budget_base, ceil(budget_ratio * total raw-dialogue
-        tokens across the whole conversation)), uncapped by default -- this
-        mirrors MemSPRayTrainer._prefix_budget / rl_config.yaml's
-        memsp.prefix_refresh block (budget_base=2500, budget_ratio=0.60,
-        budget_cap=0, "held-out floor avoiding valid whole-session
-        rejection"). The old defaults here (128 + 100/session, capped 4096)
-        were roughly 10x too small: with a real conversation's per-session
-        token count, the writer's natural output routinely exceeded that
-        budget and the server rejects a whole-batch budget violation
-        atomically -- nothing from that session gets written at all.
-
-        The trainer recomputes this per training WINDOW (a fresh store each
-        time); this eval streams one store across an ENTIRE conversation, and
-        the memory server rejects any /write whose budget_tokens differs from
-        the value the episode was created with ("budget mismatch for
-        existing episode") -- so the budget must be fixed once upfront over
-        the full conversation, not recomputed to grow with cumulative intake
-        every session (that silently broke every write past the point where
-        the recomputed value first changed, with only the visible symptom
-        being a tiny final memory bank).
-
-        Writes go through the real memory server (not a local Python replay)
-        so entries get the same source_sessions-based relative-date
-        resolution and dense-embedding indexing the trainer relies on -- a
-        local replay that never attaches source_sessions silently produced
-        entries with unresolved "yesterday"/"last week" wording that the
-        solver then answered literally.
+        2026-10-16 (memory store audit): the budget of the write of session t is the trainer's
+        (quarl/memsp/memory_budget.py memory_budget_tokens, as in _prefix_budget: base +
+        ceil(ratio x tokens of sessions 1..t as the writer reads them), counted with the actor
+        tokenizer), so it grows with every session like in training and validation. This tool
+        used to fix ONE budget up front, max(base, ratio x the whole conversation), because the
+        server keeps a store's budget; it now does what validation does instead: the memory is
+        built with ``apply_ops_locally`` (the store's rules, checked identical to the server's)
+        and the final memory is seeded into the real memory server for the solver's dense
+        search. Edits may target only the entries shown to the writer (training's action space).
         """
-        memory_call(self.memory_url, "reset", {"episode_id": episode_id})
-        total_tokens = (
-            len(self.tokenizer.encode(render_sessions(sessions), add_special_tokens=False))
-            if self.tokenizer is not None else len(render_sessions(sessions).split())
-        )
-        budget = max(budget_base, math.ceil(budget_ratio * total_tokens))
-        if budget_cap > 0:
-            budget = min(budget_cap, budget)
+        if self.tokenizer is None:
+            raise ValueError("write_memory needs the actor's tokenizer (the store's token count)")
+        count = token_counter(self.tokenizer)
+
+        def budget_after(n_sessions):
+            return memory_budget_tokens(
+                sessions, n_sessions, ratio=budget_ratio, base=budget_base,
+                count_tokens=count, cap=budget_cap,
+            )
+
         audit = defaultdict(int)
         audit["sessions"] = len(sessions)
-        audit["budget_tokens"] = budget
         entries: list[dict] = []
         next_memory_id = 0
         for k, sess in enumerate(sessions):
-            bank_tokens = (
-                sum(len(self.tokenizer.encode(charged_text(e), add_special_tokens=False)) for e in entries)
-                if self.tokenizer is not None
-                else sum(len(charged_text(e).split()) for e in entries)
-            )
+            budget = budget_after(k + 1)
+            bank_tokens = sum(count(charged_text(e)) for e in entries)
             working = retrieve_entries_multiquery(
                 entries, session_turn_queries([sess]), topk=24,
                 dense_retriever=self.writer_dense_retriever,
@@ -259,7 +243,7 @@ class Runner:
                 output_contract=writer_output_contract_text(),
                 update_guidance=writer_update_guidance_text(),
             )
-            prompt = WRITER_TASK_TEMPLATE.format(
+            prompt = writer_task_prompt(
                 budget=budget, bank_tokens=bank_tokens, bank_entries=len(entries),
                 shown_entries=len(working), memory=render_memory(working), sessions=session_text,
             )
@@ -318,45 +302,37 @@ class Runner:
             except (TypeError, ValueError):
                 audit["provenance_rejections"] += 1
                 continue
-            wire_entries, dropped_targets = drop_invalid_target_ops(
-                wire_entries, (entry.get("id") for entry in entries)
-            )
+            wire_entries, dropped_targets = drop_invalid_target_ops(wire_entries, addressable_ids)
             audit["target_rejections"] += len(dropped_targets)
             if not wire_entries:
                 continue
-            counter = None if self.tokenizer is None else (
-                lambda text: len(self.tokenizer.encode(text, add_special_tokens=False))
+            entries, next_memory_id, apply_stats = apply_ops_locally(
+                entries, wire_entries, budget, next_memory_id, count_tokens=count
             )
-            next_entries, candidate_next_id, apply_stats = apply_ops_locally(
-                entries, wire_entries, budget, next_memory_id, count_tokens=counter
-            )
-            if apply_stats.get("transaction_rejected", 0):
-                audit["local_transaction_rejections"] += 1
-                continue
-            try:
-                written = memory_call(self.memory_url, "write", {
-                    "episode_id": episode_id, "entries": wire_entries, "budget_tokens": budget,
-                })
-            except Exception:
-                audit["server_write_failures"] += 1
-                continue
-            if not written.get("ok"):
-                audit["server_write_rejections"] += 1
-                continue
             audit["writes_accepted"] += 1
-            # Local mirror only to render the running bank/budget context in
-            # the next session's writer prompt; the server's committed store
-            # remains the source of truth read back after the loop.
-            entries = next_entries
-            next_memory_id = candidate_next_id
+            audit["operations_applied"] += int(apply_stats["applied"])
+            audit["operations_over_budget"] += int(apply_stats["skipped_budget"])
+        final_budget = budget_after(len(sessions))
+        audit["budget_tokens"] = final_budget
+        # the final memory, seeded like validation seeds it (the solver searches this store)
+        memory_call(self.memory_url, "reset", {"episode_id": episode_id})
+        seeded = memory_call(self.memory_url, "write", {
+            "episode_id": episode_id,
+            "entries": [entry_to_add_seed_op(entry) for entry in entries],
+            "budget_tokens": final_budget,
+            **({"reconstruction_write": True} if entries else {}),
+        })
+        if not seeded.get("ok"):
+            raise RuntimeError(f"could not seed the final memory of {episode_id}: {seeded.get('error')}")
         memory_call(self.memory_url, "commit", {"episode_id": episode_id})
         audit["final_entries"] = len(entries)
-        audit["final_memory_tokens"] = sum(
-            len(self.tokenizer.encode(charged_text(entry), add_special_tokens=False))
-            for entry in entries
-        ) if self.tokenizer is not None else sum(
-            len(charged_text(entry).split()) for entry in entries
-        )
+        audit["final_memory_tokens"] = sum(count(charged_text(entry)) for entry in entries)
+        if int(seeded.get("total_tokens", -1)) != audit["final_memory_tokens"]:
+            raise RuntimeError(
+                "the memory server counts differently from the actor tokenizer "
+                f"({seeded.get('total_tokens')} vs {audit['final_memory_tokens']}): start it with "
+                "--tokenizer <actor checkpoint>"
+            )
         return dict(audit)
 
     def dump_memory(self, episode_id) -> list[dict]:
@@ -528,8 +504,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--tokenizer", default="Qwen/Qwen2.5-7B-Instruct",
-                   help="HF tokenizer used for exact memory-budget accounting")
+    p.add_argument("--tokenizer", default=default_actor_tokenizer_path(),
+                   help="the actor checkpoint whose tokenizer the memory store counts with "
+                        "(the memory server must run with the same --tokenizer)")
     p.add_argument("--judge-url", default=None, help="separate judge endpoint (default: same as policy)")
     p.add_argument("--judge-model", default=None)
     p.add_argument("--memory-url", default="http://localhost:8100",
@@ -564,11 +541,12 @@ def main():
     p.add_argument("--locomo-path", default=str(REPO / "data/raw/locomo10.json"))
     p.add_argument("--longmemeval-path", default=str(REPO / "data/raw/longmemeval/longmemeval_s"))
     p.add_argument("--mode", default="memory", choices=["memory", "full-history"])
-    p.add_argument("--budget-base", type=int, default=2500,
-                   help="matches memsp.prefix_refresh.budget_base in rl_config.yaml")
-    p.add_argument("--budget-ratio", type=float, default=0.60,
-                   help="matches memsp.prefix_refresh.budget_ratio; budget = "
-                        "max(budget_base, ceil(budget_ratio * cumulative raw tokens))")
+    p.add_argument("--budget-base", type=int, default=RECIPE_BUDGET_BASE,
+                   help="PREFIX_BUDGET_BASE of the recipe (memsp.prefix_refresh.budget_base)")
+    p.add_argument("--budget-ratio", type=float, default=RECIPE_BUDGET_RATIO,
+                   help="PREFIX_BUDGET_RATIO of the recipe; the write of session t has budget "
+                        "base + ceil(ratio x tokens of sessions 1..t as the writer reads them), "
+                        "the trainer's _prefix_budget")
     p.add_argument("--budget-cap", type=int, default=0,
                    help="0 = uncapped, matching memsp.prefix_refresh.budget_cap")
     p.add_argument("--limit", type=int, default=0, help="max conversations")
@@ -602,8 +580,7 @@ def main():
     if not 0.0 <= args.writer_temperature <= 2.0:
         p.error("--writer-temperature must be in [0, 2]")
 
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, use_fast=True, trust_remote_code=True)
+    tokenizer = load_actor_tokenizer(args.tokenizer)
     writer_dense_retriever = None
     if args.writer_retrieval_dense:
         from quarl.memsp.stage2_prompts import configure_writer_dense_retrieval
