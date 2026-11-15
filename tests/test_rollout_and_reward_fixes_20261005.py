@@ -57,6 +57,9 @@ def test_solver_is_not_told_the_question_type():
 
 def test_protocol_solver_prompt_has_the_interface_and_no_rulebook():
     trainer = object.__new__(MemSPRayTrainer)
+    # This regression checks the original protocol-only prompt. The optional
+    # task answer contract now defaults on and has its own coverage.
+    trainer.solver_task_answer_contract = False
     trainer.solver_search_threshold = 0
     trainer.solver_question_type_hint = False
     trainer.solver_max_queries_per_call = 1
