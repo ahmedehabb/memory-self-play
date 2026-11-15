@@ -995,7 +995,7 @@ def test_one_probe_call_serves_several_episodes_and_splits_the_values():
             for q_idx, _question in enumerate(questions):
                 for _sample in range(rollout_n):
                     rows.append("<search>x</search><information>r</information><answer>a</answer>")
-                    extra.append({"writer_idx": writer_idx, "q_idx": q_idx})
+                    extra.append({"writer_idx": writer_idx, "q_idx": q_idx, "answer": "a"})
         return SimpleNamespace(batch={"responses": rows}, non_tensor_batch={"extra_info": extra})
 
     trainer._assemble_solver_branches = assemble

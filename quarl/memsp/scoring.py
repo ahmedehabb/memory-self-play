@@ -267,18 +267,28 @@ def best_exact_match(prediction: str, truths: Iterable[str]) -> float:
 
 
 def answer_reward_score(
-    prediction: str, truths: Iterable[str], metric: str = "token_f1"
+    prediction: str, truths: Iterable[str], metric: str = "token_f1", *,
+    judge_score: Optional[float] = None, judge_gated_f1: bool = False,
+    f1_blend: float = 0.0,
 ) -> float:
-    """Selectable training-only answer reward; reporting metrics stay fixed."""
+    """Training answer reward shared by terminal exams and memory-value probes.
+
+    A supplied judge verdict is composed with lexical F1 exactly once. Callers
+    without a judge retain the deterministic comparator used by the gates.
+    Search-protocol validity and solver-only penalties are applied by callers.
+    Reporting metrics stay fixed.
+    """
     if metric == "token_f1":
         return best_token_f1(prediction, truths)
     if metric == "exact_match":
         return best_exact_match(prediction, truths)
     if metric in ("llm_judge", "self_judge"):
-        # The judge needs the question and is applied in batch by the trainer
-        # to the solver training reward only; every other caller (gates,
-        # sufficiency checks) keeps the deterministic token-F1 comparator.
-        return best_token_f1(prediction, truths)
+        lexical = best_token_f1(prediction, truths)
+        if judge_score is None:
+            return lexical
+        if judge_gated_f1:
+            return float(judge_score) * lexical
+        return (1.0 - f1_blend) * float(judge_score) + f1_blend * lexical
     raise ValueError(
         "answer reward metric must be 'token_f1', 'exact_match', 'llm_judge' or 'self_judge'; "
         f"got {metric!r}"

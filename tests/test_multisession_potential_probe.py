@@ -46,6 +46,7 @@ def _trainer(monkeypatch, table, seen):
     trainer = object.__new__(MemSPRayTrainer)
     trainer.run_namespace, trainer.global_steps, trainer.data_seed = "run", 3, 1
     trainer.multisession_potential_probe_n = 2
+    trainer.answer_reward_metric = "self_judge"
     # Ungated blend with zero grounding weight: the probe score is the answer
     # score, isolating score placement (the blend has its own test below).
     trainer.writer_grounded_credit = 0.0
@@ -139,3 +140,24 @@ def test_probe_score_uses_the_exam_grounded_blend(monkeypatch):
         records, [_question("q", 0, 0)], {},
     )
     assert potentials[0][0][0] == pytest.approx(0.5 * (0.3 + 0.7 * 0.5))
+
+
+@pytest.mark.parametrize("metric,gated,blend,judge,expected", [
+    ("self_judge", True, 0.0, 1.0, 2 / 3),
+    ("self_judge", False, 0.25, 1.0, 0.75 + 0.25 * 2 / 3),
+    ("token_f1", False, 0.0, None, 2 / 3),
+    ("exact_match", False, 0.0, None, 0.0),
+])
+def test_probe_uses_configured_answer_reward_not_bare_judge(
+    monkeypatch, metric, gated, blend, judge, expected,
+):
+    trainer = _trainer(monkeypatch, {("a0b0", "q"): [judge, judge]}, {})
+    trainer.answer_reward_metric = metric
+    trainer.answer_reward_judge_gated_f1 = gated
+    trainer.answer_reward_f1_blend = blend
+    question = {**_question("q", 0, 0), "a": "ans extra"}
+    values, _ = trainer._probe_writer_potentials(
+        {"episode_id": "ep", "start_session_index": 0, "end_session_index": 0},
+        [[{"episode_id": "a0b0"}]], [question], {},
+    )
+    assert values[0][0][0] == pytest.approx(expected)

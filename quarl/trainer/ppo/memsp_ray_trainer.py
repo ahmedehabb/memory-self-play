@@ -9918,14 +9918,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 prediction,
                 [extra[k]["answer"]],
                 getattr(self, "answer_reward_metric", "token_f1"),
+                judge_score=judge_by_row.get(k),
+                judge_gated_f1=bool(getattr(self, "answer_reward_judge_gated_f1", False)),
+                f1_blend=float(getattr(self, "answer_reward_f1_blend", 0.0)),
             ) if prediction is not None else 0.0
             verdict = float(judge_by_row[k]) if k in judge_by_row else float(base_score)
-            if k in judge_by_row:
-                _w = float(getattr(self, "answer_reward_f1_blend", 0.0))
-                if getattr(self, "answer_reward_judge_gated_f1", False):
-                    base_score = judge_by_row[k] * float(lexical_solver_scores[k])
-                else:
-                    base_score = (1.0 - _w) * judge_by_row[k] + _w * float(lexical_solver_scores[k])
             # Protocol only: a malformed search attempt (e.g. a dangling
             # <search> followed by self-written <information>) zeroes the
             # answer. 2026-10-05: answering without any search is no longer
@@ -11668,8 +11665,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 prediction = extract_answer(responses[k])
                 valid = search_contract_valid(responses[k])  # protocol only, as training
                 score = (
-                    float(judged[k])
-                    if prediction is not None and valid and judged[k] is not None
+                    answer_reward_score(
+                        prediction, [extra[k]["answer"]],
+                        getattr(self, "answer_reward_metric", "token_f1"),
+                        judge_score=judged[k],
+                        judge_gated_f1=bool(getattr(self, "answer_reward_judge_gated_f1", False)),
+                        f1_blend=float(getattr(self, "answer_reward_f1_blend", 0.0)),
+                    )
+                    if prediction is not None and valid
                     else 0.0
                 )
                 combined_index = first + int(extra[k]["writer_idx"])
