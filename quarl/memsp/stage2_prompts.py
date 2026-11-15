@@ -264,6 +264,39 @@ Output (the store's answer is shown where the store inserts it):
 {"operations":[{"op":"delete","id":"m6"},{"op":"update","id":"m8","text":"Noor signed up for the Larkspur 10K on 30 September 2023, her first race ever, and trains for it four mornings a week with her running club, the Dawn Striders","source_span_ids":["s903:4"]}]}
 The training entry needs 26 tokens and 6 are free. m6 only says that Noor hikes on Sunday mornings, which m7 already says, so the follow-up deletes it: its 13 tokens are free again and nothing is lost. That makes 19 free, still less than 26, but the training is a detail of the 10K that m8 holds, so it goes into m8 with an UPDATE, which adds only 18 tokens; m8's date, 30 September 2023, is written in its text, so it survives the UPDATE. The cats update is already applied, so it is not sent again. The delete comes first, so its tokens are free when the update is applied. Both are applied and the store says nothing more; the memory holds 149 of 150 tokens. Sending the refused ADD again unchanged would have been refused again: even after the delete only 19 tokens are free."""
 
+# 2026-11-02 (ledger 399): the same example 10 with a follow-up that DELETES a duplicate and then SENDS THE REFUSED
+# ADD AGAIN, shortened to fit. The fold-only example above was the only refusal demonstration and ended with "sending
+# the refused ADD again unchanged would have been refused again": trained 4B follow-ups made room in ~60% of refusals
+# but re-sent the refused operation in 3.8% (34/900, writer_protocol_probe), so the refused fact landed in 2-3%.
+# Everything stays visible: the model reads the refusal and re-adds itself. "fold" keeps the old example (default
+# until the inference probe decides).
+WRITER_REFUSAL_EXAMPLE = "fold"
+
+WRITER_FULL_V2_REFUSAL_EXAMPLE_READD = r"""EXAMPLE 10 — A REFUSED OPERATION, AND A FOLLOW-UP THAT MAKES ROOM
+Input:
+CURRENT BANK STATUS: 111 of 150 tokens already used (74% full); room for this write: 39 tokens (6 entries total; 6 shown).
+RETRIEVED EXISTING MEMORY WORKING SET:
+- [m2] CURRENT: Noor has 2 cats, Quill and Sorrel [recorded: 6:00 pm on 14 July, 2023]
+- [m5] CURRENT: Noor works night shifts as a pharmacist and is saving for a trip to Japan next spring (spring 2024) [recorded: 6:00 pm on 14 July, 2023]
+- [m6] CURRENT: Noor enjoys going hiking on Sunday mornings and goes almost every week [recorded: 6:00 pm on 14 July, 2023]
+- [m7] CURRENT: Noor's favorite trail is Larkspur Trail; she hikes it every Sunday morning [recorded: 6:00 pm on 14 July, 2023]
+- [m8] CURRENT: Noor signed up for the Larkspur 10K on 30 September 2023, her first race ever [recorded: 6:00 pm on 14 July, 2023]
+- [m9] CURRENT: Noor thinks hiking alone helps her clear her head after night shifts [recorded: 6:00 pm on 14 July, 2023]
+NEW SESSION(S):
+[Session s903 — Friday, 7:30 pm on 11 August, 2023]
+[span_id=s903:1] Noor: Big news: last Saturday I adopted a third cat, a grey kitten named Fig!
+[span_id=s903:2] Dana: Congrats! How are Quill and Sorrel taking it?
+[span_id=s903:3] Noor: Sorrel hisses at her, but Quill already sleeps next to her.
+[span_id=s903:4] Noor: And training for the 10K is going well: I run four mornings a week with my running club, the Dawn Striders.
+[span_id=s903:5] Dana: You'll crush it.
+Output (the store's answer is shown where the store inserts it):
+{"operations":[{"op":"update","id":"m2","text":"Noor has 3 cats: Quill, Sorrel and Fig, a grey kitten she adopted last Saturday (5 August 2023); Sorrel hisses at Fig, Quill already sleeps next to her","source_span_ids":["s903:1","s903:3"]},{"op":"add","text":"Noor trains for the Larkspur 10K four mornings a week with her running club, the Dawn Striders","source_span_ids":["s903:4"]}]}
+<information>
+{"result": "applied 1 of 2 operations", "not_applied": [{"operation": 2, "op": "add", "reason": "it does not fit the memory budget (needs 26 tokens; 6 free)", "tokens_needed": 26, "tokens_free": 6}], "memory_tokens": 144, "budget_tokens": 150, "tokens_free": 6, "mechanics": "memory tokens count only the current text of each entry (ids and dates are not counted); a delete frees its entry's tokens; an update replaces its entry's text with the new text, and the old text no longer counts"}</information>
+
+{"operations":[{"op":"delete","id":"m6"},{"op":"add","text":"Noor trains for the 10K four mornings a week with the Dawn Striders","source_span_ids":["s903:4"]}]}
+The training entry needs 26 tokens and 6 are free. The refused ADD is not in the memory: only the follow-up can store it, so the follow-up makes room and then sends it again. m6 only says that Noor hikes on Sunday mornings, which m7 already says, so the follow-up deletes it: its 13 tokens are free again and nothing is lost. That makes 19 free, still less than 26, so the ADD is sent again shortened to 18 tokens; the race is the Larkspur 10K that m8 already names, so nothing is lost by the shorter text. The delete comes first, so its tokens are free when the ADD is applied. The cats update is already applied, so it is not sent again. Both are applied and the store says nothing more; the memory holds 149 of 150 tokens. The same ADD sent again unchanged would have been refused again (26 needed, 19 free); folding the training into m8 with an UPDATE would also have fit."""
+
 
 
 # Keep these short recency reminders in the system message.  They address two
@@ -309,6 +342,8 @@ def writer_ops_messages(
     WRITER_OPS_SYSTEM + static rules instead. Reward details are never
     model-visible.
     """
+    if WRITER_MEMORY_CITATIONS and WRITER_PROMPT_STYLE in ("protocol", "budget"):
+        raise ValueError(f"memory citations are worded for the full rulebook styles, not {WRITER_PROMPT_STYLE}")
     if WRITER_PROMPT_STYLE == "protocol":
         full_system = system_prompt + "\n\n" + WRITER_PROTOCOL_EXAMPLES
     elif WRITER_PROMPT_STYLE == "budget":
@@ -326,6 +361,12 @@ def writer_ops_messages(
         if WRITER_PROMPT_STYLE in FULL_V2_STYLES and WRITER_FEEDBACK_RETRIES:
             end = "End of fictional examples. Use only the live task data in the user message below."
             examples = examples.replace(end, writer_refusal_example() + "\n\n" + end)
+            if WRITER_MEMORY_CITATIONS:
+                examples = _apply_edits(
+                    examples, _MEMORY_CITATION_EXAMPLE_EDITS, f"{WRITER_PROMPT_STYLE}+memory_citations",
+                )
+            if WRITER_FOLLOWUP_THINK_FIRST:
+                examples = _followup_think_first(examples)
         full_system = (
             system_prompt
             + "\n\n" + examples
@@ -345,6 +386,22 @@ WRITER_ENTRY_TOKEN_LIMIT: Optional[int] = None
 # output contract states the real environment (reply limit; the store's answer when something is not applied).
 WRITER_REPLY_TOKEN_LIMIT = 8000
 WRITER_FEEDBACK_RETRIES = 0
+# 2026-10-18 (memsp.writer_memory_citations, deep_dive_20261018 E2): an ADD/UPDATE may also list
+# the ids of displayed memory entries whose content its text carries over; the store resolves each
+# id to that entry's recorded turns and session dates. Without it every ADD/UPDATE had to cite a
+# turn of the session being written, so merging or shortening OLD entries could not be expressed
+# (the only room-making for old memory was DELETE) and an UPDATE re-dated what it kept. This
+# switch only selects the rulebook wording (the trainer builds the prompts); the store rule itself
+# is the explicit ``memory_citations`` / ``memory_entries`` argument of the functions below, which
+# the trainer passes to every validator, including the rollout worker's (writer_env dict).
+WRITER_MEMORY_CITATIONS = False
+# 2026-10-18 (memsp.writer_followup_think_first, deep_dive_20261018 ledger 166): Example 10 showed the follow-up
+# after a refusal as JSON first and its reasoning AFTER the transaction, where it cannot guide it. Every one of
+# 190 bench follow-ups started straight with JSON (0 with any reasoning), and the id-enumeration loops (DELETE
+# m1, m2, ... m139) start exactly there. With this switch the example's reasoning comes first, inside the
+# <think>...</think> the contract already allows for a follow-up, and the outcome stays after it. Prompt only.
+WRITER_FOLLOWUP_THINK_FIRST = False
+MEMORY_ID_RE = re.compile(r"^m[1-9]\d*$")
 # 2026-10-17: set by the trainer from memsp.writer_feedback_turn. "inline": the store's answer is
 # inserted in the open reply and the follow-up continues it; "new_turn": the reply ends, the answer
 # is a new message and the follow-up is a new reply. The prompt states whichever is real; under
@@ -392,7 +449,10 @@ def _in_feedback_turn_form(text: str, edits, what: str) -> str:
 
 def writer_refusal_example() -> str:
     """Example 10 of the full-family prompts in the configured feedback form."""
-    return _in_feedback_turn_form(WRITER_FULL_V2_REFUSAL_EXAMPLE, _NEW_TURN_EXAMPLE_EDITS, "example 10")
+    if WRITER_REFUSAL_EXAMPLE not in ("fold", "readd"):
+        raise ValueError(f"WRITER_REFUSAL_EXAMPLE must be fold or readd, got {WRITER_REFUSAL_EXAMPLE!r}")
+    example = WRITER_FULL_V2_REFUSAL_EXAMPLE_READD if WRITER_REFUSAL_EXAMPLE == "readd" else WRITER_FULL_V2_REFUSAL_EXAMPLE
+    return _in_feedback_turn_form(example, _NEW_TURN_EXAMPLE_EDITS, "example 10")
 
 
 def writer_feedback_contract_text() -> str:
@@ -423,6 +483,11 @@ def writer_feedback_contract_text() -> str:
             "  the refused text. The room needed is the refused operations' `tokens_needed` minus the\n"
             "  `tokens_free`; an entry deleted beyond that frees room nothing uses, and its content is gone.\n"
             "  The same operation sent again unchanged, without making room, is refused again.\n"
+            + (
+                "  A refused operation is not in the memory: only a follow-up that sends it again, after the\n"
+                "  operations that make room, stores it.\n"
+                if WRITER_REFUSAL_EXAMPLE == "readd" else ""
+            ) +
             "  An operation not applied for another reason stays unapplied unless the follow-up contains it\n"
             "  again, corrected. Only the store writes <information> blocks; never write one yourself: it would\n"
             "  become part of your transaction and make it unreadable. "
@@ -559,11 +624,15 @@ def writer_update_guidance_text() -> str:
 # all the prompt rules for all roles to be system !! and then task or user
 # prompt only contains like the new data or session or example to take and
 # generate". See program.md 2026-09-16.
+# 2026-10-29 (ledger 303): the MEMORY FORMAT rule also says the memory adds [recorded: ...] itself; the writer had copied
+# the tag into entry texts (m4PR s15 val bank 31/471 entries, m4LR s25 16/435; 0 at s0), giving an entry two dates.
 WRITER_STATIC_RULES = """Below is a RETRIEVED WORKING SET from a larger long-term memory bank, followed by NEW session(s) you have just observed. Exhaustively extract durable facts from the new sessions, compare each fact with relevant retrieved entries, and emit safe memory operations. Later, questions about BOTH old and new sessions must be answered from the bank through retrieval.
 
 Rules:
 - MEMORY FORMAT: each retrieved entry is shown as `- [id] CURRENT: <fact> [recorded: <when it was
   said>]`. [recorded: ...] is when that text was said, not automatically when the event happened.
+  The memory adds [recorded: ...] to every entry itself; it is not part of the fact, so never write it
+  into a text.
 - WHAT EACH OPERATION DOES TO THE BANK (the environment applies your operations exactly as written):
   ADD creates a new entry; the environment assigns its id and records it at this session's time.
   UPDATE replaces the entry's text: the entry keeps its id, your text is recorded at this session's
@@ -727,9 +796,11 @@ Rules:
   fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.
 """
 
+# 2026-10-29 (ledger 306): the status line says which entries are shown (the fallback now also shows the most recent
+# others that fit, see MemSPRayTrainer._writer_messages).
 WRITER_TASK_TEMPLATE = """CURRENT BANK STATUS: {bank_tokens} of {budget} tokens already used ({pct_full}% full); room for this write: {room} tokens ({bank_entries} entries total
-in the bank -- only the {shown_entries} most relevant to the new session(s) are shown below as your
-retrieved working set).
+in the bank -- {shown_entries} of them are shown below as your retrieved working set: all of them when they fit,
+otherwise the ones most relevant to the new session(s) and then the most recent others that fit).
 
 RETRIEVED EXISTING MEMORY WORKING SET:
 {memory}
@@ -759,7 +830,7 @@ WRITER_PROTOCOL_SYSTEM = (
 
 WRITER_PROTOCOL_RULES = """Below is the memory of the conversation so far (every entry, or, when it is too large to show, the entries most related to the new session), followed by the new session. Later, questions about the whole conversation are answered by someone who can only search this memory.
 
-- MEMORY FORMAT: each entry is shown as `- [id] CURRENT: <fact> [recorded: <when it was said>]`. [recorded: ...] is when that text was said, not automatically when the event happened.
+- MEMORY FORMAT: each entry is shown as `- [id] CURRENT: <fact> [recorded: <when it was said>]`. [recorded: ...] is when that text was said, not automatically when the event happened. The memory adds [recorded: ...] to every entry itself; it is not part of the fact, so never write it into a text.
 - OPERATIONS, applied in order exactly as written:
   {{"op":"add","text":"...","source_span_ids":["..."]}} creates a new entry recorded at this session's time; the environment assigns its id.
   {{"op":"update","id":"...","text":"...","source_span_ids":["..."]}} replaces the entry's text: the entry keeps its id, the new text is recorded at this session's time, and the old text is removed from the memory and no longer counts toward the budget. A relative time in the new text is relative to this session; a date the old text held is kept only if the new text carries it.
@@ -1066,11 +1137,93 @@ def writer_system_prompt(budget) -> str:
         if _FULL_V2_DROPPED_BULLET not in rules:
             raise ValueError("full_v2: the dropped bullet is no longer in WRITER_STATIC_RULES")
         rules = rules.replace(_FULL_V2_DROPPED_BULLET, _FULL_V2_KEPT_ID_RULE)
-    return WRITER_OPS_SYSTEM + "\n\n" + rules.format(
+    text = WRITER_OPS_SYSTEM + "\n\n" + rules.format(
         budget=budget,
         output_contract=writer_output_contract_text(),
         update_guidance=writer_update_guidance_text(),
     )
+    if WRITER_MEMORY_CITATIONS:
+        text = _apply_edits(text, _MEMORY_CITATION_RULE_EDITS, f"{WRITER_PROMPT_STYLE}+memory_citations")
+    return text
+
+
+# 2026-10-18 (WRITER_MEMORY_CITATIONS, deep_dive_20261018 E2): the five places of the full rulebook
+# that said a citation can only be a turn of the new session. The rulebook already asked for
+# consolidation of redundant pairs "even when the NEW SESSION does not mention that duplicated
+# fact" while requiring every UPDATE to cite a NEW SESSION span, so the consolidation it asked for
+# could not be written. Applied to the formatted prompt (two anchors come from {output_contract}).
+_MEMORY_CITATION_RULE_EDITS = (
+    (
+        "(5) every cited\n  value starts\n  with `s` and comes verbatim from a displayed NEW SESSION span_id "
+        "(memory ids start with `m` and\n  can never be citations), and (6)",
+        "(5) every cited\n  value is either a NEW SESSION span_id copied verbatim (it starts with `s`) or the id of a\n"
+        "  displayed memory entry whose content the text carries over (it starts with `m`), and (6)",
+    ),
+    (
+        "- Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic\n"
+        "  fact. Never invent a span_id and never cite a retrieved-memory span as new evidence.",
+        "- Every ADD/UPDATE must cite all NEW SESSION span_id values that directly support its atomic\n"
+        "  fact. Never invent a span_id. When its text carries over content of displayed memory entries,\n"
+        "  it also lists those entries' ids (for example \"m7\") in `source_span_ids`: the store keeps\n"
+        "  their recorded turns and dates with the new text, so what they said keeps the date it was said.\n"
+        "  An ADD/UPDATE needs at least one citation, a span_id or a memory id; merging or shortening\n"
+        "  entries therefore needs no NEW SESSION span: UPDATE the entry you keep, citing its own id and the\n"
+        "  ids of the entries it absorbs, and DELETE the absorbed entries.",
+    ),
+    (
+        "a span_id that is not in the NEW SESSION) is dropped",
+        "a citation that is neither a NEW SESSION span_id nor a displayed memory id) is dropped",
+    ),
+    (
+        "(never a retrieved\n  entry's `m` id; those stay in the bank on their own)",
+        "(and the `m` ids of the\n  entries it is induced from; those stay in the bank on their own)",
+    ),
+    (
+        "- When two retrieved entries are partial versions of the same fact, UPDATE the survivor with the\n"
+        "  complete fact and DELETE the redundant entry.",
+        "- When two retrieved entries are partial versions of the same fact, UPDATE the survivor with the\n"
+        "  complete fact, citing both ids, and DELETE the redundant entry.",
+    ),
+)
+def _followup_think_first(examples: str) -> str:
+    """Example 10's follow-up with its reasoning first (WRITER_FOLLOWUP_THINK_FIRST).
+
+    Applied last, to the final examples text, so the memory-citation edits (which anchor on the old
+    order) have already run. The inline feedback form only: in the new-turn form the follow-up opens its
+    own assistant turn and thinks natively.
+    """
+    if WRITER_FEEDBACK_TURN != "inline":
+        raise ValueError("writer_followup_think_first is worded for the inline store answer")
+    match = re.search(
+        r'(</information>\n\n)(\{"operations":\[\{"op":"delete","id":"m6"\}[^\n]*\}\]\})\n'
+        r'(The training entry needs 26 tokens and 6 are free\..*?)( Both are applied and the store says nothing more;[^\n]*)',
+        examples, flags=re.S,
+    )
+    if match is None or examples.count("The training entry needs 26 tokens and 6 are free.") != 1:
+        raise ValueError("writer_followup_think_first: example 10's follow-up is no longer where expected")
+    head, transaction, reasoning, outcome = match.groups()
+    replacement = f"{head}<think>\n{reasoning}\n</think>\n\n{transaction}\n{outcome.strip()}"
+    return examples[: match.start()] + replacement + examples[match.end():]
+
+
+# The refusal example (full_v2 styles with store feedback) keeps old content of m2 and m8 in its UPDATEs.
+_MEMORY_CITATION_EXAMPLE_EDITS = (
+    (
+        '"text":"Noor has 3 cats: Quill, Sorrel and Fig, a grey kitten she adopted last Saturday (5 August 2023); '
+        'Sorrel hisses at Fig, Quill already sleeps next to her","source_span_ids":["s903:1","s903:3"]}',
+        '"text":"Noor has 3 cats: Quill, Sorrel and Fig, a grey kitten she adopted last Saturday (5 August 2023); '
+        'Sorrel hisses at Fig, Quill already sleeps next to her","source_span_ids":["m2","s903:1","s903:3"]}',
+    ),
+    (
+        'the Dawn Striders","source_span_ids":["s903:4"]}]}\nThe training entry',
+        'the Dawn Striders","source_span_ids":["m8","s903:4"]}]}\nThe training entry',
+    ),
+    (
+        "m8's date, 30 September 2023, is written in its text, so it survives the UPDATE.",
+        "m8's date, 30 September 2023, is written in its text, and the update cites m8 as well as s903:4, "
+        "so the turns and the recorded date of what m8 said stay with the new text.",
+    ),
+)
 
 
 _FULL_V2_DROPPED_BULLET = (
@@ -1204,6 +1357,7 @@ def provenance_prefix(sessions: List[dict]) -> str:
 
 def drop_invalid_provenance_ops(
     ops: List[dict], sessions: List[dict],
+    memory_entries: Optional[List[dict]] = None,
 ) -> Tuple[List[dict], List[dict]]:
     """Remove only the ADD/UPDATE operations citing a missing or invented
     source_span_id, keeping every other operation -- including sibling
@@ -1235,6 +1389,10 @@ def drop_invalid_provenance_ops(
         for session in sessions
         for turn_idx, _turn in enumerate(session.get("turns", []), 1)
     }
+    # 2026-10-18 (WRITER_MEMORY_CITATIONS): with ``memory_entries`` (the displayed memory), the id
+    # of one of its entries is a valid citation too (attach_provenance resolves it).
+    if memory_entries is not None:
+        valid_spans |= {str(entry.get("id")) for entry in memory_entries if entry.get("id")}
     kept: List[dict] = []
     dropped: List[dict] = []
     for op in ops:
@@ -1252,7 +1410,8 @@ def drop_invalid_provenance_ops(
     return kept, dropped
 
 
-def attach_provenance(op: dict, sessions: List[dict]) -> dict:
+def attach_provenance(op: dict, sessions: List[dict],
+                      memory_entries: Optional[List[dict]] = None) -> dict:
     """Attach trusted ingestion provenance mechanically.
 
     Provenance is environment-owned: the exact sessions the cited spans come
@@ -1260,6 +1419,11 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
     wrote it (2026-10-05: no stripping of copied "[recorded: ...]",
     "CURRENT:" or provenance-looking text; it fired in 0.2% of ops and the
     reward, not a filter, decides whether such text helps).
+
+    ``memory_entries`` (2026-10-18, WRITER_MEMORY_CITATIONS): the displayed memory. A cited memory
+    id carries that entry's recorded turns and session dates over to the new text (its current
+    version, as the store shows it), so a merge or a shortening of old entries keeps the turns and
+    the dates its content was said at; the stored ``source_span_ids`` hold turns only.
     """
     op = dict(op)
     if op.get("op") in ("add", "update") and op.get("text"):
@@ -1269,20 +1433,35 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
             for session in sessions
             for turn_idx, turn in enumerate(session.get("turns", []), 1)
         }
+        memory_by_id = {
+            str(entry.get("id")): normalize_entry(entry)
+            for entry in (memory_entries or []) if entry.get("id")
+        }
         requested = op.get("source_span_ids", [])
         if not isinstance(requested, list) or not requested:
             raise ValueError("missing source_span_ids")
-        invalid_spans = [str(value) for value in requested if str(value).strip() not in valid_spans]
+        invalid_spans = [
+            str(value) for value in requested
+            if str(value).strip() not in valid_spans and str(value).strip() not in memory_by_id
+        ]
         if invalid_spans:
             raise ValueError(f"unknown source_span_ids: {invalid_spans}")
         cited = []
+        carried_sessions: List[dict] = []
         for span_id in requested:
             span_id = str(span_id).strip()
             if span_id in valid_spans and span_id not in cited:
                 cited.append(span_id)
-        cited_text = "\n".join(
-            str(valid_spans[span_id][0].get("text", "")) for span_id in cited
-        )
+        for span_id in requested:
+            entry = memory_by_id.get(str(span_id).strip())
+            if entry is None:
+                continue
+            for carried in entry.get("source_span_ids") or []:
+                if str(carried) not in cited:
+                    cited.append(str(carried))
+            for source in entry.get("source_sessions") or []:
+                if all(str(s.get("session_id")) != str(source.get("session_id")) for s in carried_sessions):
+                    carried_sessions.append(dict(source))
         # Raw turns remain in the audit corpus and are never copied into the
         # deployable memory bank. The validated span ids are sufficient to pair
         # a compact fact with its source during offline fidelity evaluation.
@@ -1300,8 +1479,31 @@ def attach_provenance(op: dict, sessions: List[dict]) -> dict:
             {"session_id": s["session_id"], "timestamp": s.get("timestamp", "unknown")}
             for s in cited_sessions
         ]
+        written = {str(s["session_id"]) for s in op["source_sessions"]}
+        carried_only = [
+            {"session_id": s.get("session_id"), "timestamp": s.get("timestamp", "unknown")}
+            for s in carried_sessions if str(s.get("session_id")) not in written
+        ]
+        if carried_only:
+            # earlier sessions first, as said (session ids are s<number>)
+            op["source_sessions"] = sorted(
+                carried_only + op["source_sessions"], key=lambda s: _session_number(s.get("session_id")),
+            )
         op["source_span_ids"] = cited
     return op
+
+
+def _session_number(session_id) -> int:
+    match = re.fullmatch(r"s(\d+)", str(session_id or ""))
+    return int(match.group(1)) if match else 10**9
+
+
+def carried_memory_ids(op: dict) -> List[str]:
+    """Memory ids an ADD/UPDATE cites (WRITER_MEMORY_CITATIONS), as written."""
+    return [
+        str(value).strip() for value in (op.get("source_span_ids") or [])
+        if MEMORY_ID_RE.fullmatch(str(value).strip())
+    ]
 
 
 _WEEKDAYS = {
@@ -1587,9 +1789,26 @@ def charged_text(entry: dict) -> str:
     return str(normalize_entry(entry)["fact"])
 
 
-def render_memory(entries: List[dict]) -> str:
+# 2026-11-02 (ledger 405/406): show each entry's budget size in the writer's memory list. The store's refusal says
+# "needs 26 tokens; 6 free" but no entry's size was shown, so what a DELETE or a shortening UPDATE frees could only
+# be guessed (the refusal example quoted "its 13 tokens", a number the live list never showed). Off by default until
+# the inference probe (writer_protocol_probe/build_sizes.py) decides.
+WRITER_MEMORY_ENTRY_SIZES = False
+MEMORY_ENTRY_SIZES_NOTE = (
+    "(each entry ends with its size in memory tokens, the tokens it counts against the budget: a DELETE frees all of "
+    "them; an UPDATE frees them minus the tokens of its new text)"
+)
+
+
+def render_memory(entries: List[dict], count_tokens=None) -> str:
     if not entries:
         return "(empty)"
+    if WRITER_MEMORY_ENTRY_SIZES:
+        if count_tokens is None:
+            raise ValueError("WRITER_MEMORY_ENTRY_SIZES needs count_tokens (the store's token counter)")
+        return MEMORY_ENTRY_SIZES_NOTE + "\n" + "\n".join(
+            f"- {writer_view(e)} ({count_tokens(charged_text(e))} tokens)" for e in entries
+        )
     return "\n".join(f"- {writer_view(e)}" for e in entries)
 
 
@@ -2012,7 +2231,7 @@ def session_turn_queries(sessions: List[dict]) -> List[str]:
 
 
 def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
-              return_diagnostics: bool = False):
+              return_diagnostics: bool = False, memory_citations: bool = False):
     """Parse the strict outer envelope and validate each operation independently.
 
     A response whose outer envelope is not valid JSON with exactly one
@@ -2024,6 +2243,11 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     sampled writer trajectory receives the existing invalid-contract training
     signal; ``envelope_valid`` distinguishes that case from an unreadable outer
     response so the environment can still apply the valid siblings.
+
+    2026-08-31: this used to also gate two additional arrays, ``derive`` and
+    ``memory_citations`` (2026-10-18, see WRITER_MEMORY_CITATIONS): ``source_span_ids`` may
+    also hold memory ids (``m7``); whether each names a displayed entry is checked with the
+    memory (``drop_invalid_provenance_ops``).
 
     2026-08-31: this used to also gate two additional arrays, ``derive`` and
     ``consolidate`` (a MERGE op combining >=2 existing entries into one,
@@ -2132,7 +2356,10 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
             else:
                 spans = raw["source_span_ids"]
                 if not isinstance(spans, list) or not spans or any(
-                    not isinstance(value, str) or not span_re.fullmatch(value)
+                    not isinstance(value, str) or not (
+                        span_re.fullmatch(value)
+                        or (memory_citations and MEMORY_ID_RE.fullmatch(value))
+                    )
                     for value in spans
                 ):
                     error = f"operation_{index}_invalid_spans"

@@ -168,6 +168,8 @@ memsp:
     # freeing writes' centred credit by +0.026 / +0.007 / 0 (credit std 0.50-0.57; 4 of 472 m1 signs flip)
     # and left it negative in all three runs (offline room replay 10-15). question_delta only.
     writer_room_credit: false
+    # 2026-11-02 (ledger 402): credit a later edit with the change across the edit itself (probe before/after it)
+    writer_question_delta_local_edits: false
     potential_probe_rollout_n: 2  # solver samples per probed snapshot value (= the exam's; 2026-10-12: 2, was 4)
     # 2026-10-13 (step time): adaptive exam sampling. Each (memory, question) group first
     # gets exam_first_samples solver answers, judged; only groups whose first answers are
@@ -226,6 +228,7 @@ memsp:
     gate_v_qtypes: [multi_hop]    # correctness mode: kinds that still go through gate V first (the one-session check builds on it)
     writer_informative_questions: true  # 2026-10-10: score writer branches over the questions on which they differ (none differ -> all)
     writer_invalid_no_credit: true  # 2026-10-10: invalid/rejected writes get their action's valid-branch mean (zero own advantage)
+    writer_overflow_invalid: true  # 2026-10-21: a write whose last transaction still overflows the budget is invalid too (refused growth was free; ms24 q4b)
     correctness_gate_votes: 1     # majority of parsed CORRECT/WRONG votes; none parsed = inconclusive
     uniqueness_gate_qtypes: [single_hop, temporal, multi_hop]  # 2026-10-13 gate U, after gate C: the policy WITH the raw-conversation search checks the question has exactly one right answer in the whole conversation (gate C sees only the shown session + cited turns; 20% of hand-checked accepted questions were ambiguous, paid more by 4s(1-s)); [] disables
     uniqueness_gate_votes: 1      # majority of parsed UNIQUE/AMBIGUOUS votes; none parsed = inconclusive (kept, no proposer credit)
@@ -247,6 +250,20 @@ memsp:
     # multihop_list_gate_votes each). Code default 0.0 (order task only); the recipe sets 0.5.
     multihop_list_share: 0.0
     multihop_list_gate_votes: 3
+    # 2026-10-18 (agent B): list task version. 2 = one blind draft per list slot (MXE2); 3 = up to three drafts
+    # of different kinds per slot, each searched by the environment, one stage-B call chooses (aggregate_proposer v3).
+    multihop_list_task_version: 2
+    # 2026-10-31 (ledger 344): order multi-hop slots return {earlier, later, evidence_ids}; the environment renders
+    # "Which came first, X or Y?" with a fair-coin option order, gate V verifies both orders. Single-axis arm only.
+    order_task_env: false
+    # 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3): one
+    # question-generation path. true: every slot drafts up to three questions of its kind from the shown session, the
+    # environment searches the raw conversation (shown session hidden) with each draft, and a second proposer call
+    # writes the question seeing the shown session and the found turns (aggregate_proposer.build_unified_*); focus
+    # sessions walk all sessions 0..k evenly; quota {single_hop .4, temporal .25, multi_hop .25, open_domain .1};
+    # "currently/right now/these days" are not unpinned. Overrides multihop_list_share, order_task_env,
+    # proposer_multihop_seeded, multihop_list_task_version and stage4_quota (logged). 2026-11-06: default on (ledger 432).
+    qgen_unified: true
     # Complete raw sessions per proposer slot. Full LoCoMo histories reach
     # ~23k-47k tokens before instructions, so the proposer receives several
     # complete sessions with no exact fact/span assignment, never a silently
@@ -282,6 +299,9 @@ memsp:
   answer_reward_f1_blend: 0.0  # llm_judge/self_judge only: reward = (1-w)*judge + w*token_f1 (2026-09-30)
   answer_reward_judge_gated_f1: false  # 2026-10-12 arm: judged-correct answers worth their token F1 (filter/proposer stay on the verdict)
   self_judge_votes: 1  # self_judge only: sampled verdicts averaged per answer (2026-09-30)
+  self_judge_aggregate: mean  # 2026-11-02 (ledger 410): mean | unanimous (correct only if every vote says correct)
+  self_judge_ungradable_split: false  # 2026-11-02 (ledger 410-411): split votes on an exam answer -> question ungradable (proposer: gate reject; solver: no update; writer: no credit); needs self_judge_votes >= 2 and self_judge
+  self_judge_ungradable_rule: majority  # 2026-11-06 (ledger 432-433): majority = a question is ungradable only when most of its answers split, a split answer is dropped by itself; any = v66 (one split answer drops the question)
   self_judge_batch_size: 1024  # 2026-10-12: grading prompts per generation call (was the gate bound, 64-256: 8 calls per exam)
   self_judge_partial_score: 0.5  # self_judge only: reward of a PARTIAL verdict (CORRECT 1, INCORRECT 0)
   writer_grounding_self_judge: null  # null = follow answer_reward_metric (self-judged grounding under self_judge); true/false force it
@@ -316,6 +336,13 @@ memsp:
   # large enough to swamp the content signal within a group.
   writer_invalid_penalty: -0.5   # invalid writer contracts cannot inherit reward from cached old memory
   writer_invalid_override: false  # 2026-10-05: no fixed penalty in multi-session credit; a failed transaction applies nothing and the exams see it
+  # 2026-10-31 (ledger 345): false = the writer writes and is scored but takes no update (solver-only optimizer
+  # calibration arms; memsp.m7.train_updates does the same for the proposer).
+  writer_train_updates: true
+  # 2026-10-31 (ledger 347): per-role learning-rate scale on the shared optimizer (1 = unchanged)
+  role_lr_scale_writer: 1.0
+  role_lr_scale_solver: 1.0
+  role_lr_scale_qproposer: 1.0
   writer_working_set: full        # 2026-10-05: the writer sees its whole memory when the prompt fits (retrieved = top-k related entries only)
   # A valid-looking transaction can still be atomically rejected by the exact
   # budget/entry limits shown in the prompt. It applies zero operations and must
@@ -332,6 +359,8 @@ memsp:
   # multisession recipe reserves 12288 for writer while keeping
   # the ordinary trainable-role cap at 4096.
   writer_max_new_tokens: 0
+  writer_followup_think_first: false  # 2026-10-18 (ledger 166): Example 10's follow-up reasons inside <think> before its transaction (it showed the reasoning after the JSON; 0/190 bench follow-ups reasoned; loops start there). Bench before default.
+  writer_memory_citations: false  # 2026-10-18 (deep_dive_20261018 E2): ADD/UPDATE may cite ids of shown entries whose content they carry over (turns + dates kept); lets old entries be merged/shortened. Bench before default.
   writer_feedback_retries: 1  # 2026-10-12: the store applies a write operation by operation; what it did not apply is answered as loss-masked feedback and the writer sends a follow-up in the same response (0 = no answer; the store rule is the same)
   writer_feedback_turn: inline  # 2026-10-17: inline = the store's answer is inserted in the open assistant turn and the follow-up continues it; new_turn = the turn ends, the answer is a new loss-masked user message and the follow-up a new assistant turn (quarl/memsp/writer_env.py)
   # Train-time writer sampling is independent from question-proposer sampling.
@@ -355,6 +384,9 @@ memsp:
   # ac3 one mass-delete write (question_delta sum -22.75, others within +-1)
   # set the step's std and shrank every other write's advantage toward 0.
   writer_adv_clip: 5.0
+  writer_op_credit: false  # 2026-10-18 (deep_dive_20261018 agent C): per-operation credit; each op's tokens get the sequence advantage plus a residual from the measured question terms routed to that op (quarl/memsp/writer_op_credit.py). Offline replay before default.
+  writer_op_credit_weight: 1.0  # residual weight w
+  writer_op_credit_scope: causal  # causal = remove the EARLIER ops' credit from an op's tokens (a prefix baseline: exactly unbiased); local = keep only the op's own credit (lower variance, biased by an op's influence on later ops)
   # Legacy writer reward = (1-w)*post-write solver token-F1 + w*post-write
   # grounded-memory sufficiency, averaged uniformly across represented types.
   writer_grounded_credit: 0.0  # 2026-10-05: per-question writer score = solver answer score (the citation-matched grounding gate zeroed 8-10% of correctly answered cells)
@@ -379,9 +411,10 @@ memsp:
   # Greedy Qwen3 thinking loops; >0 samples with actor_rollout_ref.rollout.top_p/top_k.
   validation_solver_temperature: 0.0
   validation_writer_temperature: 0.0  # 0 = greedy val writer (degenerates in thinking mode); set to writer_temperature to validate the sampled policy
-  solver_time_aid_rule: false  # 2026-10-12 A/B: parenthesised date = answer for day offsets, anchored form for weekdays/weeks
+  solver_time_aid_rule: true  # 2026-10-29 DEFAULT (ledger 300): defines the writer's parenthesised date; paired val m4PR s10 +.014 +- .006 (temporal +.035), m4LR s15 +.006 +- .005; false opts out. 2026-10-12 A/B: parenthesised date = answer for day offsets, anchored form for weekdays/weeks
   entry_date_view: last  # 2026-10-16: last = an entry shows the date of its last write; provenance = a rewritten entry also shows its first-recorded date (recorded_at=first, updated_at=later); last_with_first = recorded_at stays the last write plus first_recorded_at; solver-facing only; memory_server.py --entry_date_view must match
   solver_commit_rule: false  # 2026-09-29: default OFF -- no benefit after step 0 over 4 evals (nocommit arm); true = norules9 sentence
+  solver_task_answer_contract: true  # 2026-10-25 DEFAULT (ledger 214): live search task restates the <answer> contract after the demos; untrained 4B paired val +.024 +- .010, analyse-mode tag failure .367 -> .225, no-search .063 -> .032; false opts out
   solver_prompt_style: full  # 2026-10-05: protocol = situation + tool/answer syntax + memory format + one interface example (no rulebook)
   writer_prompt_style: full  # 2026-10-05: protocol = memory format + op semantics + budget + JSON contract + examples 1-4 (no content rules); 2026-10-15: budget = environment description (reader, op costs, one event per entry allowed, citations, refusal/room) + content guidance + 3 examples (consolidation, UPDATE, refusal follow-up that makes room); 2026-10-16: full_v2 = full with room-making refusal guidance + Example 10; full_v3 = full_v2 without the conversation-style rule sentences; full_v3_dated = full_v3 with dated examples; full_v3_all = full_v3_dated without "shared a photo" demonstrations (the recipe default)
   single_hop_task: scope  # 2026-10-06: search-proposer single-hop line (scope = one thing or several from the shown session; fact = "one fact about a person")
@@ -563,6 +596,10 @@ memsp:
   # multiples and the last step). false here keeps the legacy full-state saves from pinning ~92 GB;
   # the recipe (KEEP_BEST_CHECKPOINT) turns it on for its eval-only HF exports.
   keep_best_checkpoint: false
+  # 2026-10-27: > 0 = every save is a full resume state (save_contents model,optimizer,extra,hf_model;
+  # trainer.max_actor_ckpt_to_keep=null) and the newest N are kept; older saves keep only their HF export
+  # on the test_freq cadence. 0 = off (eval-only HF exports, verl's rotation).
+  resume_state_keep: 0
   validation_post_retrieval_synthesis: false  # optional deterministic tool-less answer pass over evidence already retrieved
   # Optional second frozen bank; its artifacts are isolated under val_fixedmem.
   validation_secondary_fixed_memory_path: null
@@ -596,10 +633,6 @@ memsp:
     # installed cache. A single challenger's own token-richness used to
     # decide whether it replaced the incumbent -- verified this let coverage
     # decay over repeated refreshes (dense-only ablation: cached entries
-  # 2026-10-27: > 0 = every save is a full resume state (save_contents model,optimizer,extra,hf_model;
-  # trainer.max_actor_ckpt_to_keep=null) and the newest N are kept; older saves keep only their HF export
-  # on the test_freq cadence. 0 = off (eval-only HF exports, verl's rotation).
-  resume_state_keep: 0
     # crashed 116->27 at one refresh and never recovered; LoCoMo source-span
     # coverage fell 6-16 points from step 0 to step 20 across every
     # completed round-6 arm). Now gated by `prefix_challenger_passes_
@@ -895,7 +928,7 @@ memsp:
     # Retention replay is replaced by terminal exams over the actual causal
     # episode. Historical preservation is represented by cited evidence age,
     # not by a separate replay qtype.
-    stage4_quota: {single_hop: 0.25, multi_hop: 0.50, temporal: 0.25}
+    stage4_quota: {single_hop: 0.25, multi_hop: 0.50, temporal: 0.25, open_domain: 0.0}  # 2026-11-01: open_domain declared (0 = off) so a launcher can set it (Hydra struct, ledger 364)
                                   # 2026-09-01: was equal-weight (0.25 each); boosted multi_hop
                                   # because its real feasibility rate is far below the other
                                   # qtypes' (a genuine cross-time query-linked bundle is much

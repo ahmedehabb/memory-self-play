@@ -22,8 +22,8 @@ def test_rule_inserts_right_after_the_time_rule_exactly_once():
 
 
 def test_flag_is_wired_through_config_and_launcher():
-    assert "solver_time_aid_rule: false" in (ROOT / "quarl" / "config" / "rl_config.yaml").read_text()
+    assert "solver_time_aid_rule: true" in (ROOT / "quarl" / "config" / "rl_config.yaml").read_text()
     launcher = (ROOT / "examples" / "memsp" / "train_s4_scratch.sh").read_text()
-    assert "memsp.solver_time_aid_rule=${SOLVER_TIME_AID_RULE:-false}" in launcher
+    assert "memsp.solver_time_aid_rule=${SOLVER_TIME_AID_RULE:-true}" in launcher
     trainer = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
-    assert 'mcfg.get("solver_time_aid_rule", False)' in trainer
+    assert 'mcfg.get("solver_time_aid_rule", True)' in trainer

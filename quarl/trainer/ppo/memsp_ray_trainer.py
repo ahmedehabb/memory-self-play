@@ -96,9 +96,17 @@ from quarl.memsp.self_judge import judge_context
 from quarl.memsp.search_proposer import session_day, unpinned_relative_time
 from quarl.memsp.uniqueness_gate import apply_uniqueness_verdict
 from quarl.memsp.list_item_gate import apply_list_gate_verdicts
+from quarl.memsp.judge_ungradable import (
+    JudgeSplitStats,
+    drop_split_answer_rows,
+    drop_ungradable_solver_rows,
+    gradable_question_indices,
+    mark_ungradable_candidates,
+    ungradable_question_indices,
+)
 from quarl.memsp.writer_critic import fact_key
 from quarl.memsp.multisession import (
-    cap_invalid_writes, neutralize_invalid_writes, question_delta_diagnostics,
+    cap_invalid_writes, neutralize_invalid_writes, question_delta_diagnostics, write_is_invalid, write_overflowed,
     question_delta_drift_sample, question_delta_probe_plan, question_touches,
     robust_writer_advantages,
     writer_action_question_delta_rewards, writer_credit_placement_metrics,
@@ -221,6 +229,8 @@ def validation_sample_metrics(records: List[dict], prefix: str = "val/") -> Dict
 
 
 _EXAM_METRIC_STATE_KEY = "_memsp_exam_metric_state"
+# per-episode self-judge split statistics (quarl/memsp/judge_ungradable.JudgeSplitStats), pooled per step
+_JUDGE_SPLIT_STATE_KEY = "_memsp_judge_split_state"
 
 # Removed from the solver's interface text when no question type is given.
 _SOLVER_TYPE_TAG_SENTENCE = (
@@ -1866,6 +1876,147 @@ def slot_qtype(candidate: Mapping[str, object]) -> str:
     return str(candidate.get("slot_qtype") or candidate.get("qtype") or "unknown")
 
 
+# 2026-10-31 (ledger 354, plan D3): the question kinds the terminal proposer can be asked for. open_domain is a
+# session-only kind like single_hop / temporal (search_proposer.OPEN_DOMAIN_TASK): one inference from what the shown
+# session says (would/likely judgement, category, public mapping); it is requested only when STAGE4_QUOTA names it.
+SESSION_QTYPES = ("single_hop", "temporal", "open_domain")
+TERMINAL_QTYPES = ("single_hop", "temporal", "multi_hop", "open_domain")
+
+# 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3):
+# memsp.multi_session.qgen_unified. P2: the question kinds asked under the flag, no zero quota (u66 asked no
+# open-domain question while validation has 8%). These replace STAGE4_QUOTA when the flag is on.
+# 2026-11-06 (ledger 435, v69): re-derived against the validation QUESTION FORMS, not the labels (val multi_hop is
+# 67% lists, single_hop 32% lists). Per-slot form yields of the v68 bench (qgen_fixes_bench_20261106) give, for the
+# old quota {.4, .25, .25, .1}, accepted fact .45 / list .18 / when .26 / inference .09 / count .02 against val
+# .43 / .32 / .19 / .04 / .02; this quota gives .52 / .22 / .19 / .05 / .03 (the closest with every kind >= .05 and
+# multi_hop <= .35: no quota reaches the val list share, a multi slot yields more one-item answers than lists).
+QGEN_UNIFIED_QUOTA = {"single_hop": 0.43, "temporal": 0.17, "multi_hop": 0.35, "open_domain": 0.05}
+# the gates o63 ran open-domain questions through (ledger 354): gate C, gate U and gate V. Under the flag an
+# open-domain question is never accepted ungated when a launcher's gate lists predate the kind.
+QGEN_UNIFIED_OPEN_DOMAIN_GATES = ("correctness_gate_qtypes", "uniqueness_gate_qtypes", "gate_v_qtypes")
+# question wording that asks for the state on the asking date (metric only; qgen_pipeline_audit_20261104 current_state.py)
+_CURRENT_STATE_RE = re.compile(
+    r"\b(now|currently|current|still|these days|at the moment|anymore|no longer|latest|most recent(ly)?|so far|"
+    r"to date|nowadays|presently)\b",
+    re.IGNORECASE,
+)
+QGEN_AGE_BUCKETS = (("0", 0, 0), ("1_3", 1, 3), ("4_7", 4, 7), ("8_15", 8, 15), ("16plus", 16, None))
+
+
+def apply_qgen_unified_overrides(trainer) -> Dict[str, Tuple[object, object]]:
+    """The settings qgen_unified makes effective whatever the older knobs say (2026-11-04); returns
+    ``{knob: (configured, effective)}`` for the log. The unified path replaces the list share, the order task and
+    the seeded multi-hop round, and uses the list v3 draft parser for every kind; open-domain questions get the gates
+    o63 ran them through when a gate list predates the kind. STAGE4_QUOTA is replaced where it is read
+    (QGEN_UNIFIED_QUOTA)."""
+    replaced: Dict[str, Tuple[object, object]] = {}
+    for attr, value in (
+        ("multihop_list_share", 0.0),
+        ("multihop_list_task_version", 3),
+        ("order_task_env", False),
+        ("terminal_proposer_multihop_seeded", False),
+    ):
+        replaced[attr] = (getattr(trainer, attr, None), value)
+        setattr(trainer, attr, value)
+    for attr in QGEN_UNIFIED_OPEN_DOMAIN_GATES:
+        kinds = tuple(getattr(trainer, attr, ()) or ())
+        if "open_domain" not in kinds:
+            replaced[attr] = (list(kinds), list(kinds) + ["open_domain"])
+            setattr(trainer, attr, kinds + ("open_domain",))
+    return replaced
+
+
+def qgen_mix_metrics(candidates: Sequence[dict]) -> Dict[str, float]:
+    """The question mix of one step's proposer rows, overall and per slot kind (2026-11-04, *_diag; metrics only).
+
+    A slot is every row that is not a stage-B compose row (a two-call slot counts once). Over the accepted
+    questions (valid, role-eligible): the share citing 2+ sessions, the share citing a session later than the
+    shown one (``qgen_cited_distances`` / ``qgen_focus_distance``: sessions before the asking session, recorded by
+    ``_gate_proposals``), the share with current-state wording, and the evidence-age mix (``distance``: the oldest
+    cited session, in sessions before the exam's last one) in buckets 0 / 1-3 / 4-7 / 8-15 / 16+.
+    """
+    rows = list(candidates)
+    out: Dict[str, float] = {}
+    prefix = "memsp/question_data/qgen_"
+    groups: Dict[str, List[dict]] = {"": rows}
+    for row in rows:
+        groups.setdefault("_" + slot_qtype(row), []).append(row)
+    for suffix, group in groups.items():
+        slots = [row for row in group if row.get("list_stage") != "compose"]
+        accepted = [
+            row for row in group
+            if row.get("valid") and row.get("eligible_for_role_training", True) and row.get("list_stage") != "draft"
+        ]
+        n = len(accepted)
+        out[f"{prefix}slots{suffix}"] = float(len(slots))
+        out[f"{prefix}accepted_count{suffix}"] = float(n)
+        out[f"{prefix}accepted_per_slot{suffix}"] = float(n / len(slots)) if slots else 0.0
+        sessions = [
+            len({str(span).rsplit(":", 1)[0] for span in (row.get("selected_evidence_ids") or [])})
+            for row in accepted
+        ]
+        later = [
+            row.get("qgen_focus_distance") is not None
+            and any(int(d) < int(row["qgen_focus_distance"]) for d in (row.get("qgen_cited_distances") or []))
+            for row in accepted
+        ]
+        current = [bool(_CURRENT_STATE_RE.search(str(row.get("q") or ""))) for row in accepted]
+        out[f"{prefix}multi_session_share{suffix}"] = float(np.mean([s >= 2 for s in sessions])) if n else 0.0
+        out[f"{prefix}later_session_share{suffix}"] = float(np.mean(later)) if n else 0.0
+        out[f"{prefix}current_state_share{suffix}"] = float(np.mean(current)) if n else 0.0
+        ages = [int(row.get("distance") or 0) for row in accepted]
+        for name, low, high in QGEN_AGE_BUCKETS:
+            count = sum(1 for age in ages if age >= low and (high is None or age <= high))
+            out[f"{prefix}age_{name}_share{suffix}"] = float(count / n) if n else 0.0
+    return out
+
+
+def order_env_metrics(candidates: Sequence[dict]) -> Dict[str, float]:
+    """Environment-composed order slots (2026-10-31, ledger 344): parse/abstain rates and gold-first shares.
+
+    The user's acceptance condition: the gold-first share of attempted (rendered) and of accepted order questions
+    both stay within 45-55%. ``gate_v_order_disagree_rate``: of the rendered questions gate V judged in both option
+    orders, the share where the two orders got different verdicts (the reader's position preference, measured).
+    """
+    rows = [c for c in candidates if isinstance(c.get("order_env"), dict)]
+    if not rows:
+        return {}
+    prefix = "memsp/question_data/order_env_"
+    ok = [c for c in rows if c["order_env"].get("status") == "ok"]
+    accepted = [c for c in ok if c.get("valid")]
+    out = {
+        f"{prefix}slots": float(len(rows)),
+        f"{prefix}parse_rate": float(sum(c["order_env"].get("status") == "parse" for c in rows) / len(rows)),
+        f"{prefix}abstain_rate": float(sum(c["order_env"].get("status") == "abstain" for c in rows) / len(rows)),
+        f"{prefix}rendered": float(len(ok)),
+        f"{prefix}accepted": float(len(accepted)),
+        f"{prefix}moved_name_rate": float(sum(bool(c["order_env"].get("moved_name")) for c in ok) / len(ok)) if ok else 0.0,
+    }
+    if ok:
+        out[f"{prefix}gold_first_rate_attempted"] = float(sum(c["order_env"].get("gold_index") == 0 for c in ok) / len(ok))
+    if accepted:
+        out[f"{prefix}gold_first_rate_accepted"] = float(
+            sum(c["order_env"].get("gold_index") == 0 for c in accepted) / len(accepted)
+        )
+    judged = [
+        ((c.get("gates") or {}).get("V_full_history") or {}).get("order_permutations")
+        for c in ok
+    ]
+    judged = [j for j in judged if isinstance(j, dict)]
+    if judged:
+        out[f"{prefix}gate_v_both_orders"] = float(len(judged))
+        out[f"{prefix}gate_v_order_disagree_rate"] = float(sum(
+            (j.get("as_rendered") or {}).get("passed") != (j.get("swapped") or {}).get("passed") for j in judged
+        ) / len(judged))
+        out[f"{prefix}gate_v_pass_rate_as_rendered"] = float(
+            sum((j.get("as_rendered") or {}).get("passed") is True for j in judged) / len(judged)
+        )
+        out[f"{prefix}gate_v_pass_rate_swapped"] = float(
+            sum((j.get("swapped") or {}).get("passed") is True for j in judged) / len(judged)
+        )
+    return out
+
+
 def multihop_supply_metrics(candidates: Sequence[dict], *, multihop_slots: int) -> Dict[str, float]:
     """Real multi-hop supply per multi-hop slot (2026-10-13; proposer.md section 6: the
     funnel's ``valid_rate_multi_hop`` hid the salvage).
@@ -1955,9 +2106,11 @@ def question_funnel_metrics(candidates: Sequence[dict]) -> Dict[str, float]:
         unique_questions = {
             _question_norm(row.get("q")) for row in eligible if row.get("q")
         }
+        # 2026-10-18: span ids ("s9:5") are per conversation; without the stream one exam's turn s9:5 and another
+        # conversation's s9:5 counted as ONE evidence set (ms23 n3: 218 unique sets per step reported, 269 real).
         unique_evidence = {
-            tuple(sorted(map(str, row.get("selected_evidence_ids")
-                             or row.get("evidence_ids") or [])))
+            (str(row.get("stream_id") or ""),) + tuple(sorted(map(str, row.get("selected_evidence_ids")
+                                                                 or row.get("evidence_ids") or [])))
             for row in eligible
             if row.get("selected_evidence_ids") or row.get("evidence_ids")
         }
@@ -2144,6 +2297,10 @@ def writer_memory_funnel_metrics(
         ),
         "memsp/writer_data/ops_freed_tokens": float(sum(
             int(record.get("ops_freed_tokens", 0) or 0) for record in records
+        )),
+        # 2026-10-18 (E2, memsp.writer_memory_citations): ADD/UPDATEs that carry a memory id over
+        "memsp/writer_data/carried_id_ops": float(sum(
+            int(record.get("carried_id_ops", 0) or 0) for record in records
         )),
     }
     for kind in sorted(set(attempted_ops) | set(applied_ops)):
@@ -2531,6 +2688,7 @@ def parse_and_validate_writer_operations(
     *,
     allowed_source_span_ids: Iterable[str],
     addressable_memory_ids: Iterable[str],
+    memory_citations: bool = False,
 ) -> Tuple[List[dict], dict]:
     """Validate the complete writer contract before candidate selection.
 
@@ -2544,9 +2702,15 @@ def parse_and_validate_writer_operations(
     """
     from quarl.memsp.stage2_prompts import parse_ops, validate_operation_targets
 
-    operations, diagnostics = parse_ops(response, return_diagnostics=True)
+    addressable_memory_ids = [str(value) for value in addressable_memory_ids]
+    operations, diagnostics = parse_ops(
+        response, return_diagnostics=True, memory_citations=memory_citations,
+    )
     diagnostics = dict(diagnostics)
     allowed_spans = set(map(str, allowed_source_span_ids))
+    if memory_citations:
+        # 2026-10-18 (E2): an addressable entry's id is a citation too
+        allowed_spans |= set(addressable_memory_ids)
     cited_spans = {
         str(span_id)
         for operation in operations
@@ -2734,7 +2898,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.SOLVER_SYSTEM = self.SOLVER_SYSTEM.replace(" " + self.SOLVER_COMMIT_RULE, "")
             assert self.SOLVER_COMMIT_RULE not in self.SOLVER_SYSTEM
         # 2026-10-12: day offsets answer with the parenthesised date, weekdays/weeks stay anchored
-        self.solver_time_aid_rule = bool(mcfg.get("solver_time_aid_rule", False))
+        self.solver_time_aid_rule = bool(mcfg.get("solver_time_aid_rule", True))
         if self.solver_time_aid_rule:
             self.SOLVER_SYSTEM = self.SOLVER_SYSTEM.replace(
                 self.TIME_ANSWER_RULE, self.TIME_ANSWER_RULE + self.TIME_AID_RULE, 1
@@ -2894,6 +3058,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # as ckpt/best_step_N (hard links) next to the rotating last max_actor_ckpt_to_keep;
         # no early stopping (`_keep_best_after_validation` / `_keep_best_after_save`).
         self.keep_best_checkpoint = bool(mcfg.get("keep_best_checkpoint", False))
+        # 2026-10-27 (H200 preemptions restart runs from step 0): > 0 = every save is a full
+        # resume state and the trainer keeps the newest N of them; older saves keep only their
+        # HF export on the test_freq cadence (checkpoint_export.prune_resume_state). Needs
+        # save_contents with model+optimizer+extra and trainer.max_actor_ckpt_to_keep=null.
+        self.resume_state_keep = int(mcfg.get("resume_state_keep", 0) or 0)
         valid_evidence_modes = {
             "writer_search",
             "writer_oracle",
@@ -3058,11 +3227,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.terminal_valid_questions_min,
             self.terminal_valid_questions_max,
             self.terminal_valid_questions_min_per_type,
-        # 2026-10-27 (H200 preemptions restart runs from step 0): > 0 = every save is a full
-        # resume state and the trainer keeps the newest N of them; older saves keep only their
-        # HF export on the test_freq cadence (checkpoint_export.prune_resume_state). Needs
-        # save_contents with model+optimizer+extra and trainer.max_actor_ckpt_to_keep=null.
-        self.resume_state_keep = int(mcfg.get("resume_state_keep", 0) or 0)
             self.terminal_proposer_max_refill_rounds,
             self.terminal_proposer_refill_oversample,
             self.terminal_proposer_refill_max_slots,
@@ -3138,6 +3302,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # it negative in all three runs (offline room replay 10-15). question_delta only.
         self.multisession_writer_room_credit = bool(
             episode_cfg.get("writer_room_credit", False)
+        )
+        # 2026-11-02 (ledger 402): question_delta credits a later edit of a cited entry with the change across the
+        # edit itself (probes just before and after it) instead of the change since the previous touch, which
+        # charged edits every untouched-fact crowding loss in between. Measurement fix, no new reward term.
+        self.multisession_writer_qd_local_edits = bool(
+            episode_cfg.get("writer_question_delta_local_edits", False)
         )
         for removed in (
             "writer_critic_lambda", "writer_critic_window", "writer_critic_causal_only",
@@ -3379,7 +3549,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # action's mean over valid branches as reward: zero advantage of its own, while
         # the group keeps its size (world-size alignment) and its siblings' comparison.
         self.writer_invalid_no_credit = bool(episode_cfg.get("writer_invalid_no_credit", True))
-        if any(q not in ("single_hop", "temporal", "multi_hop") for q in self.correctness_gate_qtypes + self.gate_v_qtypes):
+        # 2026-10-21: a write whose last transaction still does not fit the budget is invalid
+        # too (write_is_invalid): refused growth was free, so a binding budget taught
+        # "emit everything, let the store refuse" (ms24 q4b; deep_dive_20261020).
+        self.writer_overflow_invalid = bool(episode_cfg.get("writer_overflow_invalid", True))
+        if any(q not in TERMINAL_QTYPES for q in self.correctness_gate_qtypes + self.gate_v_qtypes):
             raise ValueError("memsp.multi_session.correctness_gate_qtypes must name question kinds")
         if self.correctness_gate_votes < 1:
             raise ValueError("memsp.multi_session.correctness_gate_votes must be >= 1")
@@ -3395,7 +3569,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             str(q) for q in (episode_cfg.get("uniqueness_gate_qtypes", ["single_hop", "temporal", "multi_hop"]) or [])
         )
         self.uniqueness_gate_votes = int(episode_cfg.get("uniqueness_gate_votes", 1) or 1)
-        if any(q not in ("single_hop", "temporal", "multi_hop") for q in self.uniqueness_gate_qtypes):
+        if any(q not in TERMINAL_QTYPES for q in self.uniqueness_gate_qtypes):
             raise ValueError("memsp.multi_session.uniqueness_gate_qtypes must name question kinds")
         if self.uniqueness_gate_votes < 1:
             raise ValueError("memsp.multi_session.uniqueness_gate_votes must be >= 1")
@@ -3468,7 +3642,45 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.multihop_list_gate_votes = int(episode_cfg.get("multihop_list_gate_votes", 3) or 3)
         if self.multihop_list_gate_votes < 1:
             raise ValueError("memsp.multi_session.multihop_list_gate_votes must be >= 1")
-        if any(q not in ("single_hop", "temporal", "multi_hop") for q in self.gate_adjudication_qtypes):
+        # 2026-10-18 (agent B): 2 = one blind draft per list slot (MXE2); 3 = up to three drafts of different kinds,
+        # each searched by the environment, and one stage-B call that chooses (aggregate_proposer v3)
+        self.multihop_list_task_version = int(episode_cfg.get("multihop_list_task_version", 2) or 2)
+        if self.multihop_list_task_version not in (2, 3):
+            raise ValueError("memsp.multi_session.multihop_list_task_version must be 2 or 3")
+        # 2026-10-31 (ledger 344, user-approved single-axis arm): the order ("which came first") multi-hop slot ends
+        # with its two events; the environment writes the question with a fair-coin option order and gate V checks
+        # both option orders (search_proposer.order_env_messages / render_order_question).
+        self.order_task_env = bool(episode_cfg.get("order_task_env", False))
+        # 2026-11-04 (ledger 425-426; qgen_pipeline_audit_20261104/README.md P1-P3): ONE question-generation path.
+        # Every slot drafts from its shown session, the environment searches the raw conversation with the drafts and a
+        # second call writes the question of the slot's kind seeing the shown session and the found turns
+        # (aggregate_proposer.build_unified_*); focus sessions walk all sessions 0..k evenly; QGEN_UNIFIED_QUOTA. The
+        # flag makes these the effective settings whatever the older knobs say (logged below): no list share, no order
+        # task, no seeded multi-hop, list task v3 machinery for every kind, open-domain gated like o63.
+        self.qgen_unified = bool(episode_cfg.get("qgen_unified", False))
+        if self.qgen_unified:
+            if self.terminal_proposer_mode != "search":
+                raise ValueError("memsp.multi_session.qgen_unified needs proposer_mode=search")
+            replaced = apply_qgen_unified_overrides(self)
+            print(
+                "[MemSP] memsp.multi_session.qgen_unified=true: every slot = draft -> environment search -> write; "
+                "focus sessions walk all sessions 0..k evenly (proposer_in_episode_min_fraction="
+                f"{self.terminal_proposer_in_episode_min_fraction} unused); stage4_quota := {QGEN_UNIFIED_QUOTA}; "
+                "asking-date words not unpinned; overridden knobs (configured -> effective): "
+                + ", ".join(f"{name} {old} -> {new}" for name, (old, new) in replaced.items()),
+                flush=True,
+            )
+        # 2026-10-31 (ledger 345): freeze the writer's updates (solver-only optimizer calibration arms)
+        self.writer_train_updates = bool(mcfg.get("writer_train_updates", True))
+        # 2026-10-31 (ledger 347, optimizer review E7): a role's learning-rate scale on the shared optimizer, e.g. a
+        # smaller proposer dose (memsp.role_lr_scale_qproposer=0.25); 1 = unchanged
+        self.role_lr_scale_by_role = {
+            role: float(mcfg.get(f"role_lr_scale_{role}", 1.0) or 1.0)
+            for role in ("writer", "solver", "qproposer")
+        }
+        if any(scale <= 0 for scale in self.role_lr_scale_by_role.values()):
+            raise ValueError("memsp.role_lr_scale_<role> must be > 0")
+        if any(q not in TERMINAL_QTYPES for q in self.gate_adjudication_qtypes):
             raise ValueError("memsp.multi_session.gate_adjudication_qtypes must name question kinds")
         if self.gate_adjudication_votes < 1:
             raise ValueError("memsp.multi_session.gate_adjudication_votes must be >= 1")
@@ -3521,6 +3733,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # verification temperature makes single list/multi-hop verdicts noisy: 52% agreement
         # with an external grader vs 87% for single-hop at 1 vote).
         self.self_judge_votes = max(1, int(mcfg.get("self_judge_votes", 1)))
+        # 2026-11-02 (ledger 410): how one answer's votes become its verdict (mean | unanimous)
+        self.self_judge_aggregate = str(mcfg.get("self_judge_aggregate", "mean"))
+        if self.self_judge_aggregate not in ("mean", "unanimous"):
+            raise ValueError(f"memsp.self_judge_aggregate must be mean or unanimous, got {self.self_judge_aggregate!r}")
+        # 2026-11-02 (ledger 410-411): split votes on an exam answer -> its question is ungradable: proposer gets
+        # the gate-rejection value, solver rows take no update, writer credit never sees it (judge_ungradable.py)
+        self.self_judge_ungradable_split = bool(mcfg.get("self_judge_ungradable_split", False))
+        # 2026-11-06 (ledger 432-433): which questions the split makes ungradable. "majority" (default): only a
+        # question most of whose answers split; a split answer of a gradable question is itself dropped (no update,
+        # not in the success rate or the writer's score). "any": the v66 rule (one split answer of ~12 drops it).
+        self.self_judge_ungradable_rule = str(mcfg.get("self_judge_ungradable_rule", "majority"))
+        from quarl.memsp.judge_ungradable import UNGRADABLE_RULES
+        if self.self_judge_ungradable_rule not in UNGRADABLE_RULES:
+            raise ValueError(f"memsp.self_judge_ungradable_rule must be one of {UNGRADABLE_RULES}, "
+                             f"got {self.self_judge_ungradable_rule!r}")
+        from quarl.memsp.judge_ungradable import require_split_config
+        require_split_config(self.self_judge_ungradable_split, self.self_judge_votes, self.answer_reward_metric)
         # 2026-10-12 (step time): judge rows per generation call. They were chunked by
         # m7.verification_batch_size, a bound made for gate rows that expand into whole solver
         # episodes, so one exam's ~1,800 short grading prompts went out as 8 calls one after
@@ -3581,6 +3810,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # syntax, the memory format and one interface example (training and
         # validation alike); ``full`` keeps the rulebook prompt.
         self.solver_prompt_style = str(mcfg.get("solver_prompt_style", "full"))
+        # 2026-10-25: restate the answer contract in the live search task (SOLVER_TASK_ANSWER_CONTRACT)
+        self.solver_task_answer_contract = bool(mcfg.get("solver_task_answer_contract", True))
         if self.solver_prompt_style not in {"full", "protocol"}:
             raise ValueError("memsp.solver_prompt_style must be 'full' or 'protocol'")
         # Same for the writer (stage2_prompts.writer_system_prompt).
@@ -3594,6 +3825,16 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
         from quarl.memsp import stage2_prompts as _writer_prompts
         _writer_prompts.WRITER_PROMPT_STYLE = self.writer_prompt_style
+        # 2026-10-18 (deep_dive_20261018 E2): an ADD/UPDATE may cite the ids of displayed entries
+        # whose content it carries over, so old entries can be merged or shortened (before, every
+        # citation had to be a turn of the written session and the only room-making for old memory
+        # was DELETE). The prompt wording reads the module switch (prompts are built here); every
+        # validator gets the explicit argument, the rollout worker through the writer_env payload.
+        self.writer_memory_citations = bool(mcfg.get("writer_memory_citations", False))
+        _writer_prompts.WRITER_MEMORY_CITATIONS = self.writer_memory_citations
+        # 2026-10-18 (ledger 166): Example 10 shows the follow-up's reasoning before its transaction
+        # (prompt wording only; the store already strips a follow-up's leading <think>).
+        _writer_prompts.WRITER_FOLLOWUP_THINK_FIRST = bool(mcfg.get("writer_followup_think_first", False))
         # 2026-10-16: which dates entries are shown with (stage2_prompts.entry_dates). The
         # memory server renders search results, so it must run with the same
         # --entry_date_view (checked against /status below); ``provenance`` /
@@ -3645,6 +3886,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_adv_clip = float(mcfg.get("writer_adv_clip", 5.0))
         if self.writer_adv_clip < 0:
             raise ValueError("memsp.writer_adv_clip must be >= 0 (0 disables the clip)")
+        # 2026-10-18 (deep_dive_20261018 agent C): per-operation writer credit. Each op's tokens add
+        # a residual built from the measured question terms routed to that op (writer_op_credit.py);
+        # the residual is in raw credit units, so the writer's GRPO advantage must be raw-centred
+        # (batch_std / none), not divided by a per-group std.
+        self.writer_op_credit = bool(mcfg.get("writer_op_credit", False))
+        self.writer_op_credit_weight = float(mcfg.get("writer_op_credit_weight", 1.0))
+        self.writer_op_credit_scope = str(mcfg.get("writer_op_credit_scope", "causal"))
+        if self.writer_op_credit_scope not in ("causal", "local"):
+            raise ValueError("memsp.writer_op_credit_scope must be causal or local")
+        if self.writer_op_credit and self.writer_adv_norm == "group_std":
+            raise ValueError("memsp.writer_op_credit needs writer_adv_norm batch_std or none")
         refresh_cfg = mcfg.get("prefix_refresh", OmegaConf.create({}))
         self.prefix_refresh_enabled = bool(refresh_cfg.get("enable", True))
         # 2026-10-15: build only the prefix states the next max_age_steps
@@ -3825,7 +4077,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         )
         self.prefix_budget_base = int(refresh_cfg.get("budget_base", 128))
         self.prefix_budget_per_session = int(refresh_cfg.get("budget_per_session", 100))
-        self.prefix_budget_cap = int(refresh_cfg.get("budget_cap", 4096))
+        # 2026-10-18: default 0 = no cap, as rl_config.yaml (the old 4096 here never applied but
+        # would silently cap a config without the key). A cap > 0 turns the ratio budget into a
+        # fixed capacity: min(base + ratio x intake, cap) (deep_dive_20261018, E1).
+        self.prefix_budget_cap = int(refresh_cfg.get("budget_cap", 0))
         self.prefix_budget_ratio = float(refresh_cfg.get("budget_ratio", 0.0))
         # One number, not two: the mechanical write-rejection ceiling is now
         # exactly the announced budget the writer is told about in-prompt --
@@ -4132,6 +4387,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # 2026-10-16: a list slot is two rows; only the batch_std path counts it once
                 # (ssp_ray_trainer.proposer_slot_advantages)
                 raise ValueError("memsp.multi_session.multihop_list_share needs memsp.m7.adv_norm=batch_std")
+            if (getattr(self, "qgen_unified", False) and getattr(self, "live_proposer_train_updates", False)
+                    and self.qprop_adv_norm != "batch_std"):
+                # 2026-11-04: under qgen_unified every slot is two rows (draft + compose), as a list slot
+                raise ValueError("memsp.multi_session.qgen_unified needs memsp.m7.adv_norm=batch_std")
             # 2026-10-10: choice questions ("Which came first, A or B?") are answered right
             # 1/k of the time by guessing; the proposer's difficulty uses chance-corrected
             # success max(0, (s - 1/k) / (1 - 1/k)), so a coin flip is not "ideal difficulty".
@@ -4335,15 +4594,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "stage4_quota",
                 {"single_hop": 0.25, "multi_hop": 0.50, "temporal": 0.25},
             ))
-            unsupported_terminal_qtypes = set(self.stage4_quota) - {
-                "single_hop", "multi_hop", "temporal"
-            }
+            unsupported_terminal_qtypes = set(self.stage4_quota) - set(TERMINAL_QTYPES)
             if unsupported_terminal_qtypes:
                 raise ValueError(
                     "terminal multi-session curriculum supports only "
-                    "single_hop, multi_hop, and temporal; remove replay/legacy "
+                    f"{', '.join(TERMINAL_QTYPES)}; remove replay/legacy "
                     f"qtypes {sorted(unsupported_terminal_qtypes)}"
                 )
+            if getattr(self, "qgen_unified", False):
+                # 2026-11-04 P2: the flag's quota replaces STAGE4_QUOTA (logged with the other overrides)
+                print(f"[MemSP] qgen_unified: stage4_quota {self.stage4_quota} -> {QGEN_UNIFIED_QUOTA}", flush=True)
+                self.stage4_quota = dict(QGEN_UNIFIED_QUOTA)
             # Multi-hop proposer retrieval has its own explicit top-k settings:
             # solver-topk experiments must not also multiply the proposer's
             # evidence bundle. Keep the backend aligned with the resolved solver
@@ -4711,6 +4972,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             extra["is_last_step"] = bool(total is not None and step >= int(total))
             marker = ckpt.write_completion_marker(ckpt_root, step, extra)
             removed = ckpt.prune_weightless_step_dirs(ckpt_root, step)
+            if int(getattr(self, "resume_state_keep", 0) or 0) > 0:
+                pruned = ckpt.prune_resume_state(
+                    ckpt_root, step, int(self.resume_state_keep),
+                    int(self.config.trainer.get("test_freq", 0) or 0),
+                )
+                print(f"[MemSP] checkpoint step {step}: resume state kept for the newest "
+                      f"{self.resume_state_keep} saves; pruned {len(pruned)} older paths")
             print(
                 f"[MemSP] checkpoint step {step}: HF export complete at {hf_dir} "
                 f"({extra}); marker {marker}; pruned {len(removed)} rotated step dirs"
@@ -4972,13 +5240,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
         from transformers import AutoTokenizer
         try:
-            if int(getattr(self, "resume_state_keep", 0) or 0) > 0:
-                pruned = ckpt.prune_resume_state(
-                    ckpt_root, step, int(self.resume_state_keep),
-                    int(self.config.trainer.get("test_freq", 0) or 0),
-                )
-                print(f"[MemSP] checkpoint step {step}: resume state kept for the newest "
-                      f"{self.resume_state_keep} saves; pruned {len(pruned)} older paths")
             self._dense_entry_tokenizer = AutoTokenizer.from_pretrained(
                 model_path, use_fast=True, trust_remote_code=True
             )
@@ -6091,6 +6352,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         # this same action space; a hidden full-bank id is not
                         # a valid target merely because the model guessed it.
                         "addressable_ids": list(addressable_ids),
+                        # 2026-10-18 (E2): the entries an ADD/UPDATE may cite by id
+                        "citable_entries": (
+                            [
+                                dict(entry) for entry in states[candidate_idx][sid]
+                                if str(entry.get("id")) in set(map(str, addressable_ids))
+                            ]
+                            if getattr(self, "writer_memory_citations", False) else None
+                        ),
                     })
             # Worker dispatch requires a world-size multiple. Padding duplicates
             # generation only; padded responses are ignored below.
@@ -6146,6 +6415,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         responses[idx],
                         allowed_source_span_ids=context["source_span_ids"],
                         addressable_memory_ids=context["addressable_ids"],
+                        memory_citations=context.get("citable_entries") is not None,
                     )
                 )
                 normal_candidates.append((parsed_ops, diagnostics))
@@ -6181,7 +6451,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     # just below -- see drop_invalid_provenance_ops's
                     # docstring.
                     parsed_ops, _dropped_provenance_ops = drop_invalid_provenance_ops(
-                        parsed_ops, [session],
+                        parsed_ops, [session], context.get("citable_entries"),
                     )
                     if _dropped_provenance_ops:
                         prior_invalid = int(
@@ -6204,7 +6474,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             or "invalid_provenance",
                         })
                     try:
-                        ops = [attach_provenance(op, [session]) for op in parsed_ops]
+                        ops = [
+                            attach_provenance(op, [session], context.get("citable_entries"))
+                            for op in parsed_ops
+                        ]
                     except (TypeError, ValueError) as exc:
                         ops = []
                         diagnostics.update({
@@ -6604,6 +6877,32 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.writer_retrieval_topk,
             dense_retriever=self._writer_dense_retriever,
         )
+        # 2026-10-29 (ledger 306): past the prompt limit the writer used to see only the writer_retrieval_topk most
+        # related entries (32 of ~250; 10-50% of training writes in m4LR/m4PR, .53 at m4LR s20, when its deletes fell
+        # 66 -> 20 per step). The rest of the prompt budget now also shows the most recent other entries, as many as fit.
+        if getattr(self, "writer_working_set", "retrieved") == "full":
+            limit = int(OmegaConf.select(
+                self.config, "data.max_prompt_length", default=16384
+            )) - 256
+
+            def tokens(working_set: List[dict]) -> int:
+                return sum(
+                    len(self.tokenizer.encode(message["content"], add_special_tokens=False))
+                    for message in build(working_set)
+                ) + 32
+
+            shown_ids = {str(entry.get("id")) for entry in working}
+            others = [entry for entry in reversed(entries) if str(entry.get("id")) not in shown_ids]
+            lo, hi = 0, len(others)
+            while lo < hi:  # the most recent others that still fit
+                mid = (lo + hi + 1) // 2
+                if tokens(working + others[:mid]) <= limit:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo:
+                kept = {str(entry.get("id")) for entry in working + others[:lo]}
+                working = [entry for entry in entries if str(entry.get("id")) in kept]
         result = (build(working), len(working), False)
         if return_addressable_ids:
             return (*result, [str(e["id"]) for e in working if e.get("id")])
@@ -6642,6 +6941,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             addressable_ids=addressable_ids,
             # the answers the rollout sent: the reply is split at exactly those
             feedback_texts=feedback_texts,
+            memory_citations=bool(getattr(self, "writer_memory_citations", False)),
         )
 
     def _writer_env_spec(
@@ -6679,6 +6979,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "retries": retries,
             "min_retry_tokens": 512,
             **({"feedback_turn": form} if form != "inline" else {}),
+            **({"memory_citations": True} if getattr(self, "writer_memory_citations", False) else {}),
         }, ensure_ascii=False)
 
     def _build_writer_action_rows(
@@ -7358,7 +7659,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         in order), then commit. A reply the store answered is its one equivalent
         transaction, so every reply is one write and one record."""
         from quarl.memsp.stage2_prompts import (
-            attach_provenance, drop_invalid_provenance_ops, drop_invalid_target_ops,
+            attach_provenance, carried_memory_ids, drop_invalid_provenance_ops, drop_invalid_target_ops,
             entry_to_add_seed_op, parse_ops, update_retention_score,
             validate_operation_targets,
         )
@@ -7459,9 +7760,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 addressable_ids=addressable_ids,
                 feedback_texts=writer_feedback_texts(feedback_logs[i]),
             )
+            memory_citations = bool(getattr(self, "writer_memory_citations", False))
             parsed_ops, parse_diagnostics = parse_ops(
-                resp, return_diagnostics=True,
+                resp, return_diagnostics=True, memory_citations=memory_citations,
             )
+            # 2026-10-18 (E2): the addressable pre-write entries an ADD/UPDATE may cite by id
+            citable_entries = (
+                [
+                    entry for entry in mk
+                    if isinstance(entry, dict) and str(entry.get("id")) in set(map(str, addressable_ids))
+                ]
+                if memory_citations else None
+            )
+            carried_id_ops = sum(1 for op in parsed_ops if carried_memory_ids(op))
             partial_parse = bool(parse_diagnostics.get("partial", False))
             invalid_ops = int(parse_diagnostics.get("invalid_operations", 0))
             valid_op_frac = float(parse_diagnostics.get("valid_operation_frac", 1.0))
@@ -7474,11 +7785,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # root cause and same fix as drop_invalid_target_ops just above
             # this method's neighbors: drop only the offending op.
             parsed_ops, dropped_provenance_ops = drop_invalid_provenance_ops(
-                parsed_ops, source_sessions,
+                parsed_ops, source_sessions, citable_entries,
             )
             bad_provenance_op_count = len(dropped_provenance_ops)
             try:
-                ops = [attach_provenance(op, source_sessions) for op in parsed_ops]
+                ops = [attach_provenance(op, source_sessions, citable_entries) for op in parsed_ops]
             except (TypeError, ValueError) as exc:
                 # Defensive fallback only: drop_invalid_provenance_ops above
                 # already filters every case attach_provenance itself checks,
@@ -7651,7 +7962,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # branch gets no room credit.
             op_trace = None
             if (
-                getattr(self, "multisession_writer_room_credit", False)
+                (
+                    getattr(self, "multisession_writer_room_credit", False)
+                    or getattr(self, "writer_op_credit", False)  # 2026-10-18 per-op credit
+                )
                 and ei.get("multisession_episode_id")
             ):
                 op_trace = writer_reply_op_trace(
@@ -7665,6 +7979,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     addressable_ids=addressable_ids,
                     feedback_texts=writer_feedback_texts(feedback_logs[i]),
                     feedback_used=bool(feedback_flags[i]),
+                    memory_citations=bool(getattr(self, "writer_memory_citations", False)),
                 )
                 if not (
                     op_trace["final_ids"] == sorted(str(entry.get("id")) for entry in mem_entries)
@@ -7705,6 +8020,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # memsp/writer_data/ops_freed_tokens).
                 "whole_memory_shown": bool(ei.get("writer_whole_memory_shown", False)),
                 "ops_freed_tokens": ops_freed_tokens,
+                # 2026-10-18 (E2): ADD/UPDATEs citing a memory id (memsp/writer_data/carried_id_ops)
+                "carried_id_ops": int(carried_id_ops),
                 # Raw-turn coverage is diagnostic, not a reward: some turns
                 # are genuinely non-durable. Keeping the exact uncovered IDs
                 # makes omission patterns auditable without another bespoke
@@ -8695,6 +9012,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     SOLVER_SEARCH_TEMPLATE = (
         "QUESTION:\n{question}"
     )
+    # 2026-10-25 (memsp.solver_task_answer_contract): the answer contract restated in the live
+    # task turn, after the three long demonstrations. Untrained Qwen3-4B ends 37% of the replies
+    # that analyse the hits with prose ("The answer is nursing.") and no <answer> (8B: 3.4%);
+    # those score 0, so GRPO removes post-retrieval reasoning altogether by step 4 in every v50+
+    # 4B run (answer right after </information> in 99.9% of val samples) and the 4B loses
+    # .03-.05 test F1, most of it on temporal questions (ledger 212).
+    # v1 wording ("After reading the search results, either search again or end with your final
+    # answer ...") halved the tag failures (.367 -> .182) but made 34% of replies answer without
+    # searching (ctrl 6%), F1 -.016 +- .010; the search comes first in this wording.
+    # v2 (this text, v58; default since ledger 214): tag failure .367 -> .225, no-search .063 -> .032,
+    # paired val +.024 +- .010. v3 (v59: "... write your final answer inside <answer> and </answer>; an
+    # answer stated only in prose, without the <answer> tags, gives no answer.") tag failure .255,
+    # paired +.001 vs ctrl, -.023 +- .009 vs v2 (ledger 216).
+    SOLVER_TASK_ANSWER_CONTRACT = (
+        "Your first action is a <search> call. After reading its results, either search again or "
+        "end with your final answer inside <answer> and </answer>; a reply that ends without "
+        "<answer> gives no answer."
+    )
     SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE = (
         "The retrieval phase is complete. Below are all unique memory entries returned by its "
         "search calls. Audit the BASE ANSWER against these actual entries in a clean synthesis "
@@ -8998,6 +9333,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     user = self.SOLVER_SEARCH_TEMPLATE.format(
                         question=solver_typed_question
                     )
+                    if getattr(self, "solver_task_answer_contract", True):
+                        user += "\n\n" + self.SOLVER_TASK_ANSWER_CONTRACT
                     effective_search_mode = True
                     normal_solver_mode = True
                 else:
@@ -9127,6 +9464,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         """
         from quarl.memsp.self_judge import parse_self_judge_verdict, self_judge_messages
 
+        # each graded item's raw votes from THIS call (read by _precompute_solver_answer_judges: split votes
+        # make an answer ungradable, memsp.self_judge_ungradable_split)
+        self._last_self_judge_votes = {}
         if not items:
             return []
         unique: Dict[Tuple[str, str, str], Optional[float]] = {}
@@ -9190,8 +9530,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "response_chars": len(response),
                         "judge_response": response,
                     })
+            from quarl.memsp.scoring import aggregate_judge_votes
             for idx, vs in ballots.items():
-                unique[order[idx]] = float(sum(vs) / len(vs))
+                unique[order[idx]] = aggregate_judge_votes(vs, getattr(self, "self_judge_aggregate", "mean"))
+                self._last_self_judge_votes[order[idx]] = [float(v) for v in vs]
         return [unique[it] for it in items]
 
     def _dump_judge_unparsed(self) -> None:
@@ -9238,8 +9580,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         ]
         if not items:
             return scores, 0
+        # raw votes per graded item (self_judge only; filled from _self_judge_scores after every call)
+        votes_by_item: Dict[Tuple[str, ...], List[float]] = {}
         if metric == "self_judge":
-            judge_fn = self._self_judge_scores
+            def judge_fn(batch_items):
+                out = self._self_judge_scores(batch_items)
+                votes_by_item.update(getattr(self, "_last_self_judge_votes", None) or {})
+                return out
         else:
             from quarl.memsp.llm_judge import judge_scores as judge_fn
             items = [item[:3] for item in items]  # the external judge takes triples
@@ -9248,6 +9595,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         initial_failures = len(failed)
         for k in range(n_solver):
             extra[k]["solver_judge_initial_failure"] = False
+            extra[k]["solver_judge_votes"] = None
+            extra[k]["solver_judge_ungradable"] = False
         for item_index in failed:
             extra[rows[item_index]]["solver_judge_initial_failure"] = True
         for _attempt in range(int(getattr(self, "JUDGE_MAX_RETRIES", 4))):
@@ -9267,6 +9616,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
         for row, score in zip(rows, judged):
             scores[row] = float(score)
+        # per-answer votes beside the row (never a sentinel in the score): split votes = ungradable answer
+        # (memsp.self_judge_ungradable_split, quarl/memsp/judge_ungradable.py)
+        from quarl.memsp.judge_ungradable import votes_disagree
+        for row, item in zip(rows, items):
+            votes = votes_by_item.get(item)
+            if votes:
+                extra[row]["solver_judge_votes"] = list(votes)
+                extra[row]["solver_judge_ungradable"] = votes_disagree(votes)
         if metric == "self_judge" and hasattr(self, "_collect_judge_anchor"):
             self._collect_judge_anchor(items, judged)
         return scores, initial_failures
@@ -9644,8 +10001,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         acc = {}  # (i, j) -> [scores]
         lexical_acc = {}  # same grouping, independent token-F1 diagnostic
         verdict_acc = {}  # same grouping, the correctness verdict alone
+        # 2026-11-06 (ledger 432-433, rule "majority"): an answer whose own self-judge votes split is not graded:
+        # it is left out of its (writer, question) group's mean, unless every answer of the group split (then the
+        # question is ungradable by the majority rule anyway, and the group keeps its rows so no mean is empty).
+        skip_split = (
+            bool(getattr(self, "self_judge_ungradable_split", False))
+            and getattr(self, "self_judge_ungradable_rule", "any") == "majority"
+        )
+        group_has_unsplit = set()
+        if skip_split:
+            for k in range(n_solver):
+                if not bool(extra[k].get("solver_judge_ungradable", False)):
+                    group_has_unsplit.add((int(extra[k]["writer_idx"]), int(extra[k]["q_idx"])))
         for k in range(n_solver):
             key = (int(extra[k]["writer_idx"]), int(extra[k]["q_idx"]))
+            if skip_split and bool(extra[k].get("solver_judge_ungradable", False)) and key in group_has_unsplit:
+                continue
             acc.setdefault(key, []).append(raw_solver_scores[k])
             lexical_acc.setdefault(key, []).append(raw_lexical_solver_scores[k])
             verdict_acc.setdefault(key, []).append(float(extra[k].get("solver_judge_verdict", raw_solver_scores[k])))
@@ -10569,6 +10940,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "list_draft_question": rec.get("list_draft_question"),
                     "list_draft_index": rec.get("list_draft_index"),
                     "list_compose_index": rec.get("list_compose_index"),
+                    # 2026-11-04 (qgen_unified bench): the shown session and the slot's kind of every row
+                    "search_focus_session_index": rec.get("search_focus_session_index"),
+                    "slot_qtype": rec.get("slot_qtype"),
                     "downstream_branches": branches,
                 }
                 f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
@@ -11684,6 +12058,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         all_answer_scores_by_branch = [[] for _ in range(self.writer_n)]
         completed_exams = []
         exam_metric_state = proposer_only_metric_state
+        judge_split_state = JudgeSplitStats()
         adaptive_totals: Dict[str, float] = defaultdict(float)
         # ``ws`` was resolved above so proposer-only exams can preserve their
         # own estimator groups even when the whole episode has no valid exam.
@@ -11751,10 +12126,27 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     )
                 )
                 solver_gen.batch["token_level_scores"] = solver_rewards
+                # 2026-11-02 (ledger 410-411): split self-judge votes on any answer (any branch) make the
+                # question ungradable; logged always, acted on under memsp.self_judge_ungradable_split
+                solver_extras = solver_gen.non_tensor_batch["extra_info"]
+                ungradable_q = ungradable_question_indices(
+                    solver_extras, getattr(self, "self_judge_ungradable_rule", "any")
+                )
+                judge_split_state.add_exam(questions, solver_extras, ungradable_q)
+                if not getattr(self, "self_judge_ungradable_split", False):
+                    ungradable_q = set()
+                if ungradable_q:
+                    # proposer: a gate rejection (reject_stage judge_ungradable)
+                    mark_ungradable_candidates(plan["prop_cands"], questions, ungradable_q)
+                    for branch_questions in questions_per_mem:
+                        for q_index in ungradable_q:
+                            branch_questions[q_index]["judge_ungradable"] = True
+                # writer: an ungradable question enters no write's credit
+                writer_q = gradable_question_indices(len(questions), ungradable_q)
                 for branch_index, branch_questions in enumerate(
                     questions_per_mem
                 ):
-                    for question_index, _question in enumerate(branch_questions):
+                    for question_index in writer_q:
                         answer_score = float(np.mean(
                             acc.get((branch_index, question_index), [0.0])
                         ))
@@ -11770,7 +12162,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         all_answer_scores_by_branch[branch_index].append(
                             float(answer_score)
                         )
-                all_questions.extend(copy.deepcopy(questions))
+                all_questions.extend(
+                    copy.deepcopy(questions[question_index]) for question_index in writer_q
+                )
 
                 qprop_c = [[1 for _ in branch] for branch in questions_per_mem]
                 prop_rewards, qprop_metrics = self._compute_qproposer_rewards(
@@ -11802,6 +12196,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             passing = self._select_solver_update_rows(
                 solver_gen.non_tensor_batch["extra_info"], acc
             )
+            # solver: an ungradable question's rows (every branch) take no update
+            passing = drop_ungradable_solver_rows(
+                passing, solver_gen.non_tensor_batch["extra_info"], ungradable_q,
+            )
+            if (getattr(self, "self_judge_ungradable_split", False)
+                    and getattr(self, "self_judge_ungradable_rule", "any") == "majority"):
+                # a split answer of a gradable question takes no update either (ledger 433)
+                passing = drop_split_answer_rows(passing, solver_gen.non_tensor_batch["extra_info"])
             # world-size alignment drops whole trailing groups (sizes vary
             # under adaptive exam sampling)
             passing = align_trainable_rows_to_world_size(
@@ -11873,7 +12275,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 episode.get("initial_entries") or [],
             )
             start_index = int(episode["start_session_index"])
-            plan = question_delta_probe_plan(all_questions, touches, start_index)
+            plan = question_delta_probe_plan(
+                all_questions, touches, start_index,
+                local_edits=bool(getattr(self, "multisession_writer_qd_local_edits", False))
+                and writer_credit == "question_delta",
+            )
             drift_cells = question_delta_drift_sample(
                 all_questions, touches, start_index,
                 float(getattr(self, "question_delta_drift_probe_fraction", 0.05)),
@@ -11934,6 +12340,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         and writer_credit == "question_delta"
                     ),
                     weighted_terms_out=question_terms,
+                    local_edits=(
+                        bool(getattr(self, "multisession_writer_qd_local_edits", False))
+                        and writer_credit == "question_delta"
+                    ),
                 )
             )
         elif writer_credit == "terminal":
@@ -11978,15 +12388,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     apply_overrides=bool(getattr(self, "writer_invalid_override", True)),
                 )
             )
+        overflow_invalid = bool(getattr(self, "writer_overflow_invalid", True))
+        metrics["memsp/writer_overflow_invalid_rows"] = float(sum(
+            1 for records in records_by_action for record in records
+            if write_overflowed(record)
+            and bool(record.get("contract_valid", True)) and not bool(record.get("transaction_rejected", False))
+        ))
         if getattr(self, "writer_invalid_no_credit", True) and writer_credit == "terminal":
             metrics["memsp/writer_invalid_no_credit_rows"] = float(neutralize_invalid_writes(
-                records_by_action, action_rewards, action_components
+                records_by_action, action_rewards, action_components, overflow_invalid=overflow_invalid,
             ))
         elif getattr(self, "writer_invalid_no_credit", True) and writer_credit in ("question_delta", *WRITER_CRITIC_MODES):
             # per-write credit keeps an invalid write's measured shortfall but
             # never reinforces it (the memory_value critic caps its advantage the same way)
             metrics["memsp/writer_invalid_capped_rows"] = float(cap_invalid_writes(
-                records_by_action, action_rewards, action_components
+                records_by_action, action_rewards, action_components, overflow_invalid=overflow_invalid,
             ))
         metrics.update(written_session_coverage(all_questions, episode.get("session_ids") or []))
         metrics.update(writer_credit_metrics(
@@ -12023,6 +12439,42 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 record["writer_reward_components"] = action_components[
                     action_index
                 ][branch_index]
+        if getattr(self, "writer_op_credit", False) and writer_credit == "question_delta":
+            # 2026-10-18 (deep_dive_20261018 agent C): per-operation credit. Each op's tokens get
+            # a residual on top of the sequence advantage (writer_op_residual_rows); every action
+            # batch carries the key (zeros where there is none) so the batches concatenate.
+            from quarl.memsp.writer_op_credit import writer_op_residual_rows
+
+            residual_rows, op_metrics = writer_op_residual_rows(
+                [
+                    [
+                        {
+                            "token_ids": action_batch.batch["responses"][branch_index].tolist(),
+                            "length": int(action_batch.batch["responses"].shape[-1]),
+                            "trace": record.get("op_trace"),
+                            "feedback_log": record.get("writer_feedback_log"),
+                            "bad": write_is_invalid(
+                                record, overflow_invalid=bool(getattr(self, "writer_overflow_invalid", True)),
+                            ),
+                            "terms": question_terms.get((action_index, branch_index)) or {},
+                            "reward": float(action_rewards[action_index][branch_index]),
+                            "trainable": bool(action_trainable[action_index][branch_index]),
+                        }
+                        for branch_index, record in enumerate(records_by_action[action_index])
+                    ]
+                    for action_index, action_batch in enumerate(writer_batches)
+                ],
+                self.tokenizer,
+                all_questions,
+                weight=float(getattr(self, "writer_op_credit_weight", 1.0)),
+                scope=str(getattr(self, "writer_op_credit_scope", "causal")),
+            )
+            metrics.update(op_metrics)
+            for action_batch, rows in zip(writer_batches, residual_rows):
+                action_batch.batch["writer_op_residual"] = (
+                    torch.tensor(rows, dtype=torch.float32)
+                    * action_batch.batch["response_mask"].to(torch.float32)
+                )
 
         writer_batch = self._concat_generated_batches(writer_batches)
         solver_gen = self._concat_generated_batches(solver_batches)
@@ -12057,6 +12509,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             for index, keep in enumerate(flatten_action_major(action_trainable))
             if keep
         ]
+        if not getattr(self, "writer_train_updates", True):
+            # 2026-10-31 (ledger 345, solver-only optimizer calibration): the writer still writes, is scored and logged,
+            # but takes no update (memsp.writer_train_updates=false), as memsp.m7.train_updates does for the proposer.
+            writer_trainable = []
         if writer_trainable and len(writer_trainable) % ws:
             raise RuntimeError(
                 "causal writer groups are not world-size aligned; refusing to "
@@ -12095,6 +12551,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # This internal sufficient-statistics object is merged across episodes
         # by _run_multisession_training_step.  It is never sent to W&B.
         metrics[_EXAM_METRIC_STATE_KEY] = exam_metric_state
+        metrics[_JUDGE_SPLIT_STATE_KEY] = judge_split_state
 
         with marked_timer("artifact_dump", timing_raw):
             for exam_index, exam in enumerate(completed_exams):
@@ -12305,6 +12762,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         }
         per_episode_metrics: Dict[str, List[float]] = {}
         exam_metric_state = _ExamMetricAccumulator()
+        judge_split_state = JudgeSplitStats()
         stream_ids = []
         horizon_offset = (max(1, self.global_steps) - 1) * n_endpoints
 
@@ -12363,6 +12821,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
             if episode_exam_state is not None:
                 exam_metric_state.merge(episode_exam_state)
+            episode_split_state = episode_metrics.pop(_JUDGE_SPLIT_STATE_KEY, None)
+            if episode_split_state is not None:
+                judge_split_state.merge(episode_split_state)
             for key, value in episode_metrics.items():
                 if isinstance(value, (int, float, np.number)):
                     per_episode_metrics.setdefault(key, []).append(float(value))
@@ -12381,6 +12842,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 self, "_last_cross_episode_batch_metrics", {}
             ))
         metrics.update(exam_metric_state.metrics())
+        metrics.update(judge_split_state.metrics())
+        metrics["memsp/judge_split/enabled"] = float(getattr(self, "self_judge_ungradable_split", False))
+        # with one vote no answer can be ungradable: the shares read 0 by construction
+        metrics["memsp/judge_split/votes_per_answer"] = float(getattr(self, "self_judge_votes", 1))
         metrics.update({
             "memsp/episodes_sampled": float(n_endpoints),
             "memsp/episodes_realized": float(len(solver_batches)),
@@ -13359,6 +13824,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     # learned writer's deployment budget. Their purpose is to
                     # isolate retrieval/solver capacity when information is
                     # known to be present, not to imitate a deployable writer.
+                    budget = max(budget, 10_000_000)
+                elif getattr(self, "validation_fixed_memory_path", None):
+                    # 2026-10-18: a frozen bank was built under ITS run's budget and is only read
+                    # here; seeding it under this (solver) run's budget refused a 0.40 bank in a
+                    # 0.25 run ("budget exceeded", deep_dive_20261018 P0.1).
                     budget = max(budget, 10_000_000)
                 seed_entries = [entry_to_add_seed_op(entry) for entry in entries]
                 out = self._mem("write", {
@@ -14536,8 +15006,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         from quarl.memsp.aggregate_proposer import (
             LIST_COMPOSE_READERS,
             LIST_TASK_VERSION,
+            build_aggregate_choose_row,
             build_aggregate_compose_row,
+            build_aggregate_drafts_row,
             build_aggregate_question_row,
+            build_unified_compose_row,
+            build_unified_drafts_row,
             finding_sessions,
             list_slot_indices,
         )
@@ -14545,6 +15019,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             QTYPE_SHOWN,
             build_search_proposer_row,
             build_seed_proposer_row,
+            order_env_messages,
             proposer_context_line,
             raw_history_seed,
             render_proposer_session,
@@ -14558,11 +15033,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if list_drafts_by_exam is not None and len(list_drafts_by_exam) != len(episodes):
             raise ValueError("list_drafts_by_exam must give one draft list per episode")
         list_share = float(getattr(self, "multihop_list_share", 0.0) or 0.0)
+        list_version = int(getattr(self, "multihop_list_task_version", LIST_TASK_VERSION) or LIST_TASK_VERSION)
+        # 2026-11-04 qgen_unified: every slot is a draft row (stage A of its own kind); its compose round is the
+        # list compose round below, for every kind
+        unified = bool(getattr(self, "qgen_unified", False))
+        if unified:
+            list_share, list_version = 0.0, 3
 
         default_terminal_quota = {
             qtype: float(weight)
             for qtype, weight in self.stage4_quota.items()
-            if qtype in {"single_hop", "temporal", "multi_hop"} and float(weight) > 0
+            if qtype in TERMINAL_QTYPES and float(weight) > 0
         }
         if not default_terminal_quota:
             raise ValueError("search proposer needs a positive single_hop, temporal or multi_hop quota")
@@ -14619,7 +15100,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             }
             # Every session is dated, so any event can be asked about in
             # time; no time-word capacity cap (2026-10-05).
-            feasible = {"single_hop", "temporal"}
+            feasible = set(SESSION_QTYPES)
             if len(sessions) >= 2:
                 feasible.add("multi_hop")
             feasible &= set(terminal_quota)
@@ -14640,7 +15121,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             }
             focus_by_slot = stratified_focus_sessions(
                 len(sessions), len(schedule),
-                writer_start=int(episode.get("writer_start_session_index", 0)),
+                # 2026-11-04 qgen_unified P1: one even walk over ALL sessions 0..k (no in-episode minimum, no
+                # per-prefix-session cap): writer_start 0 takes the even-walk branch
+                writer_start=0 if unified else int(episode.get("writer_start_session_index", 0)),
                 in_episode_prob=float(getattr(
                     self, "terminal_proposer_in_episode_min_fraction", 0.5
                 )),
@@ -14660,8 +15143,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # 18% (system_review/proposer_v23_ab_2026-10-08.md).
             window_by_slot: Dict[int, Tuple[int, int]] = {}
             repeat_groups: Dict[Tuple[str, int], List[int]] = defaultdict(list)
+            # 2026-11-06 (ledger 432-433, qgen_unified): temporal slots get windows too. Under v67 the repeated
+            # temporal slots of one session wrote the same question: 26% of temporal slots ended as duplicates
+            # (single-hop, windowed: 2.7%). The window note lets the slot use any other turn when its stretch holds
+            # nothing of its kind, and the draft -> search -> compose path no longer depends on the window's turns.
             for slot, qtype in enumerate(schedule):
-                if QTYPE_SHOWN.get(qtype) == "one" and qtype != "temporal":
+                if QTYPE_SHOWN.get(qtype) == "one" and (qtype != "temporal" or unified):
                     repeat_groups[(qtype, int(focus_by_slot[slot]))].append(slot)
             for (qtype, focus), group in sorted(repeat_groups.items()):
                 if len(group) < 2:
@@ -14730,15 +15217,30 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     m_by_span[str(span["span_id"])] for span in focus_spans
                     if str(span["span_id"]) in m_by_span
                 ]
-                list_draft = slot in list_slots
-                if list_draft:
+                list_draft = unified or slot in list_slots
+                if unified:
+                    # 2026-11-04 qgen_unified P3 stage A: up to three drafts of the slot's kind from the shown session
+                    row = build_unified_drafts_row(
+                        qtype=qtype, window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
+                        focus_text=focus_text, focus_header=focus_header, focus_window=focus_window,
+                        episode_id=store_episode, hidden_entry_ids=focus_hidden,
+                    )
+                elif list_draft:
                     # 2026-10-15 list share: stage A drafts the question from this session; the environment
                     # searches with it and a compose round finishes the list (_collect_gated_terminal_exams)
-                    row = build_aggregate_question_row(
-                        window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
-                        focus_text=focus_text, focus_header=focus_header, focus_window=focus_window,
-                        version=LIST_TASK_VERSION, episode_id=store_episode, hidden_entry_ids=focus_hidden,
-                    )
+                    if list_version == 3:
+                        # 2026-10-18 v3: up to three drafts of different kinds; one stage-B call chooses
+                        row = build_aggregate_drafts_row(
+                            window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
+                            focus_text=focus_text, focus_header=focus_header, focus_window=focus_window,
+                            episode_id=store_episode, hidden_entry_ids=focus_hidden,
+                        )
+                    else:
+                        row = build_aggregate_question_row(
+                            window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
+                            focus_text=focus_text, focus_header=focus_header, focus_window=focus_window,
+                            version=LIST_TASK_VERSION, episode_id=store_episode, hidden_entry_ids=focus_hidden,
+                        )
                 else:
                     row = build_search_proposer_row(
                         window_id=episode["window_id"],
@@ -14751,17 +15253,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         focus_window=focus_window,
                         hidden_entry_ids=focus_hidden,
                     )
+                order_env = qtype == "multi_hop" and not list_draft and bool(getattr(self, "order_task_env", False))
+                if order_env:
+                    # 2026-10-31 (ledger 344): the order slot names its two events; the environment writes the question
+                    row["prompt"] = order_env_messages(row["prompt"])
                 rows.append(row)
                 if list_draft:
                     list_extra = {
                         "list_stage": "draft",
                         "list_slot": int(slot),
                         "list_focus_c_labels": dict(c_labels),
+                        "list_task_version": list_version,
+                        **({"qgen_unified": True} if unified else {}),
                     }
                 else:
                     list_extra = {}
                 tasks.append({
                     **list_extra,
+                    **({"order_env": True} if order_env else {}),
                     "window_id": episode["window_id"],
                     "stream_id": episode["stream_id"],
                     "qtype": qtype,
@@ -14807,6 +15316,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # draft's own question (code, input side only); each draft gets one stage-B row showing the
                 # matching turns of the best other sessions in a new user message (nothing is written into
                 # an assistant turn). A draft whose search finds no other session gets no row.
+                # 2026-10-18 v3: a slot's draft carries up to three questions ("drafts"); each is searched the
+                # same way and ONE stage-B row shows them all (build_aggregate_choose_row); the model chooses.
                 span_by_id = {str(span["span_id"]): span for span in all_spans}
                 mh_search = getattr(self, "multi_hop_cfg", None) or {}
                 topk = int(mh_search.get("proposer_search_topk", 32) or 32)
@@ -14816,12 +15327,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                      if str(span["span_id"]) in m_by_span}
                     for draft in list_drafts
                 ]
+                subs_by_draft = [list(draft.get("drafts") or [draft]) for draft in list_drafts]
+                queries = [str(sub["q"]) for subs in subs_by_draft for sub in subs]
                 results = []
-                if list_drafts:
+                if queries:
                     searched = self._mem("search", {
                         "episode_id": store_episode,
                         **({"store_id": store["store_id"]} if store.get("store_id") else {}),
-                        "queries": [str(draft["q"]) for draft in list_drafts],
+                        "queries": queries,
                         "topk": topk + max(len(hidden) for hidden in hidden_by_draft),
                         "backend": str(mh_search.get("retrieval_backend", "dense")),
                         "min_score": float(mh_search.get("min_score", 0.0)),
@@ -14829,46 +15342,90 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "dense_weight": float(mh_search.get("dense_weight", 0.5)),
                     })
                     results = searched.get("result") or []
-                    if not searched.get("ok") or len(results) != len(list_drafts):
+                    if not searched.get("ok") or len(results) != len(queries):
                         raise RuntimeError(
-                            f"list compose search returned {len(results)} result lists for {len(list_drafts)} drafts: "
+                            f"list compose search returned {len(results)} result lists for {len(queries)} drafts: "
                             f"{searched.get('error')}"
                         )
-                for draft, hits, hidden in zip(list_drafts, results, hidden_by_draft):
+                result_iter = iter(results)
+                for draft, subs, hidden in zip(list_drafts, subs_by_draft, hidden_by_draft):
                     focus = int(draft["focus"])
                     focus_session = sessions[focus]
                     focus_sid = str(focus_session["session_id"])
                     focus_spans = spans_by_session.get(focus_sid, [])
-                    ranked = [
-                        str(hit.get("id")) for hit in hits
-                        if str(hit.get("id")) in m_labels and str(hit.get("id")) not in hidden
-                    ][:topk]
-                    hit_spans = [dict(span_by_id[m_labels[mid]], mid=mid) for mid in ranked]
-                    blocks = []
-                    for session_id in sorted(finding_sessions(hit_spans, shown_session=focus_sid),
-                                             key=lambda sid: position[sid]):
-                        turns = sorted((h for h in hit_spans if str(h["session_id"]) == session_id),
-                                       key=lambda h: int(h["mid"][1:]))
-                        blocks.append({"session": session_id, "timestamp": str(turns[0].get("timestamp") or ""),
-                                       "answer": None, "turns": [(h["mid"], h) for h in turns]})
-                    if not blocks:
-                        continue
                     c_labels = {str(k): str(v) for k, v in dict(draft["c_labels"]).items()}
                     label_of_span = {v: k for k, v in c_labels.items()}
                     for label, span_id in m_labels.items():
                         label_of_span.setdefault(str(span_id), label)
-                    cited = [
-                        (label_of_span[str(span_id)], span_by_id[str(span_id)])
-                        for span_id in draft.get("evidence_span_ids") or []
-                        if str(span_id) in span_by_id and str(span_id) in label_of_span
-                    ]
-                    shown_m = [mid for block in blocks for mid, _span in block["turns"]]
-                    row = build_aggregate_compose_row(
-                        window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
-                        focus_header=context_line, question=str(draft["q"]), answer=str(draft["a"]), cited=cited,
-                        findings=blocks, asking_timestamp=asked_on, readers=LIST_COMPOSE_READERS,
-                        episode_id=store_episode, hidden_entry_ids=sorted(hidden),
-                    )
+                    views = []
+                    for sub in subs:
+                        hits = next(result_iter)
+                        ranked = [
+                            str(hit.get("id")) for hit in hits
+                            if str(hit.get("id")) in m_labels and str(hit.get("id")) not in hidden
+                        ][:topk]
+                        hit_spans = [dict(span_by_id[m_labels[mid]], mid=mid) for mid in ranked]
+                        blocks = []
+                        for session_id in sorted(finding_sessions(hit_spans, shown_session=focus_sid),
+                                                 key=lambda sid: position[sid]):
+                            turns = sorted((h for h in hit_spans if str(h["session_id"]) == session_id),
+                                           key=lambda h: int(h["mid"][1:]))
+                            blocks.append({"session": session_id, "timestamp": str(turns[0].get("timestamp") or ""),
+                                           "answer": None, "turns": [(h["mid"], h) for h in turns]})
+                        cited = [
+                            (label_of_span[str(span_id)], span_by_id[str(span_id)])
+                            for span_id in sub.get("evidence_span_ids") or []
+                            if str(span_id) in span_by_id and str(span_id) in label_of_span
+                        ]
+                        if unified:
+                            # each block says how far it is from the shown session (aggregate_proposer
+                            # render_unified_drafts)
+                            for block in blocks:
+                                block["position"] = position[block["session"]]
+                        views.append({"q": str(sub["q"]), "a": str(sub.get("a") or ""), "cited": cited,
+                                      "findings": blocks})
+                    # qgen_unified: stage B is written for every parsed draft, found turns or not
+                    if not unified and not any(view["findings"] for view in views):
+                        continue
+                    shown_m = list(dict.fromkeys(
+                        mid for view in views for block in view["findings"] for mid, _span in block["turns"]
+                    ))
+                    draft_qtype = str(draft.get("qtype") or "multi_hop") if unified else "multi_hop"
+                    if unified:
+                        # 2026-11-04 qgen_unified P3 stage B: the shown session again (stage A's c-ids) and, under
+                        # each draft, the turns from other sessions the environment's search found with it
+                        focus_text, _labels = render_proposer_session(
+                            focus_spans,
+                            position=focus + 1,
+                            n_sessions=len(sessions),
+                            timestamp=str(focus_session.get("timestamp", "")),
+                            previous_timestamp=(
+                                str(sessions[focus - 1].get("timestamp", "")) if focus > 0 else None
+                            ),
+                            asking_timestamp=asked_on,
+                        )
+                        if _labels != c_labels:
+                            raise RuntimeError("qgen_unified stage B lost the shown session's c-ids of stage A")
+                        row = build_unified_compose_row(
+                            qtype=draft_qtype, window_id=episode["window_id"], stream_id=episode["stream_id"],
+                            index=len(rows), focus_header=context_line, focus_text=focus_text, drafts=views,
+                            asking_timestamp=asked_on, shown_position=focus, episode_id=store_episode,
+                            hidden_entry_ids=sorted(hidden),
+                        )
+                    elif draft.get("drafts"):
+                        row = build_aggregate_choose_row(
+                            window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
+                            focus_header=context_line, drafts=views, asking_timestamp=asked_on,
+                            episode_id=store_episode, hidden_entry_ids=sorted(hidden),
+                        )
+                    else:
+                        view = views[0]
+                        row = build_aggregate_compose_row(
+                            window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
+                            focus_header=context_line, question=view["q"], answer=view["a"], cited=view["cited"],
+                            findings=view["findings"], asking_timestamp=asked_on, readers=LIST_COMPOSE_READERS,
+                            episode_id=store_episode, hidden_entry_ids=sorted(hidden),
+                        )
                     rows.append(row)
                     tasks.append({
                         "list_stage": "compose",
@@ -14876,10 +15433,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "list_slot": int(draft.get("slot", 0)),
                         "list_focus_c_labels": c_labels,
                         "list_shown_m_labels": shown_m,
-                        "list_draft_question": str(draft["q"]),
+                        "list_draft_question": " | ".join(view["q"] for view in views),
+                        "list_draft_count": len(views),
+                        **({"qgen_unified": True,
+                            "qgen_found_turns": len(shown_m)} if unified else {}),
                         "window_id": episode["window_id"],
                         "stream_id": episode["stream_id"],
-                        "qtype": "multi_hop",
+                        # qgen_unified: the slot's own kind (the list share's compose rows are multi-hop)
+                        "qtype": draft_qtype,
                         "search_focus_window": list(draft["window"]) if draft.get("window") else None,
                         "focus_span_ids": [],
                         "spans": all_spans,
@@ -15052,7 +15613,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         floor = int(getattr(self, "terminal_valid_questions_min_per_type", 0) or 0)
         if floor <= 0 or total_target <= 0:
             return {}
-        feasible = ["single_hop", "temporal"]
+        feasible = list(SESSION_QTYPES)
         if len(list(episode.get("sessions") or [])) >= 2:
             feasible.append("multi_hop")
         feasible = [qtype for qtype in feasible if float(self.stage4_quota.get(qtype, 0)) > 0]
@@ -15108,6 +15669,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         list_share = float(getattr(self, "multihop_list_share", 0.0) or 0.0) if (
             getattr(self, "terminal_proposer_mode", "sessions") == "search"
         ) else 0.0
+        # 2026-11-04 qgen_unified: every slot's draft goes through the same compose call
+        unified = bool(getattr(self, "qgen_unified", False)) and (
+            getattr(self, "terminal_proposer_mode", "sessions") == "search"
+        )
         list_draft_rows = list_compose_rows = 0
 
         def status(exam_index: int) -> Tuple[int, Dict[str, int], bool]:
@@ -15254,7 +15819,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             round_parts = [(prop_gen, prop_tasks, request_episodes, request_to_exam)]
             list_to_exam: List[int] = []
 
-            if list_share > 0:
+            if list_share > 0 or unified:
                 # 2026-10-15 list compose call: every parsed draft of this round (stage A) gets one second
                 # proposer call; the composed candidate is gated like any multi-hop question, and the draft row
                 # later mirrors its reward (_compute_qproposer_rewards, list_compose_index). 2026-10-16: the
@@ -15288,6 +15853,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             "c_labels": dict(task.get("list_focus_c_labels") or {}),
                             "q": str(draft["q"]), "a": str(draft["a"] or ""),
                             "evidence_span_ids": list(draft["evidence_span_ids"]),
+                            **({"drafts": list(draft["drafts"])} if draft.get("drafts") else {}),
+                            # qgen_unified: the slot's kind, carried to its compose row
+                            **({"qtype": str(task["qtype"])} if task.get("qgen_unified") else {}),
                         })
                     offset += count
                     if drafts:
@@ -15431,6 +15999,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             supply[f"memsp/question_data/accepted_quota_met_rate_{qtype}"] = float(
                 np.mean(q_met) if q_met else 1.0
             )
+        supply.update(order_env_metrics(all_candidates))
         supply.update(multihop_supply_metrics(
             all_candidates,
             multihop_slots=sum(
@@ -15440,7 +16009,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 for exam in exams
             ) + sum(unseeded_slots),
         ))
-        if list_share > 0:
+        if unified:
+            supply.update(qgen_mix_metrics(all_candidates))
+            supply["memsp/question_data/qgen_unified"] = 1.0
+            supply["memsp/question_data/qgen_compose_without_found_turns"] = float(sum(
+                1 for exam in exams for task in exam["prop_tasks"]
+                if task.get("list_stage") == "compose" and not int(task.get("qgen_found_turns", 0) or 0)
+            ))
+        if list_share > 0 or unified:
             list_accepted = [
                 candidate for candidate in all_candidates
                 if candidate.get("list_stage") == "compose" and candidate.get("valid")
@@ -15497,7 +16073,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         default_terminal_quota = {
             qtype: float(weight)
             for qtype, weight in self.stage4_quota.items()
-            if qtype in {"single_hop", "temporal", "multi_hop"}
+            if qtype in TERMINAL_QTYPES
             and float(weight) > 0
         }
         if not default_terminal_quota:
@@ -15528,7 +16104,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 raise ValueError("terminal proposer received no raw turns")
             # Every session is dated, so any event can be asked about in
             # time; no time-word capacity cap (2026-10-05).
-            feasible = {"single_hop", "temporal"}
+            feasible = set(SESSION_QTYPES)
             if len(sessions) >= 2:
                 feasible.add("multi_hop")
             feasible &= set(terminal_quota)
@@ -16543,6 +17119,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         from quarl.memsp.live_proposer import parse_candidate_details
         from quarl.memsp.scoring import extract_multihop_candidate_json
 
+        if int(task.get("list_task_version", 2) or 2) == 3:
+            # 2026-10-18 v3: {"questions": [...]}, up to three drafts of the shown session (aggregate_proposer)
+            from quarl.memsp.aggregate_proposer import parse_draft_list
+            allowed = {span["span_id"] for span in task["spans"]}
+            drafts = [
+                d for d in (parse_draft_list(strip_leading_think(raw_response),
+                                             evidence_label_map=task["search_label_map"]) or [])
+                if set(d["evidence_span_ids"]) <= allowed
+            ]
+            if not drafts:
+                return None
+            first = drafts[0]
+            return {"q": first["q"], "a": first["a"], "evidence_span_ids": list(first["evidence_span_ids"]),
+                    "drafts": [{"q": d["q"], "a": d["a"], "evidence_span_ids": list(d["evidence_span_ids"])}
+                               for d in drafts]}
         q, a, evidence_ids = parse_candidate_details(
             extract_multihop_candidate_json(strip_leading_think(raw_response)) or "",
             qtype=task["qtype"],
@@ -16568,6 +17159,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         Returns one candidate record per rollout, aligned with prop_gen rows.
         """
+        from quarl.memsp.aggregate_proposer import parse_draft_list
         from quarl.memsp.live_proposer import (
             candidate_is_explicit_abstention, choice_option_count, focus_adherence,
             evidence_label_map,
@@ -16577,6 +17169,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         from quarl.memsp.scoring import (
             extract_multihop_candidate_json,
             extract_returned_information_ids,
+        )
+        from quarl.memsp.search_proposer import (
+            order_env_gold_index,
+            order_env_names,
+            parse_order_env_json,
+            render_order_question,
         )
 
         raw_responses = self.tokenizer.batch_decode(
@@ -16624,6 +17222,28 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             else:
                 response_text = responses[k]
                 labels = evidence_label_map(t["spans"]) if cites else None
+            order_info = None
+            if search_proposer and t.get("order_env"):
+                # 2026-10-31 (ledger 344): the order slot ends with {"earlier", "later", "evidence_ids"} (read exactly,
+                # never repaired); the environment writes "Which came first, X or Y?" with the slot's fair coin and
+                # keeps the other option order for gate V. Every later step sees an ordinary question object.
+                status, earlier, later, env_ids = parse_order_env_json(response_text)
+                order_info = {"status": status}
+                if status == "ok":
+                    names = order_env_names(t.get("sessions") or [])
+                    rendered = render_order_question(earlier, later, order_env_gold_index(t["seed"]), names)
+                    swapped = render_order_question(earlier, later, 1 - rendered["gold_index"], names)
+                    order_info.update({
+                        "earlier": earlier, "later": later, "gold_index": rendered["gold_index"],
+                        "options": rendered["options"], "moved_name": rendered["moved_name"],
+                        "swapped_q": swapped["q"], "swapped_a": swapped["a"],
+                    })
+                    response_text = json.dumps(
+                        {"question": rendered["q"], "answer": rendered["a"], "evidence_ids": env_ids},
+                        ensure_ascii=False,
+                    )
+                elif status == "abstain":
+                    response_text = json.dumps({"question": "", "answer": "", "evidence_ids": []})
             q, a, evidence_ids = parse_candidate_details(
                 response_text,
                 qtype=t["qtype"],
@@ -16735,6 +17355,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "retrieved_memory_global_candidate_count": int(
                     t.get("retrieved_memory_global_candidate_count", 0)
                 ),
+                **({"order_env": dict(order_info)} if order_info is not None else {}),
             }
             covers_required = set(t.get("required_evidence_ids", [])) <= set(evidence_ids)
             abstained = candidate_is_explicit_abstention(response_text)
@@ -16752,6 +17373,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     r"<search>|<tool_call>", mask_native_thinking(raw_responses[k]), re.IGNORECASE
                 ))
                 base["search_focus_session_index"] = t.get("search_focus_session_index")
+                # 2026-11-06 (ledger 433): the slot's turn window (None = whole session), so duplicate audits can
+                # tell window-shared twins from the rest
+                if t.get("qgen_unified"):
+                    base["search_focus_window"] = t.get("search_focus_window")
             if seeded:
                 base["seeded_multihop"] = True
                 base["seed_span_ids"] = list(t.get("seed_span_ids") or [])
@@ -16762,6 +17387,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # (stage B) is a multi-hop question whose shown finding turns count as searched.
             list_stage = t.get("list_stage")
             list_compose = list_stage == "compose"
+            # 2026-11-04 qgen_unified: a compose row may be of any kind; the list contract (cite another session, no
+            # single-hop salvage, item support + completeness gates) stays the multi-hop compose row's
+            multihop_compose = list_compose and t["qtype"] == "multi_hop"
             if list_stage:
                 base["list_stage"] = list_stage
                 base["list_slot"] = t.get("list_slot")
@@ -16776,7 +17404,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "selection_stage": "list_draft", "reject_stage": None, "quality_rejected": False,
                         "list_draft": draft,
                     })
-                elif abstained:
+                elif abstained or (
+                    int(t.get("list_task_version", 2) or 2) == 3
+                    and parse_draft_list(strip_leading_think(raw_responses[k]),
+                                         evidence_label_map=t["search_label_map"]) == []
+                ):
                     draft_rec.update({"selection_stage": "abstained_no_valid_question", "reject_stage": None,
                                       "quality_rejected": False})
                 else:
@@ -16807,14 +17439,26 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # the seeds exist to prevent, never single-hop data.
                 # List compose (2026-10-15): the same rule; its task says to end with the empty JSON when no
                 # other session adds a thing, so a shown-session-only answer is a contract failure, not salvage.
-                seed_only = (seeded or list_compose) and not (set(evidence_ids) - shown)
+                seed_only = (seeded or multihop_compose) and not (set(evidence_ids) - shown)
+            if t.get("qgen_unified") and search_proposer and q:
+                # 2026-11-04 qgen_mix_metrics: sessions before the asking session of the shown session and of each
+                # cited session (a smaller distance is a later session)
+                distance_by_span_ = t["distance_by_span"]
+                shown_distances = {distance_by_span_.get(str(span["span_id"])) for span in t.get("context_spans") or []}
+                shown_distances.discard(None)
+                base["qgen_focus_distance"] = min(shown_distances) if shown_distances else None
+                base["qgen_cited_distances"] = sorted({
+                    int(distance_by_span_.get(span["span_id"], 0)) for span in selected_spans
+                })
             # 2026-10-10 format contract: a time phrase copied from a turn said
             # before the asking date ("What did Joan buy yesterday?" asked weeks
             # later) points to the wrong time unless the question names a date.
+            # 2026-11-04 qgen_unified: "currently", "right now", "these days" name the stated asking date.
             relative_time = (
                 unpinned_relative_time(
                     q, str(t.get("asked_on") or ""),
                     [str(span.get("timestamp") or "") for span in selected_spans],
+                    asking_date_words=not t.get("qgen_unified"),
                 )
                 if search_proposer and q else ""
             )
@@ -16848,7 +17492,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 and len(selected_session_ids) == 1
                 and not abstained
                 and not seeded  # 2026-10-13: a seeded slot has no shown session to salvage from
-                and not list_compose  # 2026-10-15: the list task's own way out is the empty JSON
+                # 2026-10-15: the list task's own way out is the empty JSON.
+                # 2026-11-06 (ledger 432-433, qgen_unified): one contract for every slot -- a list answer whose
+                # items all come from the shown session is the same single-session data as any other salvaged
+                # multi-hop slot (367 such qg67 slots, val-style lists such as "What books has Ellen read?", were
+                # rejected with the same zero proposer value the salvaged ones get).
+                and (not list_compose or bool(t.get("qgen_unified")))
             )
             if salvage_single_hop and choice_option_count(q, a) >= 2:
                 # 2026-10-13 (ms20 steps 10-13): every salvaged question was a "Which came
@@ -16922,6 +17571,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             spec = {
                 "q": q, "a": a, "spans": selected_spans, "sessions": t["sessions"],
                 "stream_id": t["stream_id"], "rng": rng,
+                **({"order_env": dict(order_info)} if order_info is not None and order_info.get("status") == "ok" else {}),
                 "qtype": "single_hop" if salvage_single_hop else t["qtype"],
                 # Preserve the exact temporary label namespace that appeared
                 # in the proposer prompt. The selected evidence subset has a
@@ -16949,8 +17599,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ),
                 "seeded_multihop": seeded,
                 # 2026-10-15 list compose: item support v2 + completeness after gate U (_judge_list_gates)
-                "list_compose": list_compose,
-                "list_all_spans": list(t.get("spans") or []) if list_compose else [],
+                "list_compose": multihop_compose,
+                "list_all_spans": list(t.get("spans") or []) if multihop_compose else [],
                 "terminal_full_history_spans": list(
                     t.get("terminal_full_history_spans") or []
                 ),
@@ -17089,7 +17739,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
         }
         precomputed_full_history = (
-            self._verify_full_history(full_history_specs, _verify_timing)
+            self._verify_full_history_both_orders(full_history_specs, _verify_timing)
             if full_history_specs else {}
         )
         if precomputed_full_history and getattr(self, "gate_adjudication_qtypes", ()):
@@ -17427,6 +18077,60 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 logger.warning("could not reset raw conversation store %s", store_episode)
         return cands
 
+    def _verify_full_history_both_orders(
+        self, specs: Dict[int, dict], timing_raw: Dict
+    ) -> Dict[int, dict]:
+        """Gate V; an environment-composed order question is verified in BOTH option orders (2026-10-31, ledger 344).
+
+        The gate's reader is the current solver, which learned to prefer the first option (ledger 254: gate-V reader
+        correct 92% gold-first vs 18% gold-second at m4L s25), so judging only the rendered order would let that
+        preference decide which coin flips survive and recreate the gold-first skew in the accepted questions. The
+        question is judged on the answers of both orders together (2026-10-31, ledger 357): no correct answer in
+        either order rejects it, more than half of all answers correct accepts it, anything else is inconclusive.
+        This verdict is final: _adjudicate_gate_v skips results carrying ``order_permutations``. The predictions and
+        scores of both orders are kept for the record.
+        """
+        swapped_of: Dict[int, int] = {}
+        expanded = dict(specs)
+        offset = (max(specs) + 1) if specs else 0
+        for k, spec in specs.items():
+            info = spec.get("order_env") or {}
+            if info.get("swapped_q"):
+                swapped_of[k] = offset + k
+                expanded[offset + k] = {**spec, "q": info["swapped_q"], "a": info["swapped_a"]}
+        results = self._verify_full_history(expanded, timing_raw)
+        for k, k2 in swapped_of.items():
+            first, second = results.get(k) or {}, results.pop(k2, None) or {}
+            # 2026-10-31 (ledger 357): one verdict from the samples of BOTH orders, symmetric in the two orders. e63
+            # step 1 with "pass in each order": the reader's two verdicts differed on 56% of questions and multi-hop
+            # accepted fell 46 -> 17 (gate-V rejects 21 -> 73) vs c63, i.e. the AND made the reader right in its
+            # weak position. Now: an order with no correct answer rejects (one failed order stays rejected); more
+            # than half of all answers correct accepts; otherwise inconclusive. A reader that only picks the first
+            # option gets exactly half and is rejected; acceptance cannot depend on the coin.
+            c1 = sum(1 for value in first.get("scores") or [] if value >= 1.0)
+            c2 = sum(1 for value in second.get("scores") or [] if value >= 1.0)
+            n = len(first.get("scores") or []) + len(second.get("scores") or [])
+            if not first.get("scores") or not second.get("scores") or min(c1, c2) == 0:
+                passed = False
+            elif (c1 + c2) * 2 > n:
+                passed = True
+            else:
+                passed = None
+            scores = list(first.get("scores") or []) + list(second.get("scores") or [])
+            results[k] = {
+                **first,
+                "passed": passed,
+                "score": float(np.mean(scores)) if scores else 0.0,
+                "samples": len(scores),
+                "predictions": list(first.get("predictions") or []) + list(second.get("predictions") or []),
+                "scores": scores,
+                "order_permutations": {
+                    "as_rendered": {key: first.get(key) for key in ("passed", "score", "predictions", "scores")},
+                    "swapped": {key: second.get(key) for key in ("passed", "score", "predictions", "scores")},
+                },
+            }
+        return results
+
     def _verify_full_history(
         self, specs: Dict[int, dict], timing_raw: Dict
     ) -> Dict[int, dict]:
@@ -17726,9 +18430,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         )
 
         kinds = set(getattr(self, "gate_adjudication_qtypes", ()))
+        # 2026-10-31 (ledger 345, hourly review): an environment-composed order question's gate-V verdict is the AND of
+        # both option orders (_verify_full_history_both_orders) and is final: adjudication would otherwise accept a
+        # question one order failed, which is the position preference the two orders exist to remove.
         todo = [
             k for k in sorted(results)
             if results[k].get("passed") is not True and specs[k].get("qtype") in kinds
+            and "order_permutations" not in results[k]
         ]
         if not todo:
             return
@@ -18058,7 +18766,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             check and was almost always misclassified as an inherited gap,
             since current-session evidence isn't yet IN the pre-write
             memory being checked against."""
-            if rec.get("qtype") in ("single_hop", "temporal"):
+            if rec.get("qtype") in SESSION_QTYPES:
                 return True
             dialog_size = int(group_size or self.qprop_n)
             if writer_extras is None or dialog_size <= 0:
@@ -18082,6 +18790,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         downstream_scored = []
         excluded_unverified, excluded_shadow_review = [], []
         excluded_all_wrong: List[int] = []
+        judge_ungradable: List[int] = []
         excluded_curriculum = []
         abstained_scheduled = []
         multihop_no_search = []
@@ -18131,6 +18840,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 multihop_no_search.append(k)
                 continue
             if not rec["valid"]:
+                if rec.get("reject_stage") == "judge_ungradable":
+                    # 2026-11-02 (ledger 410-411, memsp.self_judge_ungradable_split): the self-judge's votes split
+                    # on a solver answer to this question, so its success rate s is noise (essay golds sat at s~.5,
+                    # the 4s(1-s) maximum). It is a gate rejection: the same flat invalid value, trainable.
+                    vals[k] = self.qprop_invalid_penalty
+                    rec["proposer_trainable"] = True
+                    rec["proposer_reward_reason"] = "judge_ungradable"
+                    scores = per_cand.get(k, [])
+                    rec["solver_success_rate"] = None
+                    rec["solver_success_rate_diagnostic"] = float(np.mean(scores)) if scores else None
+                    judge_ungradable.append(k)
+                    continue
                 if rec.get("reject_stage") == "duplicate_question":
                     # settled below, once the first copy's reward is known
                     rec["proposer_trainable"] = False
@@ -18646,6 +19367,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 else 0.0
             ),
             "qprop/abstained_scheduled_count": len(abstained_scheduled),
+            "qprop/judge_ungradable_count": len(judge_ungradable),
             # 2026-10-13: the legacy list counts only the raw_session_multiturn_search
             # architecture (always 0 since v24); search-proposer multi-hop slots that
             # never searched (order task or seeded) are counted from their trajectories.
@@ -18848,7 +19570,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         for stage in (
             "parse", "gate_Q", "gate_A", "gate_MH", "gate_T",
             "gate_D", "gate_error", "gate_format",
-            "gate_MH1H_choice_one_hop", "gate_MH1H_unchecked",
+            "gate_MH1H_choice_one_hop", "gate_MH1H_unchecked", "judge_ungradable",
         ):
             metrics[f"qprop/reject_{stage}_rate"] = rejects.get(stage, 0) / max(1, n)
         for stage in ("coverage_target", "coverage_current"):
