@@ -2114,7 +2114,11 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     int(getattr(self, "post_update_probe_rows", 0) or 0)
                     if diagnostics_due else 0
                 )
-                actor_output = self.actor_rollout_wg.update_actor(gen_batch)
+                from quarl.memsp.runtime_metrics import trainer_phase_progress
+                with trainer_phase_progress(
+                    self, "actor_update", role, len(gen_batch.batch),
+                ):
+                    actor_output = self.actor_rollout_wg.update_actor(gen_batch)
             # 2026-10-10: the role's first micro-batch is computed before any of its own
             # optimizer steps, so its KL/clip measure only the drift inherited from the
             # roles (and momentum) that updated before it. Read it BEFORE reduce_metrics,

@@ -6,6 +6,53 @@ import io
 import os
 import platform
 import subprocess
+from contextlib import contextmanager
+import json
+import logging
+from pathlib import Path
+import time
+import uuid
+
+
+@contextmanager
+def phase_progress(run_dir, operation, role, step, rows):
+    """Coordinator-only phase records; never periodic or a training decision.
+
+    A start without a terminal record identifies interrupted/in-flight work.
+    Telemetry write failures must not mask a training exception or stop work.
+    """
+    if run_dir is None:
+        yield
+        return
+    identity = uuid.uuid4().hex
+    start = time.perf_counter()
+    common = {"id": identity, "operation": operation, "role": role,
+              "step": int(step), "rows": int(rows)}
+
+    def emit(status, **extra):
+        record = {**common, "status": status, "unix_time": time.time(), **extra}
+        try:
+            with (Path(run_dir) / "phase_progress.jsonl").open("a") as handle:
+                handle.write(json.dumps(record) + "\n")
+        except OSError as error:
+            logging.getLogger(__name__).warning("Could not record phase progress: %s", type(error).__name__)
+
+    emit("start")
+    try:
+        yield
+    except BaseException as error:
+        emit("error", seconds=time.perf_counter() - start, exception_type=type(error).__name__)
+        raise
+    else:
+        emit("end", seconds=time.perf_counter() - start)
+
+
+def trainer_phase_progress(trainer, operation, role, rows):
+    config = getattr(trainer, "config", None)
+    settings = getattr(config, "trainer", None)
+    target = getattr(settings, "default_local_dir", None)
+    return phase_progress(os.path.dirname(target) if target else None, operation,
+                          role, getattr(trainer, "global_steps", 0), rows)
 
 
 def runtime_profile(actor_rollout_ref=None):

@@ -14852,7 +14852,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "a valid response token for log-prob computation"
             )
         try:
-            old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
+            from quarl.memsp.runtime_metrics import trainer_phase_progress
+            with trainer_phase_progress(
+                self, "old_logprob", role, len(gen_batch.batch),
+            ):
+                old_log_prob = self.actor_rollout_wg.compute_log_prob(gen_batch)
         except Exception as e:
             # A failed FSDP forward is not recoverable by retrying lazily: the
             # handle may already be left in HandleTrainingState.FORWARD. Abort at
