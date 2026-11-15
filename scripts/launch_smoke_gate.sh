@@ -85,6 +85,7 @@ python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
     --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
     --tokenizer "$ACTOR_PATH" --embedding_model "$SSP_MODEL_ROOT/bge-small-en-v1.5" \
     --embedding_device cpu --embedding_provider hf \
+    --entry_date_view "${ENTRY_DATE_VIEW:-provenance}" \
     >"$SERVICE_LOG" 2>&1 &
 MEMORY_PID=$!
 trap 'kill "$MEMORY_PID" 2>/dev/null || true; wait "$MEMORY_PID" 2>/dev/null || true' EXIT INT TERM

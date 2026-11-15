@@ -6,6 +6,8 @@ import importlib.util
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 import pytest
+import os
+import subprocess
 
 
 def test_smoke_explicit_overrides_exist_in_current_schema(monkeypatch):
@@ -42,3 +44,14 @@ def test_default_smoke_monitor_is_present_in_train_and_disjoint_from_validation(
     assert selected
     assert selected <= stream_ids(train)
     assert selected.isdisjoint(stream_ids(val))
+
+
+def test_smoke_memory_server_date_view_matches_recipe_default():
+    root = Path(__file__).resolve().parents[1]
+    launcher = (root / "scripts/launch_smoke_gate.sh").read_text()
+    default = re.search(r'--entry_date_view "\$\{ENTRY_DATE_VIEW:-([^}]+)\}"', launcher).group(1)
+    env = {k: v for k, v in os.environ.items() if k not in ("ENTRY_DATE_VIEW", "MEMSP_RECIPE")}
+    recipe = subprocess.run(["bash", "-c", 'source "$1"; printf "%s" "$ENTRY_DATE_VIEW"',
+                             "_", str(root / "examples/memsp/recipe_multisession.env")],
+                            env=env, text=True, capture_output=True, check=True)
+    assert default == recipe.stdout
