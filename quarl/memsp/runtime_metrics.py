@@ -1,18 +1,21 @@
 """Observable runtime costs; these metrics never select or modify training rows."""
 
 import importlib.metadata
+import csv
+import io
 import os
 import platform
+import subprocess
 
 
-def runtime_profile():
+def runtime_profile(actor_rollout_ref=None):
     packages = {}
     for name in ("torch", "transformers", "sglang", "ray", "flash-attn"):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             packages[name] = None
-    return {
+    profile = {
         "python": platform.python_version(), "host": platform.node(),
         "cpu_affinity": sorted(os.sched_getaffinity(0)), "packages": packages,
         "environment": {key: os.environ.get(key) for key in (
@@ -20,8 +23,51 @@ def runtime_profile():
             "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "RAY_NUM_CPUS",
             "SSP_VERL_ROOT", "MEMORY_EMBEDDING_DEVICE", "ACTOR_OPTIMIZER_OFFLOAD",
             "ROLLOUT_GPU_MEM_UTIL", "ULYSSES_SP",
+            "TORCHINDUCTOR_COMPILE_THREADS", "ROLLOUT_TP", "ROLLOUT_MAX_BATCHED_TOKENS",
+            "SGLANG_MAX_RUNNING_REQUESTS", "ACTOR_PARAM_OFFLOAD",
         )},
     }
+    # Persist resolved values: launcher environment alone misses defaults and
+    # Hydra overrides. Keep only runtime fields, rather than arbitrary config.
+    config = actor_rollout_ref or {}
+    fields = {
+        "actor": ("ppo_micro_batch_size_per_gpu", "ppo_max_token_len_per_gpu",
+                  "use_dynamic_bsz", "ulysses_sequence_parallel_size", "fsdp_config"),
+        "rollout": ("gpu_memory_utilization", "tensor_model_parallel_size",
+                    "max_num_batched_tokens", "max_num_seqs", "free_cache_engine",
+                    "engine_kwargs", "log_prob_max_token_len_per_gpu"),
+        "model": ("use_fused_kernels",),
+    }
+    profile["resolved_runtime"] = {
+        section: {key: config.get(section, {}).get(key) for key in keys}
+        for section, keys in fields.items()
+    }
+    fsdp = config.get("actor", {}).get("fsdp_config") or {}
+    profile["resolved_runtime"]["actor"]["fsdp_config"] = {
+        key: fsdp.get(key) for key in ("param_offload", "optimizer_offload", "offload_policy", "fsdp_size")
+    }
+    engine = (config.get("rollout", {}).get("engine_kwargs") or {}).get("sglang") or {}
+    profile["resolved_runtime"]["rollout"]["engine_kwargs"] = {"sglang": {
+        key: engine.get(key) for key in (
+            "max_running_requests", "chunked_prefill_size", "disable_cuda_graph",
+            "disable_radix_cache", "attention_backend", "mem_fraction_static",
+        )
+    }}
+    # Query without initializing CUDA in the trainer driver. nvidia-smi can
+    # expose every node GPU, so retain UUIDs and the visibility environment;
+    # this snapshot must not be interpreted as per-worker peak allocation.
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid,name,driver_version,memory.total,memory.used,utilization.gpu,temperature.gpu",
+             "--format=csv,nounits"], capture_output=True, text=True, timeout=3, check=True,
+        )
+        profile["node_gpus"] = [
+            {key.strip(): value.strip() for key, value in row.items()}
+            for row in csv.DictReader(io.StringIO(result.stdout))
+        ]
+    except (OSError, subprocess.SubprocessError) as error:
+        profile["gpu_snapshot_error"] = type(error).__name__
+    return profile
 
 
 def efficiency_metrics(metrics, wall_seconds):

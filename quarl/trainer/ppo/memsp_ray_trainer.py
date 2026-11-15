@@ -12968,7 +12968,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # Each process start/resume gets a distinct profile; prior evidence is
         # retained when the same training directory continues on another host.
         with open(os.path.join(run_dir, f"runtime_profile_{time.time_ns()}.json"), "w") as handle:
-            json.dump(runtime_profile(), handle, indent=2)
+            json.dump(runtime_profile(OmegaConf.to_container(
+                self.config.actor_rollout_ref, resolve=True
+            )), handle, indent=2)
         # 2026-10-12: the dashboards get a hierarchy with each category's headline
         # series in its own section and diagnostics apart (quarl/memsp/metric_names.py).
         # The console log and curves.csv keep the canonical keys below.
