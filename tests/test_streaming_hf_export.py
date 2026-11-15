@@ -341,14 +341,16 @@ def test_trainer_cast_is_a_no_op_on_a_streamed_bf16_export_and_the_marker_is_sti
 
 
 # ---------------------------------------------------------------- selection + worker wiring
-def test_streaming_export_applies_only_to_model_only_hf_saves(monkeypatch):
+def test_streaming_export_applies_to_every_save_with_hf_model(monkeypatch):
     model = _qwen3()
     assert "not FSDP" in hx.streaming_export_skip_reason(["hf_model"], model)
     monkeypatch.setattr(hx, "fsdp_version", lambda module: 1)
     assert hx.streaming_export_skip_reason(["hf_model"], model, env={}) is None
     assert hx.streaming_export_skip_reason(["hf_model", "hf_model"], model, env={}) is None
-    for contents in (["model", "optimizer", "extra"], ["model", "hf_model"], [], None):
-        assert "save_contents" in hx.streaming_export_skip_reason(contents, model, env={})
+    for contents in (["model", "hf_model"], ["model", "optimizer", "extra", "hf_model"]):   # full-resume saves
+        assert hx.streaming_export_skip_reason(contents, model, env={}) is None
+    for contents in (["model", "optimizer", "extra"], [], None):
+        assert "no hf_model" in hx.streaming_export_skip_reason(contents, model, env={})
     assert hx.streaming_export_skip_reason(["hf_model"], model, is_lora=True, env={}) == "LoRA actor"
     assert "disabled" in hx.streaming_export_skip_reason(["hf_model"], model, env={hx.ENV_SWITCH: "0"})
     monkeypatch.setattr(type(model), "_checkpoint_conversion_mapping", {"^model": "model.language_model"},
@@ -369,7 +371,7 @@ class _Manager:
         self.saved.append((list(self.checkpoint_save_contents), kwargs))
 
 
-def test_worker_streams_model_only_saves_and_keeps_verl_for_everything_else(tmp_path, monkeypatch):
+def test_worker_streams_hf_saves_and_keeps_verl_for_everything_else(tmp_path, monkeypatch):
     import verl.workers.fsdp_workers as verl_workers
 
     from quarl.worker.fsdp_worker import QuarkActorRolloutRefWorker
@@ -382,7 +384,7 @@ def test_worker_streams_model_only_saves_and_keeps_verl_for_everything_else(tmp_
     exports, verl_saves = [], []
     monkeypatch.setattr(hx, "streaming_export_skip_reason",
                         lambda contents, model, is_lora=False, env=None:
-                        None if list(contents) == ["hf_model"] else "other contents")
+                        None if "hf_model" in list(contents) else "no hf_model")
     monkeypatch.setattr(hx, "export_fsdp_model_streaming",
                         lambda model, hf_dir, **kwargs: exports.append((model, hf_dir, kwargs)) or {"ok": True})
     monkeypatch.setattr(verl_workers.ActorRolloutRefWorker, "save_checkpoint",
@@ -409,6 +411,17 @@ def test_worker_streams_model_only_saves_and_keeps_verl_for_everything_else(tmp_
     worker.checkpoint_manager = _Manager(["model", "optimizer", "extra"])
     worker.save_checkpoint(step_dir, None, 15, max_ckpt_to_keep=3)
     assert len(exports) == 2 and len(verl_saves) == 1 and worker.checkpoint_manager.saved == []
+
+    # full-resume save: verl writes the shards (hf_model stripped) and returns before the stream starts
+    resume = ["model", "optimizer", "extra", "hf_model"]
+    worker.checkpoint_manager = _Manager(list(resume))
+    worker.save_checkpoint(step_dir, None, 20, max_ckpt_to_keep=None)
+    assert worker.checkpoint_manager.saved == [
+        (["model", "optimizer", "extra"], {"local_path": step_dir, "hdfs_path": None, "global_step": 20,
+                                           "max_ckpt_to_keep": None})
+    ]
+    assert worker.checkpoint_manager.checkpoint_save_contents == resume             # restored
+    assert len(exports) == 3 and len(verl_saves) == 1
 
 
 # ---------------------------------------------------------------- real FSDP2 (gloo, 2 CPU ranks)

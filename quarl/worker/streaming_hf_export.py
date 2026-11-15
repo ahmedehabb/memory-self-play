@@ -1,7 +1,8 @@
 """Streaming Hugging Face export of the FSDP actor (2026-10-15).
 
-Why: the recipe saves a model-only HF checkpoint every 5 steps
-(``save_contents=[hf_model]``, eval-only checkpoints). verl's ``hf_model``
+Why: the recipe saves an HF checkpoint every 5 steps (``save_contents=[hf_model]``,
+eval-only checkpoints) or, with full resume (2026-10-27), every step next to the
+model/optimizer/extra shards. verl's ``hf_model``
 path (``FSDPCheckpointManager.save_checkpoint``) builds the whole fp32 state
 dict in rank 0's host RAM (``get_fsdp_full_state_dict(offload_to_cpu=True,
 rank0_only=True)``, ~33 GB for Qwen3-8B), materialises a bf16 model with
@@ -163,8 +164,11 @@ def streaming_export_skip_reason(save_contents, model, *, is_lora: bool = False,
     if str(env.get(ENV_SWITCH, "1")).strip().lower() in ("0", "false", "no", "off"):
         return f"disabled by {ENV_SWITCH}"
     contents = sorted({str(item) for item in (save_contents or [])})
-    if contents != ["hf_model"]:
-        return f"save_contents={contents} (streaming export handles exactly ['hf_model'])"
+    # 2026-10-28: also with model/optimizer/extra next to hf_model (the full-resume saves). verl's hf_model path
+    # kept the sharded model and optimizer state dicts alive while it gathered the fp32 masters on rank 0, and
+    # an 8B 2-GPU run (m2hR, 470045) was OOM-killed at its 256 GB cap in the step-4 save.
+    if "hf_model" not in contents:
+        return f"save_contents={contents} (no hf_model)"
     if is_lora:
         return "LoRA actor"
     if model is None or fsdp_version(model) not in (1, 2):

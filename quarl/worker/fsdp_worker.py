@@ -490,9 +490,10 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
-        """Model-only HF saves stream the export unit by unit (2026-10-15).
+        """HF saves stream the export unit by unit (2026-10-15; with resume contents since 2026-10-28).
 
-        With ``save_contents == [hf_model]`` (the recipe's eval-only checkpoints)
+        With ``hf_model`` in ``save_contents`` (the recipe's eval-only checkpoints, or the
+        full-resume saves ``[model, optimizer, extra, hf_model]``)
         verl's path gathers the whole fp32 state dict into rank 0's host RAM
         (~33 GB for Qwen3-8B) and builds a bf16 model next to it (~16 GB): up to
         ~49 GB on top of a training job that already peaks at 200-240 GB of its
@@ -501,9 +502,10 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         config, fsdp_config.json, bookkeeping), and
         :mod:`quarl.worker.streaming_hf_export` writes the weights one FSDP unit
         at a time in ``CHECKPOINT_HF_DTYPE`` (bf16 in the recipe; unset keeps the
-        fp32 masters), holding at most one ~5 GB shard on rank 0's host. Any
-        other ``save_contents`` (resume checkpoints, LoRA, non-FSDP actors) keeps
-        verl's path; ``QUARL_STREAMING_HF_EXPORT=0`` forces it.
+        fp32 masters), holding at most one ~5 GB shard on rank 0's host. The
+        model/optimizer/extra shards are saved by verl first, so their host copies
+        are freed before the export starts. Saves without ``hf_model``, LoRA and
+        non-FSDP actors keep verl's path; ``QUARL_STREAMING_HF_EXPORT=0`` forces it.
         """
         from quarl.worker import streaming_hf_export as hf_export
 

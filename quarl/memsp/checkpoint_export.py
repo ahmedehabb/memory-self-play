@@ -308,6 +308,83 @@ def prune_weightless_step_dirs(ckpt_root: str, keep_step: int) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Resume state (2026-10-27: H200 holds are preempted every few hours; a run that
+# saves only the HF export restarts from step 0 each time)
+# ---------------------------------------------------------------------------
+RESUME_SHARD_RE = re.compile(r"^(model|optim|extra_state)_world_size_\d+_rank_\d+\.pt$")
+RESUME_SIDE_FILES = ("data.pt", "memsp_state.json")
+
+
+def resume_shard_files(ckpt_root: str, step: int) -> List[str]:
+    """verl's FSDP resume shards (model, optimizer, extra state) of ``global_step_N/actor``."""
+    actor = os.path.join(step_dir(ckpt_root, step), "actor")
+    try:
+        names = os.listdir(actor)
+    except OSError:
+        return []
+    return sorted(os.path.join(actor, n) for n in names if RESUME_SHARD_RE.match(n))
+
+
+def has_resume_state(ckpt_root: str, step: int) -> bool:
+    """A step can be resumed from: completion marker, optimizer shards, dataloader and MemSP state.
+
+    The marker is written last by the trainer's save (after verl's shards,
+    ``data.pt`` and ``memsp_state.json``), so a save cut by a preemption never
+    qualifies.
+    """
+    shards = [os.path.basename(p) for p in resume_shard_files(ckpt_root, step)]
+    return (
+        os.path.isfile(marker_path(ckpt_root, step))
+        and any(n.startswith("optim_") for n in shards)
+        and any(n.startswith("model_") for n in shards)
+        and all(os.path.isfile(os.path.join(step_dir(ckpt_root, step), f)) for f in RESUME_SIDE_FILES)
+    )
+
+
+def latest_resume_step(ckpt_root: str) -> Optional[int]:
+    """Newest step that :func:`has_resume_state`; None when there is none."""
+    for step in reversed(saved_steps(ckpt_root)):
+        if has_resume_state(ckpt_root, step):
+            return step
+    return None
+
+
+def prune_resume_state(ckpt_root: str, keep_step: int, keep_last: int, export_every: int) -> List[str]:
+    """Keep the newest ``keep_last`` resume states; older saves keep only their HF export on the export cadence.
+
+    Replaces verl's rotation for runs that save the full state every step
+    (``trainer.max_actor_ckpt_to_keep=null``). verl's rotation would delete
+    whole step directories, including the HF exports of the validated steps
+    that the locked test evaluates, and after a restart it no longer knows the
+    older saves at all. Here, for every saved step M older than the newest
+    ``keep_last`` resumable steps (all <= ``keep_step``): a step on the export
+    cadence (M % export_every == 0) loses only its resume shards and keeps
+    ``actor/huggingface`` + marker; any other step directory is removed. Hard
+    links under ``best_step_N`` keep their own copy of the data.
+    """
+    import shutil
+
+    keep_last = max(1, int(keep_last))
+    resumable = [s for s in saved_steps(ckpt_root) if s <= int(keep_step) and has_resume_state(ckpt_root, s)]
+    protected = set(resumable[-keep_last:])
+    removed: List[str] = []
+    for step in saved_steps(ckpt_root):
+        if step > int(keep_step) or step in protected:
+            continue
+        if not resume_shard_files(ckpt_root, step) and step not in resumable:
+            continue  # already an export-only step (or not ours to judge)
+        if export_every > 0 and step % int(export_every) == 0:
+            for path in resume_shard_files(ckpt_root, step):
+                os.remove(path)
+                removed.append(path)
+        else:
+            directory = step_dir(ckpt_root, step)
+            shutil.rmtree(directory, ignore_errors=True)
+            removed.append(directory)
+    return removed
+
+
+# ---------------------------------------------------------------------------
 # Best checkpoint (2026-10-17, user: "keep the best checkpoint", no early stopping)
 # ---------------------------------------------------------------------------
 BEST_METRIC = "val/question_micro_f1"

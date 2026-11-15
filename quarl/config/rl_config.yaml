@@ -596,6 +596,10 @@ memsp:
     # installed cache. A single challenger's own token-richness used to
     # decide whether it replaced the incumbent -- verified this let coverage
     # decay over repeated refreshes (dense-only ablation: cached entries
+  # 2026-10-27: > 0 = every save is a full resume state (save_contents model,optimizer,extra,hf_model;
+  # trainer.max_actor_ckpt_to_keep=null) and the newest N are kept; older saves keep only their HF export
+  # on the test_freq cadence. 0 = off (eval-only HF exports, verl's rotation).
+  resume_state_keep: 0
     # crashed 116->27 at one refresh and never recovered; LoCoMo source-span
     # coverage fell 6-16 points from step 0 to step 20 across every
     # completed round-6 arm). Now gated by `prefix_challenger_passes_

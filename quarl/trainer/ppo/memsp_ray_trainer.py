@@ -3058,6 +3058,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self.terminal_valid_questions_min,
             self.terminal_valid_questions_max,
             self.terminal_valid_questions_min_per_type,
+        # 2026-10-27 (H200 preemptions restart runs from step 0): > 0 = every save is a full
+        # resume state and the trainer keeps the newest N of them; older saves keep only their
+        # HF export on the test_freq cadence (checkpoint_export.prune_resume_state). Needs
+        # save_contents with model+optimizer+extra and trainer.max_actor_ckpt_to_keep=null.
+        self.resume_state_keep = int(mcfg.get("resume_state_keep", 0) or 0)
             self.terminal_proposer_max_refill_rounds,
             self.terminal_proposer_refill_oversample,
             self.terminal_proposer_refill_max_slots,
@@ -4967,6 +4972,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
         from transformers import AutoTokenizer
         try:
+            if int(getattr(self, "resume_state_keep", 0) or 0) > 0:
+                pruned = ckpt.prune_resume_state(
+                    ckpt_root, step, int(self.resume_state_keep),
+                    int(self.config.trainer.get("test_freq", 0) or 0),
+                )
+                print(f"[MemSP] checkpoint step {step}: resume state kept for the newest "
+                      f"{self.resume_state_keep} saves; pruned {len(pruned)} older paths")
             self._dense_entry_tokenizer = AutoTokenizer.from_pretrained(
                 model_path, use_fast=True, trust_remote_code=True
             )

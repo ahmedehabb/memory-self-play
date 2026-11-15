@@ -152,13 +152,27 @@ case "$RESUME_MODE" in
             exit 2
         fi
         ;;
-    *) echo "FATAL: RESUME_MODE must be disable or resume_path, got: $RESUME_MODE" >&2; exit 2 ;;
+    # 2026-10-27: continue a preempted run from its newest complete resume state (marker, optimizer
+    # shards, data.pt, memsp_state.json; quarl/memsp/checkpoint_export.py:latest_resume_step), or start
+    # fresh when it has none (then the run directory must be empty, as for disable).
+    latest_complete) ;;
+    *) echo "FATAL: RESUME_MODE must be disable, resume_path or latest_complete, got: $RESUME_MODE" >&2; exit 2 ;;
 esac
 OUTPUT_DIR=${OUTPUT_ROOT:-$REPO/outputs}/$RUN_NAME
 SAVE_CHECKPOINT_DIR=$OUTPUT_DIR/ckpt
 if [[ "$RESUME_MODE" == disable && -d "$OUTPUT_DIR" ]] && \
    [[ -n "$(find "$OUTPUT_DIR" -mindepth 1 -print -quit)" ]]; then
     echo "FATAL: fresh run requires an empty evidence directory, but $OUTPUT_DIR is nonempty" >&2
+if [[ "$RESUME_MODE" == latest_complete ]]; then
+    RESUME_STEP=$(cd "$REPO" && python -c "import sys; from quarl.memsp.checkpoint_export import latest_resume_step as f; s = f(sys.argv[1]); print('' if s is None else s)" "$SAVE_CHECKPOINT_DIR")
+    if [[ -n "$RESUME_STEP" ]]; then
+        RESUME_MODE=resume_path RESUME_FROM_PATH=$SAVE_CHECKPOINT_DIR/global_step_$RESUME_STEP
+        echo "RESUME: continuing $RUN_NAME from $RESUME_FROM_PATH"
+    else
+        RESUME_MODE=disable RESUME_FROM_PATH=
+        echo "RESUME: no complete resume state under $SAVE_CHECKPOINT_DIR; fresh start"
+    fi
+fi
     echo "Choose a unique RUN_NAME or archive the complete old directory first." >&2
     exit 2
 fi
@@ -1390,6 +1404,7 @@ python3 -m quarl.main_rl \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.verification_batch_size=${QPROP_VERIFICATION_BATCH_SIZE} \
     memsp.m7.verification_rollout_n=${VERIFICATION_ROLLOUT_N} \
+    memsp.resume_state_keep=${RESUME_STATE_KEEP:-0} \
     memsp.m7.verification_temperature=${VERIFICATION_TEMPERATURE} \
     memsp.m7.writer_semantic_preservation_check=${WRITER_SEMANTIC_PRESERVATION_CHECK} \
     memsp.m7.writer_semantic_preservation_k=${WRITER_SEMANTIC_PRESERVATION_K} \
