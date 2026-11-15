@@ -30,7 +30,7 @@ from omegaconf import OmegaConf, open_dict
 from tqdm import tqdm
 
 from quarl.memsp.batching import resolve_role_optimizer_steps, solver_metrics_by_qtype
-from quarl.memsp.multisession import robust_writer_advantages
+from quarl.memsp.multisession import robust_writer_advantages, writer_op_token_advantages
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.trainer.ppo import core_algos
@@ -1774,6 +1774,15 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         if self.config.trainer.balance_batch:
             self._balance_batch(gen_batch, metrics=metrics)
 
+        # 2026-10-18 (memsp.writer_op_credit): per-token residual of the writer's per-operation
+        # credit, in raw credit units; taken out of the batch (after balancing, so rows still
+        # match) and added to the sequence advantage below.
+        writer_op_residual = None
+        if "writer_op_residual" in gen_batch.batch.keys():
+            if role != "writer":
+                raise ValueError("writer_op_residual is valid only for writer updates")
+            writer_op_residual = gen_batch.batch.pop("writer_op_residual").float()
+
         gen_batch.meta_info["global_token_num"] = torch.sum(gen_batch.batch["attention_mask"], dim=-1).tolist()
 
         for key in gen_batch.batch.keys():
@@ -1991,10 +2000,21 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                         norm=writer_norm,
                         clip=float(getattr(self, "writer_adv_clip", 5.0)),
                     )
-                    gen_batch.batch["advantages"] = (
-                        torch.tensor(scaled, dtype=adv.dtype, device=adv.device)
-                        .unsqueeze(-1) * mask
-                    )
+                    if writer_op_residual is None:
+                        gen_batch.batch["advantages"] = (
+                            torch.tensor(scaled, dtype=adv.dtype, device=adv.device)
+                            .unsqueeze(-1) * mask
+                        )
+                    else:
+                        # per-operation credit: (sequence + op residual) / the same robust
+                        # scale as the sequence rows, clipped per token
+                        gen_batch.batch["advantages"], op_metrics = writer_op_token_advantages(
+                            rows, writer_op_residual.to(adv.device), mask,
+                            norm=writer_norm,
+                            scale=float(adv_norm_metrics["memsp/writer_credit/scale_robust"]),
+                            clip=float(getattr(self, "writer_adv_clip", 5.0)),
+                        )
+                        metrics.update(op_metrics)
                     metrics.update(adv_norm_metrics)
                     if writer_norm == "batch_std":
                         metrics[f"{role}/advantage_batch_std"] = float(
@@ -2069,6 +2089,10 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                     and role in {"writer", "solver", "qproposer"}
                 )
                 gen_batch.meta_info["memsp_role"] = role
+                # 2026-10-31 (ledger 347): per-role dose on the shared optimizer (worker scaled_role_lr; 1 = unchanged)
+                gen_batch.meta_info["role_lr_scale"] = float(
+                    (getattr(self, "role_lr_scale_by_role", None) or {}).get(role, 1.0)
+                )
                 gen_batch.meta_info["role_optimizer_steps"] = resolve_role_optimizer_steps(
                     getattr(self, "role_optimizer_steps_by_role", None),
                     getattr(self, "role_optimizer_steps", 1),
@@ -2089,10 +2113,6 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                 gen_batch.meta_info["post_update_probe_rows"] = (
                     int(getattr(self, "post_update_probe_rows", 0) or 0)
                     if diagnostics_due else 0
-                # 2026-10-31 (ledger 347): per-role dose on the shared optimizer (worker scaled_role_lr; 1 = unchanged)
-                gen_batch.meta_info["role_lr_scale"] = float(
-                    (getattr(self, "role_lr_scale_by_role", None) or {}).get(role, 1.0)
-                )
                 )
                 actor_output = self.actor_rollout_wg.update_actor(gen_batch)
             # 2026-10-10: the role's first micro-batch is computed before any of its own

@@ -319,12 +319,45 @@ def written_session_coverage(
     }
 
 
+def write_overflowed(record: Mapping[str, object]) -> bool:
+    """The write's last transaction still had operations the store refused for lack of room.
+
+    ``overflow`` is set by the trainer's commit of the merged equivalent
+    transaction (the applied operations of the earlier attempts plus the last
+    attempt as written), so it is True exactly when the writer's final answer to
+    the store's refusal did not fit either.
+    """
+    return bool(record.get("overflow", False))
+
+
+def write_is_invalid(record: Mapping[str, object], *, overflow_invalid: bool = True) -> bool:
+    """Unreadable, partly invalid, rejected, or (by default) still over budget at the end.
+
+    2026-10-21 (ms24 root cause, deep_dive_20261020/q4b_failure.md and
+    code_review_v50.md): a refused growth operation earned nothing and cost
+    nothing, while every operation that landed could earn, so under a binding
+    budget the exam-optimal writer emitted every turn and let the store refuse
+    half of them (first-attempt refusals 25% -> 75%, validation sessions 11-25
+    unstored). The budget is part of the write contract: a write whose final
+    transaction does not fit is invalid like a malformed one, so its advantage
+    is capped at its siblings' mean and no operation token of it carries a
+    residual. A write that makes room (DELETE / shortening UPDATE) and then
+    fits is valid and keeps its storage credit, which is the payoff for making
+    room that the exam alone never measured.
+    """
+    if not bool(record.get("contract_valid", True)) or bool(record.get("transaction_rejected", False)):
+        return True
+    return bool(overflow_invalid) and write_overflowed(record)
+
+
 def cap_invalid_writes(
     records_by_action: Sequence[Sequence[Mapping[str, object]]],
     action_rewards: list[list[float]],
     action_components: list[list[dict]],
+    *,
+    overflow_invalid: bool = True,
 ) -> int:
-    """An unreadable, partly invalid or budget-rejected write is never reinforced (2026-10-11).
+    """An unreadable, partly invalid, budget-rejected or still-overflowing write is never reinforced (2026-10-11).
 
     Per-write credit measures what such a write actually stored, so its shortfall
     is a real negative signal (q1: mean -0.29 below its action's mean) and is
@@ -333,7 +366,9 @@ def cap_invalid_writes(
     reinforced malformed output. Cap their reward at the mean of the other
     branches of the action (advantage <= 0 under the group baseline). Neutralizing
     them (``neutralize_invalid_writes``, terminal credit) would also erase the
-    correct negative signal. Returns the number of capped writes.
+    correct negative signal. Returns the number of capped writes. With
+    ``overflow_invalid`` (default) a write whose last transaction still did not
+    fit the budget is treated the same way (``write_is_invalid``).
     """
     capped = 0
     for action_index, records in enumerate(records_by_action):
@@ -342,8 +377,7 @@ def cap_invalid_writes(
             continue
         original = list(rewards)  # ceilings from the uncapped rewards, independent of order
         for branch_index, record in enumerate(records):
-            bad = not bool(record.get("contract_valid", True)) or bool(record.get("transaction_rejected", False))
-            if not bad:
+            if not write_is_invalid(record, overflow_invalid=overflow_invalid):
                 continue
             others = [r for b, r in enumerate(original) if b != branch_index]
             ceiling = sum(others) / len(others)
@@ -351,7 +385,8 @@ def cap_invalid_writes(
                 rewards[branch_index] = ceiling
                 component = action_components[action_index][branch_index]
                 component["final_reward"] = ceiling
-                component["reason"] = "invalid_capped_at_branch_mean"
+                malformed = not bool(record.get("contract_valid", True)) or bool(record.get("transaction_rejected", False))
+                component["reason"] = "invalid_capped_at_branch_mean" if malformed else "overflow_capped_at_branch_mean"
                 capped += 1
     return capped
 
@@ -360,6 +395,8 @@ def neutralize_invalid_writes(
     records_by_action: Sequence[Sequence[Mapping[str, object]]],
     action_rewards: list[list[float]],
     action_components: list[list[dict]],
+    *,
+    overflow_invalid: bool = True,
 ) -> int:
     """Give every unreadable, partly invalid or budget-rejected write no credit of its own.
 
@@ -374,7 +411,7 @@ def neutralize_invalid_writes(
     neutralized = 0
     for action_index, records in enumerate(records_by_action):
         invalid = [
-            not bool(record.get("contract_valid", True)) or bool(record.get("transaction_rejected", False))
+            write_is_invalid(record, overflow_invalid=overflow_invalid)
             for record in records
         ]
         valid_rewards = [r for r, bad in zip(action_rewards[action_index], invalid) if not bad]
@@ -709,8 +746,14 @@ def question_delta_probe_plan(
     questions: Sequence[Mapping[str, object]],
     touches: Sequence[Sequence[set]],
     start_index: int,
+    local_edits: bool = False,
 ) -> dict[tuple[int, int], list[int]]:
-    """``{(action, branch): question indices}`` whose value must be probed there."""
+    """``{(action, branch): question indices}`` whose value must be probed there.
+
+    ``local_edits`` (2026-11-02, see writer_action_question_delta_rewards): every later edit ``p`` of a cited
+    entry is also probed just before it (``p - 1``) and just after it (``p``, also when it is the chain's last
+    point), so its term is the change across the edit alone.
+    """
     plan: dict[tuple[int, int], set[int]] = defaultdict(set)
     for q, row in enumerate(_question_chains(questions, touches, start_index)):
         for b, chain in enumerate(row):
@@ -718,6 +761,11 @@ def question_delta_probe_plan(
                 plan[(p, b)].add(q)
             if chain["before"] is not None:
                 plan[(chain["before"], b)].add(q)
+            if local_edits:
+                for p in chain["post"]:
+                    if p > 0:
+                        plan[(p - 1, b)].add(q)
+                        plan[(p, b)].add(q)
     return {key: sorted(value) for key, value in sorted(plan.items())}
 
 
@@ -835,6 +883,7 @@ def writer_reply_op_trace(
     addressable_ids=None,
     feedback_texts=None,
     feedback_used=None,
+    memory_citations: bool = False,
 ) -> dict:
     """Every operation of one writer reply, in the store's order, with its decision and size.
 
@@ -856,7 +905,8 @@ def writer_reply_op_trace(
     (ADD/UPDATE: charged tokens of the text written), "target_tokens"
     (UPDATE/DELETE: the target's charged tokens right before the op),
     "spans" (the resulting entry's source_span_ids plus, for UPDATE/DELETE,
-    every span the target cited before, history included), "dup_of"?}``.
+    every span the target cited before, history included), "new_spans" (the
+    op's own citations), "target_spans"? (UPDATE/DELETE: the target's), "dup_of"?}``.
     ``final_total``/``final_ids`` are the memory after the write, for the
     caller to check against the store.
     """
@@ -891,7 +941,7 @@ def writer_reply_op_trace(
             attempt, entries=entries, sessions=sessions, budget_tokens=int(budget_tokens),
             count_tokens=count, entry_token_limit=entry_token_limit,
             count_entry_tokens=count_entry_tokens, carried_ops=carried,
-            addressable_ids=addressable_ids,
+            addressable_ids=addressable_ids, memory_citations=memory_citations,
         )
         applied_here: list[int] = []
         for item in review.get("items") or []:
@@ -902,7 +952,7 @@ def writer_reply_op_trace(
             if status == "in_effect":
                 original = ops[carried_trace[int(item["dup_of"])]]
                 op.update(dup_of=carried_trace[int(item["dup_of"])], id=original.get("id"))
-                for key in ("tokens", "target_tokens", "spans"):
+                for key in ("tokens", "target_tokens", "spans", "new_spans", "target_spans"):
                     if key in original:
                         op[key] = original[key]
                 ops.append(op)
@@ -913,10 +963,13 @@ def writer_reply_op_trace(
             entry_id = str(item["id"]) if item.get("id") is not None else None
             op["id"] = entry_id
             spans = {str(s) for s in staged.get("source_span_ids") or []}
+            # 2026-10-18 (per-op credit): the op's own citations and its target's, kept apart
+            op["new_spans"] = sorted(spans) if kind in ("add", "update") else []
             if kind in ("add", "update"):
                 op["tokens"] = count(charged_text(dict(staged)))
             if kind in ("update", "delete") and entry_id in real_size:
                 op["target_tokens"] = real_size[entry_id]
+                op["target_spans"] = sorted(real_spans.get(entry_id, set()))
                 spans |= real_spans.get(entry_id, set())
             op["spans"] = sorted(spans)
             if status == "applied":
@@ -1204,8 +1257,16 @@ def writer_action_question_delta_rewards(
     return_gamma: float = 0.0,
     room_credit: bool = False,
     weighted_terms_out: dict | None = None,
+    local_edits: bool = False,
 ) -> tuple[list[list[float]], list[list[bool]], list[list[dict]]]:
     """Per-write credit: the exam value each write added to the questions it touched.
+
+    ``local_edits`` (2026-11-02, ledger 401/402): a later edit ``p`` (UPDATE/DELETE of an entry citing the
+    question) is credited ``probe(p) - probe(p - 1)``, the change across the edit itself. Without it the edit got
+    ``value(p) - value(previous point)``, where the previous point can be many writes earlier and the value at the
+    chain's last point is the exam: every untouched-fact loss in between (search crowding by the growing memory,
+    0.10-0.14 per question on c63/r63/m4PR) was charged to the edit, which made UPDATE -0.10..-0.15 and DELETE
+    -0.07..-0.10 per op against ADD +0.02..+0.03 (deep_dive_20261102_opcredit). Storage terms are unchanged.
 
     ``room_credit`` (2026-10-15): a write that frees room (applied DELETE,
     shortening UPDATE) also receives the measured terms of the later ops of
@@ -1290,6 +1351,20 @@ def writer_action_question_delta_rewards(
             raise ValueError(f"missing probe for question {q} at action {p}, branch {b}")
         return float(probe_values[(p, b, q)])
 
+    def probed(p: int, b: int, q: int) -> float:
+        if (p, b, q) not in probe_values:
+            raise ValueError(f"missing probe for question {q} at action {p}, branch {b}")
+        return float(probe_values[(p, b, q)])
+
+    def edit_term(p: int, b: int, q: int, chain: dict, previous: float, previous_point) -> tuple[float, float]:
+        """(term, value after) of later edit ``p``."""
+        if not local_edits:
+            now = value(p, b, q, chain)
+            return now - previous, now
+        before = previous if previous_point == p - 1 else probed(p - 1, b, q)
+        now = probed(p, b, q)
+        return now - before, now
+
     credit = [[0.0] * n_branches for _ in range(n_actions)]
     terms = [[defaultdict(int) for _ in range(n_branches)] for _ in range(n_actions)]
     # weight x term per (write, branch, question): exactly what credit[p][b] sums
@@ -1318,28 +1393,30 @@ def writer_action_question_delta_rewards(
                     terms[0][b]["retention"] += 1
                     record(0, b, q, v0, True, weight)
                     previous = v0
+                previous_point = 0 if previous is not None else None
                 for p in chain["post"]:
                     if p == 0:
                         continue
-                    before = previous if previous is not None else value(chain["before"], b, q, chain)
-                    now = value(p, b, q, chain)
-                    credit[p][b] += weight * (now - before)
+                    if previous is None:
+                        previous, previous_point = value(chain["before"], b, q, chain), chain["before"]
+                    term, now = edit_term(p, b, q, chain, previous, previous_point)
+                    credit[p][b] += weight * term
                     terms[p][b]["retention"] += 1
-                    record(p, b, q, now - before, False, weight)
-                    previous = now
+                    record(p, b, q, term, False, weight)
+                    previous, previous_point = now, p
                 continue
             v_answerable = value(chain["answerable"], b, q, chain)
             for p in chain["pre"]:
                 credit[p][b] += weight * v_answerable / len(chain["pre"])
                 terms[p][b]["storage"] += 1
                 record(p, b, q, v_answerable / len(chain["pre"]), True, weight)
-            previous = v_answerable
+            previous, previous_point = v_answerable, chain["answerable"]
             for p in chain["post"]:
-                now = value(p, b, q, chain)
-                credit[p][b] += weight * (now - previous)
+                term, now = edit_term(p, b, q, chain, previous, previous_point)
+                credit[p][b] += weight * term
                 terms[p][b]["retention"] += 1
-                record(p, b, q, now - previous, False, weight)
-                previous = now
+                record(p, b, q, term, False, weight)
+                previous, previous_point = now, p
     if weighted_terms_out is not None:
         for p in range(n_actions):
             for b in range(n_branches):
@@ -1676,6 +1753,43 @@ def robust_writer_advantages(
         f"{WRITER_ADV_METRIC_PREFIX}scale_plain": scale_plain,
     }
     return out.tolist(), metrics
+
+
+def writer_op_token_advantages(rows, residual, mask, *, norm: str, scale: float, clip: float):
+    """Per-token writer advantages under per-operation credit (2026-10-18, memsp.writer_op_credit).
+
+    ``rows``: each row's raw centred sequence advantage (the masked token mean of the GRPO
+    advantage, as ``robust_writer_advantages`` gets it); ``residual``: the per-token op residual
+    (``writer_op_credit.writer_op_residual_rows``, raw units, 0 off op tokens); ``scale``: the
+    divisor ``robust_writer_advantages`` used for the rows (``scale_robust``), applied under
+    ``batch_std`` exactly as there, so the sequence part of every token is the row's advantage of
+    today; then the per-token clip. Returns the advantages and ``memsp/writer_credit/op_*`` metrics
+    (the share of op tokens whose final advantage sign differs from their row's).
+    """
+    import torch
+
+    mask = mask.to(residual.dtype)
+    total = rows.to(residual.dtype).unsqueeze(-1) + residual
+    if norm == "batch_std" and scale > 1e-6:
+        total = total / scale
+        sequence = rows.to(residual.dtype) / scale
+    else:
+        sequence = rows.to(residual.dtype)
+    if clip > 0:
+        total = total.clamp(-clip, clip)
+        sequence = sequence.clamp(-clip, clip)
+    out = total * mask
+    op_tokens = (residual != 0) & (mask > 0)
+    seq = sequence.unsqueeze(-1).expand_as(out)
+    flipped = op_tokens & (torch.sign(out) != torch.sign(seq))
+    n_op = int(op_tokens.sum().item())
+    metrics = {
+        f"{WRITER_ADV_METRIC_PREFIX}op_update_tokens": float(n_op),
+        f"{WRITER_ADV_METRIC_PREFIX}op_update_sign_differs_share": (
+            float(flipped.sum().item()) / n_op if n_op else 0.0
+        ),
+    }
+    return out, metrics
 
 
 WRITER_MEMORY_BUCKETS = (("lt25", 0, 24), ("25_74", 25, 74), ("75_124", 75, 124), ("125p", 125, 10**9))

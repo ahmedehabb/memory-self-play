@@ -31,6 +31,31 @@ def test_invalid_write_gets_zero_advantage_and_keeps_its_group():
     assert every == [[0.3, 0.6]]
 
 
+def test_overflowing_write_is_capped_like_an_invalid_one_and_room_making_is_not():
+    # 2026-10-21 (ms24 q4b): a write whose last transaction still overflowed the budget stored what fit and
+    # earned for it while the refused rest cost nothing; emitting everything was weakly dominant. Default: such a
+    # write is invalid (advantage <= its siblings' mean); a write that made room and fitted keeps its credit.
+    from quarl.memsp.multisession import cap_invalid_writes, write_is_invalid
+    overflowed = {"contract_valid": True, "overflow": True, "op_failures": {"budget": 3}}
+    fitted = {"contract_valid": True, "overflow": False, "op_failures": {}}
+    assert write_is_invalid(overflowed) and not write_is_invalid(fitted)
+    assert not write_is_invalid(overflowed, overflow_invalid=False)
+    records = [[dict(overflowed), dict(fitted), dict(fitted), dict(fitted)]]
+    rewards = [[0.9, 0.5, 0.3, 0.4]]
+    components = [[{"reason": "question_delta"} for _ in range(4)]]
+    assert cap_invalid_writes(records, rewards, components) == 1
+    assert rewards[0] == pytest.approx([0.4, 0.5, 0.3, 0.4])  # capped at the other branches' mean
+    assert components[0][0]["reason"] == "overflow_capped_at_branch_mean"
+    rewards = [[0.9, 0.5, 0.3, 0.4]]
+    assert cap_invalid_writes(records, rewards, [[{} for _ in range(4)]], overflow_invalid=False) == 0  # opt-out
+    assert rewards[0] == pytest.approx([0.9, 0.5, 0.3, 0.4])
+    low = [[0.2, 0.5, 0.3, 0.4]]  # an overflowing write that scored below its siblings keeps its shortfall
+    assert cap_invalid_writes(records, low, [[{} for _ in range(4)]]) == 0 and low[0][0] == pytest.approx(0.2)
+    neutral = [[0.9, 0.5, 0.3, 0.4]]
+    assert neutralize_invalid_writes(records, neutral, [[{} for _ in range(4)]]) == 1
+    assert neutral[0][0] == pytest.approx(0.4)
+
+
 def _batch(rewards, lengths, uids, width=60):
     mask = torch.zeros(len(rewards), width)
     scores = torch.zeros(len(rewards), width)
@@ -84,6 +109,7 @@ def test_every_fix_is_the_default_in_code():
         'm7.get("all_wrong_neutral", True)',
         'episode_cfg.get("writer_informative_questions", True)',
         'episode_cfg.get("writer_invalid_no_credit", True)',
+        'episode_cfg.get("writer_overflow_invalid", True)',  # 10-21: still-overflowing writes are invalid
         'm7.get("adv_norm", "batch_std")',
         'm7.get("choice_chance_correction", True)',
         '"role_update_order", ["solver", "qproposer", "writer"]',
@@ -116,6 +142,7 @@ def test_every_fix_is_the_default_in_the_composed_config(monkeypatch):
     assert ms.multihop_one_session_check is True  # 2026-10-12: per hop (user: a hop is a span)
     assert ms.one_hop_relabel_min_correct == 2  # 2026-10-13: majority of a hop's readers, not one guess
     assert ms.writer_informative_questions and ms.writer_invalid_no_credit
+    assert ms.writer_overflow_invalid  # 10-21
     assert m7.all_wrong_neutral and m7.choice_chance_correction and m7.adv_norm == "batch_std"
     assert cfg.memsp.writer_adv_norm == "batch_std" and float(cfg.memsp.writer_adv_clip) == 5.0
     assert ms.writer_credit == "question_delta" and float(ms.writer_return_gamma) == 0.5  # 10-13
@@ -128,6 +155,7 @@ def test_every_fix_is_the_default_in_the_launcher():
         "memsp.m7.all_wrong_neutral=${QPROP_ALL_WRONG_NEUTRAL:-true}",
         "writer_informative_questions=${MULTI_SESSION_WRITER_INFORMATIVE_QUESTIONS:-true}",
         "writer_invalid_no_credit=${MULTI_SESSION_WRITER_INVALID_NO_CREDIT:-true}",
+        "writer_overflow_invalid=${MULTI_SESSION_WRITER_OVERFLOW_INVALID:-true}",
         "memsp.m7.adv_norm=${QPROP_ADV_NORM:-batch_std}",
         "memsp.m7.choice_chance_correction=${QPROP_CHOICE_CHANCE_CORRECTION:-true}",
         "++actor_rollout_ref.actor.optim.betas=${ADAM_BETAS:-[0.0,0.999]}",

@@ -417,6 +417,9 @@ class QuarkSGLangRollout(SGLangRollout):
             count_entry_tokens=_dense_token_counter(env.get("dense_tokenizer_path")),
             carried_ops=env.get("carried_ops") or [],
             addressable_ids=env.get("addressable_ids"),
+            # 2026-10-18: carried in the request's writer_env (module flags of the trainer do not
+            # reach this worker process)
+            memory_citations=bool(env.get("memory_citations", False)),
         )
         env["carried_ops"] = review["applied_ops"]
         event = {

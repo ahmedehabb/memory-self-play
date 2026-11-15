@@ -205,7 +205,7 @@ def _already_in_effect(item: Any, carried: Sequence[Mapping[str, Any]]) -> bool:
     return isinstance(item, Mapping) and any(item == op for op in carried)
 
 
-def _citation_problem(cited, sessions: Sequence[Mapping[str, Any]]) -> str:
+def _citation_problem(cited, sessions: Sequence[Mapping[str, Any]], memory_ids: Optional[Sequence[str]] = None) -> str:
     """Which cited ids are not turns of the written session(s), and which turns exist.
 
     2026-10-13 (ms20 step-5 validation): told only that its list was "not all turns of the
@@ -217,11 +217,19 @@ def _citation_problem(cited, sessions: Sequence[Mapping[str, Any]]) -> str:
     }
     if not isinstance(cited, list) or not cited:
         return "it cites no source_span_ids"
-    unknown = [str(value) for value in cited if str(value).strip() not in turns]
+    # 2026-10-18 (memory citations): an id of a displayed entry is a valid citation too
+    citable = turns | {str(value) for value in (memory_ids or [])}
+    unknown = [str(value) for value in cited if str(value).strip() not in citable]
     ranges = ", ".join(
         f"{session['session_id']}:1 to {session['session_id']}:{len(session.get('turns', []))}"
         for session in sessions
     )
+    if memory_ids is not None:
+        return (
+            f"it cites {unknown}, which {'is' if len(unknown) == 1 else 'are'} neither "
+            f"{'a turn' if len(unknown) == 1 else 'turns'} of the session being written (its turns are {ranges}) "
+            f"nor {'the id' if len(unknown) == 1 else 'ids'} of a memory entry shown for this write"
+        )
     return (
         f"it cites {unknown}, which {'is' if len(unknown) == 1 else 'are'} not {'a turn' if len(unknown) == 1 else 'turns'} "
         f"of the session being written (its turns are {ranges})"
@@ -240,8 +248,12 @@ def review_writer_transaction(
     count_entry_tokens: Optional[Callable[[str], int]] = None,
     carried_ops: Sequence[Mapping[str, Any]] = (),
     addressable_ids: Optional[Sequence[str]] = None,
+    memory_citations: bool = False,
 ) -> Dict[str, Any]:
     """What the store does with this transaction, operation by operation.
+
+    ``memory_citations`` (2026-10-18, stage2_prompts.WRITER_MEMORY_CITATIONS): an ADD/UPDATE may
+    cite the id of an addressable shown entry, resolved to that entry's turns and dates.
 
     ``entries`` is the memory the writer was shown; ``carried_ops`` are the
     operations the store already applied from this reply's earlier
@@ -274,7 +286,15 @@ def review_writer_transaction(
     )
 
     carried = [dict(op) for op in carried_ops]
-    carried_staged = [attach_provenance(dict(op), list(sessions)) for op in carried]
+    # entries an ADD/UPDATE may cite by id (memory_citations): the addressable shown memory
+    citable = None
+    if memory_citations:
+        allowed = {str(value) for value in addressable_ids} if addressable_ids is not None else None
+        citable = [
+            dict(entry) for entry in entries
+            if entry.get("id") and (allowed is None or str(entry.get("id")) in allowed)
+        ]
+    carried_staged = [attach_provenance(dict(op), list(sessions), citable) for op in carried]
 
     def apply(staged):
         return apply_ops_locally(
@@ -289,7 +309,9 @@ def review_writer_transaction(
         "applied_ops": carried, "budget_tokens": int(budget_tokens), "items": [],
     }
     items_at: Dict[int, Dict[str, Any]] = {}
-    ops, diagnostics = parse_ops(strip_leading_think(str(attempt or "")), return_diagnostics=True)
+    ops, diagnostics = parse_ops(
+        strip_leading_think(str(attempt or "")), return_diagnostics=True, memory_citations=memory_citations,
+    )
     if not diagnostics.get("envelope_valid"):
         bank, _next, _stats = apply([])
         result["memory_tokens"] = _token_total(bank, count_tokens)
@@ -315,7 +337,7 @@ def review_writer_transaction(
     if len(positions) != len(ops):  # the parser and its error list always agree; never guess
         raise ValueError("parse_ops returned operations that do not match its error list")
 
-    kept, dropped_provenance = drop_invalid_provenance_ops(list(ops), list(sessions))
+    kept, dropped_provenance = drop_invalid_provenance_ops(list(ops), list(sessions), citable)
     dropped_identities = {id(op) for op in dropped_provenance}
     allowed_targets = (
         {str(value) for value in addressable_ids}
@@ -335,7 +357,10 @@ def review_writer_transaction(
         if id(op) in dropped_identities:
             not_applied.append({
                 "operation": position + 1, "op": op["op"],
-                "reason": _citation_problem(op.get("source_span_ids"), sessions),
+                "reason": _citation_problem(
+                    op.get("source_span_ids"), sessions,
+                    [str(entry.get("id")) for entry in citable] if citable is not None else None,
+                ),
                 **({"id": op["id"]} if op.get("id") else {}),
             })
             items_at[position] = {"operation": position + 1, "status": "not_applied", "cause": "provenance"}
@@ -356,7 +381,7 @@ def review_writer_transaction(
                 "operation": position + 1, "status": "not_applied", "cause": "not_addressable",
             }
             continue
-        staged.append(attach_provenance(dict(op), list(sessions)))
+        staged.append(attach_provenance(dict(op), list(sessions), citable))
         staged_positions.append(position)
         staged_ops.append(op)
 
@@ -492,6 +517,7 @@ def merged_writer_transaction(
     count_entry_tokens: Optional[Callable[[str], int]] = None,
     addressable_ids: Optional[Sequence[str]] = None,
     feedback_texts: Optional[Sequence[str]] = None,
+    memory_citations: bool = False,
 ) -> str:
     """The single transaction equivalent to a writer reply (JSON text for ``parse_ops``).
 
@@ -514,7 +540,7 @@ def merged_writer_transaction(
             attempt, entries=entries, sessions=sessions, budget_tokens=budget_tokens,
             count_tokens=count_tokens, next_id=next_id, entry_token_limit=entry_token_limit,
             count_entry_tokens=count_entry_tokens, carried_ops=carried,
-            addressable_ids=addressable_ids,
+            addressable_ids=addressable_ids, memory_citations=memory_citations,
         )["applied_ops"]
     last = attempts[-1].strip()
     try:
