@@ -10755,6 +10755,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     ),
                     "solver_raw_f1_reward": ex.get("solver_raw_f1_reward"),
                     "solver_judge_score": ex.get("solver_judge_score"),
+                    "solver_judge_votes": ex.get("solver_judge_votes"),
+                    "solver_judge_ungradable": ex.get("solver_judge_ungradable", False),
                     "solver_raw_answer_reward": ex.get(
                         "solver_raw_answer_reward"
                     ),
@@ -13114,6 +13116,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     if is_last_step and getattr(self, "_final_test_files", None):
                         with marked_timer("memsp_final_test", timing_raw):
                             metrics.update(self._final_test_memsp())
+                    # Save before publishing timings: previously the checkpoint
+                    # timer was populated after CSV/dashboard logging and lost.
+                    if save_due:
+                        with marked_timer("save_checkpoint", timing_raw):
+                            self._save_checkpoint()
+                            self._keep_best_after_save()
                     metrics.update(compute_timing_metrics(
                         batch=solver_gen, timing_raw=timing_raw
                     ))
@@ -13131,6 +13139,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         # Learning-health keys of the role updates (critic fit,
                         # advantage scale, signal fraction, policy drift).
                         or "/critic/" in key
+                        # Preserve the worker's post-update distance, gradient,
+                        # optimizer-step and LR diagnostics. PPO KL alone is
+                        # measured before the update and cannot audit its size.
+                        or "_actor_actor/" in key
                         or key.endswith((
                             "nonzero_advantage_frac", "advantage_batch_std",
                             "actor/ppo_kl", "actor/pg_clipfrac",
@@ -13147,10 +13159,6 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         logger.warning(
                             f"curve plotting failed (training unaffected): {exc}"
                         )
-                    if save_due:
-                        with marked_timer("save_checkpoint", timing_raw):
-                            self._save_checkpoint()
-                            self._keep_best_after_save()
                     progress_bar.update(1)
                     self.global_steps += 1
                     if is_last_step:
