@@ -115,6 +115,7 @@ ENV/
 
 # output logs
 tests/e2e/toy_examples/deepspeed/synchronous/output.txt
+presentations/
 
 # vim
 *.swp
@@ -133,3 +134,7 @@ wandb/
 data/raw/longmemeval/longmemeval_m
 data/raw/longmemeval/longmemeval_oracle
 data/raw/longmemeval/longmemeval_s
+
+# Downloaded upstream corpora; keep provenance READMEs, not nested repositories.
+data/raw/memops/repo/
+data/raw/realtalk/repo/

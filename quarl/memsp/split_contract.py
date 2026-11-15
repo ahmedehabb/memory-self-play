@@ -14,6 +14,18 @@ Decided 2026-09-20:
   benchmark);
 * locked test: conv-41, 42, 44, 47, 48, 50 (never trained on by any arm that
   follows this contract).
+
+Added 2026-11-02 (open-data mixture, examples/memsp/open_memory_datasets.py,
+splits in data/streams/open_mix_splits_20261102.json). Validation and the
+LoCoMo locked test above are unchanged. Chat text of these open corpora may be
+trained on; their QA is evaluation-only and never enters a training row:
+* train, open: REALTALK chats 1, 2, 3, 4, 8, 9, 10 (OPEN_TRAIN_STREAMS) and
+  every stream id starting with an OPEN_TRAIN_PREFIXES prefix (MSC train split,
+  Conversation Chronicles train split, LongMemEval-S haystacks sharing no
+  session with a test question's evidence, MemOps files of the 80 train topics);
+* open test, never trained on (both profiles): REALTALK chats 5, 6, 7
+  (OPEN_TEST_STREAMS; no participant appears in a train chat) and every id
+  starting with an OPEN_TEST_PREFIXES prefix.
 """
 
 from __future__ import annotations
@@ -28,10 +40,33 @@ LOCKED_TEST_STREAMS = frozenset({
 })
 HISTORICAL_STREAM_PREFIX = "locomo_hist-"
 
+OPEN_TRAIN_STREAMS = frozenset({
+    "realtalk_chat-1", "realtalk_chat-2", "realtalk_chat-3", "realtalk_chat-4",
+    "realtalk_chat-8", "realtalk_chat-9", "realtalk_chat-10",
+})
+OPEN_TEST_STREAMS = frozenset({"realtalk_chat-5", "realtalk_chat-6", "realtalk_chat-7"})
+OPEN_TRAIN_PREFIXES = ("msc_train-", "cchron_train-", "lme_train-", "memops_train-")
+OPEN_TEST_PREFIXES = ("msc_test-", "cchron_test-", "lme_test-", "memops_test-")
+
+
+def is_open_test_stream(stream_id: str) -> bool:
+    """An open-corpus test stream (REALTALK test chat or a ``*_test-`` id)."""
+    sid = str(stream_id)
+    return sid in OPEN_TEST_STREAMS or sid.startswith(OPEN_TEST_PREFIXES)
+
+
+def is_open_train_stream(stream_id: str) -> bool:
+    """An open-corpus stream training may use (never also an open test stream)."""
+    sid = str(stream_id)
+    return not is_open_test_stream(sid) and (
+        sid in OPEN_TRAIN_STREAMS or sid.startswith(OPEN_TRAIN_PREFIXES)
+    )
+
+
 # "strict" is the default and the only profile a real arm may use.
 # "diagnostic" is for smoke gates and overfit ladders, which deliberately train
-# on a single conversation; it keeps only the train/val disjointness check and
-# such runs must never be used for model selection or reported as an arm.
+# on a single conversation; it keeps only the train/val disjointness check (and
+# the open-test refusal) and such runs must never be used for model selection or reported as an arm.
 PROFILES = ("strict", "diagnostic")
 
 
@@ -47,6 +82,12 @@ def split_violations(
         problems.append("training file contains no streams")
     if train & val:
         problems.append(f"train/validation overlap: {sorted(train & val)}")
+    # Open-corpus test streams are refused in every profile: no smoke gate or
+    # overfit ladder needs them, and their QA is the open evaluation set.
+    open_test = sorted(sid for sid in train if is_open_test_stream(sid))
+    if open_test:
+        problems.append(f"training touches open test streams: {open_test[:20]}"
+                        + (f" (+{len(open_test) - 20} more)" if len(open_test) > 20 else ""))
     if profile == "diagnostic":
         return problems
     if val != VALIDATION_STREAMS:
@@ -61,6 +102,8 @@ def split_violations(
         sid for sid in train
         if sid not in TRAIN_OFFICIAL_STREAMS
         and not sid.startswith(HISTORICAL_STREAM_PREFIX)
+        and not is_open_train_stream(sid)
+        and not is_open_test_stream(sid)
         and sid not in LOCKED_TEST_STREAMS
         and sid not in VALIDATION_STREAMS
     )
