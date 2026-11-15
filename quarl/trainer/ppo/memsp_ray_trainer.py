@@ -4922,6 +4922,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             "prefix_refresh_requested": bool(
                 getattr(self, "_prefix_refresh_requested", False)
             ),
+            # Optional v7 field: tuple-keyed judge anchor must survive a
+            # resume, otherwise drift measurements silently change reference.
+            "judge_anchor": (
+                {"step": int(self._judge_anchor["step"]), "items": [
+                    {"item": list(item), "score": float(score)}
+                    for item, score in self._judge_anchor["items"].items()
+                ]}
+                if getattr(self, "_judge_anchor", None) is not None else None
+            ),
         }
         path = self._memsp_checkpoint_state_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -5066,6 +5075,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "unsupported MemSP checkpoint state version: "
                 f"{payload.get('version')!r}"
             )
+        anchor = payload.get("judge_anchor")
+        if anchor is not None:
+            items = anchor["items"]
+            if not isinstance(items, list) or any(
+                not isinstance(row.get("item"), list)
+                or len(row["item"]) not in (3, 4)
+                or not all(isinstance(value, str) for value in row["item"])
+                for row in items
+            ):
+                raise RuntimeError("invalid judge_anchor checkpoint payload")
+            self._judge_anchor = {"step": int(anchor["step"]), "items": {
+                tuple(row["item"]): float(row["score"]) for row in items
+            }}
         if version >= 2:
             prefixes = payload.get("online_prefixes")
             if not isinstance(prefixes, dict):
@@ -9863,6 +9885,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             return {}
         return {
             "memsp/judge_anchor/n": float(len(pairs)),
+            "memsp/judge_anchor/reference_step": float(anchor["step"]),
             "memsp/judge_anchor/agreement": float(np.mean([abs(a - b) < 1e-9 for a, b in pairs])),
             "memsp/judge_anchor/mean_then": float(np.mean([a for a, _ in pairs])),
             "memsp/judge_anchor/mean_now": float(np.mean([b for _, b in pairs])),

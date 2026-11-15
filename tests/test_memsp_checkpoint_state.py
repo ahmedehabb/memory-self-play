@@ -58,6 +58,34 @@ def test_checkpoint_save_no_longer_writes_gate_d_dedup_buffers(tmp_path):
     assert "proposer_reservoir" not in payload
 
 
+def test_frozen_judge_anchor_survives_resume_with_context_keys(tmp_path):
+    original = _checkpoint_trainer(tmp_path, resume_mode="disable")
+    items = [("question", "gold", "prediction"),
+             ("question", "gold", "prediction", "cited evidence")]
+    original._collect_judge_anchor(items, [0.0, 1.0])
+    original._save_checkpoint()
+    resumed = _checkpoint_trainer(tmp_path, resume_mode="auto")
+    resumed._load_checkpoint()
+    assert resumed._judge_anchor == original._judge_anchor
+    resumed.global_steps += 1
+    resumed._collect_judge_anchor([("new", "gold", "answer")], [1.0])
+    assert resumed._judge_anchor == original._judge_anchor
+
+
+def test_older_checkpoint_without_judge_anchor_still_loads(tmp_path):
+    original = _checkpoint_trainer(tmp_path, resume_mode="disable")
+    original._save_checkpoint()
+    path = original._memsp_checkpoint_state_path()
+    with open(path) as handle:
+        payload = json.load(handle)
+    payload.pop("judge_anchor")
+    with open(path, "w") as handle:
+        json.dump(payload, handle)
+    resumed = _checkpoint_trainer(tmp_path, resume_mode="auto")
+    resumed._load_checkpoint()
+    assert getattr(resumed, "_judge_anchor", None) is None
+
+
 def test_checkpoint_resume_tolerates_old_gate_d_dedup_buffers_payload(tmp_path):
     # Backward compatibility: a version-5 checkpoint saved before Gate D's
     # removal still carries gate_d_dedup_buffers. Resuming from it must not
