@@ -9722,7 +9722,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if not adaptive:
             with marked_timer("solver_generation", timing_raw):
                 solver_gen = self._generate_solver_trajectories(solver_batch, timing_raw)
-                if not self.inference_only:
+            if not self.inference_only:
+                with marked_timer("solver_old_logprob", timing_raw):
                     solver_gen = self._capture_role_log_prob(
                         solver_gen, "solver", temperature=solver_temperature,
                     )
@@ -9806,7 +9807,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             judged = [all_judged[row] for row in order]
             failures = int(first_failures) + int(second_failures)
         if not self.inference_only:
-            with marked_timer("solver_generation", timing_raw):
+            with marked_timer("solver_old_logprob", timing_raw):
                 solver_gen = self._capture_solver_log_prob_aligned(solver_gen)
         return solver_gen, (judged, failures), counts
 
@@ -12920,6 +12921,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         return combined_solver, metrics
 
     def fit(self):
+        from quarl.memsp.runtime_metrics import runtime_profile, efficiency_metrics
         from verl.trainer.ppo.metric_utils import compute_timing_metrics
         from verl.utils.tracking import Tracking
 
@@ -12940,6 +12942,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         run_dir = os.path.dirname(self.config.trainer.default_local_dir)
         self._curves_path = os.path.join(run_dir, "curves.csv")
+        # Each process start/resume gets a distinct profile; prior evidence is
+        # retained when the same training directory continues on another host.
+        with open(os.path.join(run_dir, f"runtime_profile_{time.time_ns()}.json"), "w") as handle:
+            json.dump(runtime_profile(), handle, indent=2)
         # 2026-10-12: the dashboards get a hierarchy with each category's headline
         # series in its own section and diagnostics apart (quarl/memsp/metric_names.py).
         # The console log and curves.csv keep the canonical keys below.
@@ -13024,6 +13030,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
+                iteration_started = time.perf_counter()
                 timing_raw: Dict[str, float] = {}
                 metrics: Dict[str, Any] = {}
                 is_last_step = self.global_steps >= self.total_training_steps
@@ -13122,6 +13129,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         with marked_timer("save_checkpoint", timing_raw):
                             self._save_checkpoint()
                             self._keep_best_after_save()
+                    metrics.update(efficiency_metrics(metrics, time.perf_counter() - iteration_started))
                     metrics.update(compute_timing_metrics(
                         batch=solver_gen, timing_raw=timing_raw
                     ))
@@ -13134,7 +13142,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     row.update({
                         key: value for key, value in metrics.items()
                         if key.startswith((
-                            "memsp/", "qprop/", "val/", "valtrain/", "test/", "timing_s/",
+                            "memsp/", "qprop/", "val/", "valtrain/", "test/", "timing_s/", "efficiency/",
                         ))
                         # Learning-health keys of the role updates (critic fit,
                         # advantage scale, signal fraction, policy drift).
