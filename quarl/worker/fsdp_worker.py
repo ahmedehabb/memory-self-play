@@ -44,6 +44,60 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+# 2026-11-07 (ledger 436): CPU offload copies GPU -> host with non_blocking=True, so every offloaded tensor lands in
+# torch's caching PINNED host allocator (power-of-two blocks, never returned). On 483129 (H100, 256 GB job cap) each
+# WorkerDict held 55.6 GB of pinned /dev/zero mappings (202 blocks) for ~24 GB of shard + Adam state, and qd66,
+# qg67 (s8), qg68 (s6) and u66 (s43) were cgroup-OOM-killed. A blocking copy puts the same values in ordinary host
+# memory of the exact size; loading back is unchanged. Numerics are identical; only H100 lanes offload.
+@torch.no_grad()
+def _offload_fsdp_model_to_cpu_sync(model, empty_cache: bool = True):
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp._runtime_utils import _lazy_init
+    from verl.utils.device import get_torch_device
+    from verl.utils.fsdp_utils import fsdp_version
+
+    if fsdp_version(model) == 2:
+        for param in model.parameters():
+            param.data = param.data.to(torch.device("cpu"), non_blocking=False)
+    else:
+        assert isinstance(model, FSDP)
+        _lazy_init(model, model)
+        assert model._is_root, "Only support root model offloading to CPU"
+        for handle in model._all_handles:
+            if handle._offload_params:
+                continue
+            flat_param = handle.flat_param
+            handle.flat_param_to(torch.device("cpu"), non_blocking=False)
+            flat_param._local_shard = flat_param.data
+    if empty_cache:
+        get_torch_device().empty_cache()
+
+
+@torch.no_grad()
+def _offload_fsdp_optimizer_sync(optimizer):
+    if not optimizer.state:
+        return
+    for param_group in optimizer.param_groups:
+        for param in param_group["params"]:
+            state = optimizer.state[param]
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor):
+                    state[key] = value.to("cpu", non_blocking=False)
+
+
+def install_sync_cpu_offload() -> None:
+    """Route veRL's offload helpers (module attributes and the names fsdp_workers imported) to the blocking copies."""
+    import verl.utils.fsdp_utils as fsdp_utils
+    import verl.workers.fsdp_workers as fsdp_workers
+
+    for module in (fsdp_utils, fsdp_workers):
+        module.offload_fsdp_model_to_cpu = _offload_fsdp_model_to_cpu_sync
+        module.offload_fsdp_optimizer = _offload_fsdp_optimizer_sync
+
+
+install_sync_cpu_offload()
+
+
 def ensure_current_event_loop():
     """Return a loop for synchronous veRL sharding-manager entry points.
 
@@ -87,6 +141,32 @@ def maybe_pause_scheduler_step(scheduler, *, advance: bool):
             del scheduler.step
 
 
+@contextmanager
+def scaled_role_lr(optimizer, scale: float):
+    """Run one role's update at ``scale`` x the current learning rate (2026-10-31, ledger 347).
+
+    All roles share one optimizer, so a smaller dose for one role (e.g. the proposer, whose updates drift its
+    questions off the validation distribution) is a temporary scale of every parameter group's lr. Afterwards a
+    group still at the scaled value is restored; a group the scheduler already reset (its step closes the outer
+    iteration) is left as the scheduler set it.
+    """
+    scale = float(scale)
+    if optimizer is None or scale == 1.0:
+        yield
+        return
+    if scale <= 0:
+        raise ValueError("role lr scale must be > 0")
+    saved = [group["lr"] for group in optimizer.param_groups]
+    for group, lr in zip(optimizer.param_groups, saved):
+        group["lr"] = lr * scale
+    try:
+        yield
+    finally:
+        for group, lr in zip(optimizer.param_groups, saved):
+            if group["lr"] == lr * scale:
+                group["lr"] = lr
+
+
 def policy_distance_metrics(
     old_log_probs: torch.Tensor,
     new_log_probs: torch.Tensor,
@@ -115,7 +195,13 @@ def policy_distance_metrics(
     seq_log_ratio = log_ratio.sum(-1) / lengths
     seq_ratio = torch.exp(seq_log_ratio)
     seq_out = ((seq_ratio < 1.0 - seq_clip[0]) | (seq_ratio > 1.0 + seq_clip[1])).to(mask.dtype)
+    # 2026-11-02 (ledger 393): k3 = (r - 1) - log r is unbounded in r, so ONE token whose probability rose by e^17
+    # gave r63 step 5 post_update_kl_k3 = 1354.8 while k1 was .020 and the p90 sequence |log r| .052. These two
+    # separate a single heavy-tail token (a rollout/trainer log-prob mismatch) from a real policy jump.
+    abs_lr = log_ratio.abs() * mask
     return {
+        "token_abs_log_ratio_max": float(abs_lr.max()) if abs_lr.numel() else 0.0,
+        "far_token_sum": float((abs_lr > 2.0).to(mask.dtype).sum()),
         "tokens": float(tokens),
         "k1_sum": float(k1),
         "k3_sum": float(k3),
@@ -291,8 +377,13 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         full_role_batch = bool(data.meta_info.get("full_role_batch_update", False))
         configured = self.actor.config.ppo_mini_batch_size
         micro = self.actor.config.ppo_micro_batch_size_per_gpu
+        # 2026-10-23: under Ulysses SP, super().update_actor all-gathers the SP group's rows before
+        # update_policy splits them, so each rank's update sees len(data) * sp rows. Sizing from
+        # len(data) split every role update into sp optimizer steps; the second ran off-policy and
+        # GSPO clipped ~90% of its solver rows (every SP=2 run of 10-23, ledger 199).
+        sp_size = int(getattr(self, "ulysses_sequence_parallel_size", 1) or 1)
         selected = role_update_minibatch_size(
-            len(data),
+            len(data) * sp_size,
             configured,
             micro,
             full_role_batch_update=full_role_batch,
@@ -336,11 +427,21 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
         )
         probe_rows = int(data.meta_info.get("post_update_probe_rows", 0) or 0)
+        kl_pg_metrics = {}
+        if probe_rows > 0 and bool(getattr(self.actor.config, "use_kl_loss", False)):
+            try:
+                kl_pg_metrics = self._kl_pg_gradient_norms(data, probe_rows)
+            except Exception as error:  # a diagnostic must never break training
+                logger.warning(f"kl/pg gradient probe failed for role={role}: {error!r}")
+                kl_pg_metrics = {"actor/kl_pg_probe_failed": 1.0}
         param_sample_before = self._sample_parameters() if probe_rows > 0 else None
         try:
             with maybe_pause_scheduler_step(
                 getattr(self, "actor_lr_scheduler", None),
                 advance=advance_lr_scheduler,
+            ), scaled_role_lr(
+                getattr(self, "actor_optimizer", None),
+                float(data.meta_info.get("role_lr_scale", 1.0) or 1.0),
             ):
                 output = super().update_actor(data)
         finally:
@@ -359,6 +460,7 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             except Exception as error:  # a diagnostic must never break training
                 logger.warning(f"post-update distance probe failed for role={role}: {error!r}")
                 output.meta_info["metrics"]["actor/post_update_probe_failed"] = 1.0
+        output.meta_info["metrics"].update(kl_pg_metrics)
         grad_norms = output.meta_info["metrics"].get("actor/grad_norm")
         output.meta_info["metrics"]["actor/optimizer_step_attempts"] = (
             count_optimizer_step_attempts(grad_norms)
@@ -420,6 +522,93 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
                 break
         return samples
 
+    def _kl_pg_gradient_norms(self, data, probe_rows: int) -> dict:
+        """Gradient norm of the policy-gradient term vs the KL term, before this role's update (2026-10-31, ledger 347).
+
+        The optimizer review: a raw kl_loss of .003-.004 x coef says nothing about whether the KL term controls the
+        update; the ratio of the two gradient norms does. On up to ``probe_rows`` of the role's rows (the SP group's
+        rows gathered as in compute_log_prob), one backward of the role's policy loss (its loss mode and aggregation,
+        at ratio 1: the update's own starting point) and one of kl_loss_coef x the KL loss, each measured with the
+        actor's own total-norm call (max_norm inf: nothing is clipped), gradients zeroed before and after.
+        """
+        from contextlib import nullcontext
+
+        from verl import DataProto
+        from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty, parse_loss_agg_mode_roles
+        from verl.utils.device import get_device_id
+        from verl.workers.actor import dp_actor as dp
+
+        actor = self.actor
+        keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages",
+                "response_mask", "ref_log_prob"]
+        if getattr(self, "_is_offload_param", False) or any(key not in data.batch.keys() for key in keys):
+            return {}
+        # one micro-batch with gradients: keep it within the update's own per-GPU token budget (after the SP gather
+        # each GPU holds sp x the rows at 1/sp of their length, the same token count as before it)
+        budget = int(getattr(actor.config, "ppo_max_token_len_per_gpu", 16384) or 16384)
+        lengths = data.batch["attention_mask"].sum(-1).tolist()
+        n = total = 0
+        for length in lengths[: int(probe_rows)]:
+            if total + int(length) > budget:
+                break
+            total += int(length)
+            n += 1
+        # every rank must run the same collectives: all take the smallest row count of any rank
+        if torch.distributed.is_initialized():
+            count = torch.tensor([n], device=get_device_id())
+            torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MIN)
+            n = int(count.item())
+        if n <= 0:
+            return {"actor/probe_grad_rows": 0.0}
+        sample = DataProto.from_dict(tensors={key: data.batch[key][:n] for key in keys}).to(get_device_id())
+        role = data.meta_info.get("memsp_role")
+        scoped = str(actor.config.policy_loss.get("loss_mode_roles", "") or "").strip()
+        loss_mode = actor.config.policy_loss.get("loss_mode", "vanilla")
+        if scoped and role not in {r.strip() for r in scoped.split(",") if r.strip()}:
+            loss_mode = "vanilla"
+        agg = parse_loss_agg_mode_roles(str(actor.config.policy_loss.get("loss_agg_mode_roles", "") or "")).get(
+            role, actor.config.loss_agg_mode)
+        temperature = data.meta_info.get("temperature", 1.0)
+
+        def total_norm() -> float:
+            if isinstance(actor.actor_module, dp.FSDP):
+                norm = actor.actor_module.clip_grad_norm_(max_norm=float("inf"))
+            elif isinstance(actor.actor_module, dp.FSDPModule):
+                norm = dp.fsdp2_clip_grad_norm_(actor.actor_module.parameters(), max_norm=float("inf"))
+            else:
+                norm = torch.nn.utils.clip_grad_norm_(actor.actor_module.parameters(), max_norm=float("inf"))
+            return float(norm)
+
+        manager = getattr(self, "ulysses_sharding_manager", None)
+        norms = {}
+        with (manager if manager is not None else nullcontext()):
+            if manager is not None:
+                sample = manager.preprocess_data(sample)
+            batch = dict(sample.batch)
+            mask = batch["response_mask"]
+            actor.actor_module.train()
+            for part in ("pg", "kl"):
+                actor.actor_optimizer.zero_grad()
+                _, log_prob = actor._forward_micro_batch(batch, temperature=temperature, calculate_entropy=False)
+                if part == "pg":
+                    loss = get_policy_loss_fn(loss_mode)(
+                        old_log_prob=batch["old_log_probs"], log_prob=log_prob, advantages=batch["advantages"],
+                        response_mask=mask, loss_agg_mode=agg, config=actor.config,
+                    )[0]
+                else:
+                    kld = kl_penalty(logprob=log_prob, ref_logprob=batch["ref_log_prob"],
+                                     kl_penalty=actor.config.kl_loss_type)
+                    loss = agg_loss(loss_mat=kld, loss_mask=mask, loss_agg_mode=agg) * float(actor.config.kl_loss_coef)
+                loss.backward()
+                norms[part] = total_norm()
+            actor.actor_optimizer.zero_grad()
+        return {
+            "actor/probe_grad_rows": float(n),
+            "actor/probe_grad_norm_pg": norms["pg"],
+            "actor/probe_grad_norm_kl": norms["kl"],
+            "actor/probe_grad_norm_kl_over_pg": norms["kl"] / max(norms["pg"], 1e-12),
+        }
+
     def _post_update_distance(self, data, probe_rows: int, param_sample_before) -> dict:
         """Behavior-policy distance after this role's update (2026-10-11).
 
@@ -430,11 +619,12 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         ppo_kl cannot show this for a single-step role (its only micro-batch is
         computed before the step) and actor/kl_loss compares with the reference.
         """
-        if getattr(self, "_is_offload_param", False) or int(
-            getattr(self, "ulysses_sequence_parallel_size", 1) or 1
-        ) > 1:
+        if getattr(self, "_is_offload_param", False):
             return {}
+        from contextlib import nullcontext
+
         from verl import DataProto
+        from verl.utils.device import get_device_id
 
         n = min(int(probe_rows), len(data))
         if n <= 0:
@@ -448,9 +638,18 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
                 "use_dynamic_bsz": self.config.rollout.log_prob_use_dynamic_bsz,
                 "temperature": data.meta_info.get("temperature", 1.0),
             },
-        )
-        with torch.no_grad():
-            new_log_probs, _ = self.actor.compute_log_prob(data=sample, calculate_entropy=False)
+        ).to(get_device_id())
+        # 2026-10-31 (ledger 345): the probe used to return {} under Ulysses SP > 1, i.e. in every SP=2 run since
+        # 10-23 (no actor/post_update_* metric was ever logged, so the post-update solver KL the optimizer review asks
+        # for did not exist). As verl's own compute_log_prob does, the SP group's rows are gathered before the
+        # sequence-parallel forward; every SP rank then holds the same gathered rows, which only scales the summed
+        # numerators and denominators below by the SP size (every metric is a ratio of those sums).
+        manager = getattr(self, "ulysses_sharding_manager", None)
+        with (manager if manager is not None else nullcontext()):
+            if manager is not None:
+                sample = manager.preprocess_data(sample)
+            with torch.no_grad():
+                new_log_probs, _ = self.actor.compute_log_prob(data=sample, calculate_entropy=False)
         policy_loss = getattr(self.actor.config, "policy_loss", None)
         seq_low = seq_high = None
         if policy_loss is not None and hasattr(policy_loss, "get"):
@@ -464,7 +663,7 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         )
         device = new_log_probs.device
         sums = [parts["tokens"], parts["k1_sum"], parts["k3_sum"], parts["token_clip_sum"],
-                parts["seq_clip_sum"], parts["seqs"], 0.0, 0.0]
+                parts["seq_clip_sum"], parts["seqs"], 0.0, 0.0, parts["far_token_sum"]]
         for parameter, index, before in param_sample_before or []:
             after = parameter.detach().view(-1)[index].float()
             sums[6] += float(((after - before) ** 2).sum())
@@ -472,7 +671,10 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
         reduced = torch.tensor(sums, dtype=torch.float64, device=device)
         if torch.distributed.is_initialized():
             torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM)
-        tokens, k1, k3, token_clip, seq_clip, seqs, delta_sq, param_sq = reduced.tolist()
+        tokens, k1, k3, token_clip, seq_clip, seqs, delta_sq, param_sq, far = reduced.tolist()
+        lr_max = torch.tensor([parts["token_abs_log_ratio_max"]], dtype=torch.float64, device=device)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(lr_max, op=torch.distributed.ReduceOp.MAX)
         abs_lr = sorted(parts["seq_abs_log_ratio"])
         out = {
             "actor/post_update_kl_k1": k1 / max(tokens, 1.0),
@@ -480,6 +682,8 @@ class QuarkActorRolloutRefWorker(ActorRolloutRefWorker):
             "actor/post_update_token_clipfrac": token_clip / max(tokens, 1.0),
             "actor/post_update_seq_clipfrac": seq_clip / max(seqs, 1.0),
             "actor/post_update_rows": seqs,
+            "actor/post_update_token_abs_log_ratio_max": float(lr_max.item()),
+            "actor/post_update_far_token_frac": far / max(tokens, 1.0),
         }
         if abs_lr:
             out["actor/post_update_seq_abs_log_ratio_p50"] = abs_lr[len(abs_lr) // 2]

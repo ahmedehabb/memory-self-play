@@ -50,3 +50,13 @@ def test_parameter_sample_uses_fixed_coordinates():
     first = worker._sample_parameters(n_params=1, n_coords=16)
     second = worker._sample_parameters(n_params=1, n_coords=16)
     assert torch.equal(first[0][1], second[0][1])
+
+
+def test_heavy_tail_token_is_reported_separately():
+    # 2026-11-02 (ledger 393): one token whose probability rose by e^17 dominates k3 (r63 step 5: 1354.8 with k1 .020)
+    old = torch.tensor([[-20.0, -1.0, -1.0, -1.0]])
+    new = torch.tensor([[-3.0, -1.0, -1.0, -1.0]])
+    m = policy_distance_metrics(old, new, torch.ones(1, 4))
+    assert m["token_abs_log_ratio_max"] == pytest.approx(17.0)
+    assert m["far_token_sum"] == 1.0
+    assert m["k3_sum"] > 1e6

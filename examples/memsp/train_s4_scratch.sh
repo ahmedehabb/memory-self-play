@@ -828,11 +828,19 @@ if [[ -z "${PPO_MAX_TOKEN_LEN_PER_GPU:-}" ]]; then
         PPO_MAX_TOKEN_LEN_PER_GPU=$_memsp_request_token_cap
     fi
 fi
-if (( PPO_MAX_TOKEN_LEN_PER_GPU < _memsp_request_token_cap )); then
-    echo "FATAL: PPO_MAX_TOKEN_LEN_PER_GPU=$PPO_MAX_TOKEN_LEN_PER_GPU is below the per-request cap $_memsp_request_token_cap" >&2
+if (( PPO_MAX_TOKEN_LEN_PER_GPU * ULYSSES_SP < _memsp_request_token_cap )); then
+    echo "FATAL: PPO_MAX_TOKEN_LEN_PER_GPU=$PPO_MAX_TOKEN_LEN_PER_GPU x ULYSSES_SP=$ULYSSES_SP is below the per-request cap $_memsp_request_token_cap" >&2
     exit 2
 fi
 ROLLOUT_TP=${ROLLOUT_TP:-2}
+# 2026-10-23: Ulysses sequence parallelism for the actor and the reference (verl): each micro-batch of up to
+# PPO_MAX_TOKEN_LEN_PER_GPU x ULYSSES_SP tokens is split over ULYSSES_SP GPUs, so per-GPU activation memory falls
+# by ~ULYSSES_SP. For the 8B at 20k+12k on 80 GB H100s (ms25 m2: GPU OOM in the actor update, host OOM with the
+# optimizer offloaded; ledger 173-177). 1 = off (unchanged).
+ULYSSES_SP=${ULYSSES_SP:-1}
+if [[ -z "${PPO_MAX_TOKEN_LEN_PER_GPU:-}" ]] && (( ULYSSES_SP > 1 )); then
+    PPO_MAX_TOKEN_LEN_PER_GPU=$(( (_memsp_request_token_cap + ULYSSES_SP - 1) / ULYSSES_SP ))
+fi
 # Activation (gradient) checkpointing on the actor. True is the memory-safe default
 # measured on H100 (56 GB allocated / 80 GB reserved of 141 GB at step time with the
 # v44 profile). The update path is 14 min of a 58 min step; turning this off trades
@@ -972,6 +980,14 @@ QPROP_N=${QPROP_N:-16}
 QPROP_VERIFICATION_BATCH_SIZE=${QPROP_VERIFICATION_BATCH_SIZE:-128}
 VERIFICATION_ROLLOUT_N=${VERIFICATION_ROLLOUT_N:-1}
 VERIFICATION_TEMPERATURE=${VERIFICATION_TEMPERATURE:-0.0}
+# 2026-10-23: per-role override, comma-separated role=mode (verl policy_loss.loss_agg_mode_roles).
+# Equal per-sequence weight is length-biased for a role whose long completions mostly lose (Dr. GRPO):
+# m4's writer think length grew ~4x (s14 -> s20) while its within-group advantage fell with length
+# (ledger 189). "writer=seq-mean-token-sum-norm-const:2048" gives every writer token weight 1/2048
+# (2048 ~ the median writer response at s2-s10, so a typical write keeps its old gradient size).
+# 2026-10-25 default (ledger 208): arm m4L vs m4 -- writer think s15-s19 7-8k vs 11-15k chars, val s15/s20 .463/.452 vs
+# .441/.442, 0 truncated val writes at s20 (m4: 6/44 at s25). LOSS_AGG_MODE_ROLES= (empty) opts out.
+LOSS_AGG_MODE_ROLES=${LOSS_AGG_MODE_ROLES-writer=seq-mean-token-sum-norm-const:2048}
 WRITER_SEMANTIC_PRESERVATION_CHECK=${WRITER_SEMANTIC_PRESERVATION_CHECK:-false}
 WRITER_SEMANTIC_PRESERVATION_K=${WRITER_SEMANTIC_PRESERVATION_K:-8}
 WRITER_SEMANTIC_PRESERVATION_TEMPERATURE=${WRITER_SEMANTIC_PRESERVATION_TEMPERATURE:-0.8}
@@ -1116,6 +1132,8 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.model.use_fused_kernels=${USE_FUSED_KERNELS} \
     actor_rollout_ref.actor.use_kl_loss=${USE_KL_LOSS} \
     actor_rollout_ref.actor.kl_loss_coef=${KL_LOSS_COEF} \
+    actor_rollout_ref.actor.optim.weight_decay=${WEIGHT_DECAY:-0.01} \
+    ++algorithm.norm_adv_by_std_in_grpo=${NORM_ADV_BY_STD:-True} \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=${ENTROPY_COEFF} \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
@@ -1133,6 +1151,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.clip_ratio_low=${CLIP_RATIO_LOW} \
     actor_rollout_ref.actor.clip_ratio_high=${CLIP_RATIO_HIGH} \
     actor_rollout_ref.actor.loss_agg_mode=${LOSS_AGG_MODE} \
+    actor_rollout_ref.actor.ulysses_sequence_parallel_size=${ULYSSES_SP} \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
     actor_rollout_ref.rollout.name=sglang \
     actor_rollout_ref.rollout.enforce_eager=${ROLLOUT_ENFORCE_EAGER} \
@@ -1142,6 +1161,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=${MAX_TURNS} \
     actor_rollout_ref.rollout.multi_turn.max_tool_response_length=1000000 \
     actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side=right \
+    "actor_rollout_ref.actor.policy_loss.loss_agg_mode_roles='${LOSS_AGG_MODE_ROLES}'" \
     actor_rollout_ref.rollout.multi_turn.use_inference_chat_template=${USE_INFERENCE_CHAT_TEMPLATE} \
     actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode=disable \
     actor_rollout_ref.hybrid_engine=True \

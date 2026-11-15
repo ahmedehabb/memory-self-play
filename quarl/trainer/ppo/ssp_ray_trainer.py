@@ -2089,6 +2089,10 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                 gen_batch.meta_info["post_update_probe_rows"] = (
                     int(getattr(self, "post_update_probe_rows", 0) or 0)
                     if diagnostics_due else 0
+                # 2026-10-31 (ledger 347): per-role dose on the shared optimizer (worker scaled_role_lr; 1 = unchanged)
+                gen_batch.meta_info["role_lr_scale"] = float(
+                    (getattr(self, "role_lr_scale_by_role", None) or {}).get(role, 1.0)
+                )
                 )
                 actor_output = self.actor_rollout_wg.update_actor(gen_batch)
             # 2026-10-10: the role's first micro-batch is computed before any of its own

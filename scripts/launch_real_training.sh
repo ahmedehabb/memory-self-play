@@ -106,15 +106,33 @@ ALLOCATION_LOCK_HELD=true
 # slower than cn37) CPU embedding made a solver search exceed the 90 s tool timeout and killed k1 at step 2.
 # 2026-10-08: cap glibc malloc arenas for the threaded memory server (277 threads kept
 # freed memory per arena: 65 GB RSS with no live store; the 256 GB step was OOM-killed).
-MALLOC_ARENA_MAX=${MEMORY_SERVER_MALLOC_ARENA_MAX:-4} python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
+# 2026-10-24: MEMORY_EMBEDDING_GPUS puts the encoder on its own GPU. By default it inherits the trainer's
+# CUDA_VISIBLE_DEVICES and lands on trainer GPU 0 (~5.3 GB); on 80 GB H100 SP=2 lanes that GPU 0 OOMed in
+# update_actor (m4wc s2, m4w s9, m4c s13 of 10-23, ledger 203) while GPU 1, without it, did not.
+# 2026-10-29 (ledger 299): MEMORY_EMBEDDING_MODEL picks the search encoder (default bge-small, unchanged); offline on the
+# m4LR s15 val bank, bge-large + BGE query prefix ranks the gold entry first .521 vs .475.
+env MALLOC_ARENA_MAX="${MEMORY_SERVER_MALLOC_ARENA_MAX:-4}" \
+    ${MEMORY_EMBEDDING_GPUS:+CUDA_VISIBLE_DEVICES=$MEMORY_EMBEDDING_GPUS} python3 "$STAGED_REPO/quarl/tool/memory_server.py" \
     --host 0.0.0.0 --port "$MEMORY_PORT" --default_budget 4096 \
-    --tokenizer "$ACTOR_PATH" --embedding_model "$SSP_MODEL_ROOT/bge-small-en-v1.5" \
+    --tokenizer "$ACTOR_PATH" --embedding_model "${MEMORY_EMBEDDING_MODEL:-$SSP_MODEL_ROOT/bge-small-en-v1.5}" \
     --embedding_device "${MEMORY_EMBEDDING_DEVICE:-cpu}" --embedding_provider hf \
     --entry_date_view "${ENTRY_DATE_VIEW:-last}" \
     >"$SERVICE_LOG" 2>&1 &
 MEMORY_PID=$!
 cleanup() {
     local ray_session ray_target
+    kill "$MEMORY_PID" 2>/dev/null || true
+    wait "$MEMORY_PID" 2>/dev/null || true
+    # 2026-10-27: release the lock BEFORE copying the Ray logs. On `systemctl stop`
+    # Slurm SIGKILLs the step ~30 s after SIGTERM; the log copy used to run first
+    # and the kill landed before the rmdir, leaving a stale lock (exit 73 on the
+    # next launch in the same allocation: 388457, 376699 twice on 10-27).
+    if [[ "${ALLOCATION_LOCK_HELD:-false}" == true ]]; then
+        # rmdir succeeds only for the exact empty directory this process
+        # acquired.  Unexpected contents leave the lock in place for audit.
+        rmdir "$ALLOCATION_LOCK" 2>/dev/null || true
+        ALLOCATION_LOCK_HELD=false
+    fi
     mkdir -p "$RAY_DIAGNOSTIC_DIR"
     for ray_session in "$RAY_TMPDIR"/ray/session_*; do
         [[ -d "$ray_session/logs" ]] || continue
@@ -122,14 +140,6 @@ cleanup() {
         mkdir -p "$ray_target"
         cp -a "$ray_session/logs" "$ray_target/" 2>/dev/null || true
     done
-    kill "$MEMORY_PID" 2>/dev/null || true
-    wait "$MEMORY_PID" 2>/dev/null || true
-    if [[ "${ALLOCATION_LOCK_HELD:-false}" == true ]]; then
-        # rmdir succeeds only for the exact empty directory this process
-        # acquired.  Unexpected contents leave the lock in place for audit.
-        rmdir "$ALLOCATION_LOCK" 2>/dev/null || true
-        ALLOCATION_LOCK_HELD=false
-    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
