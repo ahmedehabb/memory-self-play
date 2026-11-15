@@ -582,6 +582,9 @@ memsp:
   # 2026-10-13 (step time): the train-side transfer monitor (valtrain/*, conv-30/43) runs on the
   # validation steps that are a multiple of this (step 0 included); 0 = off. A pass costs a full validation.
   validation_train_monitor_every: 10
+  # Match the trainer's existing default, while allowing diagnostic subsets
+  # to select only their actual training conversations through Hydra.
+  validation_train_monitor_streams: [locomo_conv-30, locomo_conv-43]
   # 2026-10-15: the reference-budget copies (<stream>@ref<ratio>) and the train-monitor conversations
   # (<stream>@valtrain) run as aliased extra streams of the ONE validation writer pass and solver batch;
   # same metric names (val/ref_budget/*, valtrain/*) and split dirs. false = three separate passes.
