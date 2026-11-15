@@ -666,3 +666,22 @@ def extract_returned_information_ids(response: str) -> set:
             if isinstance(entry, dict) and isinstance(entry.get("id"), str):
                 ids.add(entry["id"])
     return ids
+
+
+def aggregate_judge_votes(votes, mode: str = "mean") -> float:
+    """One answer's self-judge verdict from its sampled votes (2026-11-02, ledger 410).
+
+    ``mean`` (legacy): the average vote. ``unanimous``: correct only when every vote says correct (the minimum).
+    With a noisy judge the mean turns a split vote into 0.5, which the proposer's 4s(1-s) difficulty reward pays
+    as ideal difficulty: on c63 the accepted single-hop gold answers grew from 4 to 65 words (median) by step 17,
+    where the judge is near chance (filter_audit). Unanimity scores an answer the judge cannot grade reliably 0,
+    so only reliably gradable correctness counts; it is a measurement rule, not a reward term.
+    """
+    votes = [float(v) for v in votes]
+    if not votes:
+        raise ValueError("no votes")
+    if mode == "mean":
+        return sum(votes) / len(votes)
+    if mode == "unanimous":
+        return min(votes)
+    raise ValueError(f"self_judge_aggregate must be mean or unanimous, got {mode!r}")

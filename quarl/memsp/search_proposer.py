@@ -22,8 +22,10 @@ own format.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import re
 from typing import Dict, List, Sequence, Tuple
 
 
@@ -318,10 +320,17 @@ def _session_date(timestamp: str):
 # Time phrases that count from the day they are said or read. The proposer copies them from a turn
 # ("What did Joan buy yesterday?"); the question is asked at the end of the latest session.
 _RELATIVE_TIME_RE = None
+_RELATIVE_TIME_NO_ASKING_RE = None
 _NAMES_A_DATE_RE = None
+# 2026-11-04 (qgen_pipeline_audit_20261104 Q4; memsp.multi_session.qgen_unified): words that, in a question, refer
+# to the asking date itself, which every proposer prompt states. Under qgen_unified they are not unpinned: a question
+# such as "Where does Joan currently work?" asks for the latest answer on the stated asking date.
+ASKING_DATE_WORDS = ("currently", "right now", "these days")
 
 
-def unpinned_relative_time(question: str, asked_on: str, cited_timestamps: Sequence[str]) -> str:
+def unpinned_relative_time(
+    question: str, asked_on: str, cited_timestamps: Sequence[str], *, asking_date_words: bool = True,
+) -> str:
     """The time phrase that makes ``question`` wrong at its asking date, or ''.
 
     2026-10-10 (format contract, user's choice): single-hop questions about an
@@ -332,17 +341,27 @@ def unpinned_relative_time(question: str, asked_on: str, cited_timestamps: Seque
     unpinned when the question names no date (LoCoMo pins the same way: "last
     weekend before April 10, 2023"), and it matters only when a cited turn was
     said before the asking date.
+
+    ``asking_date_words=False`` (2026-11-04, qgen_unified): ``ASKING_DATE_WORDS`` are left out of the
+    phrase list; every other phrase is unchanged.
     """
     import re as _re
 
-    global _RELATIVE_TIME_RE, _NAMES_A_DATE_RE
+    global _RELATIVE_TIME_RE, _RELATIVE_TIME_NO_ASKING_RE, _NAMES_A_DATE_RE
     if _RELATIVE_TIME_RE is None:
         unit = r"(?:week|weekend|night|morning|evening|afternoon|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
-        _RELATIVE_TIME_RE = _re.compile(
-            r"\b(?:yesterday|today|tonight|tomorrow|the other day|recently|lately|currently|right now|these days"
+        tail = (
             rf"|(?:last|this|next|past|this past) {unit}"
             r"|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|a few|a couple of|several|\d+) "
-            r"(?:days?|weeks?|months?|years?) ago)\b",
+            r"(?:days?|weeks?|months?|years?) ago)\b"
+        )
+        _RELATIVE_TIME_RE = _re.compile(
+            r"\b(?:yesterday|today|tonight|tomorrow|the other day|recently|lately|currently|right now|these days"
+            + tail,
+            _re.IGNORECASE,
+        )
+        _RELATIVE_TIME_NO_ASKING_RE = _re.compile(
+            r"\b(?:yesterday|today|tonight|tomorrow|the other day|recently|lately" + tail,
             _re.IGNORECASE,
         )
         _NAMES_A_DATE_RE = _re.compile(
@@ -350,7 +369,8 @@ def unpinned_relative_time(question: str, asked_on: str, cited_timestamps: Seque
             r"|\b(?:19|20)\d\d\b",
             _re.IGNORECASE,
         )
-    match = _RELATIVE_TIME_RE.search(str(question or ""))
+    pattern = _RELATIVE_TIME_RE if asking_date_words else _RELATIVE_TIME_NO_ASKING_RE
+    match = pattern.search(str(question or ""))
     if not match or _NAMES_A_DATE_RE.search(str(question or "")):
         return ""
     asked = _session_date(asked_on)
@@ -1317,3 +1337,234 @@ def build_seed_proposer_row(
         },
     }
     return row, labels
+
+
+# ---------------------------------------------------------------------------------------------
+# 2026-10-31 environment-composed order question (memsp.multi_session.order_task_env; ledger 254/255/344;
+# user-approved 10-31 as one single-axis arm). The "which came first" proposer named its own option order and put
+# the gold first ~80% of the time, so the 4B solver learned "first option" (gate-V reader correct 92% gold-first vs
+# 18% gold-second at m4L s25) and gate V, being that solver, rejected most gold-second questions. Here the proposer
+# keeps the order task and its search but ends with the two events ({"earlier", "later", "evidence_ids"}); the
+# environment writes "Which came first, X or Y?" with the option order from a fair coin (stable hash of the slot
+# seed) and the gold is the earlier event as written. Bench qgen_bench_v12 run2 (150 order slots/arm): valid per
+# slot 20.0 -> 40.0 (base 4B), one-hop choice rejects 44.7 -> 18.7, gold-first 80.5 -> 47.2%.
+ORDER_ENV_JSON = '{"earlier": "...", "later": "...", "evidence_ids": ["..."]}'
+ORDER_ENV_ABSTAIN = '{"earlier": "", "later": "", "evidence_ids": []}'
+ORDER_ENV_TASK = (
+    "Find two events in one person's life for a question that asks which of them came first, where the two events "
+    "are told in different sessions: one event from the shown session and one event of the same person from another "
+    "session that you find by searching (a trip, a purchase, a new job, a move, a milestone of a project, something "
+    "that happened to them). Events that are all told in the shown session do not need another session, so search "
+    "for an event of another session. Name each event the way the turns tell it, without its date, so the question "
+    "does not give the answer away. Use only events that happened (not plans or wishes), each with a time you can "
+    "tell from its session's date and its time phrase ('last Friday', 'last summer'). Work out the order from those "
+    "times. The question is written from your two event phrases as \"Which came first, <one event> or <the other>?\", "
+    "with the two in random order, and its answer is your earlier event, so each phrase must read well in either "
+    "place: name the person in one of the two phrases and refer to them with his, her or their in the other "
+    "(\"Teodor's trip to Japan\" and \"his first half marathon\"); the name is put in whichever event the question "
+    "names first. Write about the people and their lives, never about the conversation (not \"her earlier mention "
+    "of the cake\"). Cite the shown session's turn and the m-id of the other event. If no event of that person in "
+    "another session has a time you can tell, end with " + ORDER_ENV_ABSTAIN + "."
+)
+_ORDER_ENV_SYSTEM_EDITS = (
+    ("You can search up to three times. Then write the question.",
+     "You can search up to three times. Then write the two events."),
+    ('End with one JSON object:\n{"question": "...", "answer": "...", "evidence_ids": ["..."]}\nevidence_ids lists every '
+     "turn the answer depends on: c-ids of the shown session and m-ids from your search results.",
+     "End with one JSON object:\n" + ORDER_ENV_JSON + "\nearlier is the event that came first and later the other "
+     "one; evidence_ids lists every turn the two events depend on: c-ids of the shown session and m-ids from your "
+     "search results."),
+)
+_ORDER_DEMO_JSON = (
+    ('{"question": "Which came first, Teodor\'s trip to Japan or his first half marathon?", '
+     '"answer": "his trip to Japan", "evidence_ids": ["c1", "m18"]}',
+     {"earlier": "Teodor's trip to Japan", "later": "his first half marathon", "evidence_ids": ["c1", "m18"]}),
+    ('{"question": "Which came first, Ilse\'s climbing trip in the Alps or bringing her puppy Pip home?", '
+     '"answer": "her climbing trip in the Alps", "evidence_ids": ["c1", "m15"]}',
+     {"earlier": "her climbing trip in the Alps", "later": "Ilse bringing her puppy Pip home",
+      "evidence_ids": ["c1", "m15"]}),
+)
+
+
+def order_env_messages(messages: List[dict]) -> List[dict]:
+    """A multi-hop search-proposer prompt with the environment-composed order task (the bench's ENV arm, exactly).
+
+    The task line, the final-object format and the two demonstrations' final JSON lines change; the
+    demonstrations' searches and reasoning are kept. Every replaced text must occur exactly once.
+    """
+    out = [dict(m) for m in messages]
+    system = out[0]["content"]
+    assert out[0]["role"] == "system" and system.count(QTYPE_TASK["multi_hop"]) == 1
+    system = system.replace(QTYPE_TASK["multi_hop"], ORDER_ENV_TASK)
+    for old, new in _ORDER_ENV_SYSTEM_EDITS:
+        assert system.count(old) == 1, old
+        system = system.replace(old, new)
+    out[0]["content"] = system
+    demos = [i for i, m in enumerate(out) if m["role"] == "assistant"]
+    assert len(demos) == len(_ORDER_DEMO_JSON), demos
+    for i, (old, new) in zip(demos, _ORDER_DEMO_JSON):
+        assert out[i]["content"].count(old) == 1 and out[i]["content"].endswith(old), i
+        out[i]["content"] = out[i]["content"].replace(old, json.dumps(new, ensure_ascii=False))
+    assert '"question"' not in "".join(m["content"] for m in out)
+    return out
+
+
+def parse_order_env_json(text: str):
+    """('ok', earlier, later, evidence_ids) | ('abstain', None, None, None) | ('parse', None, None, None).
+
+    The exact prompted object, never repaired (the proposer's output contract, as for every role).
+    """
+    try:
+        obj = json.loads(str(text or "").strip())
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return "parse", None, None, None
+    if not isinstance(obj, dict) or set(obj) != {"earlier", "later", "evidence_ids"}:
+        return "parse", None, None, None
+    earlier, later, ids = obj["earlier"], obj["later"], obj["evidence_ids"]
+    if earlier == "" and later == "" and ids == []:
+        return "abstain", None, None, None
+    if not (isinstance(earlier, str) and isinstance(later, str) and earlier.strip() and later.strip()
+            and isinstance(ids, list)):
+        return "parse", None, None, None
+    return "ok", earlier, later, ids
+
+
+_ORDER_PRONOUNS = ("his", "her", "their")
+_ORDER_LEAD_NAME = re.compile(r"^((?:[A-Z][\w\-]*)(?: [A-Z][\w\-]*)?)(?:'s|’s)?\s+(\S.*)$")
+
+
+def _order_clean_phrase(phrase: str, names: Sequence[str]) -> str:
+    """Whitespace, end punctuation, and a sentence-initial capital that is not a name ("Her trip" -> "her trip")."""
+    p = " ".join(str(phrase or "").split()).strip().rstrip("?.!;:").strip()
+    first = p.split(" ", 1)[0] if p else ""
+    if first in ("His", "Her", "Their", "The", "A", "An") or (first.endswith("ing") and first not in names):
+        p = p[:1].lower() + p[1:]
+    return p
+
+
+def _order_first_name_index(words: Sequence[str], names: Sequence[str]):
+    for i, word in enumerate(words):
+        if re.sub(r"(?:'s|’s)$", "", word.strip(",.?")) in names:
+            return i
+    return None
+
+
+def order_env_gold_index(slot_seed: int) -> int:
+    """The fair coin of one slot: 0 = the earlier event is named first."""
+    return int(hashlib.md5(f"order-env|{int(slot_seed)}".encode()).hexdigest(), 16) % 2
+
+
+def render_order_question(earlier: str, later: str, gold_index: int, names: Sequence[str]) -> dict:
+    """{"q", "a", "gold_index", "options", "moved_name"}: the environment's order question (bench v12 render_order).
+
+    When the first option refers to the person by a pronoun and the second names them, the name moves to the first
+    option ("his trip ... or Teodor's race" -> "Teodor's trip ... or his race"); the gold is the earlier event as
+    written in the question.
+    """
+    e, l_ = _order_clean_phrase(earlier, names), _order_clean_phrase(later, names)
+    opts = [e, l_] if gold_index == 0 else [l_, e]
+    moved = False
+    w0 = opts[0].split()
+    pron_at = next((i for i, w in enumerate(w0) if w.lower() in _ORDER_PRONOUNS), None)
+    name0 = _order_first_name_index(w0, names)
+    m = _ORDER_LEAD_NAME.match(opts[1])
+    if pron_at is not None and (name0 is None or pron_at < name0) and m and m.group(1) in names:
+        name, rest = m.group(1), m.group(2)
+        possessive = opts[1][len(name):].startswith(("'s", "’s"))
+        pron = w0[pron_at].lower()
+        w0[pron_at] = name + "'s"
+        opts = [" ".join(w0), (pron + " " + rest) if possessive else rest]
+        moved = True
+    return {"q": f"Which came first, {opts[0]} or {opts[1]}?", "a": opts[gold_index], "gold_index": int(gold_index),
+            "options": opts, "moved_name": moved}
+
+
+def order_env_names(sessions: Sequence[dict]) -> List[str]:
+    """Speaker names of the shown sessions and their first words: what 'the person is named' means here."""
+    names = set()
+    for session in sessions or []:
+        for turn in session.get("turns") or []:
+            who = str(turn.get("speaker") or "").strip()
+            if who and len(who) < 40:
+                names.add(who)
+                names.add(who.split()[0])
+    return sorted(names)
+
+
+# ---------------------------------------------------------------------------------------------
+# 2026-10-31 open-domain task (plan D3, design_20261031_opendomain_roles.md; ledger 348). Validation asks 8% open-domain
+# questions (F1 .336 at m4PR s30): would/likely judgements, categories and well-known public mappings of a told fact,
+# answered with the judgement and its basis ("Likely no; this road trip went badly"). Training had none (the trainer's
+# deliberate gap: no generation instruction). Session-only like single-hop/temporal: the inference comes from what the
+# shown session says; gate V and gate C check it against the whole conversation. Prompt pieces only -- the trainer
+# requests the kind only when STAGE4_QUOTA names it, and that waits for the inference-only bench.
+# 2026-11-06 (ledger 432-433): qg67 accepted open-domain golds were 80% 'Likely yes' and 0% 'no' (both would/likely
+# demonstrations answered yes); val asks 'Likely no' too. The third demonstration now answers 'Likely no' from the
+# same invented session, and the task says no is as good an answer.
+OPEN_DOMAIN_TASK = (
+    "Ask one question about a person that needs ONE inference beyond what the shown session says: a judgement of "
+    "what the person would likely do, like or be (would Ilse likely support an animal charity?), a category the "
+    "told facts put them in, or a well-known public fact about something they named (the country of a mountain range "
+    "they hiked, the holiday season of their wedding month). The inference must follow from a specific fact the "
+    "session states, so that someone who remembers that fact and knows common public facts gives the same answer; "
+    "do not ask for a guess the session gives no basis for, and do not ask for what was simply said (that is not an "
+    "inference). Ask about what the facts speak against as readily as what they speak for: 'Likely no' is as good "
+    "an answer as 'Likely yes'. For a would/likely question the answer is 'Likely yes' or 'Likely no' (or 'Yes'/'No' "
+    "when it is certain) followed by '; ' and its basis in at most eight words; otherwise the answer is the category or the "
+    "public fact itself in a few words. Ask about the person, never about the conversation. If the session supports "
+    "no such inference, end with {\"question\": \"\", \"answer\": \"\", \"evidence_ids\": []}."
+)
+QTYPE_TASK["open_domain"] = OPEN_DOMAIN_TASK
+QTYPE_SHOWN["open_domain"] = "one"
+SEARCH_TARGET["open_domain"] = BOUND_SEARCH_TARGET
+ANSWER_NOTES["open_domain"] = ANSWER_NOTE
+SESSION_ONLY_QTYPES = SESSION_ONLY_QTYPES + ("open_domain",)
+_DEMOS["open_domain"] = (
+    (
+        "Asking date: Sunday, 14 August 2022 (the end of the latest session; the conversation has 11 sessions so "
+        "far).\n"
+        "[Session of Sunday, 14 August 2022; 6 days after the previous session; the latest session]\n"
+        "[c1] Ilse: I spent the whole weekend at the animal shelter again, walking dogs and cleaning the cat rooms.\n"
+        "[c2] Teodor: You go every weekend now, right?\n"
+        "[c3] Ilse: Yes, and we just adopted two of the rescue cats, Mo and Tilly.\n\n" + BOUND_SEARCH_REMINDER,
+        "c1 and c3: she volunteers at a shelter every weekend and adopted rescue cats, so she would likely back an "
+        "animal charity.\n"
+        '{"question": "Would Ilse likely support a local animal-welfare charity?", '
+        '"answer": "Likely yes; she volunteers at an animal shelter", "evidence_ids": ["c1", "c3"]}',
+    ),
+    (
+        "Asking date: Thursday, 30 June 2022 (the end of the latest session; the conversation has 7 sessions so "
+        "far).\n"
+        "[Session of Thursday, 30 June 2022; 10 days after the previous session; the latest session]\n"
+        "[c1] Teodor: Just back from a week of hiking in the Dolomites, my legs are done!\n"
+        "[c2] Ilse: Jealous! Did you sleep in huts?\n"
+        "[c3] Teodor: Every night, the food was incredible.\n\n" + BOUND_SEARCH_REMINDER,
+        "c1: he hiked in the Dolomites in June 2022; the Dolomites are in Italy.\n"
+        '{"question": "In which country did Teodor go hiking in June 2022?", "answer": "Italy", '
+        '"evidence_ids": ["c1"]}',
+    ),
+    (
+        "Asking date: Monday, 3 October 2022 (the end of the latest session; the conversation has 14 sessions so "
+        "far).\n"
+        "[Session of Monday, 3 October 2022; 9 days after the previous session; the latest session]\n"
+        "[c1] Teodor: Out on the track at 5 am again, I love having the place to myself. "
+        "[shared photo: a photography of a sunrise over an empty running track]\n"
+        "[c2] Ilse: Every single day? I can barely get up at eight.\n"
+        "[c3] Teodor: Every day, rain or shine, before work.\n\n" + BOUND_SEARCH_REMINDER,
+        "c1 and c3: he trains at 5 am every day before work, so he would likely not sleep in on weekday mornings; "
+        "the photo only shows the track.\n"
+        '{"question": "Would Teodor likely sleep in on weekday mornings?", '
+        '"answer": "Likely no; he trains at 5 am every day", "evidence_ids": ["c1", "c3"]}',
+    ),
+)
+_SESSION_READINGS["Would Ilse likely support a local animal-welfare charity?"] = (
+    "c1 and c3: she volunteers at an animal shelter every weekend and adopted two rescue cats, so she would likely "
+    "support an animal-welfare charity."
+)
+_SESSION_READINGS["Would Teodor likely sleep in on weekday mornings?"] = (
+    "c1 and c3: he trains at 5 am every day before work, so he would likely not sleep in on weekday mornings; the "
+    "photo only shows the track."
+)
+_SESSION_READINGS["In which country did Teodor go hiking in June 2022?"] = (
+    "c1 says he was hiking in the Dolomites in June 2022; the Dolomites are in Italy."
+)

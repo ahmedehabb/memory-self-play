@@ -23,6 +23,19 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Optional, Sequence
 
+# 2026-11-06 (ledger 432-433): the date convention the question writer is given (search_proposer.QTYPE_TASKS
+# temporal), shown to the gates that judge its answers. Under v67 gate C rejected 6 of 8 sampled right temporal
+# golds ("last Sunday" said Monday 4 July 2022 -> "3 July 2022"; "the week before 8 March 2023" for "last week") and
+# gate U miscounted weeks against its own instruction to work dates out: the gates did not know the convention.
+TIME_ANSWER_CONVENTION = (
+    "Reference answers give times by one convention, and an answer that follows it is right: the turn's time phrase "
+    "is kept and attached to the date of the session it was said in, without working out weekdays or counting "
+    "days. For a session dated Tuesday, 7 March 2023: 'last Friday' -> 'the Friday before 7 March 2023'; 'last "
+    "week' -> 'the week before 7 March 2023'; 'this past weekend' -> 'the weekend before 7 March 2023'; 'next "
+    "month' -> 'April 2023'; 'last month' -> 'February 2023'; 'two years ago' -> '2021'; 'yesterday' -> '6 March "
+    "2023'; 'today' -> '7 March 2023'. An exact date worked out correctly from the phrase is right too."
+)
+
 CORRECTNESS_SYSTEM = (
     "You check quiz questions about a conversation between two people. The conversation took place in sessions on "
     "different dates; you see the part of it the writer used to make the question. A writer made the question and "
@@ -30,7 +43,9 @@ CORRECTNESS_SYSTEM = (
     "It is correct when the conversation supports it, nothing said later in the conversation changes it, and the "
     "question has no other right answer (a list answer names every item the conversation gives). Different or "
     "shorter wording is fine. A time phrase in a turn, such as 'yesterday' or 'last week', counts from the date of "
-    "its session.\n\n"
+    "its session. The question is about the person it names: what the other person did, has or said is not theirs, "
+    "so an answer that gives it to the named person is wrong.\n\n"
+    + TIME_ANSWER_CONVENTION + "\n\n"
     "End with <answer>CORRECT</answer> or <answer>WRONG: the reason</answer>."
 )
 
@@ -51,13 +66,19 @@ def correctness_turns(shown_spans: Sequence[dict], cited_spans: Sequence[dict]) 
     return sorted(out, key=_span_order)
 
 
+def _session_day(timestamp: str) -> str:
+    from quarl.memsp.search_proposer import session_day  # local: search_proposer is the heavier module
+    return session_day(timestamp)
+
+
 def correctness_user_message(asked_on: str, question: str, answer: str, turns: Sequence[dict]) -> str:
     lines, current = [], None
     for span in turns:
         session = str(span.get("session_id") or str(span.get("span_id") or "").split(":")[0])
         if session != current:
             current = session
-            lines.append(f"\nSession {session.lstrip('s')} ({span.get('timestamp', '')})")
+            # 2026-11-06: the session's date with its weekday, as the question writer's session header shows it
+            lines.append(f"\nSession {session.lstrip('s')} ({_session_day(str(span.get('timestamp', '')))})")
         lines.append(str(span.get("text") or ""))
     return (
         f"CONVERSATION\n\n{chr(10).join(lines).strip()}\n\n"

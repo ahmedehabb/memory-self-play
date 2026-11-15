@@ -132,6 +132,8 @@ _PREFIX_RULES = (
     ("memsp/exam_horizon/", "exam_age_diag/exam_horizon/"),
     ("memsp/batching/", "train_diag/batching/"),
     ("memsp/judge_anchor/", "judge_diag/anchor/"),
+    # 2026-11-02 (ledger 410-411): split self-judge votes -> ungradable answers/questions, gold length drift
+    ("memsp/judge_split/", "judge_diag/split/"),
     ("memsp/prefix_", "prefix_diag/prefix_"),
     ("memsp/", "train_diag/"),
     ("qprop/", "proposer_diag/"),

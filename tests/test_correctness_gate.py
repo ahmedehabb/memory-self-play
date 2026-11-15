@@ -25,7 +25,7 @@ def test_context_is_what_the_proposer_saw_in_conversation_order():
     messages = correctness_messages("6:00 pm on 6 August, 2022", "What did Joan buy?", "a kayak", turns)
     assert messages[0]["content"] == CORRECTNESS_SYSTEM and "<search>" not in CORRECTNESS_SYSTEM
     user = messages[1]["content"]
-    assert "Session 1 (9:00 am on 2 May, 2022)" in user and "Session 3 (2:10 pm on 23 June, 2022)" in user
+    assert "Session 1 (Monday, 2 May 2022)" in user and "Session 3 (Thursday, 23 June 2022)" in user  # 2026-11-06: weekday headers
     assert user.endswith("The question is asked on 6:00 pm on 6 August, 2022.\nQUESTION: What did Joan buy?\n"
                          "REFERENCE ANSWER: a kayak")
 
