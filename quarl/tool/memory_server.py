@@ -842,6 +842,39 @@ _TEXT_EMBEDDING_CACHE_MAX = int(os.environ.get("MEMORY_TEXT_EMBEDDING_CACHE_MAX"
 _text_embedding_lock = threading.Lock()
 _text_embedding_stats = {"hits": 0, "misses": 0}
 
+# Query embeddings depend on the encoder and exact prefixed query, not the
+# episode. Repeated solver samples can share this work without sharing results.
+_QUERY_EMBEDDING_CACHE = OrderedDict()
+_QUERY_EMBEDDING_CACHE_MAX = max(0, int(os.environ.get("MEMORY_QUERY_EMBEDDING_CACHE_MAX", "8192")))
+_query_embedding_lock = threading.Lock()
+_query_embedding_stats = {"hits": 0, "misses": 0}
+_query_cache_encoder = None
+
+
+def _cached_query_embedding(text):
+    global _query_cache_encoder
+    encoder = _dense_encoder
+    with _query_embedding_lock:
+        if _query_cache_encoder is not encoder:
+            _QUERY_EMBEDDING_CACHE.clear()
+            _query_cache_encoder = encoder
+        if text in _QUERY_EMBEDDING_CACHE:
+            _QUERY_EMBEDDING_CACHE.move_to_end(text)
+            _query_embedding_stats["hits"] += 1
+            return _QUERY_EMBEDDING_CACHE[text]
+        _query_embedding_stats["misses"] += 1
+    # Do not serialize unrelated forwards behind the cache lock. Concurrent
+    # misses may duplicate work; the cache never holds request/store state.
+    encoded = encoder.encode([text])
+    embedding = encoded.tolist()[0] if hasattr(encoded, "tolist") else list(encoded)[0]
+    with _query_embedding_lock:
+        if _QUERY_EMBEDDING_CACHE_MAX and _query_cache_encoder is encoder:
+            _QUERY_EMBEDDING_CACHE[text] = embedding
+            _QUERY_EMBEDDING_CACHE.move_to_end(text)
+            while len(_QUERY_EMBEDDING_CACHE) > _QUERY_EMBEDDING_CACHE_MAX:
+                _QUERY_EMBEDDING_CACHE.popitem(last=False)
+    return embedding
+
 
 def _text_cache_get(text):
     with _text_embedding_lock:
@@ -990,8 +1023,7 @@ def search(req: SearchRequest):
             # query still reaches this point, the client-side guard has a
             # gap, and that should surface loudly, not be quietly patched
             # over a second time here.
-            q_emb = _dense_encoder.encode([f"{req.dense_query_prefix}{q}"])
-            q_emb = q_emb.tolist()[0] if hasattr(q_emb, "tolist") else list(q_emb)[0]
+            q_emb = _cached_query_embedding(f"{req.dense_query_prefix}{q}")
             dense_scores = [
                 max((_cosine(q_emb, chunk) for chunk in chunks), default=0.0)
                 for chunks in entry_embeddings
@@ -1169,6 +1201,9 @@ def status():
         "text_embedding_cache_size": len(_TEXT_EMBEDDING_CACHE),
         "text_embedding_cache_hits": _text_embedding_stats["hits"],
         "text_embedding_cache_misses": _text_embedding_stats["misses"],
+        "query_embedding_cache_size": len(_QUERY_EMBEDDING_CACHE),
+        "query_embedding_cache_hits": _query_embedding_stats["hits"],
+        "query_embedding_cache_misses": _query_embedding_stats["misses"],
         # Local HF encoders (DenseEncoder) have a fixed architectural cap and
         # a loadable tokenizer path; API-based encoders (OpenAIDenseEncoder)
         # expose neither the same way. Clients (quarl/tool/memory_tool.py)
