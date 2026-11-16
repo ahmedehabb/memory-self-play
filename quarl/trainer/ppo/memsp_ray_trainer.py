@@ -14772,10 +14772,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # DECODING GRAMMAR is removed.
         gen_batch = gen_batch.repeat(repeat_times=n, interleave=True)
 
-        if not self.async_rollout_mode:
-            gen_out = self.actor_rollout_wg.generate_sequences(gen_batch)
-        else:
-            gen_out = self.async_rollout_manager.generate_sequences(gen_batch)
+        from quarl.memsp.runtime_metrics import trainer_phase_progress
+        with trainer_phase_progress(self, "generation", phase, len(gen_batch.batch)):
+            if not self.async_rollout_mode:
+                gen_out = self.actor_rollout_wg.generate_sequences(gen_batch)
+            else:
+                gen_out = self.async_rollout_manager.generate_sequences(gen_batch)
         timing_raw.update(gen_out.meta_info.get("timing", {}))
         gen_out.meta_info.pop("timing", None)
 

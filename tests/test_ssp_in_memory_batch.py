@@ -1,6 +1,8 @@
 from types import SimpleNamespace
+import json
 
 import numpy as np
+import pytest
 import torch
 from omegaconf import OmegaConf
 from verl import DataProto
@@ -82,7 +84,8 @@ def test_dynamic_solving_batch_is_built_in_memory(monkeypatch):
     ]
 
 
-def test_solver_generation_pads_odd_inference_batch_only_for_dispatch():
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_solver_generation_pads_odd_inference_batch_only_for_dispatch(tmp_path, async_mode):
     """Verifier n=1 batches need not be divisible by rollout DP/world size.
 
     The dispatch receives an aligned copy, while the returned batch must contain
@@ -128,10 +131,14 @@ def test_solver_generation_pads_odd_inference_batch_only_for_dispatch():
     trainer = SimpleNamespace(
         global_steps=1,
         sp_config={"solver": {"do_sample": False, "temperature": 0.0}},
-        config=OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 4}}}),
+        config=OmegaConf.create({
+            "actor_rollout_ref": {"rollout": {"n": 4, "agent": {"num_workers": 4}}},
+            "trainer": {"default_local_dir": str(tmp_path / "checkpoints")},
+        }),
         rollout_n=4,
-        async_rollout_mode=False,
+        async_rollout_mode=async_mode,
         actor_rollout_wg=worker_group,
+        async_rollout_manager=worker_group,
     )
     timing = {}
 
@@ -150,3 +157,7 @@ def test_solver_generation_pads_odd_inference_batch_only_for_dispatch():
         range(7)
     )
     assert timing == {"dispatch": 1.0}
+    events = [json.loads(line) for line in (tmp_path / "phase_progress.jsonl").read_text().splitlines()]
+    assert [event["status"] for event in events] == ["start", "end"]
+    assert all(event["operation"] == "generation" and event["role"] == "solver"
+               and event["rows"] == 7 for event in events)

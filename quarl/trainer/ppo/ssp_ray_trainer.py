@@ -1446,14 +1446,16 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         gen_batch_padded, pad_size = pad_dataproto_to_divisor(
             gen_batch, size_divisor
         )
-        if not self.async_rollout_mode:
-            gen_batch_output_padded = self.actor_rollout_wg.generate_sequences(
-                gen_batch_padded
-            )
-        else:
-            gen_batch_output_padded = self.async_rollout_manager.generate_sequences(
-                gen_batch_padded
-            )
+        from quarl.memsp.runtime_metrics import trainer_phase_progress
+        with trainer_phase_progress(self, "generation", "solver", len(gen_batch.batch)):
+            if not self.async_rollout_mode:
+                gen_batch_output_padded = self.actor_rollout_wg.generate_sequences(
+                    gen_batch_padded
+                )
+            else:
+                gen_batch_output_padded = self.async_rollout_manager.generate_sequences(
+                    gen_batch_padded
+                )
         gen_batch_output = unpad_dataproto(
             gen_batch_output_padded, pad_size=pad_size
         )
