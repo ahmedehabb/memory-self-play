@@ -134,6 +134,11 @@ cleanup() {
         ALLOCATION_LOCK_HELD=false
     fi
     mkdir -p "$RAY_DIAGNOSTIC_DIR"
+    # Preserve the server's own failure evidence alongside Ray logs. Node-local
+    # /tmp is inaccessible once the allocation ends, including on cancellation.
+    if [[ -f "$SERVICE_LOG" ]]; then
+        cp -a "$SERVICE_LOG" "$RAY_DIAGNOSTIC_DIR/memory_server.log" 2>/dev/null || true
+    fi
     for ray_session in "$RAY_TMPDIR"/ray/session_*; do
         [[ -d "$ray_session/logs" ]] || continue
         ray_target=$RAY_DIAGNOSTIC_DIR/$(basename "$ray_session")
