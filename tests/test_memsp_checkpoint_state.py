@@ -86,6 +86,34 @@ def test_older_checkpoint_without_judge_anchor_still_loads(tmp_path):
     assert getattr(resumed, "_judge_anchor", None) is None
 
 
+def test_explicit_parent_resume_restores_auxiliary_state_into_new_run(tmp_path):
+    parent = _checkpoint_trainer(tmp_path / "parent", resume_mode="disable")
+    parent._online_prefixes = {"stream-a": {10: [{"text": "parent fact"}]}}
+    parent._online_prefix_coverage = {"stream-a": .8}
+    parent._online_prefix_last_promoted_step = {"stream-a": 2}
+    parent._prefix_refresh_step = 3
+    parent._collect_judge_anchor([("question", "gold", "answer")], [1.0])
+    parent._save_checkpoint()
+    parent_path = tmp_path / "parent/global_step_3"
+    parent_bytes = (parent_path / "memsp_state.json").read_bytes()
+
+    child = _checkpoint_trainer(tmp_path / "child", resume_mode="resume_path")
+    child.config.trainer.resume_from_path = str(parent_path)
+    # A local state file must not override the explicitly selected parent.
+    local = tmp_path / "child/global_step_3/memsp_state.json"
+    local.parent.mkdir(parents=True)
+    local.write_text("not the parent checkpoint")
+    child._load_checkpoint()
+    assert child.train_dataloader.loaded == {"cursor": 7}
+    assert child._online_prefixes == parent._online_prefixes
+    assert child._online_prefix_coverage == parent._online_prefix_coverage
+    assert child._judge_anchor == parent._judge_anchor
+    child.global_steps = 4
+    child._save_checkpoint()
+    assert (tmp_path / "child/global_step_4/memsp_state.json").is_file()
+    assert (parent_path / "memsp_state.json").read_bytes() == parent_bytes
+
+
 def test_checkpoint_resume_tolerates_old_gate_d_dedup_buffers_payload(tmp_path):
     # Backward compatibility: a version-5 checkpoint saved before Gate D's
     # removal still carries gate_d_dedup_buffers. Resuming from it must not

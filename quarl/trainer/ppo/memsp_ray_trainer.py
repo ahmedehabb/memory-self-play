@@ -5061,6 +5061,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if self.config.trainer.resume_mode == "disable" or self.global_steps <= 0:
             return result
         path = self._memsp_checkpoint_state_path()
+        if self.config.trainer.resume_mode == "resume_path":
+            # PPO restores from the explicit parent checkpoint even when this
+            # continuation writes to a new run directory. Auxiliary state must
+            # follow that same checkpoint, rather than the new save location.
+            resume_path = self.config.trainer.get("resume_from_path")
+            if resume_path:
+                path = os.path.join(str(resume_path), "memsp_state.json")
         if not os.path.exists(path):
             logger.warning(
                 "MemSP checkpoint has no memsp_state.json; prefix history "
@@ -5152,6 +5159,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # factory.dedup_buffers live anymore, so it is intentionally not
         # restored -- just accepted and ignored for old-checkpoint
         # compatibility rather than erroring.
+        logger.info("MemSP auxiliary state restored from %s", path)
         return result
 
     # ------------------------------------------------------------- memory ops
