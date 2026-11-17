@@ -1,55 +1,58 @@
-"""Open-domain proposer task (2026-10-31, ledger 348): prompt pieces only, session-only like single-hop."""
-from quarl.memsp import search_proposer as sp
+"""Open-domain generation is removed; official evaluation remains supported."""
+import json
+from types import SimpleNamespace
+
+import pytest
+from omegaconf import OmegaConf
+from omegaconf.errors import ConfigKeyError
+
+from quarl.memsp import aggregate_proposer as ap, search_proposer as sp
+from quarl.trainer.ppo import memsp_ray_trainer as T
 
 
-def test_open_domain_row_is_session_only_with_two_invented_demos():
-    row = sp.build_search_proposer_row(window_id="w", stream_id="s", index=0, qtype="open_domain",
-                                       focus_text="[c1] Mia: hi", focus_header="Asking date: x", episode_id="e")
-    msgs = row["prompt"]
-    assert [m["role"] for m in msgs] == ["system"] + ["user", "assistant"] * 3 + ["user"]
-    assert sp.OPEN_DOMAIN_TASK in msgs[0]["content"] and "<search>" not in msgs[0]["content"]
-    assert msgs[-1]["content"].endswith(sp.SESSION_REMINDER)
-    demo_answers = [m["content"] for m in msgs if m["role"] == "assistant"]
-    assert '"answer": "Likely yes; she volunteers at an animal shelter"' in demo_answers[0]
-    assert '"answer": "Italy"' in demo_answers[1]
-    # validation names must never appear in prompts (user rule: no real val data)
-    text = "".join(m["content"] for m in msgs)
-    assert not any(name in text for name in ("Caroline", "Melanie", "Evan", "Sam "))
+def test_open_domain_has_no_generation_task_or_demonstrations():
+    assert not hasattr(sp, 'OPEN_DOMAIN_TASK')
+    assert 'open_domain' not in sp.QTYPE_TASK
+    assert 'open_domain' not in sp.SESSION_ONLY_QTYPES
+    assert 'open_domain' not in T.SESSION_QTYPES
+    assert 'open_domain' not in T.TERMINAL_QTYPES
+    assert 'open_domain' not in T.QGEN_UNIFIED_QUOTA
+    assert 'open_domain' not in ap.UNIFIED_QTYPES
+    assert 'open_domain' not in ap._UNIFIED_COMPOSE_DEMOS
+    with pytest.raises(ValueError, match='unsupported'):
+        sp.build_search_proposer_row(window_id='w', stream_id='s', index=0,
+                                    qtype='open_domain', focus_text='x', focus_header='y', episode_id='e')
+    for prompt in [ap.unified_draft_system, ap.unified_compose_system]:
+        with pytest.raises(ValueError, match='unsupported'):
+            prompt('open_domain')
 
 
-def test_other_kinds_unchanged():
-    for qtype in ("single_hop", "temporal", "multi_hop"):
-        row = sp.build_search_proposer_row(window_id="w", stream_id="s", index=0, qtype=qtype,
-                                           focus_text="x", focus_header="y", episode_id="e")
-        assert sp.OPEN_DOMAIN_TASK not in row["prompt"][0]["content"]
+@pytest.mark.parametrize('weight', [0, .1])
+def test_removed_quota_fails_explicitly_even_before_unified_overrides(weight):
+    with pytest.raises(ValueError, match='open_domain'):
+        T.validate_terminal_generation_quota({'single_hop': 1, 'open_domain': weight})
+    T.validate_terminal_generation_quota(dict(T.QGEN_UNIFIED_QUOTA))
 
 
-def test_open_domain_is_a_schedulable_session_kind():
-    import random
-
-    from quarl.trainer.ppo import memsp_ray_trainer as T
-
-    assert "open_domain" in T.SESSION_QTYPES and "open_domain" in T.TERMINAL_QTYPES
-    quota = {"single_hop": 0.45, "multi_hop": 0.2, "temporal": 0.25, "open_domain": 0.1}
-    feasible = set(T.SESSION_QTYPES) & set(quota)          # a one-session exam: no multi-hop
-    from quarl.memsp.live_proposer import allocate_stage4_qtypes
-
-    schedule = allocate_stage4_qtypes(quota, feasible, 40, random.Random(0))
-    assert "open_domain" in schedule and "multi_hop" not in schedule
-
-
-def test_config_accepts_an_open_domain_quota_override():
-    """Ledger 364: o63 died at config load ("Key 'open_domain' is not in struct"); the default quota declares it at 0."""
+def test_default_config_cannot_reenable_open_domain_with_struct_override():
     from pathlib import Path
-
-    from omegaconf import OmegaConf
-
-    cfg = OmegaConf.load(Path(__file__).resolve().parents[1] / "quarl/config/rl_config.yaml")
+    cfg = OmegaConf.load(Path(__file__).resolve().parents[1] / 'quarl/config/rl_config.yaml')
     OmegaConf.set_struct(cfg, True)
-    quota = OmegaConf.select(cfg, "memsp.m7.stage4_quota")
-    assert float(quota["open_domain"]) == 0.0
-    # what Hydra does with memsp.m7.stage4_quota={...}: merge the dict into the struct node (keys must exist)
-    override = OmegaConf.create({"memsp": {"m7": {"stage4_quota": {
-        "single_hop": 0.45, "multi_hop": 0.2, "temporal": 0.25, "open_domain": 0.1}}}})
-    merged = OmegaConf.merge(cfg, override)
-    assert float(merged.memsp.m7.stage4_quota.open_domain) == 0.1
+    assert 'open_domain' not in cfg.memsp.m7.stage4_quota
+    with pytest.raises(ConfigKeyError, match='open_domain'):
+        OmegaConf.merge(cfg, {'memsp': {'m7': {'stage4_quota': {'open_domain': .1}}}})
+
+
+def test_official_open_domain_evaluation_is_preserved(tmp_path, monkeypatch):
+    raw = tmp_path / 'data/raw'
+    raw.mkdir(parents=True)
+    (raw / 'locomo10.json').write_text(json.dumps([{'sample_id': 'conv-26', 'qa': [
+        {'category': 3, 'question': 'Which category applies?', 'answer': 'A category', 'evidence': []},
+    ]}]))
+    monkeypatch.setenv('REPO_DIR', str(tmp_path))
+    monkeypatch.setattr(T, 'apply_locomo_qa_repairs', lambda rows: rows)
+    trainer = SimpleNamespace(validation_session_cutoff=None)
+    result = T.MemSPRayTrainer._official_locomo_questions(
+        trainer, {'locomo_conv-26'}, {'locomo_conv-26': [{}]})
+    assert result['locomo_conv-26'][0]['qtype'] == 'open_domain'
+    assert result['locomo_conv-26'][0]['a'] == 'A category'

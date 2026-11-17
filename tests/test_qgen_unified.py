@@ -1,7 +1,7 @@
 """Unified question generation (2026-11-04; memsp.multi_session.qgen_unified; ledger 425-426;
 outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3).
 
-P1: focus sessions walk all sessions 0..k evenly. P2: quota {single .4, temporal .25, multi .25, open .1}.
+P1: focus sessions walk all sessions 0..k evenly. P2: conversation-verifiable kinds only.
 P3: every slot = stage-A drafts of its kind -> environment search with each draft -> stage B of the same kind,
 seeing the shown session and the found turns (emitted when nothing is found). Flag off: byte-identical rows.
 """
@@ -38,7 +38,7 @@ import random
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 V66 = ROOT.parent / "staged_repo_20261102_multisession_v66"
-QTYPES = ("single_hop", "temporal", "multi_hop", "open_domain")
+QTYPES = ("single_hop", "temporal", "multi_hop")
 MH_CFG = {"proposer_search_topk": 32, "retrieval_backend": "dense", "min_score": 0.0,
           "dense_query_prefix": "", "dense_weight": 0.5}
 
@@ -93,20 +93,20 @@ def test_p1_focus_walks_all_sessions_evenly_without_an_in_episode_floor():
 
 # ----------------------------------------------------------------------------------------------- P2
 def test_p2_quota_and_overrides():
-    # 2026-11-06 (ledger 435, v69): re-derived against the validation question forms
-    assert QGEN_UNIFIED_QUOTA == {"single_hop": 0.43, "temporal": 0.17, "multi_hop": 0.35, "open_domain": 0.05}
+    # Removing open-domain preserves the other tasks' relative weights.
+    assert QGEN_UNIFIED_QUOTA == {"single_hop": 43 / 95, "temporal": 17 / 95, "multi_hop": 35 / 95}
     schedule = allocate_stage4_qtypes(QGEN_UNIFIED_QUOTA, set(QTYPES), 144, random.Random(0))
-    assert Counter(schedule) == {"single_hop": 62, "temporal": 25, "multi_hop": 50, "open_domain": 7}
+    assert Counter(schedule) == {"single_hop": 65, "temporal": 26, "multi_hop": 53}
     stub = SimpleNamespace(multihop_list_share=0.5, multihop_list_task_version=2, order_task_env=True,
                            terminal_proposer_multihop_seeded=True,
                            correctness_gate_qtypes=("single_hop", "temporal", "multi_hop"),
-                           uniqueness_gate_qtypes=("single_hop", "temporal", "multi_hop", "open_domain"),
+                           uniqueness_gate_qtypes=("single_hop", "temporal", "multi_hop"),
                            gate_v_qtypes=("multi_hop",))
     replaced = apply_qgen_unified_overrides(stub)
     assert (stub.multihop_list_share, stub.multihop_list_task_version, stub.order_task_env,
             stub.terminal_proposer_multihop_seeded) == (0.0, 3, False, False)
-    assert stub.correctness_gate_qtypes[-1] == "open_domain" and stub.gate_v_qtypes == ("multi_hop", "open_domain")
-    assert stub.uniqueness_gate_qtypes.count("open_domain") == 1 and "uniqueness_gate_qtypes" not in replaced
+    assert stub.correctness_gate_qtypes == QTYPES and stub.gate_v_qtypes == ("multi_hop",)
+    assert stub.uniqueness_gate_qtypes == QTYPES and "uniqueness_gate_qtypes" not in replaced
     assert replaced["multihop_list_share"] == (0.5, 0.0) and replaced["order_task_env"] == (True, False)
     # the trainer's stage-4 block replaces STAGE4_QUOTA with the flag's quota, and the flag is wired
     source = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
@@ -122,7 +122,7 @@ def test_p3_every_slot_is_a_draft_row_of_its_own_kind():
     trainer, _ = _unified_trainer(qprop_n=40)
     gen, tasks = trainer._propose_terminal_questions_search([_long_episode()], {})
     rows = gen[1]
-    assert Counter(task["qtype"] for task in tasks) == {"single_hop": 17, "temporal": 7, "multi_hop": 14, "open_domain": 2}
+    assert Counter(task["qtype"] for task in tasks) == {"single_hop": 18, "temporal": 7, "multi_hop": 15}
     for row, task in zip(rows, tasks):
         qtype = task["qtype"]
         assert task["list_stage"] == "draft" and task["qgen_unified"] and task["list_task_version"] == 3
@@ -311,7 +311,7 @@ def trainer(**kw):
     t.qprop_temperature = 0.9; t.terminal_proposer_mode = "search"; t.terminal_proposer_in_episode_min_fraction = 0.35
     t.multi_hop_cfg = {"proposer_search_topk": 32, "retrieval_backend": "dense", "min_score": 0.0,
                        "dense_query_prefix": "", "dense_weight": 0.5}
-    t.stage4_quota = {"single_hop": 0.4, "temporal": 0.3, "multi_hop": 0.2, "open_domain": 0.1}
+    t.stage4_quota = {"single_hop": 0.4, "temporal": 0.3, "multi_hop": 0.3}
     for k, v in kw.items(): setattr(t, k, v)
     def mem(endpoint, payload):
         if endpoint == "commit": return {"ok": True, "store_id": "a" * 32, "revision": 1}
@@ -368,22 +368,6 @@ print(json.dumps(out, sort_keys=True, default=str))
 '''
 
 
-_OPEN_DOMAIN_20261106 = (
-    ("Ask about what the facts speak against as readily as what they speak for: 'Likely no' is as good "
-     "an answer as 'Likely yes'. For a would/likely question the answer is 'Likely yes' or 'Likely no' (or 'Yes'/'No' "
-     "when it is certain) followed by",
-     "For a would/likely question the answer is 'Likely yes' or 'Likely no' (or 'Yes'/'No' when it is "
-     "certain) followed by"),
-    ("c1 and c3: he trains at 5 am every day before work, so he would likely not sleep in on weekday mornings; "
-     "the photo only shows the track.\n"
-     '{"question": "Would Teodor likely sleep in on weekday mornings?", '
-     '"answer": "Likely no; he trains at 5 am every day", "evidence_ids": ["c1", "c3"]}',
-     "c1 and c3: he trains at 5 am every day before work, so he is likely an early riser; the photo only shows "
-     "the track.\n"
-     '{"question": "Would Teodor likely be considered an early riser?", '
-     '"answer": "Likely yes; he trains at 5 am every day", "evidence_ids": ["c1", "c3"]}'),
-)
-
 
 def _dump(root: pathlib.Path) -> str:
     import verl
@@ -401,10 +385,6 @@ def test_flag_off_rows_tasks_and_gate_records_are_byte_identical_to_v66():
     """Flag off: the proposer rows (every prompt), tasks, compose rows, the unpinned-time rule and the gate records
     of list/compose rows equal those of the pre-change code (staged_repo_20261102_multisession_v66)."""
     now_text = _dump(ROOT)
-    # 2026-11-06 (ledger 433): the open-domain task and its third demonstration changed on purpose in every path
-    # (no run before qgen_unified asked open-domain questions); undo exactly those edits before comparing
-    for new_text, old_text in _OPEN_DOMAIN_20261106:
-        now_text = now_text.replace(json.dumps(new_text)[1:-1], json.dumps(old_text)[1:-1])
     now, before = json.loads(now_text), json.loads(_dump(V66))
     assert now.keys() == before.keys()
     for key in now:

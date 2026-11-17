@@ -976,7 +976,7 @@ def build_aggregate_choose_row(
 # final question and gold of the slot's kind. One stage-B instruction for every kind: if the found turns tell the same
 # thing again, add to it or change it, the question and gold must account for it (which time, all the items, how many,
 # the order, or what it is on the asking date); otherwise ask about the shown session alone. The gates are unchanged.
-UNIFIED_QTYPES = ("single_hop", "temporal", "multi_hop", "open_domain")
+UNIFIED_QTYPES = ("single_hop", "temporal", "multi_hop")
 UNIFIED_FOUND_TITLE = "Turns from other sessions found by searching the conversation with draft {k}:"
 
 
@@ -985,11 +985,10 @@ def unified_kind_task(qtype: str) -> str:
 
     single_hop: the session-only task (search clauses removed) without its last two sentences, "The answer comes from
     the shown session." and the "ask about it as of that session's date" clause (Q4 of the audit: it told the proposer to
-    avoid current state). temporal: the session-only task. open_domain: OPEN_DOMAIN_TASK without its empty-JSON sentence
-    (the stage's own abstention line replaces it). multi_hop: the list kind of AGG_QUESTION_TASK_V2 (the order task is
+    avoid current state). temporal: the session-only task. multi_hop: the list kind of AGG_QUESTION_TASK_V2 (the order task is
     not used), without its answer and abstention sentences.
     """
-    from quarl.memsp.search_proposer import OPEN_DOMAIN_TASK, session_task
+    from quarl.memsp.search_proposer import session_task
 
     if qtype == "single_hop":
         task = session_task("single_hop")
@@ -998,10 +997,6 @@ def unified_kind_task(qtype: str) -> str:
         return task[:cut]
     if qtype == "temporal":
         return session_task("temporal")
-    if qtype == "open_domain":
-        tail = ' If the session supports no such inference, end with {"question": "", "answer": "", "evidence_ids": []}.'
-        assert OPEN_DOMAIN_TASK.endswith(tail)
-        return OPEN_DOMAIN_TASK[: -len(tail)]
     if qtype == "multi_hop":
         cut = AGG_QUESTION_TASK_V2.index(" The answer is what this session tells")
         return AGG_QUESTION_TASK_V2[:cut]
@@ -1156,8 +1151,6 @@ _U_SH1_ASK, _U_SH1_TS = _ts("4:10 pm", 16, "September", 2022), _ts("6:30 pm", 12
 _U_SH2_ASK, _U_SH2_TS = _ts("4:10 pm", 16, "September", 2022), _ts("11:20 am", 2, "July", 2022)
 _U_T1_ASK, _U_T1_TS = _ts("12:10 pm", 14, "November", 2022), _ts("6:00 pm", 3, "August", 2022)
 _U_T2_TS = _ts("9:00 pm", 8, "March", 2022)
-_U_O1_ASK, _U_O1_TS = _ts("5:30 pm", 3, "October", 2022), _ts("7:15 pm", 12, "March", 2022)
-_U_O2_TS = _ts("7:00 pm", 30, "June", 2022)
 _U_M2_ASK = _ts("6:05 pm", 19, "October", 2022)
 
 # The m-ids follow the demonstration stores' numbering (18 turns per session, m-ids in session order, as
@@ -1227,36 +1220,6 @@ _UNIFIED_COMPOSE_DEMOS = {
             reading=("m41 only says he was taking lessons, so no other session tells another test; c1 says 'yesterday', "
                      "said on 8 March 2022, so he passed it on 7 March 2022."),
             final={"question": "When did Teodor pass his driving test?", "answer": "7 March 2022", "evidence_ids": ["c1"]},
-        ),
-    ),
-    "open_domain": (
-        # what the judgement rests on changed later: the answer is the one that holds on the asking date
-        _unified_compose_demo(
-            ask=_U_O1_ASK, n_sessions=10, position=3, ts=_U_O1_TS, prev=_ts("6:00 pm", 25, "February", 2022),
-            spans=_demo_spans("s3", _U_O1_TS,
-                              "Teodor: Three months without meat now, being vegetarian is easier than I thought!",
-                              "Ilse: I'm impressed. Do you miss anything?",
-                              "Teodor: Only my grandmother's chicken soup."),
-            drafts=[("Would Teodor likely order a chicken dish at a restaurant?", "Likely no; he is vegetarian", ["c1"], [
-                _found(5, _ts("12:30 pm", 30, "April", 2022), ("m77", "Ilse: The new vegan place downtown is always full.")),
-                _found(8, _ts("8:40 pm", 13, "August", 2022), ("m140", "Teodor: I started eating fish and chicken again, the vegetarian thing got too hard with all the training.")),
-            ])],
-            reading=("m140 says that in August he started eating chicken again, so what c1 says changed; m77 is about a "
-                     "restaurant. On the asking date he eats chicken, so the answer is the one that holds now."),
-            final={"question": "Would Teodor likely order a chicken dish at a restaurant?",
-                   "answer": "Likely yes; he eats chicken again", "evidence_ids": ["c1", "m140"]},
-        ),
-        _unified_compose_demo(
-            ask=_U_O2_TS, n_sessions=7, position=7, ts=_U_O2_TS, prev=_ts("5:10 pm", 20, "June", 2022),
-            spans=_demo_spans("s7", _U_O2_TS, "Teodor: Just back from a week of hiking in the Dolomites, my legs are done!",
-                              "Ilse: Jealous! Did you sleep in huts?", "Teodor: Every night, the food was incredible."),
-            drafts=[("In which country did Teodor go hiking in June 2022?", "Italy", ["c1"], [
-                _found(3, _ts("9:20 am", 2, "April", 2022), ("m50", "Ilse: I want to see the fjords in Norway one day.")),
-            ])],
-            reading=("m50 is Ilse's wish to see Norway, so no other session tells another hike: the question is about the "
-                     "shown session; the Dolomites are in Italy."),
-            final={"question": "In which country did Teodor go hiking in June 2022?", "answer": "Italy",
-                   "evidence_ids": ["c1"]},
         ),
     ),
     "multi_hop": (

@@ -42,14 +42,6 @@ def test_named_person_rule_in_compose_and_gate_c():
     from quarl.memsp.aggregate_proposer import unified_compose_system
     from quarl.memsp.correctness_judge import CORRECTNESS_SYSTEM
 
-    for qtype in ("single_hop", "temporal", "multi_hop", "open_domain"):
+    for qtype in ("single_hop", "temporal", "multi_hop"):
         assert "what the other person did is not theirs" in unified_compose_system(qtype)
     assert "what the other person did, has or said is not theirs" in CORRECTNESS_SYSTEM
-
-
-def test_open_domain_shows_a_no_answer():
-    from quarl.memsp.aggregate_proposer import unified_draft_demonstration, unified_draft_system
-
-    demos = str(unified_draft_demonstration("open_domain"))
-    assert "Likely no; he trains at 5 am every day" in demos and "Likely yes" in demos
-    assert "'Likely no' is as good an answer as 'Likely yes'" in unified_draft_system("open_domain")

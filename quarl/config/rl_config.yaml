@@ -260,7 +260,7 @@ memsp:
     # question-generation path. true: every slot drafts up to three questions of its kind from the shown session, the
     # environment searches the raw conversation (shown session hidden) with each draft, and a second proposer call
     # writes the question seeing the shown session and the found turns (aggregate_proposer.build_unified_*); focus
-    # sessions walk all sessions 0..k evenly; quota {single_hop .4, temporal .25, multi_hop .25, open_domain .1};
+    # sessions walk all sessions 0..k evenly; quota preserves the single_hop/temporal/multi_hop proportions43/17/35;
     # "currently/right now/these days" are not unpinned. Overrides multihop_list_share, order_task_env,
     # proposer_multihop_seeded, multihop_list_task_version and stage4_quota (logged). 2026-11-06: default on (ledger 432).
     qgen_unified: true
@@ -931,7 +931,7 @@ memsp:
     # Retention replay is replaced by terminal exams over the actual causal
     # episode. Historical preservation is represented by cited evidence age,
     # not by a separate replay qtype.
-    stage4_quota: {single_hop: 0.25, multi_hop: 0.50, temporal: 0.25, open_domain: 0.0}  # 2026-11-01: open_domain declared (0 = off) so a launcher can set it (Hydra struct, ledger 364)
+    stage4_quota: {single_hop: 0.25, multi_hop: 0.50, temporal: 0.25}  # conversation-verifiable generation only
                                   # 2026-09-01: was equal-weight (0.25 each); boosted multi_hop
                                   # because its real feasibility rate is far below the other
                                   # qtypes' (a genuine cross-time query-linked bundle is much
@@ -940,10 +940,7 @@ memsp:
                                   # weight), so equal nominal weight badly under-realizes it
                                   # versus validation's ~22-29% multi_hop share. See
                                   # memsp_ray_trainer.py's matching comment for the full data.
-                                  # open_domain is intentionally absent (no generator implemented;
-                                  # its LoCoMo contract is public-knowledge inference from a
-                                  # retrieved fact, not enumeration -- a real new feature, not a
-                                  # quota tweak; deliberately deferred rather than rushed).
+                                  # Open-domain is evaluation-only; generation quota overrides are rejected.
                                   # Retune freely -- fully config-driven, weights need not sum to 1.
     multi_hop:
       # generation_architecture is effectively fixed to

@@ -1876,24 +1876,14 @@ def slot_qtype(candidate: Mapping[str, object]) -> str:
     return str(candidate.get("slot_qtype") or candidate.get("qtype") or "unknown")
 
 
-# 2026-10-31 (ledger 354, plan D3): the question kinds the terminal proposer can be asked for. open_domain is a
-# session-only kind like single_hop / temporal (search_proposer.OPEN_DOMAIN_TASK): one inference from what the shown
-# session says (would/likely judgement, category, public mapping); it is requested only when STAGE4_QUOTA names it.
-SESSION_QTYPES = ("single_hop", "temporal", "open_domain")
-TERMINAL_QTYPES = ("single_hop", "temporal", "multi_hop", "open_domain")
+# Training questions require conversation-verifiable references. Open-domain remains an
+# official evaluation category, but has no proposer task, quota or generation gates.
+SESSION_QTYPES = ("single_hop", "temporal")
+TERMINAL_QTYPES = ("single_hop", "temporal", "multi_hop")
 
-# 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3):
-# memsp.multi_session.qgen_unified. P2: the question kinds asked under the flag, no zero quota (u66 asked no
-# open-domain question while validation has 8%). These replace STAGE4_QUOTA when the flag is on.
-# 2026-11-06 (ledger 435, v69): re-derived against the validation QUESTION FORMS, not the labels (val multi_hop is
-# 67% lists, single_hop 32% lists). Per-slot form yields of the v68 bench (qgen_fixes_bench_20261106) give, for the
-# old quota {.4, .25, .25, .1}, accepted fact .45 / list .18 / when .26 / inference .09 / count .02 against val
-# .43 / .32 / .19 / .04 / .02; this quota gives .52 / .22 / .19 / .05 / .03 (the closest with every kind >= .05 and
-# multi_hop <= .35: no quota reaches the val list share, a multi slot yields more one-item answers than lists).
-QGEN_UNIFIED_QUOTA = {"single_hop": 0.43, "temporal": 0.17, "multi_hop": 0.35, "open_domain": 0.05}
-# the gates o63 ran open-domain questions through (ledger 354): gate C, gate U and gate V. Under the flag an
-# open-domain question is never accepted ungated when a launcher's gate lists predate the kind.
-QGEN_UNIFIED_OPEN_DOMAIN_GATES = ("correctness_gate_qtypes", "uniqueness_gate_qtypes", "gate_v_qtypes")
+# Preserve the relative weights of the remaining unified tasks after removing
+# its former 5% open-domain share; do not introduce a new type preference.
+QGEN_UNIFIED_QUOTA = {"single_hop": 43 / 95, "temporal": 17 / 95, "multi_hop": 35 / 95}
 # question wording that asks for the state on the asking date (metric only; qgen_pipeline_audit_20261104 current_state.py)
 _CURRENT_STATE_RE = re.compile(
     r"\b(now|currently|current|still|these days|at the moment|anymore|no longer|latest|most recent(ly)?|so far|"
@@ -1903,12 +1893,21 @@ _CURRENT_STATE_RE = re.compile(
 QGEN_AGE_BUCKETS = (("0", 0, 0), ("1_3", 1, 3), ("4_7", 4, 7), ("8_15", 8, 15), ("16plus", 16, None))
 
 
+def validate_terminal_generation_quota(quota: Mapping[str, float]) -> None:
+    """Reject removed/unsupported generation kinds before unified overrides."""
+    unsupported = set(quota) - set(TERMINAL_QTYPES)
+    if unsupported:
+        raise ValueError(
+            "terminal multi-session generation supports only "
+            f"{', '.join(TERMINAL_QTYPES)}; remove qtypes {sorted(unsupported)}"
+        )
+
+
 def apply_qgen_unified_overrides(trainer) -> Dict[str, Tuple[object, object]]:
     """The settings qgen_unified makes effective whatever the older knobs say (2026-11-04); returns
     ``{knob: (configured, effective)}`` for the log. The unified path replaces the list share, the order task and
-    the seeded multi-hop round, and uses the list v3 draft parser for every kind; open-domain questions get the gates
-    o63 ran them through when a gate list predates the kind. STAGE4_QUOTA is replaced where it is read
-    (QGEN_UNIFIED_QUOTA)."""
+    the seeded multi-hop round, and uses the list v3 draft parser for each supported kind.
+    STAGE4_QUOTA is replaced where it is read (QGEN_UNIFIED_QUOTA)."""
     replaced: Dict[str, Tuple[object, object]] = {}
     for attr, value in (
         ("multihop_list_share", 0.0),
@@ -1918,11 +1917,6 @@ def apply_qgen_unified_overrides(trainer) -> Dict[str, Tuple[object, object]]:
     ):
         replaced[attr] = (getattr(trainer, attr, None), value)
         setattr(trainer, attr, value)
-    for attr in QGEN_UNIFIED_OPEN_DOMAIN_GATES:
-        kinds = tuple(getattr(trainer, attr, ()) or ())
-        if "open_domain" not in kinds:
-            replaced[attr] = (list(kinds), list(kinds) + ["open_domain"])
-            setattr(trainer, attr, kinds + ("open_domain",))
     return replaced
 
 
@@ -4579,28 +4573,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # across sessions and historically suffers higher gate attrition;
             # the realized distribution remains an empirical metric.
             #
-            # open_domain has no implemented generation instruction at all.
-            # Its LoCoMo solver contract (SOLVER_QTYPE_RULES["open_domain"])
-            # is public-knowledge inference from a retrieved personal fact
-            # (e.g. a stored city maps to its country) -- NOT enumeration --
-            # so building real generation+verification for it is a genuine
-            # new feature (extracting facts with a well-known public mapping,
-            # then verifying the inferred label), not a quota tweak.
-            # Deliberately deferred rather than rushed: a wrong first attempt
-            # would inject bad/unanswerable training questions, which is
-            # worse than the current known gap. Left as a documented,
-            # intentional gap, matching this comment's own prior verdict.
+            # Open-domain generation is removed; evaluation retains that category.
             self.stage4_quota = dict(m7.get(
                 "stage4_quota",
                 {"single_hop": 0.25, "multi_hop": 0.50, "temporal": 0.25},
             ))
-            unsupported_terminal_qtypes = set(self.stage4_quota) - set(TERMINAL_QTYPES)
-            if unsupported_terminal_qtypes:
-                raise ValueError(
-                    "terminal multi-session curriculum supports only "
-                    f"{', '.join(TERMINAL_QTYPES)}; remove replay/legacy "
-                    f"qtypes {sorted(unsupported_terminal_qtypes)}"
-                )
+            validate_terminal_generation_quota(self.stage4_quota)
             if getattr(self, "qgen_unified", False):
                 # 2026-11-04 P2: the flag's quota replaces STAGE4_QUOTA (logged with the other overrides)
                 print(f"[MemSP] qgen_unified: stage4_quota {self.stage4_quota} -> {QGEN_UNIFIED_QUOTA}", flush=True)

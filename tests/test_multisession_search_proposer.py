@@ -76,8 +76,7 @@ def test_v24_prompt_is_a_search_first_role_with_a_matching_demonstration():
         assert kwargs["episode_id"] == "store" and kwargs["multihop_proposer_search"]
         assert row["extra_info"]["need_tools_kwargs"] is True
     assert len(SEARCH_PROPOSER_SYSTEM.split()) < 260
-    # 2026-10-31 (ledger 354): open_domain became a session-only kind (search_proposer.OPEN_DOMAIN_TASK);
-    # a kind without a task is still refused
+    # A kind without a supported generation task is refused.
     with pytest.raises(ValueError):
         build_search_proposer_row(window_id="w", stream_id="c", index=0, qtype="adversarial",
                                   focus_text="", focus_header="", episode_id="x")
