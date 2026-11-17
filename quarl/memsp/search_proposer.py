@@ -649,8 +649,75 @@ def proposer_demonstration(qtype: str) -> List[dict]:
     pairs = demo if isinstance(demo[0], tuple) else (demo,)
     out = []
     for user, assistant in pairs:
+        if QGEN_FIXES_20261117 and qtype == "multi_hop":
+            # both demonstrations searched "<name> trip travel" and 62 of 78 live searches copied it
+            # (fresh-run step 1); the second one now searches in other words
+            assistant = assistant.replace("Ilse trip travel", "Ilse new pet adopted moved")
         out += [{"role": "user", "content": user}, {"role": "assistant", "content": assistant}]
     return out
+
+
+# 2026-11-17 (memsp.multi_session.order_dated_candidates): dated turns of other sessions handed to an order slot.
+# Step 1 of the fixed runs: 42 of 120 order slots still wrote no search and cited invented m-ids, and of the
+# searched results only ~7% carried a time phrase, so most "other events" had no time the model could tell. The
+# environment picks turns of OTHER sessions that say when (a date or a relative time phrase; an existing lexical
+# test, used only to choose what to show, never to score) and lists them like a search result; their ids count as
+# seen, so citing one is allowed without a search. The model still chooses the events and may search for more.
+ORDER_CANDIDATES_NOTE = (
+    "Turns of other sessions that say when something happened, found for you (id, the words said, when that "
+    "session took place). If one of them is an event of the same person as your event of the shown session, you "
+    "can use it as the other event and cite its id; you can still search for others."
+)
+_SAYS_WHEN_RE = None
+
+
+def says_when(text: str) -> bool:
+    """Does a turn carry a date or a relative time phrase (its shared-photo caption left out)?"""
+    import re as _re
+
+    global _SAYS_WHEN_RE
+    if _SAYS_WHEN_RE is None:
+        unit = (r"(?:week|weekend|night|month|year|summer|winter|spring|fall|autumn|monday|tuesday|wednesday|"
+                r"thursday|friday|saturday|sunday)")
+        _SAYS_WHEN_RE = _re.compile(
+            r"\b(?:yesterday|the other day|"
+            rf"(?:last|this past|next) {unit}"
+            r"|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|a few|a couple of|several|\d+) "
+            r"(?:days?|weeks?|months?|years?) ago"
+            r"|(?:january|february|march|april|june|july|august|september|october|november|december) \d{1,2}"
+            r"|\d{1,2}(?:st|nd|rd|th)? (?:of )?(?:january|february|march|april|may|june|july|august|september|"
+            r"october|november|december)"
+            r"|in (?:19|20)\d\d)\b",
+            _re.IGNORECASE,
+        )
+    said = _re.sub(r"\[shared photo:[^\]]*\]", "", str(text or ""))
+    return bool(_SAYS_WHEN_RE.search(said))
+
+
+def pick_order_candidates(
+    spans: Sequence[dict], m_by_span: Dict[str, str], shown_session_id: str, k: int, rng: random.Random,
+) -> List[dict]:
+    """Up to ``k`` turns of other sessions that say when, as search-result rows, in conversation order."""
+    pool = [
+        span for span in spans
+        if str(span.get("session_id")) != str(shown_session_id)
+        and str(span.get("span_id")) in m_by_span and says_when(span.get("text", ""))
+    ]
+    if len(pool) > k:
+        keep = set(rng.sample(range(len(pool)), k))
+        pool = [span for index, span in enumerate(pool) if index in keep]
+    return [
+        {"id": m_by_span[str(span["span_id"])], "fact": str(span["text"]),
+         "recorded_at": [str(span.get("timestamp", ""))]}
+        for span in pool
+    ]
+
+
+def render_order_candidates(rows: Sequence[dict]) -> str:
+    """The user-message block of ``pick_order_candidates`` rows ('' when there are none)."""
+    if not rows:
+        return ""
+    return ORDER_CANDIDATES_NOTE + "\n" + json.dumps({"result": list(rows)}, ensure_ascii=False)
 
 
 def raw_history_seed(spans: Sequence[dict]) -> Tuple[List[dict], Dict[str, str]]:
@@ -795,6 +862,7 @@ def build_search_proposer_row(
     episode_id: str,
     focus_window: Tuple[int, int] | None = None,
     hidden_entry_ids: Sequence[str] = (),
+    order_candidates: str = "",
 ) -> dict:
     """RLHFDataset row for one multi-turn search-proposer rollout.
 
@@ -813,6 +881,8 @@ def build_search_proposer_row(
     if focus_window is not None:
         first, last = (int(focus_window[0]), int(focus_window[1]))
         user = f"{user}\n\n" + FOCUS_WINDOW_NOTE.format(first=first, last=last)
+    if order_candidates:
+        user = f"{user}\n\n{order_candidates}"
     user = f"{user}\n\n{search_reminder(qtype)}"
     return {
         "data_source": "memsp_proposer",

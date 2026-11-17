@@ -91,6 +91,45 @@ Reference answer: rye bread
 Model answer: rye bread; she also ran the raffle, adopted a cat named Pim and started evening classes
 -> <answer>PARTIAL</answer> (the answer is there but padded with things the question did not ask)"""
 
+# 2026-11-17 (memsp.self_judge_choice_rule): a question that offers its own options. Step 1 of the fixed runs:
+# "Which came first, A or B?" answered "A happened before B, on 9 May 2023 ..." was graded 0 against the reference
+# "A" (the padding rule), so correct order questions failed gate V on the reader's wording (51-69 gate-V rejects of
+# ~120 order slots without the adjudicator) and the solver's reward on choice questions measured answer length.
+# The rule and example are appended to the system text only when the switch is on.
+SELF_JUDGE_CHOICE_RULE = (
+    "- CHOICE QUESTIONS: when the question itself offers the options (\"Which came first, A or B?\"), the answer "
+    "is CORRECT when it picks the reference's option, in any wording, with or without its reason or dates; it is "
+    "INCORRECT when it picks the other option, both, or neither. Apply this rule before the steps below."
+)
+SELF_JUDGE_CHOICE_EXAMPLE = (
+    "Question: Which came first, Tomas's move to the coast or his first pottery class?\n"
+    "Reference answer: his first pottery class\n"
+    "Model answer: Tomas took his first pottery class before he moved to the coast; the class was in March 2022 "
+    "and the move in June 2022.\n"
+    "-> <answer>CORRECT</answer> (it picks the reference's option; the reason is not padding)\n"
+    "Model answer: his move to the coast\n"
+    "-> <answer>INCORRECT</answer> (the other option)"
+)
+_CHOICE_RULE = False
+
+
+def set_choice_rule(enabled: bool) -> None:
+    """Turn the choice-question rule of the grading prompt on or off (the trainer calls it once)."""
+    global _CHOICE_RULE
+    _CHOICE_RULE = bool(enabled)
+
+
+def self_judge_system() -> str:
+    """The grading instructions in force."""
+    if not _CHOICE_RULE:
+        return SELF_JUDGE_SYSTEM
+    anchor = "\n\nDecide in this fixed order and stop at the first step that applies:"
+    assert SELF_JUDGE_SYSTEM.count(anchor) == 1
+    return (
+        SELF_JUDGE_SYSTEM.replace(anchor, "\n" + SELF_JUDGE_CHOICE_RULE + anchor) + "\n\n" + SELF_JUDGE_CHOICE_EXAMPLE
+    )
+
+
 SELF_JUDGE_TEMPLATE = """Question: {question}
 Reference answer: {gold}
 Model answer: {pred}
@@ -138,7 +177,7 @@ def self_judge_messages(question: str, gold: str, pred: str, context: str = "") 
         if context and context.strip() else SELF_JUDGE_TEMPLATE.format(**fields)
     )
     return [
-        {"role": "system", "content": SELF_JUDGE_SYSTEM},
+        {"role": "system", "content": self_judge_system()},
         {"role": "user", "content": user},
     ]
 

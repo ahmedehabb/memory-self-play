@@ -173,3 +173,50 @@ def test_solver_logprob_capture_is_deferred_only_behind_its_switch():
     assert trainer.count('not getattr(self, "solver_logprob_selected_only", False)') == 2
     deferred = trainer.index('"old_log_probs" not in combined_roles["solver"].batch.keys()')
     assert deferred < trainer.index('with marked_timer("model_updates", timing_raw):')
+
+
+def test_order_candidates_are_dated_turns_of_other_sessions_in_search_result_form():
+    import json
+    import random
+
+    from quarl.memsp import search_proposer as sp
+
+    assert sp.says_when("Carol: We went road-tripping last winter with Stella")
+    assert sp.says_when("I moved in on 3 May")
+    assert sp.says_when("That was two years ago")
+    assert not sp.says_when("Roy: Yeah! It's been such a rewarding experience.")
+    assert not sp.says_when("Nice! [shared photo: a calendar page showing last week]")
+    spans = [
+        {"span_id": "s1:1", "session_id": "s1", "text": "Roy: I went hiking last Friday.", "timestamp": "9 Jan 2023"},
+        {"span_id": "s1:2", "session_id": "s1", "text": "Carol: Nice!", "timestamp": "9 Jan 2023"},
+        {"span_id": "s2:1", "session_id": "s2", "text": "Carol: I started painting last month.", "timestamp": "2 Feb 2023"},
+        {"span_id": "s3:1", "session_id": "s3", "text": "Roy: We moved two years ago.", "timestamp": "5 Mar 2023"},
+    ]
+    m_by_span = {span["span_id"]: f"m{index}" for index, span in enumerate(spans, 1)}
+    rows = sp.pick_order_candidates(spans, m_by_span, "s2", 5, random.Random(0))
+    assert [row["id"] for row in rows] == ["m1", "m4"]            # the shown session and undated turns are left out
+    assert rows[0] == {"id": "m1", "fact": "Roy: I went hiking last Friday.", "recorded_at": ["9 Jan 2023"]}
+    assert len(sp.pick_order_candidates(spans, m_by_span, "s2", 1, random.Random(0))) == 1
+    block = sp.render_order_candidates(rows)
+    assert block.startswith(sp.ORDER_CANDIDATES_NOTE) and json.loads(block.split("\n", 1)[1])["result"] == rows
+    assert sp.render_order_candidates([]) == ""
+    row = sp.build_search_proposer_row(window_id="w", stream_id="s", index=0, qtype="multi_hop", focus_text="t",
+                                       focus_header="h", episode_id="e", order_candidates=block)
+    user = row["prompt"][-1]["content"]
+    assert block in user and user.rstrip().endswith(sp.search_reminder("multi_hop"))
+
+
+def test_choice_rule_is_added_to_the_grading_prompt_only_when_switched_on():
+    from quarl.memsp import self_judge as sj
+
+    try:
+        sj.set_choice_rule(False)
+        assert sj.self_judge_messages("q", "g", "p")[0]["content"] == sj.SELF_JUDGE_SYSTEM
+        sj.set_choice_rule(True)
+        system = sj.self_judge_messages("q", "g", "p")[0]["content"]
+        assert system.count(sj.SELF_JUDGE_CHOICE_RULE) == 1 and system.endswith(sj.SELF_JUDGE_CHOICE_EXAMPLE)
+        assert system.index(sj.SELF_JUDGE_CHOICE_RULE) < system.index("Decide in this fixed order")
+        assert system.replace("\n" + sj.SELF_JUDGE_CHOICE_RULE, "").replace(
+            "\n\n" + sj.SELF_JUDGE_CHOICE_EXAMPLE, "") == sj.SELF_JUDGE_SYSTEM
+    finally:
+        sj.set_choice_rule(False)

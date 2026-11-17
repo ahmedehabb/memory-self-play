@@ -1338,6 +1338,8 @@ python3 -m quarl.main_rl \
     memsp.multi_session.order_task_env=${MULTI_SESSION_ORDER_TASK_ENV:-false} \
     memsp.multi_session.merge_proposer_writer_generation=${MULTI_SESSION_MERGE_PROPOSER_WRITER:-true} \
     memsp.multi_session.qgen_fixes_20261117=${MULTI_SESSION_QGEN_FIXES_20261117:-false} \
+    memsp.multi_session.list_gate_v_advisory=${MULTI_SESSION_LIST_GATE_V_ADVISORY:-false} \
+    memsp.multi_session.order_dated_candidates=${MULTI_SESSION_ORDER_DATED_CANDIDATES:-0} \
     memsp.multi_session.qgen_unified=${MULTI_SESSION_QGEN_UNIFIED} \
     memsp.multi_session.writer_informative_questions=${MULTI_SESSION_WRITER_INFORMATIVE_QUESTIONS:-true} \
     memsp.multi_session.writer_invalid_no_credit=${MULTI_SESSION_WRITER_INVALID_NO_CREDIT:-true} \
@@ -1459,6 +1461,7 @@ python3 -m quarl.main_rl \
     memsp.m7.writer_gap_credit_enable=${QPROP_WRITER_GAP_CREDIT} \
     memsp.m7.all_wrong_neutral=${QPROP_ALL_WRONG_NEUTRAL:-true} \
     memsp.solver_logprob_selected_only=${SOLVER_LOGPROB_SELECTED_ONLY:-true} \
+    memsp.self_judge_choice_rule=${SELF_JUDGE_CHOICE_RULE:-false} \
     memsp.m7.validity_reward=${QPROP_VALIDITY_REWARD:-0.0} \
     memsp.m7.salvage_validity_fraction=${QPROP_SALVAGE_VALIDITY_FRACTION:-0.5} \
     memsp.m7.adv_per_type_std=${QPROP_ADV_PER_TYPE_STD:-false} \

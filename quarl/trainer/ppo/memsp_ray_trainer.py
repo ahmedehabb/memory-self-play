@@ -3777,6 +3777,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # prompt: 98-138 of 344 temporal slots per step ended as exact duplicates, single-hop with windows 15 of
         # 576); order slots get no window note (107 of 120 order responses followed it instead of searching).
         self.qgen_fixes_20261117 = bool(episode_cfg.get("qgen_fixes_20261117", False))
+        # 2026-11-17: number of dated turns of other sessions listed in an order slot's prompt (0 = none);
+        # see search_proposer.pick_order_candidates.
+        self.order_dated_candidates = int(episode_cfg.get("order_dated_candidates", 0) or 0)
+        self.list_gate_v_advisory = bool(episode_cfg.get("list_gate_v_advisory", False))
+        if self.order_dated_candidates < 0:
+            raise ValueError("memsp.multi_session.order_dated_candidates must be >= 0")
         # 2026-11-04 (ledger 425-426; qgen_pipeline_audit_20261104/README.md P1-P3): ONE question-generation path.
         # Every slot drafts from its shown session, the environment searches the raw conversation with the drafts and a
         # second call writes the question of the slot's kind seeing the shown session and the found turns
@@ -3881,6 +3887,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # episodes, so one exam's ~1,800 short grading prompts went out as 8 calls one after
         # another. A grading prompt is short and uses no tool.
         self.self_judge_batch_size = int(mcfg.get("self_judge_batch_size", 1024))
+        # 2026-11-17: grade an answer to an options question by the option it picks (self_judge.SELF_JUDGE_CHOICE_RULE)
+        from quarl.memsp import self_judge as _self_judge
+        _self_judge.set_choice_rule(bool(mcfg.get("self_judge_choice_rule", False)))
         if self.self_judge_batch_size < 1:
             raise ValueError("memsp.self_judge_batch_size must be >= 1")
         # Reward value of a PARTIAL self-judge verdict (CORRECT 1, INCORRECT 0). At 0.5 a padded
@@ -15333,6 +15342,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             build_search_proposer_row,
             build_seed_proposer_row,
             order_env_messages,
+            pick_order_candidates,
+            render_order_candidates,
             proposer_context_line,
             raw_history_seed,
             render_proposer_session,
@@ -15534,6 +15545,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     for span in spans_by_session.get(str(sessions[i]["session_id"]), [])
                 ]
                 focus_window = window_by_slot.get(slot)
+                env_shown_m: List[str] = []
                 if (bool(getattr(self, "qgen_fixes_20261117", False)) and qtype == "multi_hop"
                         and not unified and slot not in list_slots):
                     focus_window = None  # an order slot needs another session, not a stretch of this one
@@ -15566,6 +15578,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             version=LIST_TASK_VERSION, episode_id=store_episode, hidden_entry_ids=focus_hidden,
                         )
                 else:
+                    order_rows: List[dict] = []
+                    n_order_candidates = int(getattr(self, "order_dated_candidates", 0) or 0)
+                    if qtype == "multi_hop" and n_order_candidates > 0:
+                        # 2026-11-17: dated turns of other sessions, listed like a search result
+                        order_rows = pick_order_candidates(
+                            all_spans, m_by_span, str(sessions[focus]["session_id"]), n_order_candidates,
+                            random.Random(stable_int_seed(
+                                episode["window_id"], self.global_steps, proposal_round, slot,
+                                "order_dated_candidates", base_seed=self.data_seed,
+                            )),
+                        )
                     row = build_search_proposer_row(
                         window_id=episode["window_id"],
                         stream_id=episode["stream_id"],
@@ -15576,7 +15599,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         episode_id=store_episode,
                         focus_window=focus_window,
                         hidden_entry_ids=focus_hidden,
+                        order_candidates=render_order_candidates(order_rows),
                     )
+                    if order_rows:
+                        env_shown_m = [str(item["id"]) for item in order_rows]
                 order_env = qtype == "multi_hop" and not list_draft and bool(getattr(self, "order_task_env", False))
                 if order_env:
                     # 2026-10-31 (ledger 344): the order slot names its two events; the environment writes the question
@@ -15595,6 +15621,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 tasks.append({
                     **list_extra,
                     **({"order_env": True} if order_env else {}),
+                    **({"env_shown_m_labels": list(env_shown_m)} if env_shown_m else {}),
                     "window_id": episode["window_id"],
                     "stream_id": episode["stream_id"],
                     "qtype": qtype,
@@ -17780,6 +17807,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 if list_compose:
                     # the environment's search result was shown in the compose prompt
                     returned = set(returned) | set(t.get("list_shown_m_labels") or [])
+                # 2026-11-17 order_dated_candidates: turns the environment listed in the prompt were seen too
+                returned = set(returned) | set(t.get("env_shown_m_labels") or [])
                 # gate C judges from what the proposer saw: its search results too
                 seen_span_ids = {str(labels[m]) for m in returned if m in labels}
                 shown = {labels[label] for label in t.get("search_focus_labels", [])}
@@ -18110,6 +18139,18 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         precomputed_correctness = (
             self._judge_correctness(correctness_specs, _verify_timing) if correctness_specs else {}
         )
+        # 2026-11-17 (memsp.multi_session.list_gate_v_advisory): gate V asks blind readers to reproduce the
+        # whole list; a reader that gives a subset fails it and the adjudicator has no verdict for "subset"
+        # (fresh5: 77 list questions rejected at gate V over five steps, 30 of them with a reader answer that
+        # was a subset of the reference). A list question is then judged by the gates built for lists --
+        # correctness, uniqueness, item support, completeness -- and gate V's verdict is recorded only.
+        list_v_advisory = bool(getattr(self, "list_gate_v_advisory", False))
+
+        def gate_v_ok(k: int) -> bool:
+            if (precomputed_full_history.get(k) or {}).get("passed") is True:
+                return True
+            return list_v_advisory and bool(parsed[k].get("list_compose"))
+
         # 2026-10-13 gate U, AFTER gate C on the candidates every earlier gate accepted:
         # one search-enabled policy call per candidate checks that the question has
         # exactly one right answer in the whole conversation (uniqueness_gate.py).
@@ -18117,8 +18158,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         uniqueness_specs = {
             k: spec for k, spec in parsed.items()
             if spec.get("search_proposer") and spec.get("qtype") in uniqueness_kinds
-            and (k not in full_history_specs
-                 or (precomputed_full_history.get(k) or {}).get("passed") is True)
+            and (k not in full_history_specs or gate_v_ok(k))
             and (k not in correctness_specs
                  or (precomputed_correctness.get(k) or {}).get("passed") is True)
             and not one_hop_unchecked((precomputed_full_history.get(k) or {}).get("one_hop") or [])
@@ -18132,8 +18172,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         list_specs = {
             k: spec for k, spec in parsed.items()
             if spec.get("list_compose")
-            and (k not in full_history_specs
-                 or (precomputed_full_history.get(k) or {}).get("passed") is True)
+            and (k not in full_history_specs or gate_v_ok(k))
             and (k not in correctness_specs
                  or (precomputed_correctness.get(k) or {}).get("passed") is True)
             and (precomputed_uniqueness.get(k) or {}).get("passed") is not False
@@ -18184,7 +18223,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if spec.get("search_proposer") and k in full_history_specs:
                 full_history = precomputed_full_history.get(k)
                 rec.setdefault("gates", {})["V_full_history"] = full_history
-                if rec.get("valid") and full_history and full_history.get("passed") is None:
+                if list_v_advisory and spec.get("list_compose") and not (
+                    full_history and full_history.get("passed") is True
+                ):
+                    rec["gate_v_advisory_fail"] = True  # recorded, not applied (list_gate_v_advisory)
+                elif rec.get("valid") and full_history and full_history.get("passed") is None:
                     # split verdict under correct_majority: neither accepted
                     # nor counted as a proposer failure
                     rec["valid"] = False

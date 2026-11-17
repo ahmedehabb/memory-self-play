@@ -261,6 +261,8 @@ memsp:
     # search, no relative time words in single-hop questions, recurring kinds for list drafts, turn windows for
     # temporal slots, no window note on order slots).
     qgen_fixes_20261117: false
+    list_gate_v_advisory: false  # 2026-11-17: list questions are judged by C/U/item-support/completeness; a gate-V failure is recorded only
+    order_dated_candidates: 0  # 2026-11-17: dated turns of other sessions listed in each order slot's prompt (their ids count as seen); 0 = none
     # 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3): one
     # question-generation path. true: every slot drafts up to three questions of its kind from the shown session, the
     # environment searches the raw conversation (shown session hidden) with each draft, and a second proposer call
@@ -308,6 +310,7 @@ memsp:
   self_judge_aggregate: mean  # 2026-11-02 (ledger 410): mean | unanimous (correct only if every vote says correct)
   self_judge_ungradable_split: false  # 2026-11-02 (ledger 410-411): split votes on an exam answer -> question ungradable (proposer: gate reject; solver: no update; writer: no credit); needs self_judge_votes >= 2 and self_judge
   self_judge_ungradable_rule: majority  # 2026-11-06 (ledger 432-433): majority = a question is ungradable only when most of its answers split, a split answer is dropped by itself; any = v66 (one split answer drops the question)
+  self_judge_choice_rule: false  # 2026-11-17: an answer to a question that offers its options is graded by the option it picks, whatever its wording
   self_judge_batch_size: 1024  # 2026-10-12: grading prompts per generation call (was the gate bound, 64-256: 8 calls per exam)
   self_judge_partial_score: 0.5  # self_judge only: reward of a PARTIAL verdict (CORRECT 1, INCORRECT 0)
   writer_grounding_self_judge: null  # null = follow answer_reward_metric (self-judged grounding under self_judge); true/false force it
