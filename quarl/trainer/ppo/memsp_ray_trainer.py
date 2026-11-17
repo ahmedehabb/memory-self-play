@@ -3839,6 +3839,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # see search_proposer.pick_order_candidates.
         self.order_dated_candidates = int(episode_cfg.get("order_dated_candidates", 0) or 0)
         self.list_gate_v_advisory = bool(episode_cfg.get("list_gate_v_advisory", False))
+        # 2026-11-17: number of other-session turns closest to the shown session listed in each list draft's
+        # prompt (0 = none; list task version 3 only); see search_proposer.pick_related_turns.
+        self.list_related_turns = int(episode_cfg.get("list_related_turns", 0) or 0)
+        if self.list_related_turns < 0:
+            raise ValueError("memsp.multi_session.list_related_turns must be >= 0")
         # 2026-11-17: extra single-hop slots per exam aimed at the source turns of entries the writers deleted
         # or rewrote (0 = off); see _add_retention_exam_questions. Cross-episode batching only.
         self.retention_exam_slots = int(episode_cfg.get("retention_exam_slots", 0) or 0)
@@ -15501,6 +15506,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             order_env_messages,
             pick_order_candidates,
             render_order_candidates,
+            pick_related_turns,
+            render_related_turns,
             proposer_context_line,
             raw_history_seed,
             render_proposer_session,
@@ -15685,6 +15692,43 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "multihop_list_slots", base_seed=self.data_seed,
                     )),
                 ))
+            # 2026-11-17 list_related_turns: one search per shown session that has a list slot (queries = its turns)
+            related_by_focus: Dict[int, str] = {}
+            n_related = int(getattr(self, "list_related_turns", 0) or 0)
+            if n_related > 0 and list_slots and not unified and list_version == 3:
+                related_cfg = getattr(self, "multi_hop_cfg", None) or {}
+                for focus in sorted({int(focus_by_slot[slot]) for slot in list_slots}):
+                    turns = spans_by_session.get(str(sessions[focus]["session_id"]), [])
+                    hidden_ids = [m_by_span[str(span["span_id"])] for span in turns if str(span["span_id"]) in m_by_span]
+                    queries = [str(span.get("text", "")) for span in turns if str(span.get("text", "")).strip()]
+                    if not queries:
+                        continue
+                    searched = self._mem("search", {
+                        "episode_id": store_episode,
+                        **({"store_id": store["store_id"]} if store.get("store_id") else {}),
+                        "queries": queries,
+                        "topk": 4 + len(hidden_ids),
+                        "backend": str(related_cfg.get("retrieval_backend", "dense")),
+                        "min_score": float(related_cfg.get("min_score", 0.0)),
+                        "dense_query_prefix": str(related_cfg.get("dense_query_prefix", "")),
+                        "dense_weight": float(related_cfg.get("dense_weight", 0.5)),
+                    })
+                    results = searched.get("result") or []
+                    if not searched.get("ok") or len(results) != len(queries):
+                        raise RuntimeError(
+                            f"list related-turn search returned {len(results)} result lists for {len(queries)} "
+                            f"turns: {searched.get('error')}"
+                        )
+                    span_of = {str(span["span_id"]): span for span in all_spans}
+                    picked = pick_related_turns(
+                        [[str(hit.get("id")) for hit in hits if str(hit.get("id")) in m_labels] for hits in results],
+                        hidden_ids, n_related,
+                    )
+                    related_by_focus[focus] = render_related_turns([
+                        {"id": mid, "fact": str(span_of[str(m_labels[mid])]["text"]),
+                         "recorded_at": [str(span_of[str(m_labels[mid])].get("timestamp", ""))]}
+                        for mid in picked if str(m_labels[mid]) in span_of
+                    ])
             for slot, qtype in enumerate(schedule):
                 if seed_slots is not None or list_drafts is not None or (kinds is not None and qtype not in kinds):
                     continue
@@ -15738,6 +15782,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             window_id=episode["window_id"], stream_id=episode["stream_id"], index=len(rows),
                             focus_text=focus_text, focus_header=focus_header, focus_window=focus_window,
                             episode_id=store_episode, hidden_entry_ids=focus_hidden,
+                            related_turns=related_by_focus.get(int(focus), ""),
                         )
                     else:
                         row = build_aggregate_question_row(

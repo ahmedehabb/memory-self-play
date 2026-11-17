@@ -264,6 +264,7 @@ memsp:
     retention_exam_slots: 0  # 2026-11-17: per exam, up to this many extra single-hop slots aimed at the source turns of entries the writers deleted or rewrote
     list_gate_v_advisory: false  # 2026-11-17: list questions are judged by C/U/item-support/completeness; a gate-V failure is recorded only
     order_dated_candidates: 0  # 2026-11-17: dated turns of other sessions listed in each order slot's prompt (their ids count as seen); 0 = none
+    list_related_turns: 0  # 2026-11-17: other-session turns closest to the shown session, listed in each list draft's prompt; 0 = none
     # 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3): one
     # question-generation path. true: every slot drafts up to three questions of its kind from the shown session, the
     # environment searches the raw conversation (shown session hidden) with each draft, and a second proposer call

@@ -253,3 +253,29 @@ def test_choice_rule_is_added_to_the_grading_prompt_only_when_switched_on():
             "\n\n" + sj.SELF_JUDGE_CHOICE_EXAMPLE, "") == sj.SELF_JUDGE_SYSTEM
     finally:
         sj.set_choice_rule(False)
+
+
+def test_related_turns_spread_over_the_shown_turns_and_skip_the_shown_session():
+    import json
+
+    from quarl.memsp import aggregate_proposer as ap
+    from quarl.memsp import search_proposer as sp
+
+    hits = [["m5", "m9", "m2", "m7"], ["m9", "m30", "m5"], [], ["m5", "m11"]]
+    # round 1: m9 (m5 is the shown session's), m30 (m9 taken), m11; round 2: m2
+    assert sp.pick_related_turns(hits, hidden=["m5"], k=4) == ["m2", "m9", "m11", "m30"]
+    assert sp.pick_related_turns(hits, hidden=["m5"], k=2) == ["m9", "m30"]
+    assert sp.pick_related_turns([[], []], hidden=[], k=3) == []
+    assert sp.render_related_turns([]) == ""
+    block = sp.render_related_turns([{"id": "m9", "fact": "Ilse: I ran a 10k", "recorded_at": ["3 May 2023"]}])
+    assert block.startswith(sp.LIST_RELATED_NOTE)
+    assert json.loads(block.split("\n", 1)[1])["result"][0]["id"] == "m9"
+
+    plain = ap.build_aggregate_drafts_row(window_id="w", stream_id="s", index=0, focus_text="SESSION", focus_header="")
+    shown = ap.build_aggregate_drafts_row(
+        window_id="w", stream_id="s", index=0, focus_text="SESSION", focus_header="", related_turns=block,
+    )
+    user_plain, user_shown = plain["prompt"][-1]["content"], shown["prompt"][-1]["content"]
+    assert block not in user_plain and block in user_shown
+    assert user_shown.index("SESSION") < user_shown.index(block) < user_shown.index(ap.REMINDER)
+    assert plain["prompt"][:-1] == shown["prompt"][:-1]

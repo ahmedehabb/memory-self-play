@@ -942,9 +942,13 @@ def aggregate_compose_demonstration_v3() -> List[dict]:
 def build_aggregate_drafts_row(
     *, window_id: str, stream_id: str, index: int, focus_text: str, focus_header: str,
     focus_window: Tuple[int, int] | None = None, episode_id: str = "", hidden_entry_ids: Sequence[str] = (),
+    related_turns: str = "",
 ) -> dict:
-    """Stage A v3 row: as ``build_aggregate_question_row`` (same user message), with the several-drafts task."""
+    """Stage A v3 row: as ``build_aggregate_question_row`` (same user message), with the several-drafts task.
+    ``related_turns`` (search_proposer.render_related_turns) is listed under the session when given."""
     user = f"{focus_header}\n{focus_text}" if focus_header else focus_text
+    if related_turns:
+        user += "\n\n" + related_turns
     if focus_window is not None:
         user += "\n\n" + FOCUS_WINDOW_NOTE.format(first=int(focus_window[0]), last=int(focus_window[1]))
     user += f"\n\n{REMINDER}"

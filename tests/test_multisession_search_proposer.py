@@ -1019,3 +1019,39 @@ def test_order_slots_list_dated_turns_of_other_sessions_and_may_cite_them():
             focus_session = task["sessions"][0]["session_id"]
             assert all(not task["search_label_map"][label].startswith(focus_session + ":") for label in shown)
     assert shown_any  # "We moved to Rome last week." is a dated turn for slots shown another session
+
+
+def test_list_drafts_are_shown_the_closest_turns_of_other_sessions():
+    # 2026-11-17 list_related_turns: the environment searches with the shown session's turns and lists the
+    # closest turns of OTHER sessions under the session, before the draft is written
+    trainer, _calls = _trainer()
+    trainer.stage4_quota = {"multi_hop": 1.0}
+    trainer.multihop_list_share = 1.0
+    trainer.multihop_list_task_version = 3
+    trainer.list_related_turns = 3
+    plain_mem = trainer._mem
+    searches = []
+
+    def mem(endpoint, payload):
+        if endpoint == "search" and "queries" in payload:
+            searches.append(payload)
+            # every turn's query returns every store id, best first
+            return {"ok": True, "store_id": "x" * 32, "revision": 1,
+                    "result": [[{"id": f"m{i}"} for i in range(1, 40)] for _ in payload["queries"]]}
+        return plain_mem(endpoint, payload)
+
+    trainer._mem = mem
+    generated, tasks = trainer._propose_terminal_questions([_episode()], {})
+    drafts = [(row, task) for row, task in zip(generated[1], tasks) if task.get("list_stage") == "draft"]
+    assert drafts and searches
+    for row, task in drafts:
+        user = row["prompt"][-1]["content"]
+        assert "closest to this session's turns" in user
+        block = json.loads(user.split("sessions then add different things to the list.\n", 1)[1].split("\n", 1)[0])
+        ids = [item["id"] for item in block["result"]]
+        assert 0 < len(ids) <= 3
+        focus_session = task["sessions"][0]["session_id"]
+        assert all(not task["search_label_map"][label].startswith(focus_session + ":") for label in ids)
+    trainer.list_related_turns = 0
+    generated, tasks = trainer._propose_terminal_questions([_episode()], {})
+    assert all("closest to this session's turns" not in row["prompt"][-1]["content"] for row in generated[1])

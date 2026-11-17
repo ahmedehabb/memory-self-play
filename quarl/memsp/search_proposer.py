@@ -720,6 +720,48 @@ def render_order_candidates(rows: Sequence[dict]) -> str:
     return ORDER_CANDIDATES_NOTE + "\n" + json.dumps({"result": list(rows)}, ensure_ascii=False)
 
 
+# 2026-11-17 list_related_turns (all_r4 step 1: 37 of 120 list slots ended with an answer from the shown session
+# alone, 31%): a list draft is written BLIND to the other sessions, so it names a kind the conversation tells once
+# ("What has Cheryl taught the neighbor's kid?"). The environment searches the raw conversation with each turn of
+# the shown session (input side, the same search the compose round runs with the draft) and lists the closest turns
+# of other sessions under the session, so the draft can name a kind those turns tell too. Nothing is chosen for the
+# model and nothing is scored with it; the compose round and the gates are unchanged.
+LIST_RELATED_NOTE = (
+    "Turns of other sessions closest to this session's turns, found for you (id, the words said, when that "
+    "session took place). Prefer a kind of thing that both this session and some of these turns tell: the other "
+    "sessions then add different things to the list."
+)
+
+
+def pick_related_turns(hit_lists: Sequence[Sequence[str]], hidden: Sequence[str], k: int) -> List[str]:
+    """Up to ``k`` store ids of other sessions: round-robin over the shown turns' ranked hit lists.
+
+    ``hit_lists[i]`` holds the ids the search returned for shown turn ``i``, best first. Each round takes every
+    turn's best id not taken yet, so the picks spread over the session's turns instead of following one turn.
+    Ids in ``hidden`` (the shown session's own turns) are skipped. Returned in store order (m1, m2, ...).
+    """
+    hidden_ids = set(str(item) for item in hidden)
+    queues = [[str(mid) for mid in hits if str(mid) not in hidden_ids] for hits in hit_lists]
+    taken: List[str] = []
+    seen: set = set()
+    while len(taken) < k and any(queues):
+        for queue in queues:
+            while queue and queue[0] in seen:
+                queue.pop(0)
+            if queue and len(taken) < k:
+                mid = queue.pop(0)
+                seen.add(mid)
+                taken.append(mid)
+    return sorted(taken, key=lambda mid: int(mid[1:]) if mid[1:].isdigit() else 0)
+
+
+def render_related_turns(rows: Sequence[dict]) -> str:
+    """The user-message block of related-turn rows (``{"id", "fact", "recorded_at"}``); '' when there are none."""
+    if not rows:
+        return ""
+    return LIST_RELATED_NOTE + "\n" + json.dumps({"result": list(rows)}, ensure_ascii=False)
+
+
 def raw_history_seed(spans: Sequence[dict]) -> Tuple[List[dict], Dict[str, str]]:
     """Memory-server entries for every raw turn, ids ``m1..mK`` in order.
 
