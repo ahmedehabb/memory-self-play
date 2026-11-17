@@ -1338,6 +1338,7 @@ python3 -m quarl.main_rl \
     memsp.multi_session.order_task_env=${MULTI_SESSION_ORDER_TASK_ENV:-false} \
     memsp.multi_session.merge_proposer_writer_generation=${MULTI_SESSION_MERGE_PROPOSER_WRITER:-true} \
     memsp.multi_session.qgen_fixes_20261117=${MULTI_SESSION_QGEN_FIXES_20261117:-false} \
+    memsp.multi_session.retention_exam_slots=${MULTI_SESSION_RETENTION_EXAM_SLOTS:-0} \
     memsp.multi_session.list_gate_v_advisory=${MULTI_SESSION_LIST_GATE_V_ADVISORY:-false} \
     memsp.multi_session.order_dated_candidates=${MULTI_SESSION_ORDER_DATED_CANDIDATES:-0} \
     memsp.multi_session.qgen_unified=${MULTI_SESSION_QGEN_UNIFIED} \

@@ -982,3 +982,40 @@ def test_trainer_applies_the_relative_time_contract():
     src = open(T.__file__).read()
     assert 'selection_stage = "unpinned_relative_time"' in src
     assert "and not relative_time" in src  # never salvaged into single-hop data
+
+
+def test_retention_window_override_gives_every_slot_its_session_and_turn_window():
+    # 2026-11-17 retention exam: slots are single-hop, shown the edited entry's session with its turn window
+    trainer, _calls = _trainer()
+    episode = {
+        **_episode(),
+        "proposer_slots_override": 8,
+        "proposer_qtype_quota_override": {"single_hop": 1.0},
+        "proposer_window_override": [[0, 1, 2], [2, 1, 1]],
+        "proposer_no_refill": True,
+    }
+    generated, tasks = trainer._propose_terminal_questions([episode], {})
+    assert len(tasks) == 8 and {task["qtype"] for task in tasks} == {"single_hop"}
+    assert [task["search_focus_session_index"] for task in tasks] == [0, 2] * 4
+    assert [task["search_focus_window"] for task in tasks] == [[1, 2], [1, 1]] * 4
+    users = [row["prompt"][-1]["content"] for row in generated[1]]
+    assert "turns c1 to c2" in users[0] and "turns c1 to c1" in users[1]
+    assert trainer._terminal_accepted_quota(episode) == 0
+
+
+def test_order_slots_list_dated_turns_of_other_sessions_and_may_cite_them():
+    trainer, _calls = _trainer()
+    trainer.stage4_quota = {"multi_hop": 1.0}
+    trainer.order_dated_candidates = 4
+    generated, tasks = trainer._propose_terminal_questions([_episode()], {})
+    shown_any = False
+    for row, task in zip(generated[1], tasks):
+        user = row["prompt"][-1]["content"]
+        shown = task.get("env_shown_m_labels") or []
+        if shown:
+            shown_any = True
+            assert "found for you" in user and all(f'"{label}"' in user for label in shown)
+            # never a turn of the session the slot is shown
+            focus_session = task["sessions"][0]["session_id"]
+            assert all(not task["search_label_map"][label].startswith(focus_session + ":") for label in shown)
+    assert shown_any  # "We moved to Rome last week." is a dated turn for slots shown another session

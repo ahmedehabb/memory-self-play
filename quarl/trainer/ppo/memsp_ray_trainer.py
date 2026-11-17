@@ -1129,6 +1129,64 @@ def drop_degenerate_solver_groups(
     return [row for row in rows if row in keep]
 
 
+def edited_source_spans(
+    initial_entries: Sequence[Mapping[str, Any]], records_by_action: Sequence[Sequence[Mapping[str, Any]]],
+) -> Counter:
+    """Source turns of the memory entries some branch DELETED or REWROTE, with how many branch-writes did so.
+
+    ``records_by_action[a][b]["entries"]`` is branch ``b``'s memory after write ``a``; its memory before is
+    the same branch's entries after write ``a - 1`` (``initial_entries`` before the first write, which every
+    branch starts from). An entry counts when its id is gone or its fact text changed.
+    """
+    touched: Counter = Counter()
+    previous: List[Sequence[Mapping[str, Any]]] = []
+    for action, records in enumerate(records_by_action):
+        current = [list(record.get("entries") or []) for record in records]
+        for branch, post in enumerate(current):
+            pre = initial_entries if action == 0 or branch >= len(previous) else previous[branch]
+            post_fact = {str(entry.get("id")): str(entry.get("fact", "")) for entry in post}
+            for entry in pre or []:
+                key = str(entry.get("id"))
+                if key not in post_fact or post_fact[key] != str(entry.get("fact", "")):
+                    for span_id in entry.get("source_span_ids") or []:
+                        touched[str(span_id)] += 1
+        previous = current
+    return touched
+
+
+def retention_windows(
+    touched: Mapping[str, int], session_ids: Sequence[str], turns_per_session: Mapping[str, int],
+    already_asked: Sequence[str], limit: int,
+) -> List[Tuple[int, int, int]]:
+    """(session index, first turn, last turn) targets for retention questions, most-edited turns first.
+
+    A turn some accepted question already cites is left out (it is tested), as is a turn of a session the
+    exam does not cover. The window is the turn and its neighbours, so the question's own words are in view.
+    """
+    position = {str(session_id): index for index, session_id in enumerate(session_ids)}
+    asked = {str(span_id) for span_id in already_asked}
+    targets: List[Tuple[int, int, int]] = []
+    seen = set()
+    for span_id, _count in sorted(touched.items(), key=lambda item: (-item[1], item[0])):
+        if span_id in asked or ":" not in span_id:
+            continue
+        session_id, _, turn_text = span_id.rpartition(":")
+        if session_id not in position or not turn_text.isdigit():
+            continue
+        n_turns = int(turns_per_session.get(session_id, 0) or 0)
+        turn = int(turn_text)
+        if not 1 <= turn <= n_turns:
+            continue
+        window = (position[session_id], max(1, turn - 1), min(n_turns, turn + 1))
+        if window in seen:
+            continue
+        seen.add(window)
+        targets.append(window)
+        if len(targets) >= int(limit):
+            break
+    return targets
+
+
 def merge_generation_requests(gen_batches: Sequence[DataProto]) -> Optional[DataProto]:
     """One generation request holding the rows of several (2026-11-17), or None when they cannot share a call.
 
@@ -3781,6 +3839,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # see search_proposer.pick_order_candidates.
         self.order_dated_candidates = int(episode_cfg.get("order_dated_candidates", 0) or 0)
         self.list_gate_v_advisory = bool(episode_cfg.get("list_gate_v_advisory", False))
+        # 2026-11-17: extra single-hop slots per exam aimed at the source turns of entries the writers deleted
+        # or rewrote (0 = off); see _add_retention_exam_questions. Cross-episode batching only.
+        self.retention_exam_slots = int(episode_cfg.get("retention_exam_slots", 0) or 0)
+        if self.retention_exam_slots < 0:
+            raise ValueError("memsp.multi_session.retention_exam_slots must be >= 0")
         if self.order_dated_candidates < 0:
             raise ValueError("memsp.multi_session.order_dated_candidates must be >= 0")
         # 2026-11-04 (ledger 425-426; qgen_pipeline_audit_20261104/README.md P1-P3): ONE question-generation path.
@@ -11428,6 +11491,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 active_states, timing_raw, batch_stats
             )
 
+        if int(getattr(self, "retention_exam_slots", 0) or 0) > 0 and active_states:
+            self._add_retention_exam_questions(active_states, timing_raw, batch_stats)
+
         # All writer actions share one behavior policy and one temperature.
         # Memory commits depend only on sampled responses, so their old-policy
         # log-probs can be captured after the causal rollout in one packed
@@ -11539,6 +11605,96 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "questions": [],
                     })
 
+
+    def _add_retention_exam_questions(
+        self, active_states: List[dict], timing_raw: Dict[str, float], batch_stats: Dict[str, float],
+    ) -> None:
+        """Ask about the turns behind the entries the writers deleted or rewrote (2026-11-17).
+
+        memsp.multi_session.retention_exam_slots. A later write is credited or charged for an old fact only
+        through a question whose evidence its edit touched, and the exam is written without knowing the
+        edits: in fresh5 29-36% of deleted and 35-51% of rewritten entries were cited by any question, so
+        most destructive edits cost nothing. After the writer chains, each exam gets up to this many extra
+        single-hop slots, each shown the session of an edited entry's source turn with that turn's window.
+        The questions pass the same gates, join the exam (every branch answers them) and are trained like
+        any other proposer slot. No refill, no new reward term: the existing question_delta credit does the rest.
+        """
+        from quarl.memsp.live_proposer import exact_turn_spans
+
+        limit = int(self.retention_exam_slots)
+        requests, owners, n_targets = [], [], []
+        for state in active_states:
+            episode = state["episode"]
+            n_actions = len(episode["sessions"])
+            plans = [plan for plan in state["exam_plans"] if plan["checkpoint"] == n_actions - 1]
+            if not plans or not state["records_by_action"]:
+                continue
+            plan = plans[0]
+            exam_episode = plan["episode"]
+            touched = edited_source_spans(episode["initial_entries"], state["records_by_action"])
+            turns = Counter(str(span["session_id"]) for span in exact_turn_spans(exam_episode["sessions"], "history"))
+            asked = [span_id for question in plan["questions"] for span_id in question.get("evidence_ids") or []]
+            targets = retention_windows(touched, exam_episode["session_ids"], turns, asked, limit)
+            if not targets:
+                continue
+            requests.append({
+                **exam_episode,
+                "window_id": f"{exam_episode['window_id']}::retention",
+                "proposer_slots_override": len(targets),
+                "proposer_qtype_quota_override": {"single_hop": 1.0},
+                "proposer_window_override": [list(target) for target in targets],
+                "proposer_no_refill": True,
+            })
+            owners.append((state, plan))
+            n_targets.append(len(targets))
+        batch_stats["memsp/batching/retention_exam_targets"] = float(sum(n_targets))
+        if not requests:
+            return
+        with marked_timer("retention_exam", timing_raw):
+            collected, _stats = self._collect_gated_terminal_exams(requests, timing_raw)
+        added = 0
+        for (state, plan), exam in zip(owners, collected):
+            episode = state["episode"]
+            n_actions = len(episode["sessions"])
+            checkpoint = plan["checkpoint"]
+            absolute_checkpoint = episode["start_session_index"] + checkpoint
+            offset = len(plan["prop_cands"])
+            seen = {
+                _question_norm(candidate.get("q")) for candidate in plan["prop_cands"]
+                if candidate.get("valid") and candidate.get("q")
+            }
+            for index, candidate in enumerate(exam["prop_cands"]):
+                candidate["retention_exam"] = True
+                key = _question_norm(candidate.get("q"))
+                if candidate.get("valid") and key and key in seen:
+                    candidate["valid"] = False
+                    candidate["reject_stage"] = "duplicate_question"
+                    candidate["quality_rejected"] = True
+                elif candidate.get("valid") and key:
+                    seen.add(key)
+                if not candidate.get("valid") or not candidate.get("eligible_for_role_training", True):
+                    continue
+                question = annotate_terminal_question({
+                    "q": candidate["q"],
+                    "a": candidate["a"],
+                    "qtype": candidate["qtype"],
+                    "kind": "terminal" if checkpoint == n_actions - 1 else "checkpoint_exam",
+                    "distance": candidate.get("distance", 0),
+                    "evidence_ids": list(candidate.get("selected_evidence_ids") or []),
+                    "source_spans": list(candidate.get("source_spans") or []),
+                    "_prop_k": offset + index,
+                    "evaluation_session_index": absolute_checkpoint,
+                }, plan["episode"]["session_ids"])
+                question["asked_on"] = str((plan["episode"]["sessions"][-1] or {}).get("timestamp", ""))
+                question["kind"] = "terminal" if checkpoint == n_actions - 1 else "checkpoint_exam"
+                question["retention_exam"] = True
+                plan["questions"].append(question)
+                added += 1
+            plan["prop_gen"] = self._concat_generated_batches([plan["prop_gen"], exam["prop_gen"]])
+            plan["prop_tasks"] = list(plan["prop_tasks"]) + list(exam["prop_tasks"])
+            plan["prop_cands"] = list(plan["prop_cands"]) + list(exam["prop_cands"])
+        batch_stats["memsp/batching/retention_exam_slots"] = float(sum(len(exam["prop_cands"]) for exam in collected))
+        batch_stats["memsp/batching/retention_exam_questions"] = float(added)
 
     def _run_cross_episode_writers(
         self, active_states: List[dict], timing_raw: Dict[str, float], batch_stats: Dict[str, float],
@@ -15463,6 +15619,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if focus_override:
                 # 2026-11-17 per-session refill: this round's slots are shown only the sessions still short
                 focus_by_slot = [focus_override[slot % len(focus_override)] for slot in range(len(schedule))]
+            # 2026-11-17 retention exam: each slot is given its session AND its turn window
+            window_override = [
+                (int(item[0]), int(item[1]), int(item[2]))
+                for item in (episode.get("proposer_window_override") or [])
+                if 0 <= int(item[0]) < len(sessions)
+            ]
+            if window_override:
+                focus_by_slot = [window_override[slot % len(window_override)][0] for slot in range(len(schedule))]
             spans_by_session: Dict[str, List[dict]] = {}
             for span in all_spans:
                 spans_by_session.setdefault(str(span["session_id"]), []).append(span)
@@ -15545,6 +15709,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     for span in spans_by_session.get(str(sessions[i]["session_id"]), [])
                 ]
                 focus_window = window_by_slot.get(slot)
+                if window_override:
+                    _session, first_turn, last_turn = window_override[slot % len(window_override)]
+                    focus_window = (first_turn, last_turn)
                 env_shown_m: List[str] = []
                 if (bool(getattr(self, "qgen_fixes_20261117", False)) and qtype == "multi_hop"
                         and not unified and slot not in list_slots):
@@ -15945,7 +16112,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
     def _terminal_accepted_quota(self, episode: dict) -> int:
         """Number of role-usable questions required from this exam."""
         rate = float(getattr(self, "terminal_valid_questions_per_session", 0.0) or 0.0)
-        if rate <= 0:
+        if rate <= 0 or episode.get("proposer_no_refill"):
             return 0
         sessions = list(episode.get("sessions") or [])
         written = max(
@@ -16033,7 +16200,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         def session_deficits(exam_index: int) -> Dict[int, int]:
             """Written session index -> accepted questions it still lacks (per-session quota only)."""
-            if not per_session or session_rate <= 0:
+            if not per_session or session_rate <= 0 or episodes[exam_index].get("proposer_no_refill"):
                 return {}
             episode = episodes[exam_index]
             n_sessions = len(list(episode.get("sessions") or []))
