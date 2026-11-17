@@ -93,7 +93,7 @@ from quarl.memsp.scoring import (
 )
 from quarl.memsp.stage2_prompts import charged_text, validate_memory_state
 from quarl.memsp.self_judge import judge_context
-from quarl.memsp.search_proposer import session_day, unpinned_relative_time
+from quarl.memsp.search_proposer import mentions_turn_label, session_day, unpinned_relative_time
 from quarl.memsp.uniqueness_gate import apply_uniqueness_verdict
 from quarl.memsp.list_item_gate import apply_list_gate_verdicts
 from quarl.memsp.judge_ungradable import (
@@ -1101,6 +1101,35 @@ def equal_weight_group_samples(groups: Sequence[Sequence[float]]) -> List[float]
         if len(group):
             out.extend(list(group) * (target // len(group)))
     return out
+
+
+def between_branch_difficulty(groups: Sequence[Sequence[float]]) -> float:
+    """How much a question separates the writer branches, in [0, 1] (m7.reward_type=between_branch).
+
+    ``groups`` holds one list of 0/1 solver successes per writer branch (memory bank) that was asked the question.
+    The value is 4 x (variance of the branch success rates), with the part of that variance expected from answer
+    sampling alone taken out: for a branch with n samples and success rate m the sampling variance of m is
+    estimated by m(1-m)/(n-1). Two of four banks answering and two not gives 1.0; every bank answering half the
+    time gives about 0.
+
+    Why (2026-11-17, control run): the pooled 4s(1-s) also pays for disagreement between answer SAMPLES on the
+    same bank, which long or loosely worded gold answers produce without any memory difference. Single-hop
+    questions with a gold of 8+ words went from 20% (step 1) to 42% (step 10) of the proposer's output while
+    validation holds 24%. Only a difference between banks tells the writer what to keep.
+    """
+    usable = [[float(x) for x in group] for group in groups if len(group) > 0]
+    count = len(usable)
+    if count < 2:
+        return 0.0
+    means = [sum(group) / len(group) for group in usable]
+    centre = sum(means) / count
+    spread = sum((mean - centre) ** 2 for mean in means) / count
+    sampling = [
+        mean * (1.0 - mean) / (len(group) - 1) if len(group) > 1 else 0.0
+        for mean, group in zip(means, usable)
+    ]
+    value = 4.0 * (spread - (count - 1) / count * sum(sampling) / count)
+    return float(min(1.0, max(0.0, value)))
 
 
 def drop_degenerate_solver_groups(
@@ -3839,6 +3868,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # see search_proposer.pick_order_candidates.
         self.order_dated_candidates = int(episode_cfg.get("order_dated_candidates", 0) or 0)
         self.list_gate_v_advisory = bool(episode_cfg.get("list_gate_v_advisory", False))
+        # 2026-11-17: reject a question that names a turn or store id (search_proposer.mentions_turn_label)
+        self.question_turn_id_contract = bool(episode_cfg.get("question_turn_id_contract", False))
         # 2026-11-17: number of other-session turns closest to the shown session listed in each list draft's
         # prompt (0 = none; list task version 3 only); see search_proposer.pick_related_turns.
         self.list_related_turns = int(episode_cfg.get("list_related_turns", 0) or 0)
@@ -18064,6 +18095,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 if search_proposer and q else ""
             )
             base["unpinned_relative_time"] = relative_time or None
+            if (search_proposer and q and not relative_time
+                    and bool(getattr(self, "question_turn_id_contract", False)) and mentions_turn_label(q)):
+                # 2026-11-17 format contract: the question names a turn id the solver never sees
+                relative_time = "turn_id"
+                base["mentions_turn_id"] = True
             selected_session_ids = {
                 str(span.get("session_id") or "")
                 for span in selected_spans
@@ -18136,6 +18172,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     selection_stage = "unsearched_citation"
                 elif q and not_about_shown:
                     selection_stage = "not_about_shown_session"
+                elif q and relative_time == "turn_id":
+                    selection_stage = "mentions_turn_id"
                 elif q and relative_time:
                     selection_stage = "unpinned_relative_time"
                 elif q and not covers_required:
@@ -19779,6 +19817,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # judge-passing branches (never-passing questions earn 0, else
                 # unstorable questions would farm maximum reward)
                 difficulty = 1.0 - s
+            elif self.qprop_reward_type == "between_branch":
+                # 2026-11-17: pay for separating the writer branches, not for answer-sample disagreement
+                cut = success_threshold if success_threshold > 0.0 else 0.5
+                difficulty = between_branch_difficulty([
+                    [1.0 if float(score) >= cut else 0.0 for score in group]
+                    for group in per_cand_groups.get(k, [])
+                ])
+                rec["between_branch_groups"] = len(per_cand_groups.get(k, []))
             else:
                 difficulty = 4.0 * s * (1.0 - s)
             # Raw difficulty, no actionability floor: a trivially-easy-but-
@@ -19922,9 +19968,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 rec["proposer_reward_reason"] = "excluded_list_draft_without_compose"
                 rec["solver_success_rate"] = None
 
-        reward_formula = (
-            "1-s" if self.qprop_reward_type == "one_minus_acc" else "4*s*(1-s)"
-        )
+        reward_formula = {
+            "one_minus_acc": "1-s", "between_branch": "4*(var of branch success - sampling var)",
+        }.get(self.qprop_reward_type, "4*s*(1-s)")
         for k, rec in enumerate(cands):
             rec["proposer_reward"] = float(vals[k])
             rec["proposer_reward_components"] = {

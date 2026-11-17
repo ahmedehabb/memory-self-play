@@ -279,3 +279,29 @@ def test_related_turns_spread_over_the_shown_turns_and_skip_the_shown_session():
     assert block not in user_plain and block in user_shown
     assert user_shown.index("SESSION") < user_shown.index(block) < user_shown.index(ap.REMINDER)
     assert plain["prompt"][:-1] == shown["prompt"][:-1]
+
+
+def test_between_branch_difficulty_pays_for_bank_differences_not_sample_noise():
+    from quarl.trainer.ppo.memsp_ray_trainer import between_branch_difficulty as d
+
+    assert d([[1, 1, 1], [1, 1, 1], [0, 0, 0], [0, 0, 0]]) == 1.0      # two banks know it, two do not
+    assert d([[1, 1, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]]) == 0.75     # one bank of four
+    assert d([[1, 1, 1]] * 4) == 0.0 and d([[0, 0, 0]] * 4) == 0.0     # no bank difference
+    # every bank answers about half the time: sample disagreement only, pooled 4s(1-s) would pay ~1.0
+    assert d([[1, 0, 1, 0], [0, 1, 0, 1], [1, 0, 0, 1], [0, 1, 1, 0]]) == 0.0
+    noisy = d([[1, 0, 1], [0, 1, 0], [1, 1, 0], [0, 0, 1]])
+    assert noisy < 0.05
+    assert d([[1, 1, 1]]) == 0.0 and d([]) == 0.0                       # one bank cannot be compared
+    assert 0.0 <= d([[1], [0], [1, 0], [1, 1, 1, 0]]) <= 1.0
+
+
+def test_turn_label_contract_matches_ids_only():
+    from quarl.memsp.search_proposer import mentions_turn_label as m
+
+    assert m("What is Angela's new project about, as described in turn c20?")
+    assert m("How do the kids' smiles affect Megan according to c10?") and m("What did m5 say?")
+    assert not m("What did Tim say about the C3PO toy?") and not m("Which vitamin c brand does Ann use?")
+    assert not m("What is the M25 like at 5 pm?") and not m("")
+    trainer = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
+    assert 'selection_stage = "mentions_turn_id"' in trainer
+    assert 'getattr(self, "question_turn_id_contract", False)' in trainer

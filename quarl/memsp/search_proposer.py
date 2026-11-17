@@ -328,6 +328,19 @@ _NAMES_A_DATE_RE = None
 ASKING_DATE_WORDS = ("currently", "right now", "these days")
 
 
+_TURN_LABEL_RE = re.compile(r"\b[cm][1-9]\d*\b")
+
+
+def mentions_turn_label(question: str) -> bool:
+    """True when a question names a turn or store id ("... as described in turn c20?").
+
+    2026-11-17 format contract (memsp.multi_session.question_turn_id_contract). The prompt already forbids it
+    (v35); nothing enforced it. Control run: 6% of single-hop questions at step 1, 20% at step 10 named a turn id,
+    87% of them were accepted, and the solver cannot answer them from memory (all-wrong 62% vs 43%).
+    """
+    return bool(_TURN_LABEL_RE.search(str(question or "")))
+
+
 def unpinned_relative_time(
     question: str, asked_on: str, cited_timestamps: Sequence[str], *, asking_date_words: bool = True,
 ) -> str:
