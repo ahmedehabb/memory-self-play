@@ -1103,6 +1103,113 @@ def equal_weight_group_samples(groups: Sequence[Sequence[float]]) -> List[float]
     return out
 
 
+def drop_degenerate_solver_groups(
+    rows: List[int], extra: Sequence[dict], score_key: str = "solver_policy_reward"
+) -> List[int]:
+    """Drop (memory, question) groups left with one row or no reward spread (2026-11-17).
+
+    The frontier filter checks a group's spread BEFORE ungradable questions and split-vote answers are
+    removed. Afterwards 300-350 rows per step sat in groups whose remaining rows all carried one reward
+    (zero advantage, KL term only) and 5-10 groups per step held ONE row, which verl's GRPO centres with
+    mean 0 / std 1: the raw reward became the advantage. Rows without a score keep their group as it is.
+    """
+    groups: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for row in rows:
+        groups[(int(extra[row]["writer_idx"]), int(extra[row]["q_idx"]))].append(row)
+    keep = set()
+    for members in groups.values():
+        scores = [extra[row].get(score_key) for row in members]
+        if any(score is None for score in scores):
+            if len(members) >= 2:
+                keep.update(members)
+            continue
+        values = [float(score) for score in scores]
+        if len(values) >= 2 and max(values) - min(values) > 1e-8:
+            keep.update(members)
+    return [row for row in rows if row in keep]
+
+
+def merge_generation_requests(gen_batches: Sequence[DataProto]) -> Optional[DataProto]:
+    """One generation request holding the rows of several (2026-11-17), or None when they cannot share a call.
+
+    Every row carries its own call's temperature and token cap in ``row_sampling`` (the rollout applies a
+    row's values over the call's: sglang_rollout._async_rollout_a_request), so rows of different roles keep
+    exactly the sampling they would have had alone. A column one request lacks is filled with None (the
+    rollout treats a missing per-row tool / writer-env / sampling entry as absent).
+    """
+    if len(gen_batches) < 2:
+        return None
+    try:
+        layouts = {
+            tuple((key, tuple(batch.batch[key].shape[1:]), str(batch.batch[key].dtype))
+                  for key in sorted(batch.batch.keys()))
+            for batch in gen_batches
+        }
+        if len(layouts) != 1 or any(batch.meta_info.get("validate", False) for batch in gen_batches):
+            return None
+        keys = sorted({key for batch in gen_batches for key in batch.non_tensor_batch})
+        parts, caps, phases = [], [], []
+        for batch in gen_batches:
+            n = len(batch.batch)
+            meta = batch.meta_info
+            temperature = float(meta.get("temperature", 0.0) or 0.0) if meta.get("do_sample", True) else 0.0
+            cap = meta.get("max_new_tokens")
+            caps.append(int(cap) if cap is not None else None)
+            phases.append(str(meta.get("phase", "unknown")))
+            existing = batch.non_tensor_batch.get("row_sampling")
+            sampling = np.empty(n, dtype=object)
+            for row in range(n):
+                current = existing[row] if existing is not None else None
+                if isinstance(current, str):
+                    current = json.loads(current) if current else {}
+                current = dict(current or {})
+                current.setdefault("temperature", temperature)
+                if cap is not None:
+                    current.setdefault("max_new_tokens", int(cap))
+                sampling[row] = json.dumps(current)
+            columns: Dict[str, np.ndarray] = {}
+            for key in keys:
+                column = np.empty(n, dtype=object)  # filled with None
+                source = batch.non_tensor_batch.get(key)
+                if source is not None:
+                    for row in range(n):
+                        value = source[row]
+                        column[row] = value.tolist() if isinstance(value, np.ndarray) else value
+                columns[key] = column
+            columns["row_sampling"] = sampling
+            parts.append(DataProto(batch=batch.batch, non_tensor_batch=columns, meta_info={}))
+        merged = DataProto.concat(parts)
+        merged.meta_info = {
+            "global_steps": gen_batches[0].meta_info.get("global_steps"),
+            "phase": "merged:" + "+".join(phases),
+            "do_sample": True,
+            "temperature": 1.0,  # every row carries its own
+            # a request without a cap keeps the rollout's own limit: no call-level cap then
+            "max_new_tokens": None if any(cap is None for cap in caps) else max(caps),
+        }
+        return merged
+    except Exception as error:  # never lose a step to the merge: fall back to separate calls
+        logger.warning("generation requests not merged (%s); dispatching them separately", error)
+        return None
+
+
+def split_generation_results(out: DataProto, sizes: Sequence[int]) -> List[DataProto]:
+    """The merged call's output cut back into its requests' rows; the call's timing goes to the first."""
+    if sum(int(size) for size in sizes) != len(out.batch):
+        raise RuntimeError(
+            f"merged generation returned {len(out.batch)} rows for requests of sizes {list(sizes)}"
+        )
+    results, start = [], 0
+    for index, size in enumerate(sizes):
+        part = out.select_idxs(list(range(start, start + int(size))))
+        part.meta_info = dict(out.meta_info) if index == 0 else {
+            key: value for key, value in out.meta_info.items() if key != "timing"
+        }
+        results.append(part)
+        start += int(size)
+    return results
+
+
 def align_trainable_rows_to_world_size(
     rows: List[int], group_keys: Sequence[Any], world_size: int
 ) -> List[int]:
@@ -3216,6 +3323,15 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.terminal_proposer_refill_max_slots = int(
             episode_cfg.get("proposer_refill_max_slots", 64) or 0
         )
+        # 2026-11-17 (writer coverage audit): the accepted-question quota was one total per exam
+        # (ceil(rate x written sessions)), so a refill could meet it while a written session kept 2
+        # questions (fresh5: 5-7 accepted per written session, minimum 2; one question carried ~50% of a
+        # write's credit). true: the quota is per WRITTEN session -- every session the writer wrote needs
+        # ceil(rate) accepted questions whose slot showed that session -- and refill slots are shown only
+        # the sessions still short, most-short first.
+        self.terminal_refill_per_session = bool(
+            episode_cfg.get("proposer_refill_per_session", False)
+        )
         if any(value < 0 for value in (
             self.terminal_valid_questions_per_session,
             self.terminal_valid_questions_min,
@@ -3645,6 +3761,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # with its two events; the environment writes the question with a fair-coin option order and gate V checks
         # both option orders (search_proposer.order_env_messages / render_order_question).
         self.order_task_env = bool(episode_cfg.get("order_task_env", False))
+        # 2026-11-17 (efficiency): the solver's old log-probs were computed for every generated answer
+        # (fresh5 step 5: 9,138 rows, 675 s) although 14-31% reach the solver update. true: computed once
+        # for the selected rows, after selection and before any role's update (same policy, same values).
+        self.solver_logprob_selected_only = bool(mcfg.get("solver_logprob_selected_only", True))
+        # 2026-11-17 (efficiency): proposer pipeline and writer chain share engine calls (see
+        # _prepare_cross_episode_collection). Cross-episode batching only.
+        self.merge_proposer_writer_generation = bool(
+            episode_cfg.get("merge_proposer_writer_generation", True)
+        )
+        self._merge_local = threading.local()
+        # 2026-11-17 question-generation fixes (see search_proposer.apply_qgen_fixes_20261117): the order task
+        # says a search is real and required, single-hop never copies relative time words, list drafts ask for
+        # recurring kinds; temporal slots of one (exam, session) each get their own turn window (they shared one
+        # prompt: 98-138 of 344 temporal slots per step ended as exact duplicates, single-hop with windows 15 of
+        # 576); order slots get no window note (107 of 120 order responses followed it instead of searching).
+        self.qgen_fixes_20261117 = bool(episode_cfg.get("qgen_fixes_20261117", False))
         # 2026-11-04 (ledger 425-426; qgen_pipeline_audit_20261104/README.md P1-P3): ONE question-generation path.
         # Every slot drafts from its shown session, the environment searches the raw conversation with the drafts and a
         # second call writes the question of the slot's kind seeing the shown session and the found turns
@@ -3857,6 +3989,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         from quarl.memsp import search_proposer as _search_proposer
         if self.single_hop_task not in _search_proposer.SINGLE_HOP_TASKS:
             raise ValueError("memsp.single_hop_task must be 'scope' or 'fact'")
+        if bool(getattr(self, "qgen_fixes_20261117", False)):
+            _search_proposer.apply_qgen_fixes_20261117()
         _search_proposer.QTYPE_TASK["single_hop"] = (
             _search_proposer.SINGLE_HOP_TASKS[self.single_hop_task]
         )
@@ -3986,6 +4120,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ]
         self.validation_train_monitor_streams = [str(sid) for sid in monitor_streams]
         self.prefix_refresh_max_age = int(refresh_cfg.get("max_age_steps", 5))
+        # 2026-11-17 (efficiency): with max_age_steps == test_freq the refresh fired at the START of every
+        # validation step and the validation ran at its END, one update apart, so the shared writer pass
+        # (_training_pass_sessions_due_next) never applied after step 0: every 5 steps paid one writer pass
+        # for the prefixes (990-1766 s on u66) and another for validation. true: an age-due refresh at the
+        # start of a step that validates is deferred one step; the validation's widened pass then writes the
+        # training prefixes too (same weights) and the next step installs them. Prefixes are one step older
+        # during that single step.
+        self.prefix_refresh_defer_to_validation = bool(refresh_cfg.get("defer_to_validation", True))
         self.prefix_refresh_kl_threshold = float(refresh_cfg.get("kl_threshold", 0.02))
         # 2026-09-02: was a single `n_candidates` used identically for both
         # bootstrap (no incumbent cache exists yet for any stream) and every
@@ -4250,6 +4392,23 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # (qgen_bench_v8/attribute_roles.py, ms11 b) 14 of 16 all-wrong
             # questions were writer or solver failures, 2 wrong golds.
             self.qprop_all_wrong_neutral = bool(m7.get("all_wrong_neutral", True))
+            # 2026-11-17 (starvation audit): with reward 4s(1-s) alone, an invalid question, a valid
+            # question every solver sample answers (s=1) and a multi-hop slot salvaged as single-hop
+            # all earn 0, and a valid question every sample fails is excluded. Validity itself was
+            # never rewarded: multi-hop (valid 5-12% of slots, 7-14 positive slots of ~200 per step,
+            # ~7% of the proposer's advantage mass) stayed flat for 49 steps (u66). With
+            # validity_reward v > 0 a gate-accepted question earns v + (1 - v) * difficulty; an
+            # accepted question without a usable downstream score (all-wrong, no slot, unsupported)
+            # earns v and stays trainable; a salvaged multi-hop slot earns
+            # v * salvage_validity_fraction. Invalid rows keep invalid_penalty. 0 = previous reward.
+            self.qprop_validity_reward = float(m7.get("validity_reward", 0.0) or 0.0)
+            if not 0.0 <= self.qprop_validity_reward < 1.0:
+                raise ValueError("memsp.m7.validity_reward must be in [0, 1)")
+            self.qprop_salvage_validity_fraction = float(
+                m7.get("salvage_validity_fraction", 0.5)
+            )
+            if not 0.0 <= self.qprop_salvage_validity_fraction <= 1.0:
+                raise ValueError("memsp.m7.salvage_validity_fraction must be in [0, 1]")
             # 2026-09-08: search-plan credit removed along with the 2-phase
             # multi-hop generation it existed to compensate -- multi-hop is
             # now one trajectory (search + question, live tool calls) that
@@ -4373,6 +4532,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # 2026-10-10: ``batch_std`` = group-mean centering then one batch std, never
             # re-centered (ssp_ray_trainer); ``estimator`` = the estimator's own whitening.
             self.qprop_adv_norm = str(m7.get("adv_norm", "batch_std"))
+            self.qprop_adv_per_type_std = bool(m7.get("adv_per_type_std", False))
             if self.qprop_adv_norm not in ("estimator", "batch_std"):
                 raise ValueError("memsp.m7.adv_norm must be estimator or batch_std")
             if (float(getattr(self, "multihop_list_share", 0.0) or 0.0) > 0
@@ -5165,7 +5325,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             expected_store_id = None
             expected_revision = None
         url = f"{self.memory_server_url}/{endpoint}"
-        r = requests.get(url, timeout=self.memory_server_timeout_s) if endpoint == "status" else requests.post(
+        from quarl.utils.http_pool import pooled_session
+        http = pooled_session()  # 2026-11-17: keep-alive; requests.post opened a connection per call
+        r = http.get(url, timeout=self.memory_server_timeout_s) if endpoint == "status" else http.post(
             url, json=payload, timeout=self.memory_server_timeout_s
         )
         r.raise_for_status()
@@ -9730,7 +9892,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         if not adaptive:
             with marked_timer("solver_generation", timing_raw):
                 solver_gen = self._generate_solver_trajectories(solver_batch, timing_raw)
-            if not self.inference_only:
+            if not self.inference_only and not getattr(self, "solver_logprob_selected_only", False):
                 with marked_timer("solver_old_logprob", timing_raw):
                     solver_gen = self._capture_role_log_prob(
                         solver_gen, "solver", temperature=solver_temperature,
@@ -9814,7 +9976,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             all_judged = list(first_judged) + list(second_judged)
             judged = [all_judged[row] for row in order]
             failures = int(first_failures) + int(second_failures)
-        if not self.inference_only:
+        if not self.inference_only and not getattr(self, "solver_logprob_selected_only", False):
             with marked_timer("solver_old_logprob", timing_raw):
                 solver_gen = self._capture_solver_log_prob_aligned(solver_gen)
         return solver_gen, (judged, failures), counts
@@ -11199,6 +11361,89 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 )
             )
 
+        # 2026-11-17 (efficiency, memsp.multi_session.merge_proposer_writer_generation): the question pipeline
+        # and the writer chain do not read each other's output, and every generation call waits for its
+        # slowest row. Merged: each runs in its own thread and calls pending at the same time go out as ONE
+        # engine call (quarl/memsp/generation_merge.py). The writer then runs for every planned episode; an
+        # episode whose exam ends without an accepted question (rare) has its writes discarded afterwards,
+        # exactly the state the sequential order leaves it in.
+        candidate_states = [state for state in states if state["episode"] is not None]
+        merge = bool(getattr(self, "merge_proposer_writer_generation", False)) and bool(
+            flat_exam_specs
+        ) and bool(candidate_states)
+        if merge:
+            from quarl.memsp.generation_merge import GenerationMerger, run_merged
+            merger = GenerationMerger(self._merged_engine_generate, pipelines=2)
+
+            def in_merger(fn, *args):
+                def call():
+                    self._merge_local.merger = merger
+                    try:
+                        return fn(*args)
+                    finally:
+                        self._merge_local.merger = None
+                return call
+
+            _unused, (writer_depth_batches, writer_global_slices) = run_merged(merger, [
+                in_merger(self._collect_cross_episode_exams, flat_exam_specs, timing_raw, batch_stats),
+                in_merger(self._run_cross_episode_writers, candidate_states, timing_raw, batch_stats),
+            ])
+            batch_stats["memsp/batching/merged_generation_calls"] = float(merger.merged_calls)
+            batch_stats["memsp/batching/merged_phase_engine_calls"] = float(merger.calls)
+            batch_stats["memsp/batching/merged_phase_requests"] = float(merger.requests)
+            active_states = [state for state in candidate_states if state["exam_plans"]]
+            dropped = [state for state in candidate_states if not state["exam_plans"]]
+            if dropped:
+                dropped_ids = {id(state) for state in dropped}
+                writer_global_slices = [
+                    item for item in writer_global_slices if id(item[0]) not in dropped_ids
+                ]
+                for state in dropped:
+                    for action_records in state["records_by_action"]:
+                        for record in action_records:
+                            try:
+                                self._mem("reset", {"episode_id": record["episode_id"]})
+                            except Exception:
+                                pass
+                    state["writer_batches"] = []
+                    state["records_by_action"] = []
+                    state["branch_entries"] = [copy.deepcopy(state["episode"]["initial_entries"])]
+            batch_stats["memsp/batching/writer_episodes_discarded"] = float(len(dropped))
+        else:
+            self._collect_cross_episode_exams(flat_exam_specs, timing_raw, batch_stats)
+            active_states = [
+                state for state in states
+                if state["episode"] is not None and state["exam_plans"]
+            ]
+            writer_depth_batches, writer_global_slices = self._run_cross_episode_writers(
+                active_states, timing_raw, batch_stats
+            )
+
+        # All writer actions share one behavior policy and one temperature.
+        # Memory commits depend only on sampled responses, so their old-policy
+        # log-probs can be captured after the causal rollout in one packed
+        # forward pass without changing a single environment transition.
+        if writer_depth_batches and not self.inference_only:
+            all_writer_actions = self._concat_generated_batches(
+                writer_depth_batches
+            )
+            all_writer_actions = self._capture_role_log_prob(
+                all_writer_actions,
+                "writer",
+                temperature=self.writer_temperature,
+            )
+            batch_stats["memsp/batching/writer_old_logprob_calls"] = 1.0
+            for state, action_index, start, stop in writer_global_slices:
+                state["writer_batches"][action_index] = (
+                    all_writer_actions.select_idxs(list(range(start, stop)))
+                )
+        self._prepare_cross_episode_exams(active_states, timing_raw)
+        return states
+
+    def _collect_cross_episode_exams(
+        self, flat_exam_specs: List[Tuple[dict, dict]], timing_raw: Dict[str, float], batch_stats: Dict[str, float],
+    ) -> None:
+        """Question pipeline of one step: propose, compose and gate every exam; fill each state's exam plans."""
         if flat_exam_specs:
             batch_stats["memsp/batching/exams"] = float(len(flat_exam_specs))
             collected_exams, collection_stats = self._collect_gated_terminal_exams(
@@ -11285,10 +11530,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         "questions": [],
                     })
 
-        active_states = [
-            state for state in states
-            if state["episode"] is not None and state["exam_plans"]
-        ]
+
+    def _run_cross_episode_writers(
+        self, active_states: List[dict], timing_raw: Dict[str, float], batch_stats: Dict[str, float],
+    ) -> Tuple[List[DataProto], List[Tuple[dict, int, int, int]]]:
+        """Writer chains of ``active_states`` in depth-wise lockstep; returns (depth batches, global slices)."""
         max_actions = max(
             (len(state["episode"]["sessions"]) for state in active_states),
             default=0,
@@ -11400,26 +11646,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 ]
             writer_global_offset += expected_outputs
 
-        # All writer actions share one behavior policy and one temperature.
-        # Memory commits depend only on sampled responses, so their old-policy
-        # log-probs can be captured after the causal rollout in one packed
-        # forward pass without changing a single environment transition.
-        if writer_depth_batches and not self.inference_only:
-            all_writer_actions = self._concat_generated_batches(
-                writer_depth_batches
-            )
-            all_writer_actions = self._capture_role_log_prob(
-                all_writer_actions,
-                "writer",
-                temperature=self.writer_temperature,
-            )
-            batch_stats["memsp/batching/writer_old_logprob_calls"] = 1.0
-            for state, action_index, start, stop in writer_global_slices:
-                state["writer_batches"][action_index] = (
-                    all_writer_actions.select_idxs(list(range(start, stop)))
-                )
-        self._prepare_cross_episode_exams(active_states, timing_raw)
-        return states
+        return writer_depth_batches, writer_global_slices
 
     def _prepare_cross_episode_exams(
         self, states: Sequence[dict], timing_raw: Dict[str, float]
@@ -12219,6 +12446,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     and getattr(self, "self_judge_ungradable_rule", "any") == "majority"):
                 # a split answer of a gradable question takes no update either (ledger 433)
                 passing = drop_split_answer_rows(passing, solver_gen.non_tensor_batch["extra_info"])
+            if getattr(self, "solver_branch_filter", "none") == "frontier":
+                passing = drop_degenerate_solver_groups(
+                    passing, solver_gen.non_tensor_batch["extra_info"],
+                    "solver_judge_verdict" if bool(getattr(self, "answer_reward_judge_gated_f1", False))
+                    else "solver_policy_reward",
+                )
             # world-size alignment drops whole trailing groups (sizes vary
             # under adaptive exam sampling)
             passing = align_trainable_rows_to_world_size(
@@ -12889,6 +13122,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if role_batch is not None
         })
 
+        if (not self.inference_only and getattr(self, "solver_logprob_selected_only", False)
+                and combined_roles.get("solver") is not None
+                and "old_log_probs" not in combined_roles["solver"].batch.keys()):
+            # 2026-11-17 memsp.solver_logprob_selected_only: old log-probs for the rows that reach the
+            # solver update only (14-31% of the generated answers), still before ANY role's update.
+            with marked_timer("solver_old_logprob", timing_raw):
+                combined_roles["solver"] = self._capture_solver_log_prob_aligned(combined_roles["solver"])
+            metrics["memsp/solver_old_logprob_rows"] = float(len(combined_roles["solver"].batch))
         if not self.inference_only:
             update_order = role_update_order_for_step(
                 self.role_update_order, self.global_steps,
@@ -13063,7 +13304,17 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         )
                     metrics["memsp/prefix_refresh/prefetch_mismatch"] = float(mismatch)
                 cache_age = self.global_steps - self._prefix_refresh_step
-                if self.prefix_refresh_enabled and (
+                defer_refresh = bool(
+                    getattr(self, "prefix_refresh_defer_to_validation", False)
+                    and not self._prefix_refresh_requested
+                    and cache_age == self.prefix_refresh_max_age  # deferred once, never twice
+                    and int(getattr(self, "prefix_refresh_challenger_attempts", 1)) == 1
+                    and int(self.global_steps) < int(self.total_training_steps)
+                    and self._in_loop_validation_due(False)
+                    and self._online_prefixes
+                )
+                metrics["memsp/prefix_refresh/deferred_to_validation"] = float(defer_refresh)
+                if self.prefix_refresh_enabled and not defer_refresh and (
                     self._prefix_refresh_requested or cache_age >= self.prefix_refresh_max_age
                 ):
                     with marked_timer("prefix_refresh", timing_raw):
@@ -14703,6 +14954,34 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
     # ------------------------------------------------------------- writer gen
 
+    def _engine_generate(self, gen_batch: DataProto) -> DataProto:
+        """One generation call on the rollout engine."""
+        if not self.async_rollout_mode:
+            return self.actor_rollout_wg.generate_sequences(gen_batch)
+        return self.async_rollout_manager.generate_sequences(gen_batch)
+
+    def _merged_engine_generate(self, gen_batches: List[DataProto]) -> List[DataProto]:
+        """Generate several pipelines' pending requests as one engine call (generation_merge.GenerationMerger).
+
+        Requests that cannot share a call (different tensor layouts, a validation call) go out one after
+        another, as before.
+        """
+        if len(gen_batches) == 1:
+            return [self._engine_generate(gen_batches[0])]
+        merged = merge_generation_requests(gen_batches)
+        if merged is None:
+            return [self._engine_generate(gen_batch) for gen_batch in gen_batches]
+        from quarl.memsp.runtime_metrics import trainer_phase_progress
+        # the worker group dispatches equal chunks over its data-parallel mesh
+        divisor = (
+            self.actor_rollout_wg.world_size if not self.async_rollout_mode
+            else self.config.actor_rollout_ref.rollout.agent.num_workers
+        )
+        padded, pad_size = pad_dataproto_to_divisor(merged, int(divisor))
+        with trainer_phase_progress(self, "generation", merged.meta_info["phase"], len(merged.batch)):
+            out = unpad_dataproto(self._engine_generate(padded), pad_size=pad_size)
+        return split_generation_results(out, [len(gen_batch.batch) for gen_batch in gen_batches])
+
     def _generate_role_trajectories(
         self, batch: DataProto, timing_raw: Dict, phase: str, n: int, temperature: float
     ) -> DataProto:
@@ -14760,10 +15039,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
 
         from quarl.memsp.runtime_metrics import trainer_phase_progress
         with trainer_phase_progress(self, "generation", phase, len(gen_batch.batch)):
-            if not self.async_rollout_mode:
-                gen_out = self.actor_rollout_wg.generate_sequences(gen_batch)
-            else:
-                gen_out = self.async_rollout_manager.generate_sequences(gen_batch)
+            merger = getattr(getattr(self, "_merge_local", None), "merger", None)
+            gen_out = merger.submit(gen_batch) if merger is not None else self._engine_generate(gen_batch)
         timing_raw.update(gen_out.meta_info.get("timing", {}))
         gen_out.meta_info.pop("timing", None)
 
@@ -15168,6 +15445,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     "search_focus_session", base_seed=self.data_seed,
                 )),
             )
+            focus_override = [
+                int(index) for index in (episode.get("proposer_focus_override") or [])
+                if 0 <= int(index) < len(sessions)
+            ]
+            if focus_override:
+                # 2026-11-17 per-session refill: this round's slots are shown only the sessions still short
+                focus_by_slot = [focus_override[slot % len(focus_override)] for slot in range(len(schedule))]
             spans_by_session: Dict[str, List[dict]] = {}
             for span in all_spans:
                 spans_by_session.setdefault(str(span["session_id"]), []).append(span)
@@ -15184,7 +15468,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # (single-hop, windowed: 2.7%). The window note lets the slot use any other turn when its stretch holds
             # nothing of its kind, and the draft -> search -> compose path no longer depends on the window's turns.
             for slot, qtype in enumerate(schedule):
-                if QTYPE_SHOWN.get(qtype) == "one" and (qtype != "temporal" or unified):
+                temporal_windows = unified or bool(getattr(self, "qgen_fixes_20261117", False))
+                if QTYPE_SHOWN.get(qtype) == "one" and (qtype != "temporal" or temporal_windows):
                     repeat_groups[(qtype, int(focus_by_slot[slot]))].append(slot)
             for (qtype, focus), group in sorted(repeat_groups.items()):
                 if len(group) < 2:
@@ -15249,6 +15534,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     for span in spans_by_session.get(str(sessions[i]["session_id"]), [])
                 ]
                 focus_window = window_by_slot.get(slot)
+                if (bool(getattr(self, "qgen_fixes_20261117", False)) and qtype == "multi_hop"
+                        and not unified and slot not in list_slots):
+                    focus_window = None  # an order slot needs another session, not a stretch of this one
                 focus_hidden = [
                     m_by_span[str(span["span_id"])] for span in focus_spans
                     if str(span["span_id"]) in m_by_span
@@ -15711,6 +15999,29 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         )
         list_draft_rows = list_compose_rows = 0
 
+        per_session = bool(getattr(self, "terminal_refill_per_session", False))
+        session_rate = int(math.ceil(float(
+            getattr(self, "terminal_valid_questions_per_session", 0.0) or 0.0
+        )))
+
+        def session_deficits(exam_index: int) -> Dict[int, int]:
+            """Written session index -> accepted questions it still lacks (per-session quota only)."""
+            if not per_session or session_rate <= 0:
+                return {}
+            episode = episodes[exam_index]
+            n_sessions = len(list(episode.get("sessions") or []))
+            start = max(0, min(int(episode.get("writer_start_session_index", 0) or 0), n_sessions - 1))
+            have: Counter = Counter()
+            for task, cand in zip(collected[exam_index]["tasks"], collected[exam_index]["cands"]):
+                focus = task.get("search_focus_session_index")
+                if (focus is not None and bool(cand.get("valid"))
+                        and bool(cand.get("eligible_for_role_training", True))):
+                    have[int(focus)] += 1
+            return {
+                index: session_rate - have[index]
+                for index in range(start, n_sessions) if have[index] < session_rate
+            }
+
         def status(exam_index: int) -> Tuple[int, Dict[str, int], bool]:
             counts = accepted_question_counts(collected[exam_index]["cands"])
             total = sum(counts.values())
@@ -15718,6 +16029,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 counts[qtype] >= target
                 for qtype, target in qtype_targets[exam_index].items()
             )
+            if per_session:
+                return total, dict(counts), (not session_deficits(exam_index)) and type_ok
             return total, dict(counts), (
                 (targets[exam_index] <= 0 or total >= targets[exam_index]) and type_ok
             )
@@ -15823,6 +16136,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         qtype: deficit for qtype, deficit in type_deficits.items()
                         if deficit > 0
                     }
+                    short = session_deficits(exam_index)
+                    if per_session:
+                        total_deficit = sum(short.values())
                     deficit = max(total_deficit, sum(type_deficits.values()))
                     remaining = max_extra - extra_attempts[exam_index]
                     if deficit <= 0 or remaining < 8:
@@ -15833,6 +16149,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     if slots < 8:
                         continue
                     request["proposer_slots_override"] = slots
+                    if short:
+                        # most-short sessions first, each repeated by its deficit; the slot walk cycles it
+                        request["proposer_focus_override"] = [
+                            index
+                            for index, lack in sorted(short.items(), key=lambda item: (-item[1], item[0]))
+                            for _ in range(lack)
+                        ]
                     if type_deficits:
                         request["proposer_qtype_quota_override"] = type_deficits
                     extra_attempts[exam_index] += slots
@@ -18822,6 +19145,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             return not missing
 
         vals = torch.zeros(n, dtype=torch.float32)
+        validity_reward = float(getattr(self, "qprop_validity_reward", 0.0) or 0.0)
+        validity_only: List[int] = []
         s_used, scored_vals, unused_valid, gap_used = [], [], [], []
         downstream_scored = []
         excluded_unverified, excluded_shadow_review = [], []
@@ -19048,6 +19373,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # proposer missed its task, so its sample earns the invalid
                 # value (never more than a real multi-hop question would).
                 vals[k] = self.qprop_invalid_penalty
+                if validity_reward > 0.0:
+                    # a real, gate-accepted question of the wrong kind: part of the validity
+                    # value, always below a question of the requested kind
+                    vals[k] = validity_reward * float(
+                        getattr(self, "qprop_salvage_validity_fraction", 0.5)
+                    )
                 rec["proposer_trainable"] = True
                 rec["proposer_reward_reason"] = "salvaged_as_single_hop_no_credit"
                 scores = per_cand.get(k, [])
@@ -19122,6 +19453,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # No empirical downstream solver score exists, and no gap
                 # credit applies. Exclude rather than switching to a
                 # different oracle-evidence task.
+                if validity_reward > 0.0:
+                    vals[k] = validity_reward
+                    rec["proposer_trainable"] = True
+                    rec["proposer_reward_reason"] = "valid_unscored_validity_only"
+                    rec["solver_success_rate"] = None
+                    validity_only.append(k)
+                    continue
                 unused_valid.append(k)
                 rec["proposer_trainable"] = False
                 rec["solver_success_rate"] = None
@@ -19167,6 +19505,14 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             if s <= 0.0 and getattr(self, "qprop_all_wrong_neutral", True):
                 # every downstream sample failed: mostly the writer or the solver,
                 # not the proposer (see qprop_all_wrong_neutral)
+                if validity_reward > 0.0:
+                    # still no difficulty claim (the failure is mostly the writer's or the
+                    # solver's), but the question passed every gate: it keeps the validity value
+                    vals[k] = validity_reward
+                    rec["proposer_trainable"] = True
+                    rec["proposer_reward_reason"] = "valid_all_wrong_validity_only"
+                    validity_only.append(k)
+                    continue
                 rec["proposer_trainable"] = False
                 rec["proposer_reward_reason"] = "excluded_all_wrong_downstream"
                 excluded_all_wrong.append(k)
@@ -19185,7 +19531,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # solver's boundary, so they shouldn't be pulled apart by an
             # arbitrary bonus.
             scored_vals.append(difficulty)
-            vals[k] = difficulty
+            vals[k] = validity_reward + (1.0 - validity_reward) * difficulty
             rec["proposer_trainable"] = True
             rec["proposer_reward_reason"] = "solver_difficulty"
             if getattr(self, "qprop_writer_gap_credit_enable", False):
@@ -19197,7 +19543,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     # valid writer alternative missed a question this
                     # candidate's OWN best branch did support.
                     lam = self.qprop_writer_gap_lambda
-                    vals[k] = difficulty + lam * (1.0 - z) * (1.0 - difficulty)
+                    vals[k] = validity_reward + (1.0 - validity_reward) * (
+                        difficulty + lam * (1.0 - z) * (1.0 - difficulty)
+                    )
                     rec["writer_gap_credit"] = True
                     rec["writer_support_fraction"] = z
                     rec["proposer_reward_reason"] = "solver_difficulty_writer_gap_adjusted"
@@ -19346,6 +19694,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "solver_success_rate_source": rec.get("solver_success_rate_source"),
                 "shadow_review_reasons": rec.get("shadow_review_reasons", []),
                 "invalid_penalty": float(self.qprop_invalid_penalty),
+                "validity_reward": validity_reward,
                 "coverage_gap_enabled": bool(self.qprop_coverage_gap_enable),
                 "coverage_gap_reward": float(self.qprop_coverage_gap_reward),
                 "writer_gap_credit_enabled": bool(
@@ -19452,6 +19801,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             ),
             "qprop/shadow_review_excluded_count": len(excluded_shadow_review),
             "qprop/all_wrong_excluded_count": len(excluded_all_wrong),
+            "qprop/validity_reward": validity_reward,
+            "qprop/validity_only_count": len(validity_only),
             "qprop/curriculum_allocation_excluded_count": len(
                 excluded_curriculum
             ),

@@ -256,6 +256,11 @@ memsp:
     # 2026-10-31 (ledger 344): order multi-hop slots return {earlier, later, evidence_ids}; the environment renders
     # "Which came first, X or Y?" with a fair-coin option order, gate V verifies both orders. Single-axis arm only.
     order_task_env: false
+    merge_proposer_writer_generation: true  # 2026-11-17 (efficiency): the question pipeline and the writer chain run in two threads and share engine calls
+    # 2026-11-17: proposer prompt/slot fixes from the fresh5 question-generation audit (order task must really
+    # search, no relative time words in single-hop questions, recurring kinds for list drafts, turn windows for
+    # temporal slots, no window note on order slots).
+    qgen_fixes_20261117: false
     # 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3): one
     # question-generation path. true: every slot drafts up to three questions of its kind from the shown session, the
     # environment searches the raw conversation (shown session hidden) with each draft, and a second proposer call
@@ -289,6 +294,7 @@ memsp:
     valid_questions_max: 0       # 0 = no separate cap
     valid_questions_min_per_type: 0
     proposer_max_refill_rounds: 0
+    proposer_refill_per_session: false  # 2026-11-17: quota = ceil(valid_questions_per_written_session) accepted questions for EVERY written session; refill slots show only the sessions still short
     proposer_refill_oversample: 2.0
     proposer_refill_max_slots: 64  # maximum ADDITIONAL attempts per exam
   memory_budget_tokens: 512       # B; sweep {256, 512, 1024}
@@ -378,6 +384,7 @@ memsp:
   writer_adv_estimator: grpo
   # Writer advantage scale: batch_std (one std over the writer batch), group_std
   # (GRPO per-group std; amplified near-tied suffix groups ~30x), or none.
+  solver_logprob_selected_only: true  # default on (user 2026-11-17: efficiency changes are defaults). 2026-11-17: solver old log-probs only for the rows that reach its update (after selection, before any update)
   writer_adv_norm: batch_std
   # 2026-10-13: bound on every writer advantage after scaling (0 disables);
   # batch_std takes its std from the 1st/99th-percentile winsorized batch. On
@@ -617,6 +624,7 @@ memsp:
     # writer_max_new_tokens as trainable/inference writer generations. Only
     # independent candidate count differs for bootstrap reliability.
     max_age_steps: 5              # hard bound; never rely on KL alone
+    defer_to_validation: true     # default on (user 2026-11-17). 2026-11-17: an age-due refresh at the start of a validating step waits one step and reuses the validation's writer pass
     kl_threshold: 0.02            # refresh earlier when any role drifts this far
     # 2026-09-02: replaced a single `n_candidates` (best-of-N by final token
     # count, used identically for both bootstrap and every later refresh)
@@ -799,6 +807,9 @@ memsp:
     reject_closeness_scale: 0.0   # bounded reward for near-miss gate-A/B rejects
     coverage_gap_reward: 0.5      # maximum reward when the ablation is enabled and no writer
                                   # memory supports an otherwise valid, slotted question
+    validity_reward: 0.0     # 2026-11-17: v > 0 pays a gate-accepted question v + (1-v)*difficulty; accepted questions without a usable downstream score earn v (trainable); 0 = difficulty only
+    salvage_validity_fraction: 0.5  # share of validity_reward for a multi-hop slot kept as single-hop data
+    adv_per_type_std: false  # 2026-11-17: scale proposer advantages by one std per question kind instead of one batch std
     all_wrong_neutral: true  # 2026-10-10: a gate-accepted question every downstream solver sample fails gets no proposer gradient (14/16 such were writer/solver failures)
     writer_gap_credit_enable: false  # 2026-09-04: additive bounded writer-gap
                                   # credit (R = d + lambda*(1-z)*(1-d)), an

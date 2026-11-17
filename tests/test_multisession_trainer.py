@@ -657,8 +657,13 @@ def test_episode_batch_cycles_horizons_and_updates_only_after_all_collection():
     assert not any("/episode_" in key for key in metrics)
 
 
-def test_cross_episode_collection_batches_writer_depths_and_preserves_memory_chains():
+@pytest.mark.parametrize("merged", [False, True])
+def test_cross_episode_collection_batches_writer_depths_and_preserves_memory_chains(merged):
     trainer = object.__new__(MemSPRayTrainer)
+    # 2026-11-17: merged = the question pipeline and the writer chain run in two threads over one
+    # generation merger; states, call shapes and memory chains must be exactly the sequential ones.
+    trainer.merge_proposer_writer_generation = merged
+    trainer._merge_local = __import__("threading").local()
     trainer.global_steps = 3
     trainer.data_seed = 11
     trainer.multisession_intermediate_exams = 0

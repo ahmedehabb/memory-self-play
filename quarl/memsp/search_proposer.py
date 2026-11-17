@@ -1386,6 +1386,57 @@ _ORDER_DEMO_JSON = (
 )
 
 
+# 2026-11-17 (question-generation audit, fresh5 steps 1-5; memsp.multi_session.qgen_fixes_20261117).
+# Order task: 288 of 600 order slots never searched (214 said they would, 153 said the other sessions "aren't
+# provided", 81 simulated a result, 42 cited an invented m-id) and no such slot was ever accepted; searched slots
+# converted at 43%. The sentence below read as permission not to search. Single-hop: 52-59 of 576 slots per step
+# copied a turn's "last week"/"recently" into the question and were dropped by unpinned_relative_time. List stage
+# A: 86 of 108 slots drafted one question of a one-off kind, so 48 of 108 compose calls had nothing to add.
+_ORDER_NO_SEARCH_SENTENCE = (
+    "Events that are all told in the shown session do not need another session, so search for an event of another "
+    "session."
+)
+_ORDER_SEARCH_IS_REAL = (
+    "You cannot know what the other sessions tell without searching: writing the search ends your turn and a real "
+    "result comes back, so search before you choose the other event and never imagine a result or an m-id. Two "
+    "events that are both told in the shown session are not accepted, and neither is an m-id that no real result "
+    "returned."
+)
+_SINGLE_HOP_TIME_WORDS = (
+    " Never copy a relative time word of a turn ('last week', 'recently', 'yesterday', 'this weekend') into the "
+    "question: say the month and year of the session instead (\"in March 2023\"), or leave the time out when the "
+    "question has one answer without it."
+)
+_LIST_ONE_OFF_SENTENCE = "Ask fewer questions when the session tells fewer such kinds; if it tells none, end with "
+_LIST_RECURRING_KIND = (
+    "Choose kinds a person has several of over a long conversation (places visited, things made or bought, events "
+    "attended, people met, activities taken up), never a one-off thing with a single possible answer ('What cafe "
+    "has Nia visited that has a piano?'). Ask three when the session tells three such kinds and fewer when it tells "
+    "fewer; if it tells none, end with "
+)
+QGEN_FIXES_20261117 = False
+
+
+def apply_qgen_fixes_20261117() -> None:
+    """Switch the proposer task lines to the 2026-11-17 wording (idempotent; the trainer calls it once)."""
+    global ORDER_ENV_TASK, QGEN_FIXES_20261117
+    from quarl.memsp import aggregate_proposer
+    if QGEN_FIXES_20261117:
+        return
+    for holder, key in ((QTYPE_TASK, "multi_hop"),):
+        assert holder[key].count(_ORDER_NO_SEARCH_SENTENCE) == 1
+        holder[key] = holder[key].replace(_ORDER_NO_SEARCH_SENTENCE, _ORDER_SEARCH_IS_REAL)
+    assert ORDER_ENV_TASK.count(_ORDER_NO_SEARCH_SENTENCE) == 1
+    ORDER_ENV_TASK = ORDER_ENV_TASK.replace(_ORDER_NO_SEARCH_SENTENCE, _ORDER_SEARCH_IS_REAL)
+    for name in SINGLE_HOP_TASKS:
+        SINGLE_HOP_TASKS[name] = SINGLE_HOP_TASKS[name] + _SINGLE_HOP_TIME_WORDS
+    assert aggregate_proposer.AGG_QUESTION_TASK_V3.count(_LIST_ONE_OFF_SENTENCE) == 1
+    aggregate_proposer.AGG_QUESTION_TASK_V3 = aggregate_proposer.AGG_QUESTION_TASK_V3.replace(
+        _LIST_ONE_OFF_SENTENCE, _LIST_RECURRING_KIND
+    )
+    QGEN_FIXES_20261117 = True
+
+
 def order_env_messages(messages: List[dict]) -> List[dict]:
     """A multi-hop search-proposer prompt with the environment-composed order task (the bench's ENV arm, exactly).
 

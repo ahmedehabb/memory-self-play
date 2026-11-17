@@ -297,7 +297,7 @@ http_get "${MEMORY_SERVER_URL%/}/openapi.json" >/dev/null || {
 
 export PYTHONPATH=$VERL:$CODE_ROOT
 export REPO_DIR=$REPO
-export LOG_LEVEL=DEBUG
+export LOG_LEVEL=${LOG_LEVEL:-INFO}  # 2026-11-17: was DEBUG (one urllib3 line per memory-server request); LOG_LEVEL=DEBUG restores it
 export SELF_PLAY_DEBUG=True
 export NCCL_TIMEOUT=72000000
 export TORCH_DISTRIBUTED_TIMEOUT=72000
@@ -1336,6 +1336,8 @@ python3 -m quarl.main_rl \
     memsp.multi_session.multihop_list_gate_votes=${MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES} \
     memsp.multi_session.multihop_list_task_version=${MULTI_SESSION_MULTIHOP_LIST_TASK_VERSION} \
     memsp.multi_session.order_task_env=${MULTI_SESSION_ORDER_TASK_ENV:-false} \
+    memsp.multi_session.merge_proposer_writer_generation=${MULTI_SESSION_MERGE_PROPOSER_WRITER:-true} \
+    memsp.multi_session.qgen_fixes_20261117=${MULTI_SESSION_QGEN_FIXES_20261117:-false} \
     memsp.multi_session.qgen_unified=${MULTI_SESSION_QGEN_UNIFIED} \
     memsp.multi_session.writer_informative_questions=${MULTI_SESSION_WRITER_INFORMATIVE_QUESTIONS:-true} \
     memsp.multi_session.writer_invalid_no_credit=${MULTI_SESSION_WRITER_INVALID_NO_CREDIT:-true} \
@@ -1347,6 +1349,7 @@ python3 -m quarl.main_rl \
     memsp.multi_session.valid_questions_max=${MULTI_SESSION_VALID_QUESTIONS_MAX} \
     memsp.multi_session.valid_questions_min_per_type=${MULTI_SESSION_VALID_QUESTIONS_MIN_PER_TYPE} \
     memsp.multi_session.proposer_max_refill_rounds=${MULTI_SESSION_PROPOSER_MAX_REFILL_ROUNDS} \
+    memsp.multi_session.proposer_refill_per_session=${MULTI_SESSION_PROPOSER_REFILL_PER_SESSION:-false} \
     memsp.multi_session.proposer_refill_oversample=${MULTI_SESSION_PROPOSER_REFILL_OVERSAMPLE} \
     memsp.multi_session.proposer_refill_max_slots=${MULTI_SESSION_PROPOSER_REFILL_MAX_SLOTS} \
     memsp.writer_adv_norm=${WRITER_ADV_NORM} \
@@ -1419,6 +1422,7 @@ python3 -m quarl.main_rl \
     memsp.m7.difficulty_success_threshold=${QPROP_DIFFICULTY_SUCCESS_THRESHOLD} \
     ${GATE_A_AGREEMENT_F1:+memsp.m7.gate_a_agreement_f1=${GATE_A_AGREEMENT_F1}} \
     memsp.prefix_refresh.max_age_steps=${PREFIX_MAX_AGE_STEPS} \
+    memsp.prefix_refresh.defer_to_validation=${PREFIX_REFRESH_DEFER_TO_VALIDATION:-true} \
     memsp.prefix_refresh.demand_driven=${PREFIX_REFRESH_DEMAND_DRIVEN} \
     memsp.prefix_refresh.kl_threshold=${PREFIX_KL_THRESHOLD} \
     memsp.prefix_refresh.bootstrap_max_attempts=${PREFIX_REFRESH_BOOTSTRAP_MAX_ATTEMPTS} \
@@ -1454,6 +1458,10 @@ python3 -m quarl.main_rl \
     memsp.m7.coverage_gap_reward=${COVERAGE_GAP_REWARD} \
     memsp.m7.writer_gap_credit_enable=${QPROP_WRITER_GAP_CREDIT} \
     memsp.m7.all_wrong_neutral=${QPROP_ALL_WRONG_NEUTRAL:-true} \
+    memsp.solver_logprob_selected_only=${SOLVER_LOGPROB_SELECTED_ONLY:-true} \
+    memsp.m7.validity_reward=${QPROP_VALIDITY_REWARD:-0.0} \
+    memsp.m7.salvage_validity_fraction=${QPROP_SALVAGE_VALIDITY_FRACTION:-0.5} \
+    memsp.m7.adv_per_type_std=${QPROP_ADV_PER_TYPE_STD:-false} \
     memsp.m7.writer_gap_lambda=${QPROP_WRITER_GAP_LAMBDA} \
     memsp.m7.n_candidates=${QPROP_N} \
     memsp.m7.verification_batch_size=${QPROP_VERIFICATION_BATCH_SIZE} \

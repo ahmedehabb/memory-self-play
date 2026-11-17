@@ -742,6 +742,10 @@ class QuarkSGLangRollout(SGLangRollout):
                     request_sampling_params["max_new_tokens"] = kwargs["max_new_tokens"]
             else:
                 request_sampling_params["temperature"] = float(row_sampling["temperature"])
+        # 2026-11-17: a row's own token cap wins too, so rows of roles with different caps (writer 12288,
+        # proposer / gates 4096) can share one call (trainer merge_generation_requests).
+        if row_sampling and row_sampling.get("max_new_tokens") is not None:
+            request_sampling_params["max_new_tokens"] = int(row_sampling["max_new_tokens"])
 
         while current_turns < self.config.multi_turn.max_assistant_turns:
             if _req.state == AsyncRolloutRequestStateEnum.PENDING:

@@ -1,0 +1,175 @@
+"""Starvation fixes of 2026-11-17: proposer validity reward, per-kind advantage std, degenerate solver
+groups, question-generation wording switch. Exercises the real trainer code paths."""
+
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from quarl.trainer.ppo.memsp_ray_trainer import (  # noqa: E402
+    MemSPRayTrainer,
+    drop_degenerate_solver_groups,
+)
+from quarl.trainer.ppo.ssp_ray_trainer import proposer_slot_advantages  # noqa: E402
+
+
+def _dp(n):
+    from tensordict import TensorDict
+    from verl.protocol import DataProto
+
+    return DataProto(batch=TensorDict({
+        "responses": torch.zeros((n, 4), dtype=torch.long),
+        "response_mask": torch.ones((n, 4), dtype=torch.long),
+    }, batch_size=[n]))
+
+
+def _rewards(cands, scores, validity_reward, salvage=0.5):
+    """One dialog, one writer; ``scores[k]`` = solver sample scores of candidate k (absent = no slot)."""
+    stub = SimpleNamespace(
+        qprop_all_wrong_neutral=True, qprop_invalid_penalty=0.0,
+        qprop_reward_type="intermediate_difficulty", qprop_coverage_gap_enable=False,
+        qprop_coverage_gap_reward=0.5, qprop_writer_gap_credit_enable=False,
+        qprop_writer_gap_lambda=0.5, qprop_choice_chance_correction=False,
+        qprop_difficulty_success_threshold=1.0, qprop_validity_reward=validity_reward,
+        qprop_salvage_validity_fraction=salvage, writer_n=1, qprop_n=len(cands),
+        stage4_quota={"single_hop": 0.5, "multi_hop": 0.2, "temporal": 0.3}, stage=4,
+    )
+    stub._place_last_token = MemSPRayTrainer._place_last_token.__get__(stub)
+    for k, rec in enumerate(cands):
+        rec.setdefault("qtype", "multi_hop")
+        rec.setdefault("q", f"question {k}")
+        rec.setdefault("a", f"answer {k}")
+        rec.setdefault("selected_evidence_ids", [f"s1:{k}"])
+    questions = [[{"_prop_k": k, "qtype": cands[k]["qtype"]} for k in scores]]
+    c = [[1] * len(scores)]
+    acc = {(0, j): list(scores[k]) for j, k in enumerate(scores)}
+    vals, metrics = MemSPRayTrainer._compute_qproposer_rewards(
+        stub, _dp(len(cands)), cands, questions, c, acc,
+    )
+    return [float(vals[k, 3]) for k in range(len(cands))], metrics
+
+
+def _cands():
+    return [
+        {"valid": True},                                   # 0 mixed outcome
+        {"valid": True},                                   # 1 every sample right
+        {"valid": True},                                   # 2 every sample wrong
+        {"valid": True},                                   # 3 accepted, never reached a solver slot
+        {"valid": True, "proposer_credit": False},         # 4 salvaged as single-hop
+        {"valid": False, "reject_stage": "gate_C"},        # 5 rejected
+    ]
+
+
+SCORES = {0: [1.0, 0.0], 1: [1.0, 1.0], 2: [0.0, 0.0], 4: [1.0, 0.0]}
+
+
+def test_without_validity_reward_valid_easy_salvaged_and_invalid_all_earn_zero():
+    cands = _cands()
+    vals, _ = _rewards(cands, SCORES, 0.0)
+    assert vals[0] == pytest.approx(1.0)
+    assert vals[1] == vals[4] == vals[5] == 0.0
+    assert not cands[2]["proposer_trainable"] and not cands[3]["proposer_trainable"]
+
+
+def test_validity_reward_orders_valid_above_salvaged_above_invalid():
+    cands = _cands()
+    vals, metrics = _rewards(cands, SCORES, 0.3)
+    assert vals[0] == pytest.approx(1.0)                  # v + (1 - v) * 1
+    assert vals[1] == pytest.approx(0.3)                  # valid, no difficulty
+    assert vals[2] == pytest.approx(0.3) and cands[2]["proposer_trainable"]
+    assert cands[2]["proposer_reward_reason"] == "valid_all_wrong_validity_only"
+    assert vals[3] == pytest.approx(0.3) and cands[3]["proposer_trainable"]
+    assert vals[4] == pytest.approx(0.15)
+    assert vals[5] == 0.0 and cands[5]["proposer_trainable"]
+    assert metrics["qprop/validity_only_count"] == 2
+    assert max(vals) <= 1.0 and vals[5] < vals[4] < vals[1] <= vals[0]
+
+
+def test_per_type_std_gives_a_low_reward_kind_the_same_advantage_scale():
+    rng = np.random.default_rng(0)
+    single = list(rng.uniform(0, 1, 40))
+    multi = [0.0] * 38 + [0.3, 0.3]
+    scores = single + multi
+    uids = ["x::dialog0::single_hop"] * 40 + ["x::dialog0::multi_hop"] * 40
+    slots = [f"s{k}" for k in range(80)]
+    lengths = [10.0] * 80
+    flat, _ = proposer_slot_advantages(scores, uids, slots, lengths)
+    typed, metrics = proposer_slot_advantages(scores, uids, slots, lengths, per_type_std=True)
+    share = lambda adv: sum(abs(a) for a in adv[40:]) / sum(abs(a) for a in adv)  # noqa: E731
+    assert share(flat) < 0.15 < share(typed)
+    assert np.std(typed[:40]) == pytest.approx(1.0) and np.std(typed[40:]) == pytest.approx(1.0)
+    assert metrics["advantage_std_multi_hop"] < metrics["advantage_std_single_hop"]
+    # signs and within-kind order are unchanged
+    assert all((a > 0) == (b > 0) for a, b in zip(flat, typed))
+
+
+def test_per_type_std_keeps_the_batch_std_for_a_kind_without_spread():
+    scores = [0.0, 1.0, 0.0, 1.0, 0.2, 0.2]
+    uids = ["x::d::single_hop"] * 4 + ["x::d::temporal"] * 2
+    typed, _ = proposer_slot_advantages(scores, uids, [f"s{k}" for k in range(6)], [1.0] * 6, per_type_std=True)
+    assert typed[4] == typed[5] == 0.0
+    assert all(np.isfinite(typed))
+
+
+def test_degenerate_solver_groups_are_dropped_after_split_rows_leave():
+    extra = (
+        [{"writer_idx": 0, "q_idx": 0, "solver_policy_reward": r} for r in (1.0, 0.0, 1.0)]  # real spread
+        + [{"writer_idx": 0, "q_idx": 1, "solver_policy_reward": r} for r in (1.0, 1.0)]     # constant now
+        + [{"writer_idx": 0, "q_idx": 2, "solver_policy_reward": 1.0}]                       # singleton
+    )
+    assert drop_degenerate_solver_groups(list(range(6)), extra) == [0, 1, 2]
+    assert drop_degenerate_solver_groups([0, 2], extra) == []  # the group's remaining rows agree
+
+
+def test_qgen_fix_switch_changes_only_the_named_sentences():
+    code = (
+        "from quarl.memsp import search_proposer as sp, aggregate_proposer as ap\n"
+        "old = (sp.QTYPE_TASK['multi_hop'], sp.ORDER_ENV_TASK, ap.AGG_QUESTION_TASK_V3, dict(sp.SINGLE_HOP_TASKS))\n"
+        "sp.apply_qgen_fixes_20261117(); sp.apply_qgen_fixes_20261117()\n"
+        "assert sp._ORDER_NO_SEARCH_SENTENCE in old[0] and sp._ORDER_NO_SEARCH_SENTENCE not in sp.QTYPE_TASK['multi_hop']\n"
+        "assert sp.QTYPE_TASK['multi_hop'].count('never imagine a result') == 1\n"
+        "assert sp.ORDER_ENV_TASK.count('never imagine a result') == 1\n"
+        "assert ap.AGG_QUESTION_TASK_V3.count('never a one-off thing') == 1\n"
+        "assert all(sp.SINGLE_HOP_TASKS[k] == old[3][k] + sp._SINGLE_HOP_TIME_WORDS for k in old[3])\n"
+        "assert 'search' not in sp.SINGLE_HOP_TASKS['scope'].replace(\n"
+        "    'The answer comes from the shown session; search only to check that no other session changes it or '\n"
+        "    'gives the question a second answer.', '')\n"
+        "msgs = sp.build_search_proposer_row(window_id='w', stream_id='s', index=0, qtype='multi_hop',\n"
+        "    focus_text='t', focus_header='h', episode_id='e')['prompt']\n"
+        "assert 'never imagine a result' in sp.order_env_messages(msgs)[0]['content']\n"
+        "sp.QTYPE_TASK['single_hop'] = sp.SINGLE_HOP_TASKS['scope']; sp.proposer_system('single_hop')\n"
+        "print('ok')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,
+                         env={**__import__("os").environ, "PYTHONPATH": str(ROOT)})
+    assert out.returncode == 0 and "ok" in out.stdout, out.stderr[-2000:]
+
+
+def test_pooled_session_is_per_thread_and_never_resends_a_delivered_request():
+    import threading
+
+    from quarl.utils.http_pool import pooled_session
+
+    mine = pooled_session()
+    assert pooled_session() is mine
+    other = []
+    worker = threading.Thread(target=lambda: other.append(pooled_session()))
+    worker.start()
+    worker.join()
+    assert other[0] is not mine
+    retry = mine.get_adapter("http://cn01:19470/commit").max_retries
+    assert retry.connect == 2 and retry.read == 0 and retry.status == 0
+
+
+def test_solver_logprob_capture_is_deferred_only_behind_its_switch():
+    trainer = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
+    assert trainer.count('not getattr(self, "solver_logprob_selected_only", False)') == 2
+    deferred = trainer.index('"old_log_probs" not in combined_roles["solver"].batch.keys()')
+    assert deferred < trainer.index('with marked_timer("model_updates", timing_raw):')

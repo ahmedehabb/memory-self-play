@@ -497,5 +497,5 @@ def test_list_share_with_live_updates_needs_the_batch_std_advantage():
     trainer = (root / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
     assert "multihop_list_share needs memsp.m7.adv_norm=batch_std" in trainer
     update = (root / "quarl" / "trainer" / "ppo" / "ssp_ray_trainer.py").read_text()
-    branch = update[update.index('elif role == "qproposer" and proposer_slots_span_rows(gen_batch):'):][:900]
-    assert "apply_proposer_slot_advantages(gen_batch)" in branch
+    branch = update[update.index('elif role == "qproposer" and proposer_slot_advantages_apply('):][:900]
+    assert "apply_proposer_slot_advantages(" in branch

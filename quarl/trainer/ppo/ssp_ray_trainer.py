@@ -96,6 +96,7 @@ def scale_advantages_by_batch_std(
 
 def proposer_slot_advantages(
     scores: List[float], uids: List[str], slots: List[str], lengths: List[float],
+    per_type_std: bool = False,
 ) -> Tuple[List[float], Dict[str, float]]:
     """Per-row proposer advantages when one proposer SLOT may span several rows (2026-10-16).
 
@@ -117,6 +118,12 @@ def proposer_slot_advantages(
       batch of one row per slot. With one row per slot w = 1 and the result equals verl's GRPO centring followed by
       ``scale_advantages_by_batch_std``. The KL-loss term (kl_loss_coef) is not advantage-weighted and still sees
       each row.
+
+    ``per_type_std`` (2026-11-17, memsp.m7.adv_per_type_std): one std per question KIND (the uid's last ``::``
+    field, see ``proposer_group_uids``) instead of one over the batch. With one batch std the scale is set by
+    single-hop (reward std ~0.4) and a multi-hop slot (group mean 0.02-0.04) moved ~0.07 sigma: multi-hop held
+    27% of the slots and 5-9% of the advantage mass. A kind with fewer than two slots or no spread keeps the
+    batch std.
 
     Returns the per-row scalar advantages and metrics.
     """
@@ -144,14 +151,27 @@ def proposer_slot_advantages(
     centred = {slot: score - mean[slot_uid[slot]] for slot, score in slot_score.items()}
     std = float(np.std(list(centred.values()))) if len(centred) >= 2 else 0.0
     scale = std if std > 1e-6 else 1.0
+    slot_scale = {slot: scale for slot in slot_rows}
+    type_std: Dict[str, float] = {}
+    if per_type_std:
+        by_type: Dict[str, List[str]] = defaultdict(list)
+        for slot in slot_rows:
+            by_type[slot_uid[slot].rsplit("::", 1)[-1]].append(slot)
+        for kind, members in by_type.items():
+            kind_std = float(np.std([centred[slot] for slot in members])) if len(members) >= 2 else 0.0
+            type_std[kind] = kind_std
+            if kind_std > 1e-6:
+                for slot in members:
+                    slot_scale[slot] = kind_std
     rows_per_slot = n / max(1, len(slot_rows))
     out = [0.0] * n
     for slot, rows in slot_rows.items():
         tokens = sum(max(0.0, float(lengths[row])) for row in rows)
         for row in rows:
             share = float(lengths[row]) / tokens if tokens > 0 else 1.0 / len(rows)
-            out[row] = centred[slot] / scale * share * rows_per_slot
+            out[row] = centred[slot] / slot_scale[slot] * share * rows_per_slot
     return out, {
+        **{f"advantage_std_{kind}": value for kind, value in type_std.items()},
         "slots": float(len(slot_rows)),
         "multi_row_slots": float(sum(1 for rows in slot_rows.values() if len(rows) > 1)),
         "rows_per_slot": float(rows_per_slot),
@@ -159,7 +179,7 @@ def proposer_slot_advantages(
     }
 
 
-def apply_proposer_slot_advantages(batch: DataProto) -> Dict[str, float]:
+def apply_proposer_slot_advantages(batch: DataProto, per_type_std: bool = False) -> Dict[str, float]:
     """Replace a proposer batch's advantages by ``proposer_slot_advantages`` (rows carry ``uid`` and
     ``proposer_slot``; rewards from ``token_level_rewards``). Returns the metrics."""
     rewards = batch.batch["token_level_rewards"]
@@ -169,6 +189,7 @@ def apply_proposer_slot_advantages(batch: DataProto) -> Dict[str, float]:
         [str(uid) for uid in batch.non_tensor_batch["uid"]],
         [str(slot) for slot in batch.non_tensor_batch["proposer_slot"]],
         mask.sum(-1).tolist(),
+        per_type_std=per_type_std,
     )
     batch.batch["advantages"] = (
         torch.tensor(values, dtype=rewards.dtype, device=rewards.device).unsqueeze(-1) * mask.to(rewards.dtype)
@@ -180,6 +201,14 @@ def proposer_slots_span_rows(batch: DataProto) -> bool:
     """True when some proposer slot of ``batch`` has more than one row (a list multi-hop draft + composed pair)."""
     slots = batch.non_tensor_batch.get("proposer_slot") if batch.non_tensor_batch is not None else None
     return slots is not None and len({str(slot) for slot in slots}) < len(slots)
+
+
+def proposer_slot_advantages_apply(batch: DataProto, per_type_std: bool) -> bool:
+    """True when the proposer batch takes ``proposer_slot_advantages``: a slot spans several rows, or the
+    per-kind std is on (memsp.m7.adv_per_type_std) and the rows carry their slot ids."""
+    if proposer_slots_span_rows(batch):
+        return True
+    return bool(per_type_std) and "proposer_slot" in (batch.non_tensor_batch or {})
 
 
 class SSPRayPPOTrainer(RayPPOTrainer):
@@ -1447,8 +1476,14 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             gen_batch, size_divisor
         )
         from quarl.memsp.runtime_metrics import trainer_phase_progress
+        merger = getattr(getattr(self, "_merge_local", None), "merger", None)
         with trainer_phase_progress(self, "generation", "solver", len(gen_batch.batch)):
-            if not self.async_rollout_mode:
+            if merger is not None:
+                # 2026-11-17: inside a merged phase (MemSP proposer pipeline + writer chain) this
+                # call shares the engine call of whatever the other pipeline has pending
+                gen_batch_padded.meta_info.setdefault("phase", "solver")
+                gen_batch_output_padded = merger.submit(gen_batch_padded)
+            elif not self.async_rollout_mode:
                 gen_batch_output_padded = self.actor_rollout_wg.generate_sequences(
                     gen_batch_padded
                 )
@@ -2022,14 +2057,21 @@ class SSPRayPPOTrainer(RayPPOTrainer):
                         metrics[f"{role}/advantage_batch_std"] = float(
                             adv_norm_metrics["memsp/writer_credit/scale_robust"]
                         )
-                elif role == "qproposer" and proposer_slots_span_rows(gen_batch):
+                elif role == "qproposer" and proposer_slot_advantages_apply(
+                    gen_batch, bool(getattr(self, "qprop_adv_per_type_std", False))
+                ):
                     # 2026-10-16: a list multi-hop slot is two rows (draft + composed question); its
                     # group mean, batch std and loss weight count the SLOT once (proposer_slot_advantages).
                     if writer_norm != "batch_std":
                         raise ValueError(
                             "proposer slots spanning several rows need memsp.m7.adv_norm=batch_std"
                         )
-                    slot_metrics = apply_proposer_slot_advantages(gen_batch)
+                    slot_metrics = apply_proposer_slot_advantages(
+                        gen_batch, bool(getattr(self, "qprop_adv_per_type_std", False)),
+                    )
+                    for name, value in slot_metrics.items():
+                        if name.startswith("advantage_std_"):
+                            metrics[f"{role}/{name}"] = value
                     metrics[f"{role}/advantage_batch_std"] = slot_metrics["advantage_batch_std"]
                     metrics[f"{role}/slots"] = slot_metrics["slots"]
                     metrics[f"{role}/multi_row_slots"] = slot_metrics["multi_row_slots"]

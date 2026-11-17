@@ -8,7 +8,7 @@ TRAINER = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_tex
 
 def test_temporal_slots_get_turn_windows_under_qgen_unified():
     # v67: repeated temporal slots of one session wrote the same question (26% duplicates)
-    assert 'QTYPE_SHOWN.get(qtype) == "one" and (qtype != "temporal" or unified)' in TRAINER
+    assert 'QTYPE_SHOWN.get(qtype) == "one" and (qtype != "temporal" or temporal_windows)' in TRAINER
     assert 'if t.get("qgen_unified"):\n                    base["search_focus_window"] = t.get("search_focus_window")' in TRAINER
 
 
