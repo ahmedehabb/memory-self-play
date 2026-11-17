@@ -366,7 +366,9 @@ def cap_invalid_writes(
     reinforced malformed output. Cap their reward at the mean of the other
     branches of the action (advantage <= 0 under the group baseline). Neutralizing
     them (``neutralize_invalid_writes``, terminal credit) would also erase the
-    correct negative signal. Returns the number of capped writes. With
+    correct negative signal. The ceiling uses the final group baseline: capping
+    several branches against their original siblings can otherwise leave an
+    invalid branch above the new mean. Returns the number of capped writes. With
     ``overflow_invalid`` (default) a write whose last transaction still did not
     fit the budget is treated the same way (``write_is_invalid``).
     """
@@ -375,12 +377,28 @@ def cap_invalid_writes(
         rewards = action_rewards[action_index]
         if len(rewards) < 2:
             continue
-        original = list(rewards)  # ceilings from the uncapped rewards, independent of order
+        original = list(rewards)
+        invalid = {
+            b for b, record in enumerate(records)
+            if write_is_invalid(record, overflow_invalid=overflow_invalid)
+        }
+        if not invalid:
+            continue
+        # Solve baseline = mean(valid returns, min(invalid returns, baseline)).
+        # Removing an above-mean invalid return only lowers the baseline, so
+        # the active set grows monotonically and terminates within group size.
+        capped_indices = set()
+        while True:
+            remaining = [r for b, r in enumerate(original) if b not in capped_indices]
+            # Rounding must not put the mean below every remaining return.
+            ceiling = max(min(remaining), sum(remaining) / len(remaining))
+            newly_capped = capped_indices | {b for b in invalid if original[b] > ceiling}
+            if newly_capped == capped_indices:
+                break
+            capped_indices = newly_capped
         for branch_index, record in enumerate(records):
-            if not write_is_invalid(record, overflow_invalid=overflow_invalid):
+            if branch_index not in capped_indices:
                 continue
-            others = [r for b, r in enumerate(original) if b != branch_index]
-            ceiling = sum(others) / len(others)
             if rewards[branch_index] > ceiling:
                 rewards[branch_index] = ceiling
                 component = action_components[action_index][branch_index]
