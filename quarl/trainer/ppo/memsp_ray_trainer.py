@@ -3826,7 +3826,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # 2026-11-17 (efficiency): proposer pipeline and writer chain share engine calls (see
         # _prepare_cross_episode_collection). Cross-episode batching only.
         self.merge_proposer_writer_generation = bool(
-            episode_cfg.get("merge_proposer_writer_generation", True)
+            episode_cfg.get("merge_proposer_writer_generation", False)
         )
         self._merge_local = threading.local()
         # 2026-11-17 question-generation fixes (see search_proposer.apply_qgen_fixes_20261117): the order task
@@ -5397,10 +5397,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             expected_store_id = None
             expected_revision = None
         url = f"{self.memory_server_url}/{endpoint}"
-        from quarl.utils.http_pool import pooled_session
-        http = pooled_session()  # 2026-11-17: keep-alive; requests.post opened a connection per call
-        r = http.get(url, timeout=self.memory_server_timeout_s) if endpoint == "status" else http.post(
-            url, json=payload, timeout=self.memory_server_timeout_s
+        from quarl.utils.http_pool import memory_request
+        # 2026-11-17: reads reuse a kept-alive connection; store-changing calls open their own
+        r = memory_request(
+            endpoint, url, payload, self.memory_server_timeout_s,
+            method="get" if endpoint == "status" else "post",
         )
         r.raise_for_status()
         result = r.json()

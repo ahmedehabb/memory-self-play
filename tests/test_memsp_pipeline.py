@@ -3747,6 +3747,7 @@ def test_mem_helper_uses_configured_timeout_not_a_hardcoded_value(monkeypatch):
     monkeypatch.setattr(
         "quarl.utils.http_pool.pooled_session", lambda: SimpleNamespace(get=_fake_get, post=_fake_post)
     )
+    monkeypatch.setattr("quarl.utils.http_pool.requests.post", _fake_post)  # store-changing calls
 
     stub._mem("status", {})
     stub._mem("write", {"episode_id": "e1"})
@@ -3784,6 +3785,7 @@ def test_mem_helper_rejects_unexpected_same_store_revision_jump(monkeypatch):
         "quarl.utils.http_pool.pooled_session",
         lambda: SimpleNamespace(post=lambda *args, **kwargs: _FakeResponse()),
     )
+    monkeypatch.setattr("quarl.utils.http_pool.requests.post", lambda *args, **kwargs: _FakeResponse())
     stub._mem("write", {"episode_id": "e1"})
     with pytest.raises(RuntimeError, match="revision changed unexpectedly"):
         stub._mem("commit", {"episode_id": "e1"})

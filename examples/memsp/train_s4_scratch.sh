@@ -1336,7 +1336,7 @@ python3 -m quarl.main_rl \
     memsp.multi_session.multihop_list_gate_votes=${MULTI_SESSION_MULTIHOP_LIST_GATE_VOTES} \
     memsp.multi_session.multihop_list_task_version=${MULTI_SESSION_MULTIHOP_LIST_TASK_VERSION} \
     memsp.multi_session.order_task_env=${MULTI_SESSION_ORDER_TASK_ENV:-false} \
-    memsp.multi_session.merge_proposer_writer_generation=${MULTI_SESSION_MERGE_PROPOSER_WRITER:-true} \
+    memsp.multi_session.merge_proposer_writer_generation=${MULTI_SESSION_MERGE_PROPOSER_WRITER:-false} \
     memsp.multi_session.qgen_fixes_20261117=${MULTI_SESSION_QGEN_FIXES_20261117:-false} \
     memsp.multi_session.retention_exam_slots=${MULTI_SESSION_RETENTION_EXAM_SLOTS:-0} \
     memsp.multi_session.list_gate_v_advisory=${MULTI_SESSION_LIST_GATE_V_ADVISORY:-false} \

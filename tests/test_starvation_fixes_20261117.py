@@ -168,6 +168,39 @@ def test_pooled_session_is_per_thread_and_never_resends_a_delivered_request():
     assert retry.connect == 2 and retry.read == 0 and retry.status == 0
 
 
+def test_memory_reads_retry_once_and_store_changes_never_use_the_pool(monkeypatch):
+    import requests
+
+    from quarl.utils import http_pool
+
+    calls = []
+
+    class Flaky:
+        def post(self, url, **kwargs):
+            calls.append(("pool", url))
+            if len(calls) == 1:
+                raise requests.ConnectionError("Connection reset by peer")
+            return "pooled"
+
+    session = Flaky()
+    monkeypatch.setattr(http_pool, "pooled_session", lambda: session)
+    monkeypatch.setattr(http_pool.requests, "post", lambda url, **kw: calls.append(("fresh", url)) or "fresh")
+    assert http_pool.memory_request("search", "u/search", {}, 5) == "pooled"
+    assert calls == [("pool", "u/search"), ("pool", "u/search")]
+    for endpoint in ("write", "commit", "reset"):
+        assert http_pool.memory_request(endpoint, "u/" + endpoint, {}, 5) == "fresh"
+    assert [kind for kind, _ in calls[2:]] == ["fresh"] * 3
+
+    class Dead:
+        def post(self, url, **kwargs):
+            raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(http_pool, "pooled_session", lambda: Dead())
+    import pytest
+    with pytest.raises(requests.ConnectionError):
+        http_pool.memory_request("search", "u/search", {}, 5)
+
+
 def test_solver_logprob_capture_is_deferred_only_behind_its_switch():
     trainer = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
     assert trainer.count('not getattr(self, "solver_logprob_selected_only", False)') == 2

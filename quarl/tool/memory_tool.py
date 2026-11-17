@@ -160,8 +160,8 @@ class _MemoryToolBase(BaseTool):
 
     def _post(self, endpoint: str, payload: dict) -> dict:
         url = f"{self.memory_service_url.rstrip('/')}/{endpoint}"
-        from quarl.utils.http_pool import pooled_session
-        resp = pooled_session().post(url, json=payload, timeout=self.timeout)
+        from quarl.utils.http_pool import memory_request
+        resp = memory_request(endpoint, url, payload, self.timeout)
         if resp.status_code >= 400:
             # Keep the server's detail: a bare raise_for_status() dropped it, so
             # the 409 that stopped ms22 m1 at step 8 (2026-10-14) could not tell

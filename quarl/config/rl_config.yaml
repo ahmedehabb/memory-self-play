@@ -256,7 +256,7 @@ memsp:
     # 2026-10-31 (ledger 344): order multi-hop slots return {earlier, later, evidence_ids}; the environment renders
     # "Which came first, X or Y?" with a fair-coin option order, gate V verifies both orders. Single-axis arm only.
     order_task_env: false
-    merge_proposer_writer_generation: true  # 2026-11-17 (efficiency): the question pipeline and the writer chain run in two threads and share engine calls
+    merge_proposer_writer_generation: false  # 2026-11-17: OFF after the first GPU run (collection ~2000 s merged vs ~1650-1800 s sequential, writer chain 486 -> 1318 s; the engines were already saturated). Was: the question pipeline and the writer chain run in two threads and share engine calls
     # 2026-11-17: proposer prompt/slot fixes from the fresh5 question-generation audit (order task must really
     # search, no relative time words in single-hop questions, recurring kinds for list drafts, turn windows for
     # temporal slots, no window note on order slots).
