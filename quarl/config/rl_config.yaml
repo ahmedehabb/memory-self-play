@@ -312,6 +312,7 @@ memsp:
   answer_reward_f1_blend: 0.0  # llm_judge/self_judge only: reward = (1-w)*judge + w*token_f1 (2026-09-30)
   answer_reward_judge_gated_f1: false  # 2026-10-12 arm: judged-correct answers worth their token F1 (filter/proposer stay on the verdict)
   answer_reward_list_item_f1: false  # 2026-11-18: a list reference pays token F1 when the judge verdict is below CORRECT
+  qprop_list_success_threshold: 0.5  # proposer: a list answer counts as solved at this item credit
   self_judge_votes: 1  # self_judge only: sampled verdicts averaged per answer (2026-09-30)
   self_judge_aggregate: mean  # 2026-11-02 (ledger 410): mean | unanimous (correct only if every vote says correct)
   self_judge_ungradable_split: false  # 2026-11-02 (ledger 410-411): split votes on an exam answer -> question ungradable (proposer: gate reject; solver: no update; writer: no credit); needs self_judge_votes >= 2 and self_judge

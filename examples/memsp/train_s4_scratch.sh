@@ -1419,6 +1419,7 @@ python3 -m quarl.main_rl \
     memsp.answer_reward_f1_blend=${ANSWER_REWARD_F1_BLEND} \
     memsp.answer_reward_judge_gated_f1=${ANSWER_REWARD_JUDGE_GATED_F1:-false} \
     memsp.answer_reward_list_item_f1=${ANSWER_REWARD_LIST_ITEM_F1:-false} \
+    memsp.qprop_list_success_threshold=${QPROP_LIST_SUCCESS_THRESHOLD:-0.5} \
     memsp.self_judge_votes=${SELF_JUDGE_VOTES} \
     memsp.self_judge_aggregate=${SELF_JUDGE_AGGREGATE:-mean} \
     memsp.self_judge_ungradable_split=${SELF_JUDGE_UNGRADABLE_SPLIT:-false} \

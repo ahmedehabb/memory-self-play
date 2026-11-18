@@ -440,3 +440,22 @@ def test_list_reference_pays_item_credit_only_below_correct():
     assert "answer_reward_list_item_f1: false" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
     assert "memsp.answer_reward_list_item_f1=${ANSWER_REWARD_LIST_ITEM_F1:-false}" in (
         root / "examples" / "memsp" / "train_s4_scratch.sh").read_text()
+
+
+def test_list_reference_items_are_short_phrases_and_proposer_list_threshold_is_declared():
+    """2026-11-18: a sentence with one "and" is not a list; the proposer counts a list answer as solved at 0.5."""
+    from pathlib import Path
+
+    from quarl.memsp.scoring import is_list_answer
+
+    assert is_list_answer("maps and paintings") and is_list_answer("Nike, Under Armour and Adidas")
+    assert not is_list_answer(
+        "He was passionate about it and felt it was the right decision after leaving his old job"
+    )
+    root = Path(__file__).resolve().parents[1]
+    assert "qprop_list_success_threshold: 0.5" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
+    assert "memsp.qprop_list_success_threshold=${QPROP_LIST_SUCCESS_THRESHOLD:-0.5}" in (
+        root / "examples" / "memsp" / "train_s4_scratch.sh"
+    ).read_text()
+    trainer = (root / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
+    assert 'rec["list_success_threshold"] = success_threshold' in trainer

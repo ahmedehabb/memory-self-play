@@ -269,10 +269,17 @@ def best_exact_match(prediction: str, truths: Iterable[str]) -> float:
 _LIST_SPLIT_RE = re.compile(r",|;|\band\b", re.I)
 
 
+_LIST_ITEM_MAX_WORDS = 5
+
+
 def is_list_answer(truth: str) -> bool:
     """A reference naming two or more items ('Rome and Paris', 'soda, candy'); a date ('7 May, 2023') is not."""
     parts = [part.strip() for part in _LIST_SPLIT_RE.split(str(truth or "")) if part.strip()]
-    return len(parts) >= 2 and not any(re.fullmatch(r"[\d\s.:/-]+", part) for part in parts)
+    if len(parts) < 2 or any(re.fullmatch(r"[\d\s.:/-]+", part) for part in parts):
+        return False
+    # 2026-11-18: items are short phrases. Without the bound a sentence with one "and" counted as a list
+    # (r8 step 1: 1,712 single-hop "list" rows, most of them sentences, wrong answers paid 0.1-0.25).
+    return all(len(part.split()) <= _LIST_ITEM_MAX_WORDS for part in parts)
 
 
 def list_item_credit(judge_score: float, lexical: float, truths: Iterable[str], enabled: bool) -> float:

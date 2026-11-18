@@ -82,6 +82,7 @@ from quarl.memsp.scoring import (
     extract_answer,
     extract_returned_information_ids,
     extract_search_queries,
+    is_list_answer,
     list_item_credit,
     mask_native_thinking,
     mutual_abstention,
@@ -4024,6 +4025,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.answer_reward_judge_gated_f1 = bool(mcfg.get("answer_reward_judge_gated_f1", False))
         # 2026-11-18: a list reference pays token F1 when the judge verdict is below CORRECT (default off)
         self.answer_reward_list_item_f1 = bool(mcfg.get("answer_reward_list_item_f1", False))
+        self.qprop_list_success_threshold = float(mcfg.get("qprop_list_success_threshold", 0.5))
         if self.answer_reward_judge_gated_f1 and (
             self.answer_reward_metric not in ("self_judge", "llm_judge") or self.answer_reward_f1_blend
         ):
@@ -19835,6 +19837,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             success_threshold = float(
                 getattr(self, "qprop_difficulty_success_threshold", 0.0) or 0.0
             )
+            if (
+                success_threshold > 0.0
+                and getattr(self, "answer_reward_list_item_f1", False)
+                and is_list_answer(str(rec.get("a") or rec.get("proposed_answer") or ""))
+            ):
+                # 2026-11-18: a list reference is scored by item credit (token F1) below CORRECT, so the
+                # CORRECT-only bar (1.0) would still call every partly-right list answer a failure: on r8
+                # step 1 the solver's list rows were paid (all-zero list questions 81 -> 1) while the
+                # proposer's list questions stayed "all wrong" (50 of 70 multi-hop, unchanged from r7).
+                success_threshold = min(
+                    success_threshold, float(getattr(self, "qprop_list_success_threshold", 0.5))
+                )
+                rec["list_success_threshold"] = success_threshold
             if success_threshold > 0.0:
                 s = float(np.mean([
                     1.0 if float(score) >= success_threshold else 0.0
