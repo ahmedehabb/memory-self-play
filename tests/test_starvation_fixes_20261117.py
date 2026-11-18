@@ -417,3 +417,26 @@ def test_list_loose_gold_asks_only_item_support():
     assert "list_loose_gold: false" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
     assert "memsp.multi_session.list_loose_gold=${MULTI_SESSION_LIST_LOOSE_GOLD:-false}" in (
         root / "examples" / "memsp" / "train_s4_scratch.sh").read_text()
+
+
+def test_list_reference_pays_item_credit_only_below_correct():
+    import pathlib
+
+    from quarl.memsp.scoring import answer_reward_score, is_list_answer, list_item_credit
+
+    assert is_list_answer("Rome and Paris") and is_list_answer("soda, candy")
+    assert not is_list_answer("7 May, 2023") and not is_list_answer("Sweden") and not is_list_answer("scared but resilient")
+    assert list_item_credit(0.0, 0.6, ["Rome and Paris"], True) == 0.6
+    assert list_item_credit(1.0, 0.6, ["Rome and Paris"], True) == 1.0
+    assert list_item_credit(0.0, 0.6, ["Rome and Paris"], False) == 0.0
+    assert list_item_credit(0.0, 0.6, ["Sweden"], True) == 0.0
+    partial = answer_reward_score("paintings, maps and sheet music", ["maps and paintings"], "self_judge",
+                                  judge_score=0.0, list_item_f1=True)
+    assert 0.5 < partial < 1.0
+    assert answer_reward_score("paintings, maps and sheet music", ["maps and paintings"], "self_judge",
+                               judge_score=0.0) == 0.0
+    assert answer_reward_score("London", ["Sweden"], "self_judge", judge_score=0.0, list_item_f1=True) == 0.0
+    root = pathlib.Path(__file__).resolve().parents[1]
+    assert "answer_reward_list_item_f1: false" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
+    assert "memsp.answer_reward_list_item_f1=${ANSWER_REWARD_LIST_ITEM_F1:-false}" in (
+        root / "examples" / "memsp" / "train_s4_scratch.sh").read_text()

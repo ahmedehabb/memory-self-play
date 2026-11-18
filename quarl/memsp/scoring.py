@@ -266,10 +266,31 @@ def best_exact_match(prediction: str, truths: Iterable[str]) -> float:
     return max((exact_match(prediction, truth) for truth in truths), default=0.0)
 
 
+_LIST_SPLIT_RE = re.compile(r",|;|\band\b", re.I)
+
+
+def is_list_answer(truth: str) -> bool:
+    """A reference naming two or more items ('Rome and Paris', 'soda, candy'); a date ('7 May, 2023') is not."""
+    parts = [part.strip() for part in _LIST_SPLIT_RE.split(str(truth or "")) if part.strip()]
+    return len(parts) >= 2 and not any(re.fullmatch(r"[\d\s.:/-]+", part) for part in parts)
+
+
+def list_item_credit(judge_score: float, lexical: float, truths: Iterable[str], enabled: bool) -> float:
+    """2026-11-18 (memsp.answer_reward_list_item_f1): item credit for a list reference.
+
+    The self-judge is all-or-nothing: one missing or extra item of a list is graded 0. On r7 step 1 the solver's
+    mean judge score on list questions was 0.067 with a mean token F1 of 0.278 (131 of 578 answers had F1 >= 0.4
+    and reward 0), so list questions gave it almost nothing to learn from, while validation scores lists by
+    token F1. With the switch a list reference pays the lexical F1 whenever the verdict is below CORRECT."""
+    if not enabled or float(judge_score) >= 1.0 or not any(is_list_answer(t) for t in truths):
+        return float(judge_score)
+    return max(float(judge_score), float(lexical))
+
+
 def answer_reward_score(
     prediction: str, truths: Iterable[str], metric: str = "token_f1", *,
     judge_score: Optional[float] = None, judge_gated_f1: bool = False,
-    f1_blend: float = 0.0,
+    f1_blend: float = 0.0, list_item_f1: bool = False,
 ) -> float:
     """Training answer reward shared by terminal exams and memory-value probes.
 
@@ -283,9 +304,12 @@ def answer_reward_score(
     if metric == "exact_match":
         return best_exact_match(prediction, truths)
     if metric in ("llm_judge", "self_judge"):
+        truths = list(truths)
         lexical = best_token_f1(prediction, truths)
         if judge_score is None:
             return lexical
+        truths = list(truths)
+        judge_score = list_item_credit(judge_score, lexical, truths, list_item_f1)
         if judge_gated_f1:
             return float(judge_score) * lexical
         return (1.0 - f1_blend) * float(judge_score) + f1_blend * lexical

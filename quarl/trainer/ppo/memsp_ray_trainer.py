@@ -82,6 +82,7 @@ from quarl.memsp.scoring import (
     extract_answer,
     extract_returned_information_ids,
     extract_search_queries,
+    list_item_credit,
     mask_native_thinking,
     mutual_abstention,
     normalize_text,
@@ -4021,6 +4022,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # difficulty stay on the judge's verdict, so wording never decides which groups train or how
         # hard a question is.
         self.answer_reward_judge_gated_f1 = bool(mcfg.get("answer_reward_judge_gated_f1", False))
+        # 2026-11-18: a list reference pays token F1 when the judge verdict is below CORRECT (default off)
+        self.answer_reward_list_item_f1 = bool(mcfg.get("answer_reward_list_item_f1", False))
         if self.answer_reward_judge_gated_f1 and (
             self.answer_reward_metric not in ("self_judge", "llm_judge") or self.answer_reward_f1_blend
         ):
@@ -9948,6 +9951,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 best_token_f1(prediction, [extra[k]["answer"]])
                 if prediction is not None else 0.0
             )
+            score = list_item_credit(score, lexical, [extra[k]["answer"]],
+                                     bool(getattr(self, "answer_reward_list_item_f1", False)))
             base = (1.0 - blend) * float(score) + blend * float(lexical)
             out.append(max(0.0, base - penalty * _wasted_search_calls(response)))
         return out
@@ -10206,6 +10211,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 judge_score=judge_by_row.get(k),
                 judge_gated_f1=bool(getattr(self, "answer_reward_judge_gated_f1", False)),
                 f1_blend=float(getattr(self, "answer_reward_f1_blend", 0.0)),
+                        list_item_f1=bool(getattr(self, "answer_reward_list_item_f1", False)),
             ) if prediction is not None else 0.0
             verdict = float(judge_by_row[k]) if k in judge_by_row else float(base_score)
             # Protocol only: a malformed search attempt (e.g. a dangling
@@ -12116,6 +12122,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         judge_score=judged[k],
                         judge_gated_f1=bool(getattr(self, "answer_reward_judge_gated_f1", False)),
                         f1_blend=float(getattr(self, "answer_reward_f1_blend", 0.0)),
+                        list_item_f1=bool(getattr(self, "answer_reward_list_item_f1", False)),
                     )
                     if prediction is not None and valid
                     else 0.0
