@@ -363,3 +363,12 @@ def test_list_gold_repair_extends_the_gold_and_checks_it_again():
     spec2 = dict(spec, a="Rome and Paris", spans=[spans[0], spans[3]])
     out2 = trainer._judge_list_gates({4: spec2}, {})
     assert spec2["a"] == "Rome and Paris" and out2[4]["completeness"]["passed"] is False and "repair" not in out2[4]
+
+
+def test_list_gold_repair_switch_is_declared_in_the_config_and_launcher():
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    assert "list_gold_repair: false" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
+    assert "memsp.multi_session.list_gold_repair=${MULTI_SESSION_LIST_GOLD_REPAIR:-false}" in (
+        root / "examples" / "memsp" / "train_s4_scratch.sh").read_text()
