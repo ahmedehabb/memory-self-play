@@ -255,6 +255,43 @@ def parse_completeness(text: str) -> Tuple[Optional[bool], List[str]]:
     return False, list(dict.fromkeys(re.findall(r"\bm\d+\b", rest)))
 
 
+def parse_missing_items(text: str) -> Dict[str, str]:
+    """``{m-id: item}`` of a MISSING verdict ('MISSING: m12 (a lemon tart), m40 (dumplings)'); {} otherwise."""
+    found = re.findall(r"<answer>\s*MISSING\b([^<]*)</answer>", _verdict_tail(text), re.I)
+    if not found:
+        return {}
+    items: Dict[str, str] = {}
+    for mid, item in re.findall(r"\b(m\d+)\b\s*\(([^()]{1,120})\)", found[-1]):
+        item = item.strip().strip(".,;")
+        if item and mid not in items:
+            items[mid] = item
+    return items
+
+
+def agreed_missing_items(texts: Sequence[str]) -> Dict[str, str]:
+    """Missing items a majority of the completeness votes name by the same m-id (2026-11-18 list gold repair).
+
+    A list gold written from one session and a few searches misses items the whole conversation tells; the
+    completeness judge names them and the turn telling each. Only an item most votes point at (same turn) is
+    added, in the words of the first vote naming it."""
+    parsed = [parse_missing_items(text) for text in texts]
+    need = len(parsed) // 2 + 1
+    out: Dict[str, str] = {}
+    for items in parsed:
+        for mid, item in items.items():
+            if mid not in out and sum(mid in other for other in parsed) >= need:
+                out[mid] = item
+    return out
+
+
+def extend_list_answer(answer: str, items: Sequence[str]) -> str:
+    """The reference list with the agreed missing items appended (items already named are skipped)."""
+    base = str(answer or "").strip().rstrip(".")
+    low = base.lower()
+    extra = [item for item in dict.fromkeys(items) if item.lower() not in low]
+    return ", ".join([base] + extra) if extra else base
+
+
 def majority(votes: Sequence[Optional[bool]]) -> Optional[bool]:
     """Majority of the parsed votes; None when none parsed (inconclusive, never a proposer failure)."""
     parsed = [v for v in votes if v is not None]
@@ -293,6 +330,8 @@ def apply_list_gate_verdicts(rec: dict, verdict: Optional[Mapping[str, object]])
     gates = rec.setdefault("gates", {})
     gates[LIST_SUPPORT_KEY] = verdict.get("support")
     gates[LIST_COMPLETENESS_KEY] = verdict.get("completeness")
+    if verdict.get("repair"):
+        gates["list_gold_repair"] = verdict.get("repair")
     if not rec.get("valid"):
         return
     for stage, key in ((LIST_SUPPORT_STAGE, "support"), (LIST_COMPLETENESS_STAGE, "completeness")):

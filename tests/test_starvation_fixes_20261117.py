@@ -305,3 +305,61 @@ def test_turn_label_contract_matches_ids_only():
     trainer = (ROOT / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
     assert 'selection_stage = "mentions_turn_id"' in trainer
     assert 'getattr(self, "question_turn_id_contract", False)' in trainer
+
+
+def test_list_gold_repair_adds_only_items_most_votes_name():
+    from quarl.memsp.list_item_gate import agreed_missing_items, extend_list_answer, parse_missing_items
+
+    votes = [
+        "<think>x</think><answer>MISSING: m12 (The Cat Coder), m40 (Dune)</answer>",
+        "<answer>MISSING: m12 (the Cat Coder book)</answer>",
+        "<answer>COMPLETE</answer>",
+    ]
+    assert parse_missing_items(votes[0]) == {"m12": "The Cat Coder", "m40": "Dune"}
+    assert parse_missing_items(votes[2]) == {}
+    assert agreed_missing_items(votes) == {"m12": "The Cat Coder"}
+    assert agreed_missing_items(votes[2:]) == {}
+    assert extend_list_answer("The Secret, The Alchemist.", ["The Cat Coder"]) == "The Secret, The Alchemist, The Cat Coder"
+    assert extend_list_answer("The Secret, the cat coder", ["The Cat Coder"]) == "The Secret, the cat coder"
+
+
+def test_list_gold_repair_extends_the_gold_and_checks_it_again():
+    from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer
+
+    trainer = object.__new__(MemSPRayTrainer)
+    trainer.multi_hop_cfg = {"proposer_search_topk": 32, "retrieval_backend": "dense", "min_score": 0.0,
+                             "dense_query_prefix": "", "dense_weight": 0.5}
+    trainer.list_gold_repair = True
+    phases = []
+
+    def mem(endpoint, payload):
+        return {"ok": True, "result": [[{"id": "m1"}, {"id": "m3"}], [{"id": "m3"}, {"id": "m2"}]]}
+
+    def texts(prompts, phase, timing):
+        phases.append((phase, [p[1]["content"] for p in prompts]))
+        if phase == "gate_list_support":
+            return [["<answer>items=3 supported=3</answer>"] * 3 for _ in prompts]
+        if "Lyon" in prompts[0][1]["content"].split("Turns the answer cites:")[0]:
+            return [["<answer>COMPLETE</answer>"] * 3]
+        return [["<answer>MISSING: m2 (Lyon)</answer>", "<answer>MISSING: m2 (Lyon), m3 (Oslo)</answer>",
+                 "<answer>COMPLETE</answer>"]]
+
+    trainer._mem = mem
+    trainer._list_judge_texts = texts
+    spans = [{"span_id": f"s{i}:1", "session_id": f"s{i}", "timestamp": f"10:00 am on {i + 1} May, 2023",
+              "text": f"Mia: turn {i}"} for i in range(4)]
+    spec = {"q": "Where has Mia lived?", "a": "Rome and Paris", "asked_on": "10:00 am on 9 May, 2023",
+            "spans": [spans[0], spans[3]], "list_all_spans": spans,
+            "search_store": {"episode_id": "store", "store_id": "b" * 32}}
+    out = trainer._judge_list_gates({4: spec}, {})
+    assert spec["a"] == "Rome and Paris, Lyon"  # Oslo: one vote of three, not added
+    assert [s["span_id"] for s in spec["spans"]] == ["s0:1", "s3:1", "s1:1"]
+    assert out[4]["support"]["passed"] is True and out[4]["completeness"]["passed"] is True
+    assert out[4]["repair"]["original_answer"] == "Rome and Paris"
+    assert out[4]["repair"]["first"]["completeness"]["passed"] is False
+    assert [p for p, _ in phases] == ["gate_list_support", "gate_list_completeness"] * 2
+
+    trainer.list_gold_repair = False
+    spec2 = dict(spec, a="Rome and Paris", spans=[spans[0], spans[3]])
+    out2 = trainer._judge_list_gates({4: spec2}, {})
+    assert spec2["a"] == "Rome and Paris" and out2[4]["completeness"]["passed"] is False and "repair" not in out2[4]

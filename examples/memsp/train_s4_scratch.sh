@@ -1343,6 +1343,7 @@ python3 -m quarl.main_rl \
     memsp.multi_session.list_gate_v_advisory=${MULTI_SESSION_LIST_GATE_V_ADVISORY:-false} \
     memsp.multi_session.order_dated_candidates=${MULTI_SESSION_ORDER_DATED_CANDIDATES:-0} \
     memsp.multi_session.list_related_turns=${MULTI_SESSION_LIST_RELATED_TURNS:-0} \
+    memsp.multi_session.list_gold_repair=${MULTI_SESSION_LIST_GOLD_REPAIR:-false} \
     memsp.multi_session.qgen_unified=${MULTI_SESSION_QGEN_UNIFIED} \
     memsp.multi_session.writer_informative_questions=${MULTI_SESSION_WRITER_INFORMATIVE_QUESTIONS:-true} \
     memsp.multi_session.writer_invalid_no_credit=${MULTI_SESSION_WRITER_INVALID_NO_CREDIT:-true} \

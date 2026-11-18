@@ -3873,6 +3873,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # 2026-11-17: number of other-session turns closest to the shown session listed in each list draft's
         # prompt (0 = none; list task version 3 only); see search_proposer.pick_related_turns.
         self.list_related_turns = int(episode_cfg.get("list_related_turns", 0) or 0)
+        # 2026-11-18: complete a list gold with the items the completeness judge finds missing (default off)
+        self.list_gold_repair = bool(episode_cfg.get("list_gold_repair", False))
         if self.list_related_turns < 0:
             raise ValueError("memsp.multi_session.list_related_turns must be >= 0")
         # 2026-11-17: extra single-hop slots per exam aimed at the source turns of entries the writers deleted
@@ -19195,17 +19197,47 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         the question + answer (the cited turns left out, up to the proposer's recall budget, interleaved) and the
         model says whether a found turn tells a further item. Returns ``{k: {"support": ..., "completeness":
         ...}}`` (``completeness`` None when support did not pass)."""
-        from quarl.memsp.list_item_gate import (
-            completeness_messages,
-            completeness_verdict,
-            parse_completeness,
-            parse_support_counts,
-            support_v2_messages,
-            support_verdict,
-        )
+        from quarl.memsp.list_item_gate import agreed_missing_items, extend_list_answer
 
         keys = sorted(specs)
         results: Dict[int, dict] = {k: {"support": None, "completeness": None} for k in keys}
+        raw_completeness: Dict[int, tuple] = {}
+        self._run_list_support(specs, keys, results, timing_raw)
+        kept = [k for k in keys if (results[k]["support"] or {}).get("passed") is True]
+        self._run_list_completeness(specs, kept, results, raw_completeness, timing_raw)
+        if not bool(getattr(self, "list_gold_repair", False)):
+            return results
+        # 2026-11-18 list gold repair: a list failing completeness only because the whole conversation tells
+        # more items than the proposer could see gets those items (named by a majority of the votes, each with
+        # its turn) appended and their turns cited; support and completeness then run once more on the new gold.
+        repaired = []
+        for k in kept:
+            if (results[k]["completeness"] or {}).get("passed") is not False:
+                continue
+            texts, span_of_label, span_by_id = raw_completeness[k]
+            items = {mid: item for mid, item in agreed_missing_items(texts).items() if mid in span_of_label}
+            new_answer = extend_list_answer(specs[k]["a"], list(items.values()))
+            if not items or new_answer == str(specs[k]["a"] or "").strip().rstrip("."):
+                continue
+            cited = {str(span["span_id"]) for span in specs[k].get("spans") or []}
+            added = [span_of_label[mid] for mid in items if span_of_label[mid] not in cited]
+            repair = {"original_answer": specs[k]["a"], "added_items": items, "added_span_ids": added,
+                      "first": dict(results[k])}
+            specs[k]["a"] = new_answer
+            specs[k]["spans"] = list(specs[k].get("spans") or []) + [span_by_id[sid] for sid in added]
+            results[k] = {"support": None, "completeness": None, "repair": repair}
+            repaired.append(k)
+        if repaired:
+            self._run_list_support(specs, repaired, results, timing_raw)
+            again = [k for k in repaired if (results[k]["support"] or {}).get("passed") is True]
+            self._run_list_completeness(specs, again, results, raw_completeness, timing_raw)
+        return results
+
+    def _run_list_support(self, specs, keys, results, timing_raw) -> None:
+        from quarl.memsp.list_item_gate import parse_support_counts, support_v2_messages, support_verdict
+
+        if not keys:
+            return
         prompts = []
         for k in keys:
             spec = specs[k]
@@ -19222,9 +19254,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             prompts.append(support_v2_messages(str(spec.get("asked_on") or ""), spec["q"], spec["a"], turns))
         for k, texts in zip(keys, self._list_judge_texts(prompts, "gate_list_support", timing_raw)):
             results[k]["support"] = support_verdict([parse_support_counts(text) for text in texts])
-        kept = [k for k in keys if (results[k]["support"] or {}).get("passed") is True]
+
+    def _run_list_completeness(self, specs, kept, results, raw, timing_raw) -> None:
+        from quarl.memsp.list_item_gate import completeness_messages, completeness_verdict, parse_completeness
+
         if not kept:
-            return results
+            return
+        labels: Dict[int, tuple] = {}
         mh_search = getattr(self, "multi_hop_cfg", None) or {}
         topk = int(mh_search.get("proposer_search_topk", 32) or 32)
         prompts = []
@@ -19245,6 +19281,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 "dense_weight": float(mh_search.get("dense_weight", 0.5)),
             })
             span_of_label = {label: span_id for span_id, label in label_by_span.items()}
+            labels[k] = (span_of_label, span_by_id)
             rankings = [
                 [span_of_label[str(hit.get("id"))] for hit in hits
                  if str(hit.get("id")) in span_of_label and span_of_label[str(hit.get("id"))] not in cited_ids]
@@ -19266,7 +19303,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             prompts.append(completeness_messages(str(spec.get("asked_on") or ""), spec["q"], spec["a"], cited, found))
         for k, texts in zip(kept, self._list_judge_texts(prompts, "gate_list_completeness", timing_raw)):
             results[k]["completeness"] = completeness_verdict([parse_completeness(text) for text in texts])
-        return results
+            raw[k] = (list(texts), labels[k][0], labels[k][1])
 
     def _judge_uniqueness(self, specs: Dict[int, dict], timing_raw: Dict) -> Dict[int, dict]:
         """Gate U (2026-10-13): does each question have exactly one right answer in the whole conversation?
