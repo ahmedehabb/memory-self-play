@@ -325,7 +325,8 @@ def completeness_verdict(votes: Sequence[Tuple[Optional[bool], List[str]]]) -> D
             "missing": list(dict.fromkeys(m for v in votes for m in v[1]))}
 
 
-def apply_list_gate_verdicts(rec: dict, verdict: Optional[Mapping[str, object]]) -> None:
+def apply_list_gate_verdicts(rec: dict, verdict: Optional[Mapping[str, object]],
+                             completeness_required: bool = True) -> None:
     """Item support, then completeness, on a list candidate (after gate U).
 
     A failed check rejects (``reject_stage`` gate_LS / gate_LC, quality rejected). A missing verdict is
@@ -339,7 +340,8 @@ def apply_list_gate_verdicts(rec: dict, verdict: Optional[Mapping[str, object]])
         gates["list_gold_repair"] = verdict.get("repair")
     if not rec.get("valid"):
         return
-    for stage, key in ((LIST_SUPPORT_STAGE, "support"), (LIST_COMPLETENESS_STAGE, "completeness")):
+    stages = ((LIST_SUPPORT_STAGE, "support"), (LIST_COMPLETENESS_STAGE, "completeness"))
+    for stage, key in stages if completeness_required else stages[:1]:
         passed = (verdict.get(key) or {}).get("passed")
         if passed is None:
             rec["valid"] = False

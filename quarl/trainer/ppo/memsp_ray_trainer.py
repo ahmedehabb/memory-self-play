@@ -3875,6 +3875,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.list_related_turns = int(episode_cfg.get("list_related_turns", 0) or 0)
         # 2026-11-18: complete a list gold with the items the completeness judge finds missing (default off)
         self.list_gold_repair = bool(episode_cfg.get("list_gold_repair", False))
+        # 2026-11-18: list golds to validation's standard (two sessions + item support), default off
+        self.list_loose_gold = bool(episode_cfg.get("list_loose_gold", False))
         if self.list_related_turns < 0:
             raise ValueError("memsp.multi_session.list_related_turns must be >= 0")
         # 2026-11-17: extra single-hop slots per exam aimed at the source turns of entries the writers deleted
@@ -18404,6 +18406,19 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 return True
             return list_v_advisory and bool(parsed[k].get("list_compose"))
 
+        # 2026-11-18 (memsp.multi_session.list_loose_gold): validation's list golds are not complete lists
+        # ("What do Melanie's kids like? dinosaurs, nature") and are scored by token F1, which pays per item.
+        # Training demanded a complete, unique, wholly correct list and accepted 9-10% of list slots (r6 step 1:
+        # 31 gate C, 11 gate U, 6 completeness rejects against 17 accepted). With the switch a list question
+        # needs two cited sessions and every item supported by a cited turn (gate LS); gate C is recorded only,
+        # gate U and completeness are not run.
+        list_loose = bool(getattr(self, "list_loose_gold", False))
+
+        def gate_c_ok(k: int) -> bool:
+            if k not in correctness_specs or (precomputed_correctness.get(k) or {}).get("passed") is True:
+                return True
+            return list_loose and bool(parsed[k].get("list_compose"))
+
         # 2026-10-13 gate U, AFTER gate C on the candidates every earlier gate accepted:
         # one search-enabled policy call per candidate checks that the question has
         # exactly one right answer in the whole conversation (uniqueness_gate.py).
@@ -18414,6 +18429,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             and (k not in full_history_specs or gate_v_ok(k))
             and (k not in correctness_specs
                  or (precomputed_correctness.get(k) or {}).get("passed") is True)
+            and not (list_loose and spec.get("list_compose"))
             and not one_hop_unchecked((precomputed_full_history.get(k) or {}).get("one_hop") or [])
         }
         precomputed_uniqueness = (
@@ -18426,8 +18442,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             k: spec for k, spec in parsed.items()
             if spec.get("list_compose")
             and (k not in full_history_specs or gate_v_ok(k))
-            and (k not in correctness_specs
-                 or (precomputed_correctness.get(k) or {}).get("passed") is True)
+            and gate_c_ok(k)
             and (precomputed_uniqueness.get(k) or {}).get("passed") is not False
             and not one_hop_unchecked((precomputed_full_history.get(k) or {}).get("one_hop") or [])
         }
@@ -18497,7 +18512,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # gate C after gate V (multi-hop keeps both): is the answer correct?
                 verdict = precomputed_correctness.get(k)
                 rec.setdefault("gates", {})["C_correctness"] = verdict
-                if rec.get("valid") and (not verdict or verdict.get("passed") is None):
+                if list_loose and spec.get("list_compose"):
+                    if not (verdict and verdict.get("passed") is True):
+                        rec["gate_c_advisory_fail"] = True  # recorded, not applied (list_loose_gold)
+                elif rec.get("valid") and (not verdict or verdict.get("passed") is None):
                     # no parsable verdict: the judge, not the proposer, failed
                     rec["valid"] = False
                     rec["verification_inconclusive"] = True
@@ -18513,7 +18531,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 apply_uniqueness_verdict(rec, precomputed_uniqueness.get(k))
             if spec.get("list_compose") and k in list_specs:
                 # item support, then completeness (2026-10-15); a missing verdict is inconclusive
-                apply_list_gate_verdicts(rec, precomputed_list.get(k))
+                apply_list_gate_verdicts(rec, precomputed_list.get(k), completeness_required=not list_loose)
             if not spec.get("search_proposer") and spec.get("terminal_scope"):
                 terminal_gate = precomputed_terminal.get(k)
                 rec.setdefault("gates", {})["T_terminal_consistency"] = (
@@ -19204,6 +19222,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         raw_completeness: Dict[int, tuple] = {}
         self._run_list_support(specs, keys, results, timing_raw)
         kept = [k for k in keys if (results[k]["support"] or {}).get("passed") is True]
+        if bool(getattr(self, "list_loose_gold", False)):
+            return results  # completeness is not asked of a list gold (list_loose_gold)
         self._run_list_completeness(specs, kept, results, raw_completeness, timing_raw)
         if not bool(getattr(self, "list_gold_repair", False)):
             return results

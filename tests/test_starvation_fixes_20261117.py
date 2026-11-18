@@ -382,3 +382,38 @@ def test_missing_items_are_read_in_any_punctuation():
     assert parse_missing_items("<answer>MISSING: m90 (the kitten (Coco)), and m3 (Oslo).</answer>") == {
         "m90": "the kitten Coco", "m3": "Oslo"}
     assert parse_missing_items("<answer>MISSING: m7</answer>") == {}
+
+
+def test_list_loose_gold_asks_only_item_support():
+    import pathlib
+
+    from quarl.memsp.list_item_gate import apply_list_gate_verdicts
+    from quarl.trainer.ppo.memsp_ray_trainer import MemSPRayTrainer
+
+    rec = {"valid": True}
+    apply_list_gate_verdicts(rec, {"support": {"passed": True}, "completeness": None}, completeness_required=False)
+    assert rec["valid"] is True
+    rec = {"valid": True}
+    apply_list_gate_verdicts(rec, {"support": {"passed": False}, "completeness": None}, completeness_required=False)
+    assert rec["valid"] is False and rec["reject_stage"] == "gate_LS"
+    rec = {"valid": True}
+    apply_list_gate_verdicts(rec, {"support": {"passed": True}, "completeness": {"passed": False}})
+    assert rec["reject_stage"] == "gate_LC"
+
+    trainer = object.__new__(MemSPRayTrainer)
+    trainer.multi_hop_cfg = {}
+    trainer.list_loose_gold = True
+    phases = []
+    trainer._mem = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no completeness search"))
+    trainer._list_judge_texts = lambda prompts, phase, timing: (
+        phases.append(phase) or [["<answer>items=2 supported=2</answer>"] * 3 for _ in prompts])
+    spans = [{"span_id": f"s{i}:1", "session_id": f"s{i}", "timestamp": "10:00 am on 1 May, 2023", "text": "Mia: x"}
+             for i in range(2)]
+    out = trainer._judge_list_gates({1: {"q": "Where has Mia lived?", "a": "Rome and Paris", "spans": spans,
+                                         "list_all_spans": spans, "search_store": {"episode_id": "e"}}}, {})
+    assert out[1]["support"]["passed"] is True and out[1]["completeness"] is None and phases == ["gate_list_support"]
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    assert "list_loose_gold: false" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
+    assert "memsp.multi_session.list_loose_gold=${MULTI_SESSION_LIST_LOOSE_GOLD:-false}" in (
+        root / "examples" / "memsp" / "train_s4_scratch.sh").read_text()

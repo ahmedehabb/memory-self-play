@@ -267,6 +267,7 @@ memsp:
     order_dated_candidates: 0  # 2026-11-17: dated turns of other sessions listed in each order slot's prompt (their ids count as seen); 0 = none
     list_related_turns: 0  # 2026-11-17: other-session turns closest to the shown session, listed in each list draft's prompt; 0 = none
     list_gold_repair: false  # 2026-11-18: append list items the completeness judge finds missing, then re-check
+    list_loose_gold: false  # 2026-11-18: list golds need two sessions + item support only (gate C advisory, no gate U / completeness)
     # 2026-11-04 (ledger 425-426; outputs/hourly_monitor/qgen_pipeline_audit_20261104/README.md P1-P3): one
     # question-generation path. true: every slot drafts up to three questions of its kind from the shown session, the
     # environment searches the raw conversation (shown session hidden) with each draft, and a second proposer call
