@@ -261,9 +261,14 @@ def parse_missing_items(text: str) -> Dict[str, str]:
     if not found:
         return {}
     items: Dict[str, str] = {}
-    for mid, item in re.findall(r"\b(m\d+)\b\s*\(([^()]{1,120})\)", found[-1]):
-        item = item.strip().strip(".,;")
-        if item and mid not in items:
+    # the item is whatever follows the id up to the next id: 'm12 (a lemon tart)', 'm12: a lemon tart', 'm12 - tart'
+    parts = re.split(r"\b(m\d+)\b", found[-1])
+    for mid, rest in zip(parts[1::2], parts[2::2]):
+        item = re.sub(r"\s+", " ", rest).strip(" \t\n.,;:()[]-\u2013\u2014'\"")
+        item = re.sub(r"\s+(and|or)$", "", item).strip(" \t\n.,;:()[]-\u2013\u2014'\"")
+        if item.count("(") != item.count(")"):
+            item = item.replace("(", "").replace(")", "")
+        if item and len(item) <= 120 and mid not in items:
             items[mid] = item
     return items
 

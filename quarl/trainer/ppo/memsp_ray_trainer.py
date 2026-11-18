@@ -19303,6 +19303,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             prompts.append(completeness_messages(str(spec.get("asked_on") or ""), spec["q"], spec["a"], cited, found))
         for k, texts in zip(kept, self._list_judge_texts(prompts, "gate_list_completeness", timing_raw)):
             results[k]["completeness"] = completeness_verdict([parse_completeness(text) for text in texts])
+            # the verdict lines are kept for audit (which item each vote names)
+            results[k]["completeness"]["verdict_tails"] = [str(text).split("</think>")[-1].strip()[-300:] for text in texts]
             raw[k] = (list(texts), labels[k][0], labels[k][1])
 
     def _judge_uniqueness(self, specs: Dict[int, dict], timing_raw: Dict) -> Dict[int, dict]:

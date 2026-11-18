@@ -372,3 +372,13 @@ def test_list_gold_repair_switch_is_declared_in_the_config_and_launcher():
     assert "list_gold_repair: false" in (root / "quarl" / "config" / "rl_config.yaml").read_text()
     assert "memsp.multi_session.list_gold_repair=${MULTI_SESSION_LIST_GOLD_REPAIR:-false}" in (
         root / "examples" / "memsp" / "train_s4_scratch.sh").read_text()
+
+
+def test_missing_items_are_read_in_any_punctuation():
+    from quarl.memsp.list_item_gate import parse_missing_items
+
+    assert parse_missing_items("<answer>MISSING: m12: a lemon tart, m40 - dumplings</answer>") == {
+        "m12": "a lemon tart", "m40": "dumplings"}
+    assert parse_missing_items("<answer>MISSING: m90 (the kitten (Coco)), and m3 (Oslo).</answer>") == {
+        "m90": "the kitten Coco", "m3": "Oslo"}
+    assert parse_missing_items("<answer>MISSING: m7</answer>") == {}
