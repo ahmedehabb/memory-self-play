@@ -378,3 +378,59 @@ def test_delete_and_shortening_update_credit_is_logged():
     # centred: branch 0 at write 1 -> -1, branch 1 at write 2 -> -0.5
     assert m["memsp/writer_credit/delete_write_credit_mean"] == pytest.approx(-0.75)
     assert m["memsp/writer_credit/delete_write_rows"] == 2.0
+
+
+def _size_records(budgets, added):
+    """One record per (write, branch): cumulative budget of the write and the tokens each branch added."""
+    return [
+        [{"entries": [], "contract_valid": True, "budget": budget, "pre_memory_n_tokens": 100,
+          "n_tokens": 100 + tokens} for tokens in row]
+        for budget, row in zip(budgets, added)
+    ]
+
+
+def _size_credit(lam, records, questions, touches, exam):
+    return writer_action_question_delta_rewards(
+        questions=questions, exam_scores_by_branch=exam, probe_values={}, touches=touches,
+        action_session_indices=list(range(len(touches))), records_by_action=records,
+        size_penalty_coefficient=0.0, invalid_penalty=-1.0, transaction_rejected_penalty=-1.0,
+        size_cost_lambda=lam,
+    )
+
+
+def test_size_cost_is_lambda_per_question_weight_and_share_of_the_sessions_allowance():
+    # two writes, two branches; each write stores one question; both branches answer both
+    questions = [_q(0, 1), _q(1, 1)]
+    touches = [[{0}, {0}], [{1}, {1}]]
+    exam = [[1.0, 1.0], [1.0, 1.0]]
+    # write 1's allowance is 1400 - 1000 = 400 tokens; branch 0 adds 400 (all of it), branch 1 adds 100
+    records = _size_records([1000, 1400], [[200, 200], [400, 100]])
+    base, _, base_comps = _size_credit(0.0, records, questions, touches, exam)
+    assert "size_cost" not in base_comps[1][0]
+    rewards, _, comps = _size_credit(0.1, records, questions, touches, exam)
+    weight = comps[1][0]["size_cost_question_weight"]
+    assert weight == pytest.approx(0.5)   # one of two questions under the default macro-average
+    assert comps[1][0]["size_cost_allowance"] == 400 and comps[1][1]["size_cost_allowance"] == 400
+    assert comps[1][0]["size_cost"] == pytest.approx(0.1 * weight * 400 / 400)
+    assert comps[1][1]["size_cost"] == pytest.approx(0.1 * weight * 100 / 400)
+    assert rewards[1][0] == pytest.approx(base[1][0] - 0.1 * weight)
+    assert rewards[1][1] == pytest.approx(base[1][1] - 0.1 * weight * 0.25)
+    # the episode's first write has no previous budget: it uses the median allowance of the later writes (400)
+    assert comps[0][0]["size_cost_allowance"] == 400
+    assert rewards[0][0] == pytest.approx(base[0][0] - 0.1 * weight * 200 / 400)
+
+
+def test_size_cost_refunds_freed_tokens_and_skips_invalid_writes():
+    questions = [_q(0, 1), _q(1, 1)]
+    touches = [[{0}, {0}], [{1}, {1}]]
+    exam = [[1.0, 1.0], [1.0, 1.0]]
+    records = _size_records([1000, 1400], [[200, 200], [-200, 100]])   # branch 0 frees 200 tokens at write 1
+    records[1][1]["contract_valid"] = False
+    rewards, _, comps = writer_action_question_delta_rewards(
+        questions=questions, exam_scores_by_branch=exam, probe_values={}, touches=touches,
+        action_session_indices=[0, 1], records_by_action=records,
+        size_penalty_coefficient=0.0, invalid_penalty=-1.0, transaction_rejected_penalty=-1.0,
+        size_cost_lambda=0.1, apply_overrides=True,
+    )
+    assert comps[1][0]["size_cost"] == pytest.approx(-0.1 * 0.5 * 200 / 400)   # a refund
+    assert comps[1][1]["reason"] != "question_delta_credit" and comps[1][1]["size_cost"] == 0.0

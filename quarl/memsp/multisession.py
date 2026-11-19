@@ -1276,8 +1276,21 @@ def writer_action_question_delta_rewards(
     room_credit: bool = False,
     weighted_terms_out: dict | None = None,
     local_edits: bool = False,
+    size_cost_lambda: float = 0.0,
 ) -> tuple[list[list[float]], list[list[bool]], list[list[dict]]]:
     """Per-write credit: the exam value each write added to the questions it touched.
+
+    ``size_cost_lambda`` (2026-11-19, memsp.writer_size_cost_lambda): a cost on the tokens a write adds, in the
+    reward's own unit. ``cost = lambda x Q x tokens_added / allowance``: ``Q`` is the total weight of the questions
+    credited to the write (their number when each weighs 1; the largest among its sibling branches, so siblings
+    are charged at one rate) and
+    ``allowance`` is the room the write's session brought (this write's budget minus the previous write's; for an
+    episode's first write, the median allowance of its later writes). A question's term runs 0..1, so per question
+    the cost runs 0..lambda as the write goes from adding nothing to using its whole allowance; a write that
+    frees tokens gets the same amount back. r10b steps 21-23 (672 writes): Q median 11, tokens added / allowance
+    median 0.91, reward median 6.7, sibling spread 2.11; lambda 0.10 costs a median 0.97 with sibling spread 0.48.
+    ``size_penalty_coefficient`` (tokens added / cumulative budget) is under 1% of the reward at coefficient 1.
+    Tokens are the store's count (actor tokenizer). Rows with a validity override are not charged.
 
     ``local_edits`` (2026-11-02, ledger 401/402): a later edit ``p`` (UPDATE/DELETE of an entry citing the
     question) is credited ``probe(p) - probe(p - 1)``, the change across the edit itself. Without it the edit got
@@ -1467,10 +1480,32 @@ def writer_action_question_delta_rewards(
                 future[p][b] = return_gamma * next_return
                 next_return = credit[p][b] + future[p][b]
 
+    # size cost (size_cost_lambda): each write's allowance and its questions
+    size_cost_lambda = float(size_cost_lambda)
+    allowance = [[0] * n_branches for _ in range(n_actions)]
+    if size_cost_lambda > 0.0:
+        for b in range(n_branches):
+            budgets = [int(records_by_action[p][b].get("budget", 0) or 0) for p in range(n_actions)]
+            steps = [budgets[p] - budgets[p - 1] for p in range(1, n_actions)]
+            positive = sorted(step for step in steps if step > 0)
+            first = positive[len(positive) // 2] if positive else 0
+            for p in range(n_actions):
+                step = steps[p - 1] if p > 0 else first
+                allowance[p][b] = step if step > 0 else first
+
     rewards: list[list[float]] = []
     trainable: list[list[bool]] = []
     components: list[list[dict]] = []
     for p, session_index in enumerate(action_session_indices):
+        # the credited questions' total weight (1 per question, or 1/N under a macro-averaged grouping), so the
+        # cost stays in the reward's unit; the largest among the sibling branches
+        size_cost_questions = max(
+            sum(
+                1.0 / group_sizes[credit_group_key(questions[q], by_checkpoint=by_checkpoint)]
+                for q in weighted[p][b]
+            )
+            for b in range(n_branches)
+        ) if (n_branches and size_cost_lambda > 0.0) else 0.0
         active = any(terms[p][b] for b in range(n_branches)) or any(
             room[p][b] is not None and room[p][b]["room_credit"] != 0.0 for b in range(n_branches)
         )
@@ -1496,11 +1531,21 @@ def writer_action_question_delta_rewards(
                 transaction_rejected_penalty=transaction_rejected_penalty,
                 apply_overrides=apply_overrides,
             )
+            size_cost = 0.0
+            if size_cost_lambda > 0.0 and not override and allowance[p][b] > 0:
+                size_cost = size_cost_lambda * size_cost_questions * charged / allowance[p][b]
+                reward -= size_cost
             action_rewards.append(float(reward))
             action_trainable.append(True)
             action_components.append({
                 "trainable": True,
                 "reason": override or "question_delta_credit",
+                **({
+                    "size_cost": float(size_cost),
+                    "size_cost_lambda": size_cost_lambda,
+                    "size_cost_question_weight": float(size_cost_questions),
+                    "size_cost_allowance": int(allowance[p][b]),
+                } if size_cost_lambda > 0.0 else {}),
                 "action_session_index": int(session_index),
                 "question_delta_content_reward": float(content),
                 "question_delta_own_credit": float(credit[p][b]),

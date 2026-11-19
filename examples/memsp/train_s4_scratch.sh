@@ -1370,6 +1370,7 @@ python3 -m quarl.main_rl \
     memsp.writer_adv_estimator=${WRITER_ADV_ESTIMATOR} \
     memsp.m7.sessions_parquet=${SESSIONS_PARQUET} \
     memsp.mu_size_penalty=${MU_SIZE_PENALTY} \
+    memsp.writer_size_cost_lambda=${WRITER_SIZE_COST_LAMBDA:-0.0} \
     memsp.solver_commit_rule=${SOLVER_COMMIT_RULE:-false} \
     memsp.solver_time_aid_rule=${SOLVER_TIME_AID_RULE:-true} \
     memsp.entry_date_view=${ENTRY_DATE_VIEW:-last} \

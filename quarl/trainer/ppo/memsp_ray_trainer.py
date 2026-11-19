@@ -3045,6 +3045,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         # malformed, which previously gave some invalid writers reward 1.0.
         # The response is never repaired or coerced.
         self.mu = float(mcfg.get("mu_size_penalty", 0.05))
+        # 2026-11-19: cost on the tokens a write adds, per credited question and per share of the session's
+        # allowance (multisession.writer_action_question_delta_rewards size_cost_lambda); 0 = off
+        self.writer_size_cost_lambda = float(mcfg.get("writer_size_cost_lambda", 0.0) or 0.0)
+        if self.writer_size_cost_lambda < 0.0:
+            raise ValueError("memsp.writer_size_cost_lambda must be >= 0")
         # R1's writer_content_reward_valid_only_mean stayed flat/noisy (0.31-0.38)
         # across steps 1-8 while writer_reward_mean climbed steadily in lockstep
         # with writer_contract_valid_rate (0.72 -> 0.97): the reward signal was
@@ -12788,6 +12793,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     action_session_indices=action_sessions,
                     records_by_action=records_by_action,
                     size_penalty_coefficient=self.mu,
+                    size_cost_lambda=float(getattr(self, "writer_size_cost_lambda", 0.0)),
                     invalid_penalty=self.writer_invalid_penalty,
                     transaction_rejected_penalty=(
                         self.writer_transaction_rejected_penalty
