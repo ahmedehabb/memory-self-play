@@ -341,6 +341,27 @@ def mentions_turn_label(question: str) -> bool:
     return bool(_TURN_LABEL_RE.search(str(question or "")))
 
 
+_TIME_QUESTION_RE = re.compile(
+    r"\b(?:when|how long|how often|how soon|how recently|how old|since when|until when|what time|what date|what day|"
+    r"what month|what year|what season|which date|which day|which month|which year|which season|"
+    r"how many (?:days|weeks|months|years|hours|minutes|times a)|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december|(?:19|20)\d\d)\b",
+    re.I,
+)
+
+
+def is_time_question(question: str) -> bool:
+    """True when a question asks for a time ("When did ...", "How long has ...") or is anchored on a stated date
+    ("Which hobby did Soren take up in May 2023?" -- 8 of the 70 temporal validation questions have this form).
+
+    2026-11-19 format contract (memsp.multi_session.temporal_time_question_contract). Nothing made a temporal
+    slot hold a time question: 41-51% of r9's accepted temporal questions at steps 20-23 and 62% of the budget-0.40
+    rerun's at step 5 asked "Where does Soren prefer to watch sunsets?"-type questions, and they earned more
+    proposer reward than the time questions of the same step (0.44-0.64 vs 0.31-0.46).
+    """
+    return bool(_TIME_QUESTION_RE.search(str(question or "")))
+
+
 def unpinned_relative_time(
     question: str, asked_on: str, cited_timestamps: Sequence[str], *, asking_date_words: bool = True,
 ) -> str:

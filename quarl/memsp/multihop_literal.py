@@ -348,7 +348,7 @@ def _contains_protocol_reference(value: str) -> bool:
 def _strip_leading_think(text: str) -> str:
     """Remove a native-thinking prefix while preserving the final JSON."""
     value = str(text or "").strip()
-    value = re.sub(r"^\s*<think>.*?</think>\s*", "", value, flags=re.I | re.S)
+    value = re.sub(r"^\s*<think>.*?</think>\s*(?:</think>\s*)*", "", value, flags=re.I | re.S)
     return value.strip()
 
 

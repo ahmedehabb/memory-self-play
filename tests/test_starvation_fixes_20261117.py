@@ -459,3 +459,41 @@ def test_list_reference_items_are_short_phrases_and_proposer_list_threshold_is_d
     ).read_text()
     trainer = (root / "quarl" / "trainer" / "ppo" / "memsp_ray_trainer.py").read_text()
     assert 'rec["list_success_threshold"] = success_threshold' in trainer
+
+
+def test_stray_think_closers_after_the_leading_block_do_not_make_a_reply_unreadable():
+    """r4-long step 27: "<think>\\n</think>\\n\\n</think>\\n\\n{json}" was 89% of proposer replies, 81% rejected as parse."""
+    from quarl.memsp import multihop_literal
+    from quarl.memsp.scoring import extract_multihop_candidate_json
+    from quarl.memsp.writer_env import strip_leading_think
+
+    obj = '{"question": "When did Ingrid take her solo trip to Lisbon?", "answer": "2020", "evidence_ids": ["c3"]}'
+    for raw in ("<think>\n</think>\n\n</think>\n\n" + obj, "<think>\nreasoning\n</think>\n</think></think>\n" + obj):
+        assert strip_leading_think(raw) == obj
+        assert multihop_literal._strip_leading_think(raw) == obj
+        assert extract_multihop_candidate_json(strip_leading_think(raw)) == obj
+    # unchanged contracts: one normal block; an unclosed block stays as written (still rejected downstream)
+    assert strip_leading_think("<think>\nreasoning\n</think>\n\n" + obj) == obj
+    assert strip_leading_think('<think>unclosed {"add":[]}') == '<think>unclosed {"add":[]}'
+    assert strip_leading_think(obj + " </think>") == obj + " </think>"
+
+
+def test_temporal_slot_time_question_contract_is_declared_and_recognises_time_questions():
+    import yaml
+    from quarl.memsp.search_proposer import is_time_question
+
+    for q in ("When did Soren start working out at the gym?", "How long has Ingrid owned his bike?",
+              "In which month did Tobias visit the museum?", "What year did Ingrid get married?",
+              "How many years ago did Tobias open the studio?", "Since when has Ingrid sold clothes online?",
+              "Which hobby did Soren take up in May 2023?", "What was Soren doing on December 4, 2023?"):
+        assert is_time_question(q), q
+    for q in ("Where does Soren prefer to watch sunsets?", "How does Tobias make music?",
+              "What did Ingrid learn from her research?", "What is Soren's goal for the race?"):
+        assert not is_time_question(q), q
+    root = Path(__file__).resolve().parents[1]
+    cfg = yaml.safe_load((root / "quarl/config/rl_config.yaml").read_text())
+    assert cfg["memsp"]["multi_session"]["temporal_time_question_contract"] is False
+    launcher = (root / "examples/memsp/train_s4_scratch.sh").read_text()
+    assert "memsp.multi_session.temporal_time_question_contract=${MULTI_SESSION_TEMPORAL_TIME_QUESTION_CONTRACT:-false}" in launcher
+    trainer = (root / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
+    assert 'selection_stage = "not_a_time_question"' in trainer

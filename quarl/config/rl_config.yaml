@@ -262,6 +262,7 @@ memsp:
     # temporal slots, no window note on order slots).
     qgen_fixes_20261117: false
     question_turn_id_contract: false  # 2026-11-17: reject questions that name a turn id (c12, m5)
+    temporal_time_question_contract: false  # 2026-11-19: a temporal slot's question must ask for a time (When/How long/...)
     retention_exam_slots: 0  # 2026-11-17: per exam, up to this many extra single-hop slots aimed at the source turns of entries the writers deleted or rewrote
     list_gate_v_advisory: false  # 2026-11-17: list questions are judged by C/U/item-support/completeness; a gate-V failure is recorded only
     order_dated_candidates: 0  # 2026-11-17: dated turns of other sessions listed in each order slot's prompt (their ids count as seen); 0 = none

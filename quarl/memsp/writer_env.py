@@ -49,7 +49,10 @@ import re
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 INFORMATION_RE = re.compile(r"<information>.*?</information>", re.DOTALL)
-LEADING_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+# 2026-11-19: orphan closers right after the leading block are consumed with it. r4-long step 27: 89% of proposer
+# replies were "<think>\n</think>\n\n</think>\n\n{valid JSON}"; the stray second closer made 81% of the step's
+# proposals unreadable (reward 0) and the next two proposer updates had 4-8x the usual gradient norm.
+LEADING_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*(?:</think>\s*)*", re.DOTALL | re.IGNORECASE)
 _ITEM_ERROR_RE = re.compile(r"^operation_(\d+)_(.+)$")
 _ITEM_PROBLEMS = {
     "not_object": "is not a JSON object",
@@ -68,8 +71,9 @@ def strip_leading_think(text: str) -> str:
     Single-turn roles (writer, session proposer, verifiers) have exactly one native
     reasoning block before their JSON/verdict. Qwen3's <think>/</think> are ordinary
     vocabulary tokens, so they survive decoding as literal text and must be removed
-    before the strict JSON parse. A malformed/unclosed <think> or one embedded
-    mid-response is left as-is and still rejected downstream.
+    before the strict JSON parse. Stray extra closers directly after the block go
+    with it. A malformed/unclosed <think> or one embedded mid-response is left
+    as-is and still rejected downstream.
     """
     return LEADING_THINK_RE.sub("", text, count=1)
 

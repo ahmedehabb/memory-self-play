@@ -95,7 +95,7 @@ from quarl.memsp.scoring import (
 )
 from quarl.memsp.stage2_prompts import charged_text, validate_memory_state
 from quarl.memsp.self_judge import judge_context
-from quarl.memsp.search_proposer import mentions_turn_label, session_day, unpinned_relative_time
+from quarl.memsp.search_proposer import is_time_question, mentions_turn_label, session_day, unpinned_relative_time
 from quarl.memsp.uniqueness_gate import apply_uniqueness_verdict
 from quarl.memsp.list_item_gate import apply_list_gate_verdicts
 from quarl.memsp.judge_ungradable import (
@@ -3872,6 +3872,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.list_gate_v_advisory = bool(episode_cfg.get("list_gate_v_advisory", False))
         # 2026-11-17: reject a question that names a turn or store id (search_proposer.mentions_turn_label)
         self.question_turn_id_contract = bool(episode_cfg.get("question_turn_id_contract", False))
+        # 2026-11-19: a temporal slot must hold a time question (search_proposer.is_time_question)
+        self.temporal_time_question_contract = bool(episode_cfg.get("temporal_time_question_contract", False))
         # 2026-11-17: number of other-session turns closest to the shown session listed in each list draft's
         # prompt (0 = none; list task version 3 only); see search_proposer.pick_related_turns.
         self.list_related_turns = int(episode_cfg.get("list_related_turns", 0) or 0)
@@ -18113,6 +18115,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # 2026-11-17 format contract: the question names a turn id the solver never sees
                 relative_time = "turn_id"
                 base["mentions_turn_id"] = True
+            if (search_proposer and q and not relative_time and t["qtype"] == "temporal"
+                    and bool(getattr(self, "temporal_time_question_contract", False)) and not is_time_question(q)):
+                # 2026-11-19 format contract: the temporal slot's question does not ask for a time
+                relative_time = "not_time_question"
+                base["not_time_question"] = True
             selected_session_ids = {
                 str(span.get("session_id") or "")
                 for span in selected_spans
@@ -18187,6 +18194,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     selection_stage = "not_about_shown_session"
                 elif q and relative_time == "turn_id":
                     selection_stage = "mentions_turn_id"
+                elif q and relative_time == "not_time_question":
+                    selection_stage = "not_a_time_question"
                 elif q and relative_time:
                     selection_stage = "unpinned_relative_time"
                 elif q and not covers_required:
