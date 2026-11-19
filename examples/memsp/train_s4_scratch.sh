@@ -1340,6 +1340,7 @@ python3 -m quarl.main_rl \
     memsp.multi_session.qgen_fixes_20261117=${MULTI_SESSION_QGEN_FIXES_20261117:-false} \
     memsp.multi_session.question_turn_id_contract=${MULTI_SESSION_QUESTION_TURN_ID_CONTRACT:-false} \
     memsp.multi_session.temporal_time_question_contract=${MULTI_SESSION_TEMPORAL_TIME_QUESTION_CONTRACT:-false} \
+    memsp.multi_session.list_single_session_salvage=${MULTI_SESSION_LIST_SINGLE_SESSION_SALVAGE:-false} \
     memsp.multi_session.retention_exam_slots=${MULTI_SESSION_RETENTION_EXAM_SLOTS:-0} \
     memsp.multi_session.list_gate_v_advisory=${MULTI_SESSION_LIST_GATE_V_ADVISORY:-false} \
     memsp.multi_session.order_dated_candidates=${MULTI_SESSION_ORDER_DATED_CANDIDATES:-0} \

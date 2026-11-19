@@ -921,6 +921,21 @@ def split_turn_windows(n_turns: int, n_windows: int, min_size: int = 3) -> List[
 
 # Shown after the session when several slots of one exam ask the same kind of
 # question about the same session (v23).
+# 2026-11-19: the window note of a temporal slot names the slot's task and its way out
+# (temporal_time_question_contract). With the general note, a temporal slot whose stretch held no time phrase asked
+# an ordinary question about the stretch: the proposer's own reasoning read "the task is to ask about something
+# mentioned in those turns ... the previous examples were about dates, but this time it's not about dates" (r9 steps
+# 22-23: 267 of 697 temporal questions; 8% of their cited turns had a time phrase vs 70% for the time questions).
+# The stretch is still an even split of the session (no search for time phrases by the environment): the proposer
+# reads the turns and decides; the order is stretch -> any other turn of the session -> the empty JSON.
+TEMPORAL_FOCUS_WINDOW_NOTE = (
+    "Your question must ask when something happened or will happen. Look first at turns c{first} to c{last} above; "
+    "if no turn there says when, use any other turn of this session that does. If no turn of this session says "
+    "when, do not ask another kind of question: end with " + '{{"question": "", "answer": "", "evidence_ids": []}}' + "."
+)
+TEMPORAL_TIME_WINDOWS = False
+
+
 FOCUS_WINDOW_NOTE = (
     "Ask about something in turns c{first} to c{last} above. If nothing there fits "
     "the kind of question asked, use any other turn of this session."
@@ -956,7 +971,8 @@ def build_search_proposer_row(
     user = f"{focus_header}\n{focus_text}" if focus_header else focus_text
     if focus_window is not None:
         first, last = (int(focus_window[0]), int(focus_window[1]))
-        user = f"{user}\n\n" + FOCUS_WINDOW_NOTE.format(first=first, last=last)
+        note = TEMPORAL_FOCUS_WINDOW_NOTE if (TEMPORAL_TIME_WINDOWS and qtype == "temporal") else FOCUS_WINDOW_NOTE
+        user = f"{user}\n\n" + note.format(first=first, last=last)
     if order_candidates:
         user = f"{user}\n\n{order_candidates}"
     user = f"{user}\n\n{search_reminder(qtype)}"

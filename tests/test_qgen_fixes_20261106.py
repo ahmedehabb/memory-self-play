@@ -14,7 +14,9 @@ def test_temporal_slots_get_turn_windows_under_qgen_unified():
 
 def test_single_session_list_answers_are_salvaged_under_qgen_unified():
     # v67 rejected 367 such slots (cross_time_source_contract) while relabeling other single-session multi slots
-    assert 'and (not list_compose or bool(t.get("qgen_unified")))' in TRAINER
+    # 2026-11-19: the same way out is also available without qgen_unified (list_single_session_salvage)
+    assert ('and (not list_compose or bool(t.get("qgen_unified"))\n'
+            '                     or bool(getattr(self, "list_single_session_salvage", False)))') in TRAINER
 
 
 def test_gates_know_the_writers_date_convention():

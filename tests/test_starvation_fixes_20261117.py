@@ -497,3 +497,32 @@ def test_temporal_slot_time_question_contract_is_declared_and_recognises_time_qu
     assert "memsp.multi_session.temporal_time_question_contract=${MULTI_SESSION_TEMPORAL_TIME_QUESTION_CONTRACT:-false}" in launcher
     trainer = (root / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
     assert 'selection_stage = "not_a_time_question"' in trainer
+
+
+def test_temporal_stretch_note_names_the_task_and_the_way_out():
+    import yaml
+    from quarl.memsp import search_proposer as sp
+    from quarl.memsp.live_proposer import candidate_is_explicit_abstention
+
+    assert not hasattr(sp, "time_turn_windows")  # the environment does not search turns for time phrases
+    kwargs = dict(window_id="w", stream_id="s", index=0, focus_text="SESSION", focus_header="", episode_id="e",
+                  focus_window=(3, 4))
+    old = sp.TEMPORAL_TIME_WINDOWS
+    try:
+        sp.TEMPORAL_TIME_WINDOWS = True
+        user = sp.build_search_proposer_row(qtype="temporal", **kwargs)["prompt"][-1]["content"]
+        assert "Your question must ask when something happened or will happen. Look first at turns c3 to c4" in user
+        assert "any other turn of this session that does" in user and sp.NONE_ANSWER_JSON in user
+        user = sp.build_search_proposer_row(qtype="single_hop", **kwargs)["prompt"][-1]["content"]
+        assert "Ask about something in turns c3 to c4 above." in user
+        sp.TEMPORAL_TIME_WINDOWS = False
+        user = sp.build_search_proposer_row(qtype="temporal", **kwargs)["prompt"][-1]["content"]
+        assert "Ask about something in turns c3 to c4 above." in user
+    finally:
+        sp.TEMPORAL_TIME_WINDOWS = old
+    assert candidate_is_explicit_abstention(sp.NONE_ANSWER_JSON)
+    root = Path(__file__).resolve().parents[1]
+    cfg = yaml.safe_load((root / "quarl/config/rl_config.yaml").read_text())
+    assert cfg["memsp"]["multi_session"]["list_single_session_salvage"] is False
+    launcher = (root / "examples/memsp/train_s4_scratch.sh").read_text()
+    assert "memsp.multi_session.list_single_session_salvage=${MULTI_SESSION_LIST_SINGLE_SESSION_SALVAGE:-false}" in launcher

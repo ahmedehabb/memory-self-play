@@ -3874,6 +3874,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.question_turn_id_contract = bool(episode_cfg.get("question_turn_id_contract", False))
         # 2026-11-19: a temporal slot must hold a time question (search_proposer.is_time_question)
         self.temporal_time_question_contract = bool(episode_cfg.get("temporal_time_question_contract", False))
+        # 2026-11-19: a list slot whose finished answer comes from the shown session alone is kept as single-hop data
+        self.list_single_session_salvage = bool(episode_cfg.get("list_single_session_salvage", False))
         # 2026-11-17: number of other-session turns closest to the shown session listed in each list draft's
         # prompt (0 = none; list task version 3 only); see search_proposer.pick_related_turns.
         self.list_related_turns = int(episode_cfg.get("list_related_turns", 0) or 0)
@@ -4110,6 +4112,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             raise ValueError("memsp.single_hop_task must be 'scope' or 'fact'")
         if bool(getattr(self, "qgen_fixes_20261117", False)):
             _search_proposer.apply_qgen_fixes_20261117()
+        # 2026-11-19: a temporal slot's stretch note names its task and its way out (TEMPORAL_FOCUS_WINDOW_NOTE)
+        _search_proposer.TEMPORAL_TIME_WINDOWS = bool(getattr(self, "temporal_time_question_contract", False))
         _search_proposer.QTYPE_TASK["single_hop"] = (
             _search_proposer.SINGLE_HOP_TASKS[self.single_hop_task]
         )
@@ -18154,7 +18158,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # items all come from the shown session is the same single-session data as any other salvaged
                 # multi-hop slot (367 such qg67 slots, val-style lists such as "What books has Ellen read?", were
                 # rejected with the same zero proposer value the salvaged ones get).
-                and (not list_compose or bool(t.get("qgen_unified")))
+                # 2026-11-19 (list_single_session_salvage): the same way out without qgen_unified. r10b step 22:
+                # 35 of 178 compose slots answered from the shown session alone after reading the other sessions'
+                # matching turns ("the other sessions don't mention specific other parks") and were excluded.
+                and (not list_compose or bool(t.get("qgen_unified"))
+                     or bool(getattr(self, "list_single_session_salvage", False)))
             )
             if salvage_single_hop and choice_option_count(q, a) >= 2:
                 # 2026-10-13 (ms20 steps 10-13): every salvaged question was a "Which came
