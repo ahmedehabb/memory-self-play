@@ -526,3 +526,31 @@ def test_temporal_stretch_note_names_the_task_and_the_way_out():
     assert cfg["memsp"]["multi_session"]["list_single_session_salvage"] is False
     launcher = (root / "examples/memsp/train_s4_scratch.sh").read_text()
     assert "memsp.multi_session.list_single_session_salvage=${MULTI_SESSION_LIST_SINGLE_SESSION_SALVAGE:-false}" in launcher
+
+
+def test_temporal_answer_that_is_a_relative_phrase_is_unpinned():
+    # 2026-11-19 (r12 step 21): "next month" / "a few days ago" answers of a turn said before the asking date
+    from quarl.memsp.search_proposer import unpinned_relative_time
+
+    asked, said = "1:36 pm on 5 July, 2021", ["2:00 pm on 3 May, 2021"]
+    for answer in ("next month", "a few days ago", "Last year", "3 years ago", "the next Saturday"):
+        assert unpinned_relative_time(answer, asked, said, asking_date_words=False), answer
+    for answer in ("18 December 2022", "the week before 16 April 2022", "the summer of 2024", "for three months",
+                   "4 years"):
+        assert not unpinned_relative_time(answer, asked, said, asking_date_words=False), answer
+    # a turn of the asking session itself is still pinned by the asking date
+    assert not unpinned_relative_time("next month", asked, [asked], asking_date_words=False)
+    trainer = (ROOT / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
+    assert 'base["unpinned_relative_answer"] = answer_relative_time' in trainer
+
+
+def test_one_item_list_answer_is_single_hop_data_not_a_list():
+    from quarl.memsp.scoring import list_item_count
+
+    assert list_item_count("horses") == 1
+    assert list_item_count("a cure for a strain of the common cold") == 1
+    assert list_item_count("church and the farm") == 2
+    assert list_item_count("a kids' hospital, a cancer hospital and a homeless shelter") == 3
+    trainer = (ROOT / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
+    assert "and (len(selected_session_ids) == 1 or one_item_list)" in trainer
+    assert 'list_compose and getattr(self, "list_single_session_salvage", False)' in trainer

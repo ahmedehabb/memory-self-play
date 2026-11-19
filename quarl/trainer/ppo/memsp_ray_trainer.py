@@ -83,6 +83,7 @@ from quarl.memsp.scoring import (
     extract_returned_information_ids,
     extract_search_queries,
     is_list_answer,
+    list_item_count,
     list_item_credit,
     mask_native_thinking,
     mutual_abstention,
@@ -18130,6 +18131,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 # 2026-11-19 format contract: the temporal slot's question does not ask for a time
                 relative_time = "not_time_question"
                 base["not_time_question"] = True
+            if (search_proposer and q and not relative_time and t["qtype"] == "temporal"
+                    and bool(getattr(self, "temporal_time_question_contract", False))):
+                # 2026-11-19 format contract, the answer's side of the 2026-10-10 rule: r12 step 21, 41 of 269
+                # accepted temporal answers were a turn's own "next month" / "a few days ago" / "last year",
+                # which point to the wrong time at the asking date; the solver solved 0.29 of them (0.59 for
+                # dated answers) and the proposer was paid more for them (0.34 vs 0.28).
+                answer_relative_time = unpinned_relative_time(
+                    a, str(t.get("asked_on") or ""),
+                    [str(span.get("timestamp") or "") for span in selected_spans],
+                    asking_date_words=False,
+                )
+                if answer_relative_time:
+                    relative_time = answer_relative_time
+                    base["unpinned_relative_answer"] = answer_relative_time
             selected_session_ids = {
                 str(span.get("session_id") or "")
                 for span in selected_spans
@@ -18151,12 +18166,20 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             # so the question is kept as single-hop DATA for the writer and the
             # solver, while the proposer gets no credit for missing its task
             # (``proposer_credit`` False; it stays in its multi-hop reward group).
+            # 2026-11-19: a list slot whose answer names one thing ("What has Megan ridden?" -> "horses", cited in
+            # three sessions) is a fact any one of those sessions holds, not a list across them. r12 step 21: 20 of
+            # 114 accepted multi-hop questions, paid the highest proposer reward of any kind (0.46). Same way out
+            # as a single-session answer: single-hop data, no proposer credit.
+            one_item_list = bool(
+                list_compose and getattr(self, "list_single_session_salvage", False)
+                and a and list_item_count(a) < 2 and choice_option_count(q, a) < 2
+            )
             salvage_single_hop = bool(
                 search_proposer and q and t["qtype"] == "multi_hop"
                 and terminal_direct and covers_required
                 and not unseen_citation and not not_about_shown
                 and not relative_time
-                and len(selected_session_ids) == 1
+                and (len(selected_session_ids) == 1 or one_item_list)
                 and not abstained
                 and not seeded  # 2026-10-13: a seeded slot has no shown session to salvage from
                 # 2026-10-15: the list task's own way out is the empty JSON.

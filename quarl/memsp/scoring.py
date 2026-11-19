@@ -272,6 +272,11 @@ _LIST_SPLIT_RE = re.compile(r",|;|\band\b", re.I)
 _LIST_ITEM_MAX_WORDS = 5
 
 
+def list_item_count(truth: str) -> int:
+    """How many items an answer names ('Rome and Paris' -> 2, 'horses' -> 1); no bound on an item's length."""
+    return len([part for part in _LIST_SPLIT_RE.split(str(truth or "")) if part.strip()])
+
+
 def is_list_answer(truth: str) -> bool:
     """A reference naming two or more items ('Rome and Paris', 'soda, candy'); a date ('7 May, 2023') is not."""
     parts = [part.strip() for part in _LIST_SPLIT_RE.split(str(truth or "")) if part.strip()]
