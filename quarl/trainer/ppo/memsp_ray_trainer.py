@@ -96,7 +96,7 @@ from quarl.memsp.scoring import (
 )
 from quarl.memsp.stage2_prompts import charged_text, validate_memory_state
 from quarl.memsp.self_judge import judge_context
-from quarl.memsp.search_proposer import is_time_question, mentions_turn_label, session_day, unpinned_relative_time
+from quarl.memsp.search_proposer import is_time_question, mentions_turn_label, session_day, unpinned_relative_time, vague_time_answer
 from quarl.memsp.uniqueness_gate import apply_uniqueness_verdict
 from quarl.memsp.list_item_gate import apply_list_gate_verdicts
 from quarl.memsp.judge_ungradable import (
@@ -18145,6 +18145,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 if answer_relative_time:
                     relative_time = answer_relative_time
                     base["unpinned_relative_answer"] = answer_relative_time
+                elif vague_time_answer(a):
+                    # 2026-11-20: "soon", "in the future", "when they perform it live" name no time
+                    relative_time = vague_time_answer(a)
+                    base["vague_time_answer"] = relative_time
             selected_session_ids = {
                 str(span.get("session_id") or "")
                 for span in selected_spans

@@ -383,7 +383,7 @@ def unpinned_relative_time(
 
     global _RELATIVE_TIME_RE, _RELATIVE_TIME_NO_ASKING_RE, _NAMES_A_DATE_RE
     if _RELATIVE_TIME_RE is None:
-        unit = r"(?:week|weekend|night|morning|evening|afternoon|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+        unit = r"(?:week|weekend|night|morning|evening|afternoon|month|year|spring|summer|autumn|fall|winter|monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
         tail = (
             rf"|(?:last|this|next|past|this past) {unit}"
             r"|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|a few|a couple of|several|\d+) "
@@ -412,6 +412,39 @@ def unpinned_relative_time(
     if asked is None or not any(day is not None and day < asked for day in said):
         return ""
     return match.group(0)
+
+
+_VAGUE_TIME_ANSWER_RE = None
+
+
+def vague_time_answer(answer: str) -> str:
+    """The words that make a temporal ``answer`` no time at all, or ''.
+
+    2026-11-20 (r14 step 26): with relative phrases excluded, 22 of 279 accepted temporal answers still had no
+    year; 16 named no time ("soon", "the future", "in the future", "once the album is completed", "when they
+    perform it live", "not specified in the conversation") and were the best-paid kind for the proposer (0.44 vs
+    0.30 for dated answers) while the solver solved 0.35 of them. An answer that holds a digit, a month or a
+    weekday is never vague ("the 10th and 17th of August", "when he was 16 years old").
+    """
+    import re as _re
+
+    global _VAGUE_TIME_ANSWER_RE
+    if _VAGUE_TIME_ANSWER_RE is None:
+        _VAGUE_TIME_ANSWER_RE = _re.compile(
+            r"\b(?:soon|(?:in )?the (?:near )?future|eventually|some ?day|some ?time|later|"
+            r"not (?:yet )?(?:specified|decided|stated|mentioned|known|given)|unknown|unspecified|"
+            r"a (?:long|short) (?:time|while)|a while)\b"
+            r"|^\s*(?:when|once|as soon as|after|before|whenever)\b",
+            _re.IGNORECASE,
+        )
+        unpinned_relative_time("", "", [])  # builds _NAMES_A_DATE_RE
+    text = str(answer or "")
+    if _re.search(r"\d", text) or _NAMES_A_DATE_RE.search(text) or _re.search(
+        r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b", text, _re.IGNORECASE
+    ):
+        return ""
+    match = _VAGUE_TIME_ANSWER_RE.search(text)
+    return match.group(0).strip() if match else ""
 
 
 def session_day(timestamp: str) -> str:
@@ -930,7 +963,9 @@ def split_turn_windows(n_turns: int, n_windows: int, min_size: int = 3) -> List[
 # reads the turns and decides; the order is stretch -> any other turn of the session -> the empty JSON.
 TEMPORAL_FOCUS_WINDOW_NOTE = (
     "Your question must ask when something happened or will happen. Look first at turns c{first} to c{last} above; "
-    "if no turn there says when, use any other turn of this session that does. If no turn of this session says "
+    "if no turn there says when, use any other turn of this session that does. A turn says when if it gives a date, "
+    "a day, a month, a year or a length of time; 'soon', 'in the future' or 'when it is done' is not a time. "
+    "If no turn of this session says "
     "when, do not ask another kind of question: end with " + '{{"question": "", "answer": "", "evidence_ids": []}}' + "."
 )
 TEMPORAL_TIME_WINDOWS = False

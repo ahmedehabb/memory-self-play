@@ -554,3 +554,20 @@ def test_one_item_list_answer_is_single_hop_data_not_a_list():
     trainer = (ROOT / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
     assert "and (len(selected_session_ids) == 1 or one_item_list)" in trainer
     assert 'list_compose and getattr(self, "list_single_session_salvage", False)' in trainer
+
+
+def test_temporal_answer_that_names_no_time_is_vague():
+    # 2026-11-20 (r14 step 26)
+    from quarl.memsp.search_proposer import unpinned_relative_time, vague_time_answer
+
+    for answer in ("soon", "the future", "in the future", "once the album is completed", "when they perform it live",
+                   "not specified in the conversation", "Not yet decided", "for a long time", "as soon as the album is done"):
+        assert vague_time_answer(answer), answer
+    for answer in ("the 10th and 17th of August", "when he was 16 years old", "18 December 2022", "for three months",
+                   "the week before 16 April 2022", "the Friday before 7 March 2023", "four months", "2022"):
+        assert not vague_time_answer(answer), answer
+    asked, said = "1:36 pm on 5 July, 2021", ["2:00 pm on 3 May, 2021"]
+    assert unpinned_relative_time("last summer", asked, said, asking_date_words=False)
+    assert not unpinned_relative_time("the summer of 2024", asked, said, asking_date_words=False)
+    trainer = (ROOT / "quarl/trainer/ppo/memsp_ray_trainer.py").read_text()
+    assert 'base["vague_time_answer"] = relative_time' in trainer
