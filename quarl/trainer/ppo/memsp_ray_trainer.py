@@ -15,6 +15,7 @@ collected.  The retired one-session and off-policy retention-replay objectives
 are deliberately unavailable.
 """
 
+import gc
 import copy
 import hashlib
 import inspect
@@ -13349,6 +13350,21 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             for role, role_batch in combined_roles.items()
             if role_batch is not None
         })
+
+        # 2026-11-21 host RAM: the concatenations above are copies, so the per-episode batches, the
+        # prepared collection state (one copy of every generated answer row per exam) and the episode
+        # call arguments were dead weight held through every role's update: about 30-40 GB at 12k
+        # answer rows of 32768 int64 positions, enough to push an 8B run over a 256 GB job limit.
+        # The caller reads the returned answer batch only for token counts (compute_timing_metrics:
+        # the width of `responses` and `attention_mask`), so it keeps just those two fields.
+        prepared_states = episode_calls = state = endpoint_batch = prepared_kwargs = None
+        solver_gen = role_batches = batches = None
+        solver_batches.clear()
+        role_lists.clear()
+        combined_solver = combined_solver.select(
+            batch_keys=["responses", "attention_mask"], non_tensor_batch_keys=[]
+        )
+        gc.collect()
 
         if (not self.inference_only and getattr(self, "solver_logprob_selected_only", False)
                 and combined_roles.get("solver") is not None
