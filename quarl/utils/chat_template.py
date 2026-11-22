@@ -93,6 +93,31 @@ class QuarkChatTemplate:
             "continue_after_tool": True,
             "turn_end": "<|im_end|>\n",
         },
+        "gemma3_think": {
+            # 2026-11-22 (model-family rows): Gemma-3's own format. It has no system role: its template
+            # puts the system text at the top of the first user turn, separated by a blank line
+            # ("<start_of_turn>user\n{system}\n\n{user}<end_of_turn>\n<start_of_turn>model\n"), which
+            # ``system_in_first_user`` reproduces. <bos> is left to the tokenizer (it adds one).
+            # <think>/<search>/<answer> are plain text for Gemma, as for every non-Qwen3 template here.
+            "system_prefix": "<start_of_turn>user\n",
+            "assist_prefix": "<start_of_turn>model\n",
+            "user_prefix": "<start_of_turn>user\n",
+            "tool_prefix": "<start_of_turn>user\n",
+            "bos": "",
+            "eos": "<end_of_turn>",
+            "think_prefix": "<think>",
+            "think_suffix": "</think>",
+            "search_prefix": "<search>",
+            "search_suffix": "</search>",
+            "answer_prefix": "<answer>",
+            "answer_suffix": "</answer>",
+            "search_result_prefix": "\n<information>\n",
+            "search_result_suffix": "</information>\n\n",
+            "add_think_after_tool": False,
+            "continue_after_tool": True,
+            "turn_end": "<end_of_turn>\n",
+            "system_in_first_user": True,
+        },
         "R-Search": {
             "system_prefix": "<|im_start|>system\n",
             "assist_prefix": "<|im_start|>assistant\n",
@@ -171,6 +196,8 @@ class QuarkChatTemplate:
         # every historical template (they never closed those turns); the
         # "_closed" variants use Qwen3's native "<|im_end|>\n".
         cls.turn_end = config.get("turn_end", "")
+        # Gemma-3: no system role; the system text opens the user turn that follows it.
+        cls.system_in_first_user = config.get("system_in_first_user", False)
 
     @classmethod
     def get_available_templates(cls):
@@ -188,13 +215,19 @@ class QuarkChatTemplate:
         for i, msg in enumerate(messages):
 
             if msg["role"] == "system":
-                prompt += cls.system_prefix + msg["content"] + cls.turn_end
+                if cls.system_in_first_user and i + 1 < len(messages) and messages[i + 1]["role"] == "user":
+                    prompt += cls.user_prefix + msg["content"] + "\n\n"
+                else:
+                    prompt += cls.system_prefix + msg["content"] + cls.turn_end
 
             elif msg["role"] == "function":
                 prompt += cls.tool_prefix + msg["content"]
 
             elif msg["role"] == "user":
-                prompt += cls.user_prefix + msg["content"] + cls.turn_end
+                if cls.system_in_first_user and i > 0 and messages[i - 1]["role"] == "system":
+                    prompt += msg["content"] + cls.turn_end
+                else:
+                    prompt += cls.user_prefix + msg["content"] + cls.turn_end
 
             elif msg["role"] == "assistant":
                 # Most templates open a fresh assistant turn after a tool. The
