@@ -1277,8 +1277,15 @@ def writer_action_question_delta_rewards(
     weighted_terms_out: dict | None = None,
     local_edits: bool = False,
     size_cost_lambda: float = 0.0,
+    size_cost_free_fill: float = 0.0,
 ) -> tuple[list[list[float]], list[list[bool]], list[list[dict]]]:
     """Per-write credit: the exam value each write added to the questions it touched.
+
+    ``size_cost_free_fill`` (2026-11-22, memsp.writer_size_cost_free_fill): the share of the cumulative budget the
+    store may hold free of the size cost; only tokens above ``free_fill x budget`` are charged (and refunded).
+    0 charges every token (the 2026-11-19 behaviour). With the cost on every token from step 0 the 4B writer
+    ended at half the r15 store (134k vs 250k characters over the six test conversations) and test F1 0.480 vs
+    0.529; over all trained 4B test runs F1 falls with store size.
 
     ``size_cost_lambda`` (2026-11-19, memsp.writer_size_cost_lambda): a cost on the tokens a write adds, in the
     reward's own unit. ``cost = lambda x Q x tokens_added / allowance``: ``Q`` is the total weight of the questions
@@ -1482,6 +1489,7 @@ def writer_action_question_delta_rewards(
 
     # size cost (size_cost_lambda): each write's allowance and its questions
     size_cost_lambda = float(size_cost_lambda)
+    size_cost_free_fill = float(size_cost_free_fill)
     allowance = [[0] * n_branches for _ in range(n_actions)]
     if size_cost_lambda > 0.0:
         for b in range(n_branches):
@@ -1533,6 +1541,11 @@ def writer_action_question_delta_rewards(
             )
             size_cost = 0.0
             if size_cost_lambda > 0.0 and not override and allowance[p][b] > 0:
+                if size_cost_free_fill > 0.0:
+                    free = size_cost_free_fill * int(record.get("budget", 0) or 0)
+                    charged = max(0.0, int(record.get("n_tokens", 0)) - free) - max(
+                        0.0, int(record.get("pre_memory_n_tokens", 0)) - free
+                    )
                 size_cost = size_cost_lambda * size_cost_questions * charged / allowance[p][b]
                 reward -= size_cost
             action_rewards.append(float(reward))
@@ -1543,6 +1556,8 @@ def writer_action_question_delta_rewards(
                 **({
                     "size_cost": float(size_cost),
                     "size_cost_lambda": size_cost_lambda,
+                    "size_cost_free_fill": size_cost_free_fill,
+                    "size_cost_charged_tokens": float(charged),
                     "size_cost_question_weight": float(size_cost_questions),
                     "size_cost_allowance": int(allowance[p][b]),
                 } if size_cost_lambda > 0.0 else {}),

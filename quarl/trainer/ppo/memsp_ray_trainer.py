@@ -3052,6 +3052,10 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_size_cost_lambda = float(mcfg.get("writer_size_cost_lambda", 0.0) or 0.0)
         if self.writer_size_cost_lambda < 0.0:
             raise ValueError("memsp.writer_size_cost_lambda must be >= 0")
+        # 2026-11-22: share of the cumulative budget the store may hold before the size cost applies (0 = every token)
+        self.writer_size_cost_free_fill = float(mcfg.get("writer_size_cost_free_fill", 0.0) or 0.0)
+        if not 0.0 <= self.writer_size_cost_free_fill <= 1.0:
+            raise ValueError("memsp.writer_size_cost_free_fill must be in [0, 1]")
         # R1's writer_content_reward_valid_only_mean stayed flat/noisy (0.31-0.38)
         # across steps 1-8 while writer_reward_mean climbed steadily in lockstep
         # with writer_contract_valid_rate (0.72 -> 0.97): the reward signal was
@@ -12796,6 +12800,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     records_by_action=records_by_action,
                     size_penalty_coefficient=self.mu,
                     size_cost_lambda=float(getattr(self, "writer_size_cost_lambda", 0.0)),
+                    size_cost_free_fill=float(getattr(self, "writer_size_cost_free_fill", 0.0)),
                     invalid_penalty=self.writer_invalid_penalty,
                     transaction_rejected_penalty=(
                         self.writer_transaction_rejected_penalty

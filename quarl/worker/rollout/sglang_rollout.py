@@ -1013,7 +1013,10 @@ class QuarkSGLangRollout(SGLangRollout):
         # Async rollout with tools support
         do_sample = prompts.meta_info.get("do_sample", True)
         is_validate = prompts.meta_info.get("validate", False)
-        tgt_device = prompts.batch["input_ids"].device
+        # Assemble the returned batch on the CPU: the caller moves it there anyway,
+        # and on the GPU the padded tensors of a full step (about 15 GB for 8B)
+        # sit on top of the trainer's weights and optimizer state.
+        tgt_device = torch.device("cpu")
         if self._tp_rank == 0:
             req_list = self._preprocess_prompt_to_async_rollout_requests(
                 prompts,

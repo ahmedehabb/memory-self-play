@@ -389,12 +389,12 @@ def _size_records(budgets, added):
     ]
 
 
-def _size_credit(lam, records, questions, touches, exam):
+def _size_credit(lam, records, questions, touches, exam, free_fill=0.0):
     return writer_action_question_delta_rewards(
         questions=questions, exam_scores_by_branch=exam, probe_values={}, touches=touches,
         action_session_indices=list(range(len(touches))), records_by_action=records,
         size_penalty_coefficient=0.0, invalid_penalty=-1.0, transaction_rejected_penalty=-1.0,
-        size_cost_lambda=lam,
+        size_cost_lambda=lam, size_cost_free_fill=free_fill,
     )
 
 
@@ -418,6 +418,25 @@ def test_size_cost_is_lambda_per_question_weight_and_share_of_the_sessions_allow
     # the episode's first write has no previous budget: it uses the median allowance of the later writes (400)
     assert comps[0][0]["size_cost_allowance"] == 400
     assert rewards[0][0] == pytest.approx(base[0][0] - 0.1 * weight * 200 / 400)
+
+
+def test_size_cost_free_fill_charges_only_tokens_above_that_share_of_the_budget():
+    questions = [_q(0, 1), _q(1, 1)]
+    touches = [[{0}, {0}], [{1}, {1}]]
+    exam = [[1.0, 1.0], [1.0, 1.0]]
+    # write 1: budget 1400, free share 0.25 = 350 tokens; branch 0 goes 100 -> 500 (150 above), branch 1 100 -> 200
+    records = _size_records([1000, 1400], [[200, 200], [400, 100]])
+    base, _, _ = _size_credit(0.0, records, questions, touches, exam)
+    rewards, _, comps = _size_credit(0.1, records, questions, touches, exam, free_fill=0.25)
+    weight = comps[1][0]["size_cost_question_weight"]
+    assert comps[1][0]["size_cost_charged_tokens"] == pytest.approx(150)
+    assert comps[1][0]["size_cost"] == pytest.approx(0.1 * weight * 150 / 400)
+    assert comps[1][1]["size_cost"] == 0.0 and rewards[1][1] == pytest.approx(base[1][1])
+    # write 0: budget 1000, free 250; 100 -> 300 is 50 above
+    assert comps[0][0]["size_cost"] == pytest.approx(0.1 * weight * 50 / 400)
+    # free share 0 is the every-token behaviour
+    every, _, _ = _size_credit(0.1, records, questions, touches, exam)
+    assert every[1][0] == pytest.approx(base[1][0] - 0.1 * weight)
 
 
 def test_size_cost_refunds_freed_tokens_and_skips_invalid_writes():
