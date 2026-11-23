@@ -865,8 +865,19 @@ def _cached_query_embedding(text):
         _query_embedding_stats["misses"] += 1
     # Do not serialize unrelated forwards behind the cache lock. Concurrent
     # misses may duplicate work; the cache never holds request/store state.
-    encoded = encoder.encode([text])
-    embedding = encoded.tolist()[0] if hasattr(encoded, "tolist") else list(encoded)[0]
+    max_positions = int(getattr(encoder, "max_positions", 0) or 0)
+    if max_positions and encoder.token_length(text) > max_positions:
+        # A query longer than the encoder's window (a whole long turn used as a query, as in
+        # LongMemEval) is encoded like a long document, in overlapping chunks, and the chunk
+        # vectors are averaged and re-normalised: nothing is truncated.
+        chunks = encoder.encode_documents([text])[0]
+        dim = len(chunks[0])
+        mean = [sum(chunk[i] for chunk in chunks) / len(chunks) for i in range(dim)]
+        norm = sum(value * value for value in mean) ** 0.5 or 1.0
+        embedding = [value / norm for value in mean]
+    else:
+        encoded = encoder.encode([text])
+        embedding = encoded.tolist()[0] if hasattr(encoded, "tolist") else list(encoded)[0]
     with _query_embedding_lock:
         if _QUERY_EMBEDDING_CACHE_MAX and _query_cache_encoder is encoder:
             _QUERY_EMBEDDING_CACHE[text] = embedding

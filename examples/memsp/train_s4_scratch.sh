@@ -1415,6 +1415,7 @@ python3 -m quarl.main_rl \
     memsp.validation_reference_budget_every=${VALIDATION_REFERENCE_BUDGET_EVERY:-10} \
     memsp.require_full_training_windows=${MEMSP_REQUIRE_FULL_TRAINING_WINDOWS:-true} \
     memsp.validation_train_monitor_every=${VALIDATION_TRAIN_MONITOR_EVERY:-10} \
+    "memsp.validation_train_monitor_streams=${VALIDATION_TRAIN_MONITOR_STREAMS:-[locomo_conv-30,locomo_conv-43]}" \
     memsp.validation_merged_passes=${VALIDATION_MERGED_PASSES:-false} \
     memsp.checkpoint_hf_dtype=${CHECKPOINT_HF_DTYPE} \
     memsp.keep_best_checkpoint=${KEEP_BEST_CHECKPOINT} \
