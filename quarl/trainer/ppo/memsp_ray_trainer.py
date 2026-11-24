@@ -9344,7 +9344,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "search tool in this turn: do not emit <search>, do not discuss a "
         "hypothetical search, and do not assume that a missing literal verb means the relation is "
         "unsupported. Check entity identity, requested answer category, time versus recording "
-        "time, list completeness, and distractors before answering.\n\n"
+        "time, list completeness, and distractors before answering. For time questions: NEVER "
+        "replace an anchored event date with a session's recorded_at timestamp; if the base answer "
+        "is an unanchored relative phrase (like 'next month' or 'yesterday'), resolve it to the "
+        "calendar period/date using that entry's recorded_at date. Keep the final <answer> concise "
+        "and direct.\n\n"
         "<information>\n{information_json}\n</information>\n\n"
         "BASE ANSWER:\n{base_answer}\n\n"
         "Question: {question}"
@@ -14550,7 +14554,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         # recording timestamps. Preserve the original temporal
                         # trajectory rather than routing it through a second
                         # generative answerer.
-                        if extra.get("qtype") not in {"multi_hop", "open_domain"}:
+                        _synth_all = os.environ.get("VALIDATION_SYNTH_ALL_QTYPES", "").strip().lower() in ("1", "true", "yes")
+                        if not _synth_all and extra.get("qtype") not in {"multi_hop", "open_domain"}:
                             continue
                         information = accumulated_information_entries(
                             search_response
