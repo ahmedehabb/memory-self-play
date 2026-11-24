@@ -1278,6 +1278,7 @@ def writer_action_question_delta_rewards(
     local_edits: bool = False,
     size_cost_lambda: float = 0.0,
     size_cost_free_fill: float = 0.0,
+    size_cost_no_refund: bool = False,
 ) -> tuple[list[list[float]], list[list[bool]], list[list[dict]]]:
     """Per-write credit: the exam value each write added to the questions it touched.
 
@@ -1546,6 +1547,8 @@ def writer_action_question_delta_rewards(
                     charged = max(0.0, int(record.get("n_tokens", 0)) - free) - max(
                         0.0, int(record.get("pre_memory_n_tokens", 0)) - free
                     )
+                if size_cost_no_refund:
+                    charged = max(0.0, float(charged))
                 size_cost = size_cost_lambda * size_cost_questions * charged / allowance[p][b]
                 reward -= size_cost
             action_rewards.append(float(reward))

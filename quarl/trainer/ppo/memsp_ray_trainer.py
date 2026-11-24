@@ -3056,6 +3056,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         self.writer_size_cost_free_fill = float(mcfg.get("writer_size_cost_free_fill", 0.0) or 0.0)
         if not 0.0 <= self.writer_size_cost_free_fill <= 1.0:
             raise ValueError("memsp.writer_size_cost_free_fill must be in [0, 1]")
+        self.writer_size_cost_no_refund = bool(mcfg.get("writer_size_cost_no_refund", False))
         # R1's writer_content_reward_valid_only_mean stayed flat/noisy (0.31-0.38)
         # across steps 1-8 while writer_reward_mean climbed steadily in lockstep
         # with writer_contract_valid_rate (0.72 -> 0.97): the reward signal was
@@ -12801,6 +12802,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     size_penalty_coefficient=self.mu,
                     size_cost_lambda=float(getattr(self, "writer_size_cost_lambda", 0.0)),
                     size_cost_free_fill=float(getattr(self, "writer_size_cost_free_fill", 0.0)),
+                    size_cost_no_refund=bool(getattr(self, "writer_size_cost_no_refund", False)),
                     invalid_penalty=self.writer_invalid_penalty,
                     transaction_rejected_penalty=(
                         self.writer_transaction_rejected_penalty
@@ -18162,6 +18164,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     a, str(t.get("asked_on") or ""),
                     [str(span.get("timestamp") or "") for span in selected_spans],
                     asking_date_words=False,
+                    require_earlier_session=False,
                 )
                 if answer_relative_time:
                     relative_time = answer_relative_time

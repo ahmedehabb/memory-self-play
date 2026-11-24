@@ -588,8 +588,22 @@ class MemorySearchTool(_MemoryToolBase):
                            if d.get("first_timestamps") else {}),
                     })
             remaining = max(0, self.max_search_calls - call_number)
+            compact_obs = os.environ.get("COMPACT_MEMORY_OBS", "").strip().lower() in ("1", "true", "yes")
             if returned:
-                result_text: Any = returned
+                if compact_obs:
+                    lines = []
+                    for item in returned:
+                        rec_str = ", ".join(str(t) for t in (item.get("recorded_at") or []))
+                        upd = item.get("updated_at")
+                        date_part = f"recorded: {rec_str}" if rec_str else ""
+                        if upd:
+                            upd_str = ", ".join(str(t) for t in upd)
+                            date_part = f"{date_part}; updated: {upd_str}" if date_part else f"updated: {upd_str}"
+                        header = f"[{item['id']} | {date_part}]" if date_part else f"[{item['id']}]"
+                        lines.append(f"{header} {item['fact']}")
+                    result_text: Any = "\n".join(lines)
+                else:
+                    result_text = returned
             elif any(hits):
                 result_text = "no new results; entries returned by earlier searches were omitted"
             else:

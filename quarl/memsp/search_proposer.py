@@ -363,7 +363,8 @@ def is_time_question(question: str) -> bool:
 
 
 def unpinned_relative_time(
-    question: str, asked_on: str, cited_timestamps: Sequence[str], *, asking_date_words: bool = True,
+    question: str, asked_on: str, cited_timestamps: Sequence[str], *,
+    asking_date_words: bool = True, require_earlier_session: bool = True,
 ) -> str:
     """The time phrase that makes ``question`` wrong at its asking date, or ''.
 
@@ -407,10 +408,11 @@ def unpinned_relative_time(
     match = pattern.search(str(question or ""))
     if not match or _NAMES_A_DATE_RE.search(str(question or "")):
         return ""
-    asked = _session_date(asked_on)
-    said = [_session_date(ts) for ts in cited_timestamps or []]
-    if asked is None or not any(day is not None and day < asked for day in said):
-        return ""
+    if require_earlier_session:
+        asked = _session_date(asked_on)
+        said = [_session_date(ts) for ts in cited_timestamps or []]
+        if asked is None or not any(day is not None and day < asked for day in said):
+            return ""
     return match.group(0)
 
 

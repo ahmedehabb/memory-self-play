@@ -338,6 +338,7 @@ memsp:
   mu_size_penalty: 0.0  # 2026-10-05: no size penalty (it never bound; the budget is the environment limit)
   writer_size_cost_lambda: 0.0  # 2026-11-19: writer cost = lambda x credited questions x tokens added / the session's budget increment (0 = off)
   writer_size_cost_free_fill: 0.0  # 2026-11-22: share of the cumulative budget held free of the size cost (0 = every token charged)
+  writer_size_cost_no_refund: false  # 2026-11-24: never pay positive cash refund on negative token delta (delete/shrink)
   # 2026-09-08: was -1.0, contradicting this file's own applied fix for the
   # identical antipattern on the proposer (ANTIPATTERNS.md #3/#4: a small
   # consistent penalty/reward mismatch dominates a large noisy one after GRPO
