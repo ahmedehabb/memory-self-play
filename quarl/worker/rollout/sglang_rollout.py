@@ -187,6 +187,41 @@ def unpad_prompt_tensors(
     )
 
 
+def _broadcast_pyobj_chunked(data, rank, dist_group, src, chunk_bytes=256 << 20):
+    """broadcast_pyobj with the pickled bytes sent in pieces.
+
+    verl's helper moves the whole pickle to the GPU in one tensor, on the sender and on every receiver. The
+    solver batch of a Qwen3-8B step pickles to 8 GiB, which no longer fits beside the trainer on an 80 GB card
+    (2026-11-24, step 2 of the 8B run: "Tried to allocate 8.02 GiB" inside broadcast_pyobj). Same wire format
+    idea, same group and backend; at most ``chunk_bytes`` of it is on a GPU at a time.
+    """
+    import pickle
+
+    import numpy as np
+    from verl.utils.device import get_device_name
+
+    device = torch.device(get_device_name())
+    if rank == src:
+        payload = np.frombuffer(pickle.dumps(data), dtype=np.uint8)
+        size = int(payload.shape[0])
+        dist.broadcast(torch.tensor([size], dtype=torch.long, device=device), src=src, group=dist_group)
+        for start in range(0, size, chunk_bytes):
+            piece = torch.from_numpy(payload[start:start + chunk_bytes].copy()).to(device)
+            dist.broadcast(piece, src=src, group=dist_group)
+            del piece
+        return data
+    tensor_size = torch.tensor([0], dtype=torch.long, device=device)
+    dist.broadcast(tensor_size, src=src, group=dist_group)
+    size = int(tensor_size.item())
+    received = np.empty(size, dtype=np.uint8)
+    for start in range(0, size, chunk_bytes):
+        piece = torch.empty(min(chunk_bytes, size - start), dtype=torch.uint8, device=device)
+        dist.broadcast(piece, src=src, group=dist_group)
+        received[start:start + piece.shape[0]] = piece.cpu().numpy()
+        del piece
+    return pickle.loads(received.tobytes())
+
+
 class QuarkSearchDetector(Qwen25Detector):
 
     def __init__(self):
@@ -366,6 +401,23 @@ class QuarkSGLangRollout(SGLangRollout):
         multi-turn mode was enabled (which is every production run). Preserve
         the requested cap while still enforcing both tensor and context limits.
         """
+        # SGLang decides "single prompt" by isinstance(input_ids[0], int) and otherwise fails with
+        # "input_ids should be a list of lists". A prompt whose id tensor was promoted to float (an empty
+        # piece concatenated in) or came back nested reached it once (SmolLM3, step 10): say what it was
+        # and pass plain ints.
+        if generation_prompt_ids and not isinstance(generation_prompt_ids[0], int):
+            first = generation_prompt_ids[0]
+            print(
+                "[QuarkSGLangRollout] prompt ids are not plain ints: "
+                f"type={type(first).__name__} len={len(generation_prompt_ids)} head={generation_prompt_ids[:4]!r}",
+                flush=True,
+            )
+            if len(generation_prompt_ids) == 1 and isinstance(first, (list, tuple)):
+                generation_prompt_ids = list(first)
+            fixed = [int(x) for x in generation_prompt_ids]
+            if any(float(x) != y for x, y in zip(generation_prompt_ids, fixed)):
+                raise ValueError("prompt ids are not integers")
+            generation_prompt_ids = fixed
         available = self.config.max_model_len - len(generation_prompt_ids) - 1
         requested = int(
             sampling_params.get("max_new_tokens", self.config.response_length)
@@ -1036,12 +1088,11 @@ class QuarkSGLangRollout(SGLangRollout):
             sorted_output_req_list = None
 
         dist.barrier()
-        [sorted_output_req_list] = broadcast_pyobj(
-            data=[sorted_output_req_list],
+        [sorted_output_req_list] = _broadcast_pyobj_chunked(
+            [sorted_output_req_list],
             rank=self._rank,
             dist_group=self._device_mesh_cpu["tp"].get_group(),
             src=self._device_mesh_cpu["tp"].mesh[0].item(),
-            force_cpu_device=False,
         )
 
         # Collect timing information from all requests
