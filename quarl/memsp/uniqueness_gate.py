@@ -202,6 +202,10 @@ def apply_uniqueness_verdict(rec: dict, verdict: Optional[dict]) -> None:
     if not rec.get("valid"):
         return
     if not verdict or verdict.get("passed") is None:
+        import os as _os
+        if _os.environ.get("GATE_U_REJECT_INCONCLUSIVE", "").strip().lower() in ("1", "true", "yes"):
+            rec["valid"] = False
+            rec["reject_stage"] = REJECT_STAGE
         rec["verification_inconclusive"] = True
         rec["verification_inconclusive_stage"] = REJECT_STAGE
         rec["selection_stage"] = f"{REJECT_STAGE}_verification_inconclusive"

@@ -71,7 +71,13 @@ def _session_day(timestamp: str) -> str:
     return session_day(timestamp)
 
 
-def correctness_user_message(asked_on: str, question: str, answer: str, turns: Sequence[dict]) -> str:
+def correctness_user_message(
+    asked_on: str, question: str, answer: str, turns: Sequence[dict],
+    cited_ids: Optional[Sequence[str]] = None,
+) -> str:
+    import os as _os
+    mark_cited = bool(cited_ids) and _os.environ.get("GATE_C_MARK_CITED", "").strip().lower() in ("1", "true", "yes")
+    cited_set = {str(cid) for cid in (cited_ids or []) if cid} if mark_cited else set()
     lines, current = [], None
     for span in turns:
         session = str(span.get("session_id") or str(span.get("span_id") or "").split(":")[0])
@@ -79,17 +85,32 @@ def correctness_user_message(asked_on: str, question: str, answer: str, turns: S
             current = session
             # 2026-11-06: the session's date with its weekday, as the question writer's session header shows it
             lines.append(f"\nSession {session.lstrip('s')} ({_session_day(str(span.get('timestamp', '')))})")
-        lines.append(str(span.get("text") or ""))
+        text = str(span.get("text") or "")
+        if mark_cited and str(span.get("span_id") or "") in cited_set:
+            text = f"[CITED] {text}"
+        lines.append(text)
     return (
         f"CONVERSATION\n\n{chr(10).join(lines).strip()}\n\n"
         f"The question is asked on {asked_on}.\nQUESTION: {question}\nREFERENCE ANSWER: {answer}"
     )
 
 
-def correctness_messages(asked_on: str, question: str, answer: str, turns: Sequence[dict]) -> List[dict]:
+def correctness_messages(
+    asked_on: str, question: str, answer: str, turns: Sequence[dict],
+    cited_ids: Optional[Sequence[str]] = None,
+) -> List[dict]:
+    import os as _os
+    mark_cited = bool(cited_ids) and _os.environ.get("GATE_C_MARK_CITED", "").strip().lower() in ("1", "true", "yes")
+    system = CORRECTNESS_SYSTEM
+    if mark_cited:
+        system = (
+            CORRECTNESS_SYSTEM
+            + "\n\nTurns marked [CITED] are the writer's chosen evidence: verify that the [CITED] turns themselves "
+            "support the reference answer for the named person (other turns are surrounding context only)."
+        )
     return [
-        {"role": "system", "content": CORRECTNESS_SYSTEM},
-        {"role": "user", "content": correctness_user_message(asked_on, question, answer, turns)},
+        {"role": "system", "content": system},
+        {"role": "user", "content": correctness_user_message(asked_on, question, answer, turns, cited_ids=cited_ids)},
     ]
 
 

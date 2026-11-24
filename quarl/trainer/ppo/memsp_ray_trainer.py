@@ -19137,9 +19137,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 list(spec.get("spans") or []) + list(spec.get("seen_spans") or []),
             )
             n_turns[k] = len(turns)
+            cited_ids = [str(span.get("span_id") or "") for span in (spec.get("spans") or []) if span.get("span_id")]
             rows.append({
                 "data_source": "memsp_gate_correctness",
-                "prompt": correctness_messages(str(spec.get("asked_on") or ""), spec["q"], spec["a"], turns),
+                "prompt": correctness_messages(
+                    str(spec.get("asked_on") or ""), spec["q"], spec["a"], turns, cited_ids=cited_ids,
+                ),
                 "ability": "question-verification",
                 "reward_model": {"style": "rule", "ground_truth": {"target": ["<not trained>"]}},
                 "extra_info": {"judge_index": index, "search_mode": 0},
