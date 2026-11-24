@@ -9345,10 +9345,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "hypothetical search, and do not assume that a missing literal verb means the relation is "
         "unsupported. Check entity identity, requested answer category, time versus recording "
         "time, list completeness, and distractors before answering. For time questions: NEVER "
-        "replace an anchored event date with a session's recorded_at timestamp; if the base answer "
-        "is an unanchored relative phrase (like 'next month' or 'yesterday'), resolve it to the "
-        "calendar period/date using that entry's recorded_at date. Keep the final <answer> concise "
-        "and direct.\n\n"
+        "replace an anchored event date with a session's recorded_at timestamp; for weekday/week "
+        "expressions ('last Friday', 'last week'), keep the anchored form 'the Friday before "
+        "<recorded_at date>' rather than computing a calendar day; if the base answer is an "
+        "unanchored relative phrase ('next month', 'yesterday'), resolve it using that entry's "
+        "recorded_at date. Write ONLY the short direct answer (typically 1-8 words, never a full "
+        "sentence or explanation) inside <answer>...</answer>.\n\n"
         "<information>\n{information_json}\n</information>\n\n"
         "BASE ANSWER:\n{base_answer}\n\n"
         "Question: {question}"
@@ -14633,7 +14635,9 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                                 int(row["extra_info"]["index"])
                             ] = generated
                     responses = [
-                        synthesis if synthesis is not None else search
+                        synthesis
+                        if (synthesis is not None and extract_answer(synthesis) is not None)
+                        else search
                         for search, synthesis in zip(
                             search_responses, synthesis_responses
                         )
