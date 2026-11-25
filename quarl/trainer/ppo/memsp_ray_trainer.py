@@ -9347,10 +9347,11 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "time, list completeness, and distractors before answering. For time questions: NEVER "
         "replace an anchored event date with a session's recorded_at timestamp; for weekday/week "
         "expressions ('last Friday', 'last week'), keep the anchored form 'the Friday before "
-        "<recorded_at date>' rather than computing a calendar day; if the base answer is an "
-        "unanchored relative phrase ('next month', 'yesterday'), resolve it using that entry's "
-        "recorded_at date. Write ONLY the short direct answer (typically 1-8 words, never a full "
-        "sentence or explanation) inside <answer>...</answer>.\n\n"
+        "<recorded_at date>' rather than computing a calendar day; for year/month/day offsets "
+        "('last year', 'two years ago', 'next month', 'yesterday'), resolve to the calendar "
+        "year/month/date (e.g. '2022', 'June 2023') using that entry's recorded_at date. Write "
+        "ONLY the short direct answer (typically 1-8 words, never a full sentence, explanation, "
+        "or extra unasked clauses) inside <answer>...</answer>.\n\n"
         "<information>\n{information_json}\n</information>\n\n"
         "BASE ANSWER:\n{base_answer}\n\n"
         "Question: {question}"
@@ -14611,12 +14612,13 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                         synthesis_batch = self._prepare_solving_batch_from_data(
                             synthesis_rows
                         )
+                        _synth_greedy = os.environ.get("VALIDATION_SYNTH_GREEDY", "").strip().lower() in ("1", "true", "yes")
                         synthesis_gen = self._generate_solver_trajectories(
                             synthesis_batch,
                             timing,
                             rollout_n=1,
-                            do_sample=_val_t > 0.0,
-                            temperature=_val_t,
+                            do_sample=(False if _synth_greedy else (_val_t > 0.0)),
+                            temperature=(0.0 if _synth_greedy else _val_t),
                         )
                         generated_synthesis = self.tokenizer.batch_decode(
                             synthesis_gen.batch["responses"],
