@@ -9356,6 +9356,24 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "BASE ANSWER:\n{base_answer}\n\n"
         "Question: {question}"
     )
+    SOLVER_POST_RETRIEVAL_SYNTHESIS_UNANCHORED_TEMPLATE = (
+        "The retrieval phase is complete. Below are all unique memory entries returned by the "
+        "search calls. Read the entries carefully and answer the question directly from this "
+        "evidence alone. There is no search tool in this turn: do not emit <search> and do not "
+        "discuss a hypothetical search. Carefully verify: (1) exact entity identity (who did what), "
+        "(2) exact requested answer category (give the specific named item, person, place, or "
+        "activity asked for rather than a generic summary or nearby distractor), (3) for multi-hop "
+        "or list questions, gather ALL matching items across all entries (comma-separated, no "
+        "unasked items), and (4) for time questions: NEVER replace an anchored event date with a "
+        "session's recorded_at timestamp; for weekday/week expressions ('last Friday', 'last week'), "
+        "keep the anchored form 'the Friday before <recorded_at date>' rather than computing a "
+        "calendar day; for year/month/day offsets ('last year', 'two years ago', 'next month', "
+        "'yesterday'), resolve to the calendar year/month/date (e.g. '2022', 'June 2023') using "
+        "that entry's recorded_at date. Write ONLY the short direct answer (typically 1-8 words, "
+        "never a full sentence, explanation, or extra unasked clauses) inside <answer>...</answer>.\n\n"
+        "<information>\n{information_json}\n</information>\n\n"
+        "Question: {question}"
+    )
 
     def _select_solver_update_rows(self, extra, acc) -> List[int]:
         """Choose which solver branches reach the optimizer.
@@ -14571,17 +14589,28 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                             if getattr(self, "solver_question_type_hint", False)
                             else extra.get("question", "")
                         )
-                        synthesis_user = (
-                            self.SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE.format(
-                                information_json=json.dumps(
-                                    information, ensure_ascii=False
-                                ),
-                                base_answer=(
-                                    extract_answer(search_response) or "Unknown"
-                                ),
-                                question=typed_question,
+                        _synth_unanchored = os.environ.get("VALIDATION_SYNTH_UNANCHORED", "").strip().lower() in ("1", "true", "yes")
+                        if _synth_unanchored:
+                            synthesis_user = (
+                                self.SOLVER_POST_RETRIEVAL_SYNTHESIS_UNANCHORED_TEMPLATE.format(
+                                    information_json=json.dumps(
+                                        information, ensure_ascii=False
+                                    ),
+                                    question=typed_question,
+                                )
                             )
-                        )
+                        else:
+                            synthesis_user = (
+                                self.SOLVER_POST_RETRIEVAL_SYNTHESIS_TEMPLATE.format(
+                                    information_json=json.dumps(
+                                        information, ensure_ascii=False
+                                    ),
+                                    base_answer=(
+                                        extract_answer(search_response) or "Unknown"
+                                    ),
+                                    question=typed_question,
+                                )
+                            )
                         synthesis_rows.append({
                             "data_source": "memsp_solver_post_retrieval_synthesis",
                             "prompt": [
