@@ -118,6 +118,31 @@ class QuarkChatTemplate:
             "turn_end": "<end_of_turn>\n",
             "system_in_first_user": True,
         },
+        "ministral3_think": {
+            # Ministral-3-3B-Instruct-2512 native format:
+            # [SYSTEM_PROMPT]{sys}[/SYSTEM_PROMPT][INST]{user}[/INST]{assistant}</s>...
+            # <s> is left to the tokenizer (add_special_tokens=True prepends it).
+            "system_prefix": "[SYSTEM_PROMPT]",
+            "assist_prefix": "",
+            "user_prefix": "[INST]",
+            "tool_prefix": "[INST]",
+            "bos": "",
+            "eos": "</s>",
+            "think_prefix": "<think>",
+            "think_suffix": "</think>",
+            "search_prefix": "<search>",
+            "search_suffix": "</search>",
+            "answer_prefix": "<answer>",
+            "answer_suffix": "</answer>",
+            "search_result_prefix": "\n<information>\n",
+            "search_result_suffix": "</information>\n\n",
+            "add_think_after_tool": False,
+            "continue_after_tool": True,
+            "turn_end": "</s>",
+            "system_turn_end": "[/SYSTEM_PROMPT]",
+            "user_turn_end": "[/INST]",
+            "assist_turn_end": "</s>",
+        },
         "R-Search": {
             "system_prefix": "<|im_start|>system\n",
             "assist_prefix": "<|im_start|>assistant\n",
@@ -196,6 +221,9 @@ class QuarkChatTemplate:
         # every historical template (they never closed those turns); the
         # "_closed" variants use Qwen3's native "<|im_end|>\n".
         cls.turn_end = config.get("turn_end", "")
+        cls.system_turn_end = config.get("system_turn_end", cls.turn_end)
+        cls.user_turn_end = config.get("user_turn_end", cls.turn_end)
+        cls.assist_turn_end = config.get("assist_turn_end", cls.turn_end)
         # Gemma-3: no system role; the system text opens the user turn that follows it.
         cls.system_in_first_user = config.get("system_in_first_user", False)
 
@@ -218,16 +246,16 @@ class QuarkChatTemplate:
                 if cls.system_in_first_user and i + 1 < len(messages) and messages[i + 1]["role"] == "user":
                     prompt += cls.user_prefix + msg["content"] + "\n\n"
                 else:
-                    prompt += cls.system_prefix + msg["content"] + cls.turn_end
+                    prompt += cls.system_prefix + msg["content"] + cls.system_turn_end
 
             elif msg["role"] == "function":
                 prompt += cls.tool_prefix + msg["content"]
 
             elif msg["role"] == "user":
                 if cls.system_in_first_user and i > 0 and messages[i - 1]["role"] == "system":
-                    prompt += msg["content"] + cls.turn_end
+                    prompt += msg["content"] + cls.user_turn_end
                 else:
-                    prompt += cls.user_prefix + msg["content"] + cls.turn_end
+                    prompt += cls.user_prefix + msg["content"] + cls.user_turn_end
 
             elif msg["role"] == "assistant":
                 # Most templates open a fresh assistant turn after a tool. The
@@ -267,11 +295,11 @@ class QuarkChatTemplate:
                 # a turn terminator (qwen3_think) change; a tool observation still continues the
                 # same assistant trajectory, and the last message (the one generated) stays open.
                 if (
-                    cls.turn_end
+                    cls.assist_turn_end
                     and i + 1 < len(messages)
                     and messages[i + 1]["role"] in {"user", "system"}
                 ):
-                    prompt += cls.turn_end
+                    prompt += cls.assist_turn_end
 
             elif msg["role"] == "tool":
                 content = msg["content"]
