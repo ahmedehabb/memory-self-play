@@ -1,0 +1,111 @@
+# Paper tables — status
+
+Source of the layout: `required.jpeg` (repo root). F1 x 100 on LoCoMo by question type.
+
+Two kinds of number appear here and must not be mixed in one row:
+
+- **paper** — the entry already in the paper draft (older pipeline, older evaluation).
+- **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
+  budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
+
+Last updated: 2026-11-24 00:30 UTC.
+
+## Table 1
+
+### Scaling across model sizes
+
+| Model / method | Source | Multi-hop | Open domain | Single hop | Temporal | Overall | Checkpoint |
+|---|---|---|---|---|---|---|---|
+| Qwen3-4B | paper | 28.64 | 15.80 | 31.45 | 31.04 | 29.97 | |
+| Qwen3-4B | current | 25.86 | 15.87 | 31.38 | 33.64 | 29.98 | base (`base4b_b040`) |
+| + MemSP | paper | 41.34 | 27.60 | 53.19 | 53.45 | 49.69 | |
+| + MemSP (chained recipe r15, step 30) | current | 42.25 | 21.56 | 59.71 | 54.06 | **53.29** | pin `r15_global_step_30` |
+| + MemSP (v17-T1 s15, bge-large topk=36, F3 greedy) | current | **43.90** | **29.26** | **60.40** | **60.53** | **55.74** (`maj 56.53`) | `ar_nov24_T1_573783_real_memory_fixes/ckpt/global_step_15` |
+| + MemSP (from scratch v17-T6, bge-large topk=36, s20) | current | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) | `confirm_20261128_567367_q4b_final_v17_T6_bgelarge_topk36_scratch/ckpt/best_step_20` |
+| + MemSP (same checkpoint, repeat eval) | current | 38.95 | 18.89 | 60.12 | 52.32 | 52.43 | pin `r15_global_step_30` |
+| + MemSP (from scratch, cost on every token, step 30) | current | 35.98 | 26.61 | 51.50 | 54.86 | 48.03 | pin `scratch_global_step_30` |
+| + MemSP (from scratch, step 25, same run) | current | 38.50 | 27.97 | 56.05 | 51.59 | 50.43 | pin `scratch_global_step_25` |
+| + MemSP (from scratch, seed 2, step 20) | current | 39.49 | 22.51 | 52.65 | 54.74 | 49.03 | pin `seed2_global_step_20` |
+| + MemSP (from scratch, budget 0.25, step 20) | current | 41.07 | 20.25 | 52.45 | 54.02 | 48.92 | pin `b025_global_step_20` |
+| Qwen3-8B | paper | 34.52 | 17.54 | 43.64 | 45.89 | 41.00 | |
+| Qwen3-8B | current | 36.81 | 22.44 | 44.95 | 44.40 | 42.11 | base (`base8b_b040`) |
+| + MemSP | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 | |
+| + MemSP (v17-T6 s20, bge-large topk=36, F3 greedy) | current | 45.35 | 27.77 | 57.73 | 60.85 | 54.47 (`maj 55.43`) | `confirm_20261129_567369_q8b_v17_T6_bgelarge_r18_to_20/ckpt/global_step_20` |
+| + MemSP (v17-T6 s25, bge-large topk=36, F3 greedy) | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) | `paper_20261201_608691_h200_q8b_v17_T6_s20_to_25_lr1e6/ckpt/global_step_25` |
+
+Note on the 4B rows: r15 is a chain of resumed runs (r10b → r12 → r15) whose stopping step was chosen with the
+test set in view. The from-scratch run with the same settings gives 48.03 because the size cost, applied from
+step 0, halves the writer's store. The from-scratch rerun with the corrected cost (free share 0.6) is the row
+to report once it exists.
+
+### Training on different raw conversation sources (Qwen3-8B + MemSP)
+
+| Source | Source | Multi-hop | Open domain | Single hop | Temporal | Overall |
+|---|---|---|---|---|---|---|
+| LoCoMo | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
+| LoCoMo | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
+| LongMemEval | current | – | – | – | – | – |
+| Mixed | current | – | – | – | – | – |
+
+### Generalization across model families
+
+| Model / method | Multi-hop | Open domain | Single hop | Temporal | Overall |
+|---|---|---|---|---|---|
+| Gemma-3-4B | – | – | – | – | – |
+| + MemSP | – | – | – | – | – |
+| SmolLM3-3B (current, base) | 6.08 | 6.90 | 7.32 | 13.88 | 8.42 |
+| + MemSP (current, step 5 of an unfinished run) | 16.51 | 15.46 | 19.64 | 28.97 | 20.76 |
+| Ministral-3-3B | – | – | – | – | – |
+| + MemSP | – | – | – | – | – |
+
+Note on SmolLM3-3B base (`test_20261122_567367_smollm3_lockedtest_base_b040_try3`; an earlier evaluation with the tokenizer's decode clean-up still on gave 8.24): same prompts as Qwen. The base
+model writes a valid memory update in only 20% of sessions (Qwen3-4B base: 91%) — malformed JSON such as repeated
+`"operations"` keys or code fences — so its store holds 7.8k tokens over the six conversations and most questions have
+no evidence to retrieve. The solver does search (95% valid evidence calls). The low number is the base model's
+structured-output weakness in this pipeline, not a serving error: SGLang decoding was checked equal to transformers.
+
+Note on SmolLM3-3B + MemSP (`test_20261123_567367_smollm3_lockedtest_step5_b040`, checkpoint
+`train_20261122_567367_smollm3_v16_b040_cost010_free060_scratch_try2/ckpt/global_step_5`): first number only. The
+writer's valid-update rate rose from about 20% to about 52% and the store from 7.8k to 35.7k tokens. Training past
+step 5 failed twice (step 10: a generation-server input error; step 9 of the resume: the model had drifted from the
+reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resume from step 5 with KL weight 0.05
+(Qwen runs use 0.01) is running: `train_20261123_567367_smollm3_v16_b040_cost010_free060_resume5_kl005`.
+
+### Transfer across memory frameworks (Qwen3-8B)
+
+| Framework | Multi-hop | Open domain | Single hop | Temporal | Overall |
+|---|---|---|---|---|---|
+| Mem0 | – | – | – | – | – |
+| + MemSP | – | – | – | – | – |
+| A-Mem | – | – | – | – | – |
+| + MemSP | – | – | – | – | – |
+
+### Performance across memory budgets (Qwen3-8B + MemSP)
+
+| Budget | Source | Multi-hop | Open domain | Single hop | Temporal | Overall |
+|---|---|---|---|---|---|---|
+| 0.18 | paper | – | – | – | – | 50.12 |
+| 0.25 | paper | – | – | – | – | 49.18 |
+| 0.40 | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
+| 0.18 | current (0.40-trained eval) | 42.10 | 22.41 | 44.58 | 47.30 | 43.43 (`maj 43.96`) |
+| 0.25 | current (0.40-trained eval) | 41.56 | 24.24 | 46.59 | 55.18 | 46.18 (`maj 47.19`) |
+| 0.40 | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
+
+## Table 2 — ID / OOD (Qwen3-8B)
+
+| Training data | LoCoMo | MSC-QA | LME | MB |
+|---|---|---|---|---|
+| Qwen3-8B (base) | 41.00 (paper) / 42.11 (current) | – | – | – |
+| LoCoMo raw | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
+| MSC raw | – | – | – | – |
+| LoCoMo + MSC | – | – | – | – |
+
+## Other 4B locked-test results (not table rows)
+
+| Checkpoint | Multi-hop | Open domain | Single hop | Temporal | Overall | Store tokens (6 conversations) |
+|---|---|---|---|---|---|---|
+| r12 step 25 (v14 settings) | 40.44 | 21.62 | 58.34 | 53.56 | 52.10 | 43,984 |
+| r17 step 30 (budget 0.55) | 42.73 | 22.06 | 58.55 | 54.63 | 52.87 | 39,530 |
+| r15b step 35 | 41.99 | 18.48 | 55.46 | 56.32 | 51.14 | 30,856 |
+| r15b step 40 | 39.86 | 18.80 | 55.02 | 55.64 | 50.40 | 24,635 |
+| r17 step 40 (budget 0.55) | 39.03 | 19.84 | 53.25 | 56.09 | 49.41 | 28,994 |
