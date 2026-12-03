@@ -44,7 +44,7 @@ to report once it exists.
 |---|---|---|---|---|---|---|
 | LoCoMo | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
 | LoCoMo | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
-| LongMemEval | current | – | – | – | – | – |
+| LongMemEval (Qwen3-4B + MemSP, s15) | current | **41.46** | **25.80** | **53.78** | **50.95** | **49.43** (`maj 50.04`) |
 | Mixed | current | – | – | – | – | – |
 
 ### Generalization across model families
@@ -55,7 +55,7 @@ to report once it exists.
 | + MemSP | – | – | – | – | – |
 | SmolLM3-3B (current, base) | 6.08 | 6.90 | 7.32 | 13.88 | 8.42 |
 | + MemSP (current, step 5 of an unfinished run) | 16.51 | 15.46 | 19.64 | 28.97 | 20.76 |
-| Ministral-3-3B | – | – | – | – | – |
+| Llama-3.2-3B-Instruct | – | – | – | – | – |
 | + MemSP | – | – | – | – | – |
 
 Note on SmolLM3-3B base (`test_20261122_567367_smollm3_lockedtest_base_b040_try3`; an earlier evaluation with the tokenizer's decode clean-up still on gave 8.24): same prompts as Qwen. The base
