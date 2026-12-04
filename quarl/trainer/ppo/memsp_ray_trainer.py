@@ -15356,6 +15356,12 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         )
         batch = batch.repeat(repeat_times=n, interleave=True)
         unalias_repeated_dicts(batch, "extra_info")
+        # Text-only MemSP: VLM processors (e.g. Gemma3Processor) attach
+        # prompt-length token_type_ids in `multi_modal_inputs`, which differs
+        # between prompt `batch` and rollout `gen_out` (causing union failure
+        # and shape mismatch in FSDP forward). Drop text-only multi_modal_inputs.
+        batch.non_tensor_batch.pop("multi_modal_inputs", None)
+        gen_out.non_tensor_batch.pop("multi_modal_inputs", None)
         batch = batch.union(gen_out)
 
         for key in batch.batch.keys():
