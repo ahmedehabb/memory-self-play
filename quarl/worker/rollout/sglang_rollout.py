@@ -562,9 +562,22 @@ class QuarkSGLangRollout(SGLangRollout):
                   The active parser instance responsible for extracting
                   structured tool calls from model outputs.
         """
-        tool_schemas, tool_map, tool_call_parser_type, sgl_tools, _ = super()._initialize_tools(
-            config=config, processing_class=processing_class
-        )
+        try:
+            tool_schemas, tool_map, tool_call_parser_type, sgl_tools, _ = super()._initialize_tools(
+                config=config, processing_class=processing_class
+            )
+        except ValueError as exc:
+            if "No tool call parser found for processing_class" not in str(exc):
+                raise
+            from verl.tools.utils.tool_registry import initialize_tools_from_config
+
+            if config.multi_turn.tool_config_path is None:
+                return [], {}, None, [], None
+            tool_list = initialize_tools_from_config(config.multi_turn.tool_config_path)
+            tool_schemas = [tool.get_openai_tool_schema().model_dump() for tool in tool_list]
+            tool_map = {tool.name: tool for tool in tool_list}
+            tool_call_parser_type = "fallback_none"
+            sgl_tools = [Tool.model_validate(tool_schema) for tool_schema in tool_schemas]
 
         # quark tool call parser
         print(

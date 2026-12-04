@@ -1159,6 +1159,7 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=${ACTOR_OPTIMIZER_OFFLOAD} \
     actor_rollout_ref.actor.fsdp_config.offload_policy=${ACTOR_FSDP_OFFLOAD_POLICY} \
     +actor_rollout_ref.actor.fsdp_config.model_dtype=${FSDP_MODEL_DTYPE} \
+    ${FSDP_WRAP_LAYER_CLS:++actor_rollout_ref.actor.fsdp_config.wrap_policy.transformer_layer_cls_to_wrap=[${FSDP_WRAP_LAYER_CLS}]} \
     actor_rollout_ref.actor.policy_loss.loss_mode=${LOSS_MODE} \
     actor_rollout_ref.actor.policy_loss.loss_mode_roles=${LOSS_MODE_ROLES} \
     "actor_rollout_ref.actor.policy_loss.loss_agg_mode_roles='${LOSS_AGG_MODE_ROLES}'" \
@@ -1187,12 +1188,15 @@ python3 -m quarl.main_rl \
     actor_rollout_ref.rollout.n=${ROLLOUT_N} \
     actor_rollout_ref.rollout.engine_kwargs.sglang.reasoning_parser=${SGLANG_REASONING_PARSER} \
     actor_rollout_ref.rollout.engine_kwargs.sglang.max_running_requests=${SGLANG_MAX_RUNNING_REQUESTS} \
+    ${SGLANG_ATTENTION_BACKEND:++actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=${SGLANG_ATTENTION_BACKEND}} \
+    ${SGLANG_SAMPLING_BACKEND:++actor_rollout_ref.rollout.engine_kwargs.sglang.sampling_backend=${SGLANG_SAMPLING_BACKEND}} \
     actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
     actor_rollout_ref.ref.strategy=${FSDP_TYPE} \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.ref.log_prob_use_dynamic_bsz=${USE_DYNAMIC_BSZ} \
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN_PER_GPU \
     actor_rollout_ref.ref.fsdp_config.param_offload=${REF_PARAM_OFFLOAD} \
+    ${FSDP_WRAP_LAYER_CLS:++actor_rollout_ref.ref.fsdp_config.wrap_policy.transformer_layer_cls_to_wrap=[${FSDP_WRAP_LAYER_CLS}]} \
     algorithm.use_kl_in_reward=False \
     algorithm.kl_ctrl.kl_coef=0.001 \
     algorithm.kl_penalty='low_var_kl' \

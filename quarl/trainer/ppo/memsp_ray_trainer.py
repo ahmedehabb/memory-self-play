@@ -9849,6 +9849,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     verdict_text,
                     partial_score=getattr(self, "self_judge_partial_score", 0.5),
                 )
+                if v is None and response:
+                    # Fallback for non-thinking models (e.g. Llama-3.2, Gemma-3)
+                    # that emit prose like "Therefore, the model answer is PARTIAL."
+                    # instead of wrapping the verdict in <answer>...</answer>.
+                    non_empty = [ln.strip() for ln in str(response).splitlines() if ln.strip()]
+                    if non_empty:
+                        m = re.search(
+                            r"(?:is|verdict:?)\s+(CORRECT|PARTIAL|INCORRECT)\b",
+                            non_empty[-1],
+                            re.IGNORECASE,
+                        )
+                        if m:
+                            v = parse_self_judge_verdict(
+                                m.group(1),
+                                partial_score=getattr(self, "self_judge_partial_score", 0.5),
+                            )
                 if v is not None:
                     ballots.setdefault(idx, []).append(v)
                 else:
