@@ -222,6 +222,8 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
                 else:
                     parts.append(str(m.content))
             obs_text = "\n".join(parts)
+            if not obs_text.lstrip().startswith("<information>"):
+                obs_text = f"<information>\n{obs_text}</information>"
             prefix_msgs = [*BASE_CHAT_HISTORY, {"role": "assistant", "content": ""}]
             full_msgs = [*prefix_msgs, {"role": "user", "content": obs_text}]
             prefix_prompt = processing_class.apply_chat_template(
