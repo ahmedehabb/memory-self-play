@@ -408,6 +408,8 @@ class SSPRayPPOTrainer(RayPPOTrainer):
             output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
             sample_outputs.extend(output_texts)
 
+            test_batch.non_tensor_batch.pop("multi_modal_inputs", None)
+            test_output_gen_batch.non_tensor_batch.pop("multi_modal_inputs", None)
             test_batch = test_batch.union(test_output_gen_batch)
 
             for key in test_batch.batch.keys():
@@ -1323,6 +1325,8 @@ class SSPRayPPOTrainer(RayPPOTrainer):
 
         batch = batch.repeat(repeat_times=proposer_n, interleave=True)
 
+        batch.non_tensor_batch.pop("multi_modal_inputs", None)
+        gen_batch_output.non_tensor_batch.pop("multi_modal_inputs", None)
         batch = batch.union(gen_batch_output)
 
         for key in batch.batch.keys():
@@ -1507,6 +1511,8 @@ class SSPRayPPOTrainer(RayPPOTrainer):
         # into those dictionaries, so unalias before union/scoring or the last
         # sibling silently wins in trajectory JSONL artifacts.
         unalias_repeated_dicts(solver_batch, "extra_info")
+        solver_batch.non_tensor_batch.pop("multi_modal_inputs", None)
+        gen_batch_output.non_tensor_batch.pop("multi_modal_inputs", None)
         solver_batch = solver_batch.union(gen_batch_output)
 
         for key in solver_batch.batch.keys():
