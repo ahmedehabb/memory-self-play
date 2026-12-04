@@ -38,14 +38,15 @@ test set in view. The from-scratch run with the same settings gives 48.03 becaus
 step 0, halves the writer's store. The from-scratch rerun with the corrected cost (free share 0.6) is the row
 to report once it exists.
 
-### Training on different raw conversation sources (Qwen3-8B + MemSP)
+### Training on different raw conversation sources (Qwen3-4B & Qwen3-8B + MemSP)
 
-| Source | Source | Multi-hop | Open domain | Single hop | Temporal | Overall |
+| Source | Model / Source | Multi-hop | Open domain | Single hop | Temporal | Overall |
 |---|---|---|---|---|---|---|
-| LoCoMo | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
-| LoCoMo | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
-| LongMemEval (Qwen3-4B + MemSP, s15) | current | **41.46** | **25.80** | **53.78** | **50.95** | **49.43** (`maj 50.04`) |
-| Mixed | current | – | – | – | – | – |
+| LoCoMo | Qwen3-8B (paper) | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
+| LoCoMo | Qwen3-8B (current, s25) | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
+| LoCoMo | Qwen3-4B (current, scratch s20) | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) |
+| LongMemEval | Qwen3-4B (current, s15) | **41.46** | **25.80** | **53.78** | **50.95** | **49.43** (`maj 50.04`) |
+| Mixed | Qwen3-4B (current, running r1→15) | – | – | – | – | – |
 
 ### Generalization across model families
 
@@ -54,8 +55,8 @@ to report once it exists.
 | Gemma-3-4B | – | – | – | – | – |
 | + MemSP | – | – | – | – | – |
 | SmolLM3-3B (current, base) | 6.08 | 6.90 | 7.32 | 13.88 | 8.42 |
-| + MemSP (current, step 5 of an unfinished run) | 16.51 | 15.46 | 19.64 | 28.97 | 20.76 |
-| Llama-3.2-3B-Instruct | – | – | – | – | – |
+| + MemSP (current, 20 steps, bge-large topk=36, F3 greedy) | **21.56** | **12.71** | **25.06** | **33.50** | **25.46** (`maj 26.65`) |
+| Llama-3.2-3B-Instruct (current, base) | 7.66 | 15.45 | 6.62 | 9.94 | 7.99 (`maj 8.18`) |
 | + MemSP | – | – | – | – | – |
 
 Note on SmolLM3-3B base (`test_20261122_567367_smollm3_lockedtest_base_b040_try3`; an earlier evaluation with the tokenizer's decode clean-up still on gave 8.24): same prompts as Qwen. The base
@@ -91,14 +92,16 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | 0.25 | current (0.40-trained eval) | 41.56 | 24.24 | 46.59 | 55.18 | 46.18 (`maj 47.19`) |
 | 0.40 | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
 
-## Table 2 — ID / OOD (Qwen3-8B)
+## Table 2 — ID / OOD (Qwen3-8B & Qwen3-4B)
 
-| Training data | LoCoMo | MSC-QA | LME | MB |
-|---|---|---|---|---|
-| Qwen3-8B (base) | 41.00 (paper) / 42.11 (current) | – | – | – |
-| LoCoMo raw | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
-| MSC raw | – | – | – | – |
-| LoCoMo + MSC | – | – | – | – |
+| Training data | Model | LoCoMo | MSC-QA | LME | MB |
+|---|---|---|---|---|---|
+| Base | Qwen3-8B | 41.00 (paper) / 42.11 (current) | – | – | – |
+| LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
+| Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | – | – | – |
+| LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | – | – | – |
+| MSC raw | Qwen3-4B | – | – | – | – |
+| LoCoMo + MSC | Qwen3-4B | – | – | – | – |
 
 ## Other 4B locked-test results (not table rows)
 
