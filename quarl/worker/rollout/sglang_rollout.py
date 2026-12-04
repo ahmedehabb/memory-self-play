@@ -457,7 +457,7 @@ class QuarkSGLangRollout(SGLangRollout):
 
         env = _req.writer_env
         log = _req.writer_env_log if _req.writer_env_log is not None else []
-        tokenizer = self.processing_class
+        tokenizer = getattr(self.processing_class, "tokenizer", self.processing_class)
         review = review_writer_transaction(
             content,
             entries=env.get("entries") or [],
