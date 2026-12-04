@@ -211,7 +211,14 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
             parts = []
             for m in added_msgs:
                 if isinstance(m.content, list):
-                    parts.append("\n".join(str(p.get("text", "")) for p in m.content if isinstance(p, dict)))
+                    parts.append(
+                        "\n".join(
+                            str(p.get("text", "")) if isinstance(p, dict) else str(getattr(p, "text", p))
+                            for p in m.content
+                        )
+                    )
+                elif hasattr(m.content, "text"):
+                    parts.append(str(m.content.text))
                 else:
                     parts.append(str(m.content))
             obs_text = "\n".join(parts)
@@ -224,7 +231,8 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
                 full_msgs, add_generation_prompt=False, tokenize=False
             )
             delta_prompt = full_prompt[len(prefix_prompt) :]
-            content_ids = processing_class(text=[delta_prompt], return_tensors="pt")["input_ids"]
+            tok = getattr(processing_class, "tokenizer", processing_class)
+            content_ids = tok(delta_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"]
             self._update_input_ids(processing_class, content_ids, attention_mask=True, loss_mask=False)
 
     def add_environment_turn(
