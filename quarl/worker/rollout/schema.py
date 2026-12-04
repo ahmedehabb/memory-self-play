@@ -157,13 +157,27 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
 
         messages = [*base_messages, self.messages[-1]]
 
-        base_prompt = processing_class.apply_chat_template(
-            base_messages, tools=tools, add_generation_prompt=True, tokenize=False
-        )
-
-        raw_prompt = processing_class.apply_chat_template(
-            messages, tools=tools, add_generation_prompt=False, tokenize=False
-        )
+        try:
+            base_prompt = processing_class.apply_chat_template(
+                base_messages, tools=tools, add_generation_prompt=True, tokenize=False
+            )
+            raw_prompt = processing_class.apply_chat_template(
+                messages, tools=tools, add_generation_prompt=False, tokenize=False
+            )
+        except Exception as exc:
+            if "TemplateError" not in type(exc).__name__ and "alternate" not in str(exc):
+                raise
+            # Gemma-3's chat template rejects `role="tool"` and requires strict
+            # user/assistant alternation; compute the assistant turn delta from
+            # BASE_CHAT_HISTORY ([system, user] -> [system, user, assistant]).
+            fallback_base = BASE_CHAT_HISTORY
+            fallback_msgs = [*fallback_base, self.messages[-1]]
+            base_prompt = processing_class.apply_chat_template(
+                fallback_base, tools=tools, add_generation_prompt=True, tokenize=False
+            )
+            raw_prompt = processing_class.apply_chat_template(
+                fallback_msgs, tools=tools, add_generation_prompt=False, tokenize=False
+            )
 
         content_prompt = raw_prompt[len(base_prompt) :]
 
@@ -176,6 +190,42 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
         # )[..., base_conv_with_gen_prompt_end_pos:]
 
         self._update_input_ids(processing_class, content_ids, attention_mask=True, loss_mask=True)
+
+    def add_tool_response_messages(
+        self,
+        processing_class: Union[PreTrainedTokenizer, PreTrainedTokenizerFast, ProcessorMixin],
+        contents: List[Union[str, Dict[str, Any]]],
+    ) -> None:
+        if not contents:
+            return
+        prev_len = len(self.messages)
+        try:
+            super().add_tool_response_messages(processing_class, contents)
+        except Exception as exc:
+            if "TemplateError" not in type(exc).__name__ and "alternate" not in str(exc):
+                raise
+            # Gemma-3's chat template does not accept `role="tool"`; render the
+            # tool observation as a loss-masked user turn while preserving the
+            # recorded tool messages in `self.messages`.
+            added_msgs = self.messages[prev_len:]
+            parts = []
+            for m in added_msgs:
+                if isinstance(m.content, list):
+                    parts.append("\n".join(str(p.get("text", "")) for p in m.content if isinstance(p, dict)))
+                else:
+                    parts.append(str(m.content))
+            obs_text = "\n".join(parts)
+            prefix_msgs = [*BASE_CHAT_HISTORY, {"role": "assistant", "content": ""}]
+            full_msgs = [*prefix_msgs, {"role": "user", "content": obs_text}]
+            prefix_prompt = processing_class.apply_chat_template(
+                prefix_msgs, add_generation_prompt=False, tokenize=False
+            )
+            full_prompt = processing_class.apply_chat_template(
+                full_msgs, add_generation_prompt=False, tokenize=False
+            )
+            delta_prompt = full_prompt[len(prefix_prompt) :]
+            content_ids = processing_class(text=[delta_prompt], return_tensors="pt")["input_ids"]
+            self._update_input_ids(processing_class, content_ids, attention_mask=True, loss_mask=False)
 
     def add_environment_turn(
         self,
