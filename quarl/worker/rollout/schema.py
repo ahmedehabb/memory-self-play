@@ -198,44 +198,29 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
     ) -> None:
         if not contents:
             return
-        prev_len = len(self.messages)
-        try:
-            super().add_tool_response_messages(processing_class, contents)
-        except Exception as exc:
-            if "TemplateError" not in type(exc).__name__ and "alternate" not in str(exc):
-                raise
-            # Gemma-3's chat template does not accept `role="tool"`; render the
-            # tool observation as a loss-masked user turn while preserving the
-            # recorded tool messages in `self.messages`.
-            added_msgs = self.messages[prev_len:]
-            parts = []
-            for m in added_msgs:
-                if isinstance(m.content, list):
-                    parts.append(
-                        "\n".join(
-                            str(p.get("text", "")) if isinstance(p, dict) else str(getattr(p, "text", p))
-                            for p in m.content
-                        )
-                    )
-                elif hasattr(m.content, "text"):
-                    parts.append(str(m.content.text))
+        # Quark's Qwen/Llama chat templates wrap role="tool" messages in
+        # <information>\n...</information>; templates without <information>
+        # (e.g. Gemma-3) emit raw tool text, which fails writer_attempts().
+        # Wrap plain tool text in <information>\n...</information> only when
+        # the active chat template does not already provide <information>.
+        tmpl = getattr(processing_class, "chat_template", None)
+        if tmpl is None and hasattr(processing_class, "tokenizer"):
+            tmpl = getattr(processing_class.tokenizer, "chat_template", None)
+        if "<information>" not in str(tmpl or ""):
+            wrapped = []
+            for c in contents:
+                if isinstance(c, dict) and "text" in c and not str(c["text"]).lstrip().startswith("<information>"):
+                    nc = dict(c)
+                    nc["text"] = f"<information>\n{c['text']}</information>"
+                    wrapped.append(nc)
+                elif hasattr(c, "text") and not str(c.text).lstrip().startswith("<information>"):
+                    wrapped.append(type(c)(text=f"<information>\n{c.text}</information>"))
+                elif isinstance(c, str) and not c.lstrip().startswith("<information>"):
+                    wrapped.append(f"<information>\n{c}</information>")
                 else:
-                    parts.append(str(m.content))
-            obs_text = "\n".join(parts)
-            if not obs_text.lstrip().startswith("<information>"):
-                obs_text = f"<information>\n{obs_text}</information>"
-            prefix_msgs = [*BASE_CHAT_HISTORY, {"role": "assistant", "content": ""}]
-            full_msgs = [*prefix_msgs, {"role": "user", "content": obs_text}]
-            prefix_prompt = processing_class.apply_chat_template(
-                prefix_msgs, add_generation_prompt=False, tokenize=False
-            )
-            full_prompt = processing_class.apply_chat_template(
-                full_msgs, add_generation_prompt=False, tokenize=False
-            )
-            delta_prompt = full_prompt[len(prefix_prompt) :]
-            tok = getattr(processing_class, "tokenizer", processing_class)
-            content_ids = tok(delta_prompt, add_special_tokens=False, return_tensors="pt")["input_ids"]
-            self._update_input_ids(processing_class, content_ids, attention_mask=True, loss_mask=False)
+                    wrapped.append(c)
+            contents = wrapped
+        super().add_tool_response_messages(processing_class, contents)
 
     def add_environment_turn(
         self,
