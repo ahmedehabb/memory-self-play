@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
   budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 
-Last updated: 2026-12-05 21:52 UTC.
+Last updated: 2026-12-05 22:16 UTC.
 
 ## Table 1
 
@@ -111,8 +111,8 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 
 | Training data | Model | LoCoMo | MSC-QA | LME | MB |
 |---|---|---|---|---|---|
-| Base | Qwen3-8B | 41.00 (paper) / 42.11 (current) | – | – | – |
-| LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
+| Base | Qwen3-8B | 41.00 (paper) / 42.11 (current) | running (`625475` cn24) | running (`625475` cn24) | running (`625475` cn24) |
+| LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | running (`625475` cn24) | running (`625475` cn24) | running (`625475` cn24) |
 | Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | 40.09 (`maj 41.74`) | 19.56 (`maj 18.64`, `bankOr=54.18`) | 29.61 (`maj 33.73`) |
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | **55.98** (`maj 56.36`, OOD, `bankOr=80.46`) | **23.49** (`maj 22.90`, OOD, `bankOr=57.29`) | **41.87** (`maj 43.31`, OOD, `bankOr=59.33`) |
 | MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | **55.36** (`maj 56.50`, ID) | **33.67** (`maj 34.91`, OOD, `bankOr=67.26`) | **44.08** (`maj 45.05`, OOD) |
@@ -128,6 +128,8 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, 15s) | – | – | – | – | – | running on hk2 (`137078` H200) |
 | `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, 15s) | – | – | – | – | – | running on hk2 (`141493` GB200) |
 | `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
+| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | running (`635330` cn37 H200) |
+| `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, 15s) | – | – | – | – | – | queued next (`635330` cn37 H200) |
 | Stabilization (`Llama-3.2-3B`: `KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: 8.78 (`valWval=0.00`, `bankOr=0.00`) |
 
 ## Other 4B locked-test results (not table rows)
