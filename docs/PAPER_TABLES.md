@@ -56,8 +56,8 @@ to report once it exists.
 
 | Model / method | Multi-hop | Open domain | Single hop | Temporal | Overall |
 |---|---|---|---|---|---|
-| Gemma-3-4B-it (current, base, `valWval=0.00`, `bankOr=0.00`) | 0.18 | 0.45 | 0.06 | 0.03 | 0.10 (`maj 0.00`) |
-| + MemSP (current, running 7/20 on hk2) | – | – | – | – | – |
+| Gemma-3-4B-it (current, base, `valWval=1.11`, `bankOr=3.55`) | 6.16 | 8.45 | 4.66 | 4.51 | 5.11 (`maj 4.44`) |
+| + MemSP (current, running 20s standard + stabilized on hk2) | – | – | – | – | – |
 | SmolLM3-3B (current, base) | 6.08 | 6.90 | 7.32 | 13.88 | 8.42 |
 | + MemSP (current, 20 steps, bge-large topk=36, F3 greedy) | **21.56** | **12.71** | **25.06** | **33.50** | **25.46** (`maj 26.65`) |
 | Llama-3.2-3B-Instruct (current, base) | 7.66 | 15.45 | 6.62 | 9.94 | 7.99 (`maj 8.18`) |
