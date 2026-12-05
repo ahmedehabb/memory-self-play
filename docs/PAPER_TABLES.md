@@ -63,6 +63,8 @@ to report once it exists.
 | Llama-3.2-3B-Instruct (current, base) | 7.66 | 15.45 | 6.62 | 9.94 | 7.99 (`maj 8.18`) |
 | + MemSP (current, `best_step_10`, bge-large topk=36, F3 greedy, `valWval=97.78`, `bankOr=37.87`) | **10.62** | **16.31** | **10.44** | **13.73** | **11.49** (`maj 11.60`) |
 
+Note on Gemma-3-4B-it (`sglang==0.4.6.post5` + FlashInfer reproducibility): stock SGLang `0.4.6.post5` omits `window_left` on ragged/paged FlashInfer prefill plans (`use_swa_False`), corrupting Gemma-3 outputs whenever prompt length exceeds its 1024-token sliding window (initially producing 0.10 F1). Applying `scripts/patch_sglang_swa.py` (sets `use_ragged=False` for `WrapperDispatch.SLIDING_WINDOW` and passes `window_left` to `wrapper_paged.begin_forward`, a no-op for non-SWA models) restores exact parity with HuggingFace `transformers` and lifts Gemma-3-4B-it base to 5.11 micro / 4.44 maj (`valWval=1.11`, `bankOr=3.55`).
+
 Note on Llama-3.2-3B-Instruct + MemSP (`train_v17_t6_llama32_3b_locomo_20s` on hk2): dev-selected `best_step_10` achieves 11.49 micro / 11.60 maj (+3.50 over 7.99 base) with 97.78% writer contract validity and 37.87% `bankOr` (`mem_entries_mean=28.7`, `mem_tokens_mean=711`). The final `global_step_20` checkpoint dropped to 8.78 micro / 9.18 maj (`valWval=0.00`, `bankOr=0.00`) due to writer contract collapse after step 10.
 
 Note on SmolLM3-3B base (`test_20261122_567367_smollm3_lockedtest_base_b040_try3`; an earlier evaluation with the tokenizer's decode clean-up still on gave 8.24): same prompts as Qwen. The base
