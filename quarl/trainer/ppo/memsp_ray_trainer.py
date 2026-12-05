@@ -9872,7 +9872,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                     non_empty = [ln.strip() for ln in str(response).splitlines() if ln.strip()]
                     if non_empty:
                         m = re.search(
-                            r"(?:is|verdict:?)\s+(CORRECT|PARTIAL|INCORRECT)\b",
+                            r"(?:is|verdict:?|->|=>|→)\s+\**(CORRECT|PARTIAL|INCORRECT)\**\b",
                             non_empty[-1],
                             re.IGNORECASE,
                         )
