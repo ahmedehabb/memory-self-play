@@ -32,6 +32,7 @@ Last updated: 2026-12-05 06:40 UTC.
 | + MemSP | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 | |
 | + MemSP (v17-T6 s20, bge-large topk=36, F3 greedy) | current | 45.35 | 27.77 | 57.73 | 60.85 | 54.47 (`maj 55.43`) | `confirm_20261129_567369_q8b_v17_T6_bgelarge_r18_to_20/ckpt/global_step_20` |
 | + MemSP (v17-T6 s25, bge-large topk=36, F3 greedy) | current | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) | `paper_20261201_608691_h200_q8b_v17_T6_s20_to_25_lr1e6/ckpt/global_step_25` |
+| + MemSP (v17-T6 s35, true lr=1e-6, bge-large topk=36, F3 greedy) | current | 45.31 | **31.50** | 56.84 | 61.76 | **54.36** (`maj 55.52`, `valWval=99.44`, `bankOr=75.73`) | `paper_20261204_626182_h200_q8b_v17_T6_s31_to_35_truelr1e6/ckpt/global_step_35` |
 
 Note on the 4B rows: r15 is a chain of resumed runs (r10b → r12 → r15) whose stopping step was chosen with the
 test set in view. The from-scratch run with the same settings gives 48.03 because the size cost, applied from
