@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
   budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 
-Last updated: 2026-11-24 00:30 UTC.
+Last updated: 2026-12-05 06:40 UTC.
 
 ## Table 1
 
@@ -46,18 +46,22 @@ to report once it exists.
 | LoCoMo | Qwen3-8B (current, s25) | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
 | LoCoMo | Qwen3-4B (current, scratch s20) | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) |
 | LongMemEval | Qwen3-4B (current, s15) | **41.46** | **25.80** | **53.78** | **50.95** | **49.43** (`maj 50.04`) |
+| MSC raw | Qwen3-4B (current, s15, `valWval=98.33`, `bankOr=72.25`) | **40.88** | **24.80** | **53.49** | **47.89** | **48.48** (`maj 49.52`) |
+| LoCoMo + MSC | Qwen3-4B (current, running 9/15 on hk2) | – | – | – | – | – |
 | Mixed | Qwen3-4B (current, running r1→15) | – | – | – | – | – |
 
 ### Generalization across model families
 
 | Model / method | Multi-hop | Open domain | Single hop | Temporal | Overall |
 |---|---|---|---|---|---|
-| Gemma-3-4B | – | – | – | – | – |
-| + MemSP | – | – | – | – | – |
+| Gemma-3-4B-it (current, base, `valWval=0.00`, `bankOr=0.00`) | 0.18 | 0.45 | 0.06 | 0.03 | 0.10 (`maj 0.00`) |
+| + MemSP (current, running 7/20 on hk2) | – | – | – | – | – |
 | SmolLM3-3B (current, base) | 6.08 | 6.90 | 7.32 | 13.88 | 8.42 |
 | + MemSP (current, 20 steps, bge-large topk=36, F3 greedy) | **21.56** | **12.71** | **25.06** | **33.50** | **25.46** (`maj 26.65`) |
 | Llama-3.2-3B-Instruct (current, base) | 7.66 | 15.45 | 6.62 | 9.94 | 7.99 (`maj 8.18`) |
-| + MemSP | – | – | – | – | – |
+| + MemSP (current, `best_step_10`, bge-large topk=36, F3 greedy, `valWval=97.78`, `bankOr=37.87`) | **10.62** | **16.31** | **10.44** | **13.73** | **11.49** (`maj 11.60`) |
+
+Note on Llama-3.2-3B-Instruct + MemSP (`train_v17_t6_llama32_3b_locomo_20s` on hk2): dev-selected `best_step_10` achieves 11.49 micro / 11.60 maj (+3.50 over 7.99 base) with 97.78% writer contract validity and 37.87% `bankOr` (`mem_entries_mean=28.7`, `mem_tokens_mean=711`). The final `global_step_20` checkpoint dropped to 8.78 micro / 9.18 maj (`valWval=0.00`, `bankOr=0.00`) due to writer contract collapse after step 10.
 
 Note on SmolLM3-3B base (`test_20261122_567367_smollm3_lockedtest_base_b040_try3`; an earlier evaluation with the tokenizer's decode clean-up still on gave 8.24): same prompts as Qwen. The base
 model writes a valid memory update in only 20% of sessions (Qwen3-4B base: 91%) — malformed JSON such as repeated
@@ -100,8 +104,8 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
 | Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | – | – | – |
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | – | – | – |
-| MSC raw | Qwen3-4B | – | – | – | – |
-| LoCoMo + MSC | Qwen3-4B | – | – | – | – |
+| MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | – | – | – |
+| LoCoMo + MSC | Qwen3-4B | – (running 9/15 on hk2) | – | – | – |
 
 ## Other 4B locked-test results (not table rows)
 
