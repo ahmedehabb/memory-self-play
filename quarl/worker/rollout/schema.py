@@ -45,6 +45,12 @@ class QuarkAsyncRolloutRequest(AsyncRolloutRequest):
         assistant/user append must normalize devices before concatenation.
         """
         new_input_ids = new_input_ids.to(self.input_ids.device)
+        if new_multi_modal_inputs and "token_type_ids" in new_multi_modal_inputs:
+            # Gemma3Processor emits per-turn text `token_type_ids` of shape
+            # (1, turn_len) in multi_modal_inputs; upstream verl cats
+            # multi_modal_inputs along dim=0 (for image patches), crashing on
+            # 2+ tool turns. Drop text-only token_type_ids here.
+            new_multi_modal_inputs = {k: v for k, v in new_multi_modal_inputs.items() if k != "token_type_ids"}
         super()._update_input_ids(
             processing_class,
             new_input_ids,
