@@ -109,9 +109,9 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 |---|---|---|---|---|---|
 | Base | Qwen3-8B | 41.00 (paper) / 42.11 (current) | – | – | – |
 | LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
-| Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | – | – | – |
+| Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | – | 19.56 (`maj 18.64`, `bankOr=54.18`) | – |
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | – | – | – |
-| MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | – | – | – |
+| MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | – | **33.67** (`maj 34.91`, OOD, `bankOr=67.26`) | – |
 | LoCoMo + MSC | Qwen3-4B | **47.92** (`maj 48.21`, current `best_step_5`; `s15` 47.25 / `maj 47.82`) | – | – (running on hk2) | – |
 
 ## Other 4B locked-test results (not table rows)
