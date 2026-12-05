@@ -282,6 +282,11 @@ class DenseEncoder:
         # (slow, dominant-cost) forward passes overlap across requests while
         # still making "Already borrowed" structurally impossible.
         self._lock = threading.Lock()
+        # On CUDA, serialize and micro-batch forward passes so concurrent
+        # /search requests across 100+ LME banks cannot spike GPU 0 VRAM
+        # (shared with SGLang) and OOM. CPU concurrency remains unaffected.
+        self._cuda_lock = threading.Lock()
+        self._cuda_batch_size = int(os.environ.get("MEMORY_EMBEDDING_CUDA_BATCH_SIZE", "64"))
 
     @staticmethod
     def _load_pooling_modes(model_path: str) -> tuple[str, ...]:
@@ -390,6 +395,23 @@ class DenseEncoder:
                 f"dense retrieval text is {inp['input_ids'].shape[-1]} tokens, above "
                 f"encoder max_position_embeddings={max_positions}; refusing to truncate"
             )
+        is_cuda = str(self.device).startswith("cuda")
+        if not is_cuda:
+            return self._encode_batch_tensors(inp)
+        n = int(inp["input_ids"].shape[0])
+        bs = max(1, int(getattr(self, "_cuda_batch_size", 64)))
+        if n <= bs:
+            with self._cuda_lock:
+                return self._encode_batch_tensors(inp)
+        chunks = []
+        with self._cuda_lock:
+            for start in range(0, n, bs):
+                sub = {k: v[start : start + bs] for k, v in inp.items()}
+                chunks.append(self._encode_batch_tensors(sub))
+        return torch.cat(chunks, dim=0)
+
+    def _encode_batch_tensors(self, inp):
+        torch = self.torch
         inp = {k: v.to(self.device) for k, v in inp.items()}
         with torch.no_grad():
             hidden = self.model(**inp).last_hidden_state
