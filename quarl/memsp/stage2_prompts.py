@@ -2312,7 +2312,7 @@ def parse_ops(text: str, max_ops: int = 0, return_status: bool = False,
     # the text invalid JSON, and a "<3" inside a fact string is just text.
     try:
         payload = json.loads(scope)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
         return reject("invalid_json")
     if not isinstance(payload, dict):
         return reject("invalid_top_level_schema")
