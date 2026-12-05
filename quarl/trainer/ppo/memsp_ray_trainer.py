@@ -5062,6 +5062,22 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             self._streaming_validation_questions = self._official_locomo_questions(
                 self._validation_stream_ids, self.stream_sessions
             )
+            # Open-mix eval parquets (e.g. LongMemEval-S, REALTALK, MemOps built
+            # by open_memory_datasets.py) embed their official questions in
+            # extra_info["questions"] on each stream's rows rather than locomo10.json.
+            for sid in self._validation_stream_ids:
+                if sid in self._streaming_validation_questions:
+                    continue
+                embedded_qs = []
+                for info in validation_infos.get(sid, []):
+                    raw_q = info.get("questions")
+                    if not raw_q:
+                        continue
+                    parsed_q = json.loads(raw_q) if isinstance(raw_q, str) else list(raw_q)
+                    if parsed_q:
+                        embedded_qs.extend(parsed_q)
+                if embedded_qs:
+                    self._streaming_validation_questions[sid] = embedded_qs
             missing_questions = set(self._validation_stream_ids) - set(
                 self._streaming_validation_questions
             )
