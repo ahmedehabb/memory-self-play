@@ -50,7 +50,7 @@ to report once it exists.
 | MSC raw | Qwen3-4B (current, s15, `valWval=98.33`, `bankOr=72.25`) | **40.88** | **24.80** | **53.49** | **47.89** | **48.48** (`maj 49.52`) |
 | LoCoMo + MSC | Qwen3-4B (current, `best_step_5`, `valWval=99.44`, `bankOr=73.27`) | **41.68** | **21.51** | **53.31** | **45.90** | **47.92** (`maj 48.21`) |
 | LoCoMo + MSC | Qwen3-4B (current, `s15`, `valWval=92.78`, `bankOr=72.84`) | 38.12 | 21.71 | 53.05 | 46.33 | 47.25 (`maj 47.82`) |
-| Mixed | Qwen3-4B (current, s15, `valWval=94.44`, `bankOr=67.43`) | 35.93 | 23.94 | 44.44 | 50.22 | **42.95** (`maj 43.79`) |
+| Mixed | Qwen3-4B (current, s20 `lam=0.02`, `valWval=98.33`, `bankOr=71.63`) | **38.82** | **28.78** | **51.80** | **51.56** | **48.14** (`maj 48.04`; s15 `lam=0.05`: 42.95) |
 
 ### Generalization across model families
 
