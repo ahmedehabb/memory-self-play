@@ -86,8 +86,8 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 
 | Framework | Multi-hop | Open domain | Single hop | Temporal | Overall |
 |---|---|---|---|---|---|
-| Mem0 | – | – | – | – | – |
-| + MemSP | – | – | – | – | – |
+| Mem0 (`v1.0.11`, `Qwen3-8B` base, 647 ADD / 61 UPD / 2 DEL) | 25.43 | 10.95 | 22.08 | 3.27 | 18.18 |
+| + MemSP (`v1.0.11`, `Qwen3-8B s25`, 743 ADD / 57 UPD / 6 DEL) | 23.65 | **19.74** | **27.61** | **7.84** | **22.42** (`+4.24`) |
 | A-Mem | – | – | – | – | – |
 | + MemSP | – | – | – | – | – |
 
