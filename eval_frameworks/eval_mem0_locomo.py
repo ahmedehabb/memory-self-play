@@ -56,11 +56,10 @@ def clean_answer(text: str) -> str:
 
 
 def build_mem0(base_url: str, model_name: str, embed_model: str, qdrant_path: str):
-    os.environ["MEM0_TELEMETRY"] = "False"
-    os.environ["MEM0_DIR"] = qdrant_path
     from mem0 import Memory
 
     config = {
+        "history_db_path": os.path.join(qdrant_path, "history.db"),
         "llm": {
             "provider": "openai",
             "config": {
@@ -173,11 +172,15 @@ def main():
     by_id = {s["sample_id"]: s for s in samples}
 
     client = OpenAI(base_url=args.base_url, api_key="EMPTY")
+    mem0_root_tmp = tempfile.mkdtemp(prefix="mem0_root_")
+    os.environ["MEM0_TELEMETRY"] = "False"
+    os.environ["MEM0_DIR"] = mem0_root_tmp
     all_rows = []
     op_counts = Counter()
     t0 = time.time()
 
-    for conv_id in args.convs:
+    try:
+      for conv_id in args.convs:
         sample = by_id[conv_id]
         conv = sample["conversation"]
         qdrant_tmp = tempfile.mkdtemp(prefix=f"mem0_{conv_id}_")
@@ -249,6 +252,8 @@ def main():
                         except Exception:
                             pass
             shutil.rmtree(qdrant_tmp, ignore_errors=True)
+    finally:
+        shutil.rmtree(mem0_root_tmp, ignore_errors=True)
 
     # Aggregate results
     by_cat = defaultdict(list)
