@@ -116,7 +116,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | 40.09 (`maj 41.74`) | 19.56 (`maj 18.64`, `bankOr=54.18`) | 29.61 (`maj 33.73`) |
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | – | – | – |
 | MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | **55.36** (`maj 56.50`, ID) | **33.67** (`maj 34.91`, OOD, `bankOr=67.26`) | **44.08** (`maj 45.05`, OOD) |
-| LoCoMo + MSC | Qwen3-4B | **47.92** (`maj 48.21`, current `best_step_5`; `s15` 47.25 / `maj 47.82`) | **55.96** (`maj 56.66`, ID) | – (running on hk2) | **41.14** (`maj 41.01`, OOD) |
+| LoCoMo + MSC | Qwen3-4B | **47.92** (`maj 48.21`, current `best_step_5`; `s15` 47.25 / `maj 47.82`) | **55.96** (`maj 56.66`, ID) | **20.95** (`maj 21.73`, OOD, `bankOr=57.58`) | **41.14** (`maj 41.01`, OOD) |
 
 ## Table 3 — Ablations (Qwen3-4B, LoCoMo 973-Q locked test)
 
@@ -126,7 +126,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | **MemSP (`v17-T6`, full recipe, s20)** | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) | `free_fill=0.75`, `NO_REFUND=true`, `WRITER_MEMORY_CITATIONS=true` |
 | `w/o free-fill allowance` (cost on every token, s25 / s30) | 38.50 / 35.98 | 27.97 / 26.61 | 56.05 / 51.50 | 51.59 / 54.86 | 50.43 / 48.03 | size penalty from step 0 halves writer store |
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, 15s) | – | – | – | – | – | running on hk2 (`137078` H200) |
-| `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, 15s) | – | – | – | – | – | queued on hk2 (next free node) |
+| `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, 15s) | – | – | – | – | – | running on hk2 (`141493` GB200) |
 | Stabilization (`Llama-3.2-3B`: `KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: 8.78 (`valWval=0.00`, `bankOr=0.00`) |
 
 ## Other 4B locked-test results (not table rows)
