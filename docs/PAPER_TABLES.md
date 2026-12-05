@@ -97,7 +97,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | 0.25 | current (0.40-trained eval) | 41.56 | 24.24 | 46.59 | 55.18 | 46.18 (`maj 47.19`) |
 | 0.40 | current (8B) | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
 | 0.18 | current (4B scratch s20, 0.40-trained eval) | 36.50 | 24.59 | 45.07 | 48.82 | 43.15 (`maj 43.69`, `bankOr=68.27`) |
-| 0.25 | current (4B scratch s20, running on cn24) | – | – | – | – | – |
+| 0.25 | current (4B scratch s20, 0.40-trained eval) | 39.77 | 25.04 | 52.97 | 54.94 | **49.44** (`maj 50.29`, `bankOr=72.48`) |
 | 0.40 | current (4B scratch s20) | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) |
 
 ## Table 2 — ID / OOD (Qwen3-8B & Qwen3-4B)
