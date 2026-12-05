@@ -127,6 +127,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o free-fill allowance` (cost on every token, s25 / s30) | 38.50 / 35.98 | 27.97 / 26.61 | 56.05 / 51.50 | 51.59 / 54.86 | 50.43 / 48.03 | size penalty from step 0 halves writer store |
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, 15s) | – | – | – | – | – | running on hk2 (`137078` H200) |
 | `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, 15s) | – | – | – | – | – | running on hk2 (`141493` GB200) |
+| `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
 | Stabilization (`Llama-3.2-3B`: `KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: 8.78 (`valWval=0.00`, `bankOr=0.00`) |
 
 ## Other 4B locked-test results (not table rows)
