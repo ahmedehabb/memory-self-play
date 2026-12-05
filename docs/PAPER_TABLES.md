@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
   budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 
-Last updated: 2026-12-05 06:40 UTC.
+Last updated: 2026-12-05 21:52 UTC.
 
 ## Table 1
 
@@ -88,8 +88,8 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 |---|---|---|---|---|---|
 | Mem0 (`v1.0.11`, `Qwen3-8B` base, 647 ADD / 61 UPD / 2 DEL) | 25.43 | 10.95 | 22.08 | 3.27 | 18.18 |
 | + MemSP (`v1.0.11`, `Qwen3-8B s25`, 743 ADD / 57 UPD / 6 DEL) | 23.65 | **19.74** | **27.61** | **7.84** | **22.42** (`+4.24`) |
-| A-Mem | – | – | – | – | – |
-| + MemSP | – | – | – | – | – |
+| A-Mem (`WujiangXu/A-mem`, `Qwen3-8B` base, 180 notes / 173 evolutions) | 28.23 | 19.73 | 43.06 | 35.33 | 37.53 |
+| + MemSP (`WujiangXu/A-mem`, `Qwen3-8B s25`, 180 notes / 179 evolutions) | **30.88** | **23.78** | **46.08** | **38.79** | **40.63** (`+3.10`) |
 
 ### Performance across memory budgets (Qwen3-8B + MemSP)
 
