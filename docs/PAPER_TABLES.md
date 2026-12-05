@@ -114,7 +114,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | Base | Qwen3-8B | 41.00 (paper) / 42.11 (current) | – | – | – |
 | LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | – | – | – |
 | Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | 40.09 (`maj 41.74`) | 19.56 (`maj 18.64`, `bankOr=54.18`) | 29.61 (`maj 33.73`) |
-| LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | **55.98** (`maj 56.36`, OOD, `bankOr=80.46`) | – (running on cn24) | – (running on cn24) |
+| LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | **55.98** (`maj 56.36`, OOD, `bankOr=80.46`) | – (running on cn24) | **41.87** (`maj 43.31`, OOD, `bankOr=59.33`) |
 | MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | **55.36** (`maj 56.50`, ID) | **33.67** (`maj 34.91`, OOD, `bankOr=67.26`) | **44.08** (`maj 45.05`, OOD) |
 | LoCoMo + MSC | Qwen3-4B | **47.92** (`maj 48.21`, current `best_step_5`; `s15` 47.25 / `maj 47.82`) | **55.96** (`maj 56.66`, ID) | **20.95** (`maj 21.73`, OOD, `bankOr=57.58`) | **41.14** (`maj 41.01`, OOD) |
 
