@@ -62,7 +62,7 @@ to report once it exists.
 | + MemSP (current, 20 steps, bge-large topk=36, F3 greedy) | **21.56** | **12.71** | **25.06** | **33.50** | **25.46** (`maj 26.65`) |
 | Llama-3.2-3B-Instruct (current, base) | 7.66 | 15.45 | 6.62 | 9.94 | 7.99 (`maj 8.18`) |
 | + MemSP (current, `best_step_10`, bge-large topk=36, F3 greedy, `valWval=97.78`, `bankOr=37.87`) | **10.62** | **16.31** | **10.44** | **13.73** | **11.49** (`maj 11.60`) |
-| Llama-3.1-8B-Instruct (current, base) | – (running on hk2) | – | – | – | – |
+| Llama-3.1-8B-Instruct (current, base, `valWval=55.56`, `bankOr=58.64`) | 26.94 | 14.30 | 33.91 | 21.45 | **29.01** (`maj 30.23`) |
 | + MemSP (current, running 20s stabilized on hk2) | – | – | – | – | – |
 
 Note on Gemma-3-4B-it (`sglang==0.4.6.post5` + FlashInfer reproducibility): stock SGLang `0.4.6.post5` omits `window_left` on ragged/paged FlashInfer prefill plans (`use_swa_False`), corrupting Gemma-3 outputs whenever prompt length exceeds its 1024-token sliding window (initially producing 0.10 F1). Applying `scripts/patch_sglang_swa.py` (sets `use_ragged=False` for `WrapperDispatch.SLIDING_WINDOW` and passes `window_left` to `wrapper_paged.begin_forward`, a no-op for non-SWA models) restores exact parity with HuggingFace `transformers` and lifts Gemma-3-4B-it base to 5.11 micro / 4.44 maj (`valWval=1.11`, `bankOr=3.55`).
