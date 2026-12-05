@@ -48,7 +48,8 @@ to report once it exists.
 | LoCoMo | Qwen3-4B (current, scratch s20) | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) |
 | LongMemEval | Qwen3-4B (current, s15) | **41.46** | **25.80** | **53.78** | **50.95** | **49.43** (`maj 50.04`) |
 | MSC raw | Qwen3-4B (current, s15, `valWval=98.33`, `bankOr=72.25`) | **40.88** | **24.80** | **53.49** | **47.89** | **48.48** (`maj 49.52`) |
-| LoCoMo + MSC | Qwen3-4B (current, running 9/15 on hk2) | – | – | – | – | – |
+| LoCoMo + MSC | Qwen3-4B (current, `best_step_5`, `valWval=99.44`, `bankOr=73.27`) | **41.68** | **21.51** | **53.31** | **45.90** | **47.92** (`maj 48.21`) |
+| LoCoMo + MSC | Qwen3-4B (current, `s15`, `valWval=92.78`, `bankOr=72.84`) | 38.12 | 21.71 | 53.05 | 46.33 | 47.25 (`maj 47.82`) |
 | Mixed | Qwen3-4B (current, running r1→15) | – | – | – | – | – |
 
 ### Generalization across model families
@@ -109,7 +110,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | – | – | – |
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | – | – | – |
 | MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | – | – | – |
-| LoCoMo + MSC | Qwen3-4B | – (running 9/15 on hk2) | – | – | – |
+| LoCoMo + MSC | Qwen3-4B | **47.92** (`maj 48.21`, current `best_step_5`; `s15` 47.25 / `maj 47.82`) | – | – (running on hk2) | – |
 
 ## Other 4B locked-test results (not table rows)
 
