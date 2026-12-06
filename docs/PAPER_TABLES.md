@@ -100,8 +100,8 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | 0.40 | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
 | 0.18 | current (0.40-trained eval) | 42.10 | 22.41 | 44.58 | 47.30 | 43.43 (`maj 43.96`) |
 | 0.25 | current (0.40-trained eval) | 41.56 | 24.24 | 46.59 | 55.18 | 46.18 (`maj 47.19`) |
-| 0.25 | current (8B dedicated 0.25-adapted from s25, 10s) | – (running `625475` cn24) | – | – | – | – |
-| 0.18 | current (8B dedicated 0.18-adapted from s25, 10s) | – (queued next `625475` cn24) | – | – | – | – |
+| 0.25 | current (8B dedicated 0.25-adapted from s25, 10s) | – (HANDOFF TO hk2: OOMs on vast 80GB H100, needs H200/GB200) | – | – | – | – |
+| 0.18 | current (8B dedicated 0.18-adapted from s25, 10s) | – (HANDOFF TO hk2: OOMs on vast 80GB H100, needs H200/GB200) | – | – | – | – |
 | 0.40 | current (8B) | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) |
 | 0.18 | current (4B scratch s20, 0.40-trained eval) | 36.50 | 24.59 | 45.07 | 48.82 | 43.15 (`maj 43.69`, `bankOr=68.27`) |
 | 0.25 | current (4B scratch s20, 0.40-trained eval) | 39.77 | 25.04 | 52.97 | 54.94 | **49.44** (`maj 50.29`, `bankOr=72.48`) |
@@ -130,7 +130,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, s15) | 41.36 | 18.92 | 54.47 | 53.68 | **49.96** (`maj 49.85`, **-3.19**) | `valWval=99.44`, `bankOr=72.43` |
 | `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, s15) | 42.21 | 19.05 | 53.66 | 52.99 | **49.52** (`maj 49.62`, **-3.63**) | `valWval=97.78`, `bankOr=69.57` |
 | `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, s15) | 41.12 | 21.80 | 50.92 | 55.25 | **48.41** (`maj 49.83`, **-4.74**) | `valWval=96.11`, `bankOr=71.86` |
-| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | running (`625475` cn24 H100) |
+| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | HANDOFF TO hk2 (stopped on vast cn24 H100 at s2, ~2.2h/step; run 15s on hk2 H200/GB200) |
 | `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, s5; s10 running on hk2 `142200`) | 36.29 | 21.27 | 48.17 | 42.64 | **43.40** (`maj 44.09`, **-9.75**) | `valWval=96.11`, `bankOr=71.32` |
 | `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
 | `w/o size cost` (`WRITER_SIZE_COST_LAMBDA=0.0`, hard cap only, 15s) | – | – | – | – | – | running on hk2 (`141444` H200) |
