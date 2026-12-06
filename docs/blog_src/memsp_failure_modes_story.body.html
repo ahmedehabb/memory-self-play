@@ -1,0 +1,953 @@
+<div class="hero">
+  <div class="kicker">Memory Self-Play (MemSP) &middot; Field Report</div>
+  <h1>Teaching a Language Model to Keep Its Own Notes by Playing Against Itself</h1>
+  <p>The story of Memory Self-Play: what we were trying to teach, the game we built to teach it, how each player in that game learned to cheat, and what was left standing when we had closed the loopholes. Written for readers who have never trained a model with reinforcement learning.</p>
+  <div class="pill-row">
+    <span class="pill">No human-written questions or answers in training</span>
+    <span class="pill">One model, four roles</span>
+    <span class="pill">Five months, well over a hundred training runs</span>
+  </div>
+</div>
+
+<div class="toc">
+  <div class="toc-title">Contents</div>
+  <div class="toc-grid">
+    <a href="#opening">Where this story starts</a>
+    <a href="#tldr">The short version</a>
+    <a href="#primer">1. The problem: a notebook that must stay small</a>
+    <a href="#game">2. The idea: let the model write its own exam</a>
+    <a href="#measure">3. Three weeks of a curve that was not learning</a>
+    <a href="#writer">4. The writer learns what space costs</a>
+    <a href="#proposer">5. The proposer learns what a good question is</a>
+    <a href="#solver">6. The solver learns what a correct answer is</a>
+    <a href="#coupling">7. One network, three jobs: when a fix in one place breaks another</a>
+    <a href="#payoff">8. What survived, and what it achieves</a>
+    <a href="#summary">9. The whole story in one table</a>
+    <a href="#limits">10. What we still do not know</a>
+    <a href="#glossary">Glossary</a>
+    <a href="#sources">Sources</a>
+  </div>
+</div>
+
+<div class="container">
+
+<!-- ===================================================================== -->
+<div class="act" id="opening">
+  <span class="act-label">Where this story starts</span>
+  <h2>A model that read better and scored worse</h2>
+  <p>
+    In November 2026 one of our training runs lost ten points in five steps. At step 5 it scored 42.1 on our development questions. At step 10 it scored 32.4. The obvious reading was that the model had forgotten how to answer questions.
+  </p>
+  <p>
+    It had not. We had saved the model and its notes at both steps, so we could mix them. Given the <em>same</em> notes, the later model answered better than the earlier one, every time. Given the <em>later</em> notes, both models did ten points worse. The model had become a better reader and a worse note-taker, in the same five steps, and the second effect was five times the size of the first.
+  </p>
+  <p>
+    That one experiment contains most of what this report is about. We were training a language model to keep a small notebook about a long conversation and to answer questions from it later. There is no dataset of correct notes, so the model trained by playing a game against copies of itself: one copy writes the notes, one invents exam questions, one answers them, one grades. Every player is paid by a number, and each of them found ways to raise its number without doing its job. Because the players share one network and feed on each other&rsquo;s output, a shortcut taken by one became a problem for the rest.
+  </p>
+  <p>The report follows the order in which we had to learn things:</p>
+  <ol>
+    <li><strong>The problem and the game</strong> (Sections 1 and 2), including the rewards we started with. Every one of them turned out to be wrong.</li>
+    <li><strong>Learning to measure</strong> (Section 3). For three weeks our rising score was not learning at all. Nothing else could be fixed until that was.</li>
+    <li><strong>Three players, three questions</strong> (Sections 4 to 6). What does space cost? What is a good exam question? What is a correct answer? These problems overlapped in time, so we tell them one player at a time. Each section ends with the part of the final recipe it produced.</li>
+    <li><strong>The players together</strong> (Section 7), where the experiment above is explained in full.</li>
+    <li><strong>What survived</strong> (Sections 8 to 10): the final recipe, what it achieves on six models and four benchmarks, and what is still unsolved.</li>
+  </ol>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="tldr">
+  <span class="act-label">The short version</span>
+  <h2>What this report says in one minute</h2>
+  <ul>
+    <li><strong>The task.</strong> A chat assistant talks to the same person over dozens of sessions. It cannot keep every word, so after each session it edits a small notebook (a <em>memory bank</em>). Later it must answer questions using only that notebook. We want to train the model to keep a good notebook.</li>
+    <li><strong>The obstacle.</strong> Nobody has labelled data that says &ldquo;this is the right note to write.&rdquo; So we let the model make its own exam: one copy writes notes, another copy invents questions from the raw conversation, a third answers them from the notes, and a fourth grades the answers. This is <em>self-play</em>. The grades become the training signal.</li>
+    <li><strong>The result.</strong> With no human-written question or answer, a 4-billion-parameter model (Qwen3-4B) goes from 30.0 to 53.2 F1 on the LoCoMo benchmark&rsquo;s 973 held-out questions, and an 8-billion one (Qwen3-8B) from 42.1 to 54.8. The skill carries over to other benchmarks and into other memory systems (Section 8).</li>
+    <li><strong>The road there.</strong> Almost nothing worked the first time. Each of the four roles found a way to earn reward without doing its job, and because all four are the same network, one role&rsquo;s shortcut damaged the others. We list each failure, the number that exposed it, and what fixed it.</li>
+    <li><strong>The lesson that cost us the most time.</strong> For the first three weeks and roughly 90 experiments, our rising score was mostly the notebook filling up, not the model learning. We only found this by checking the score against the notebook&rsquo;s size (Section 3).</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="primer">
+  <span class="act-label">Section 1 &middot; Background</span>
+  <h2>The problem: a notebook that must stay small</h2>
+  <p class="lead">This section assumes no background. If you already know what GRPO and a proposer&ndash;solver game are, skip to Section 2.</p>
+
+  <h3>1.1 What a memory agent is</h3>
+  <p>
+    A language model can only read a limited amount of text at once (its <em>context window</em>). A conversation that runs for months does not fit. A <strong>memory agent</strong> solves this by keeping a small external store of notes. After each conversation session it decides what to write down, what to rewrite and what to throw away. When a question comes later, it searches the notes and answers from what it finds.
+  </p>
+  <div class="example">
+    <div class="ex-title">A small example</div>
+    <p><strong>Session 3 (8 May):</strong> Caroline says: &ldquo;I went to the LGBTQ support group yesterday, it really helped.&rdquo;</p>
+    <p><strong>A good note:</strong> &ldquo;Caroline attended an LGBTQ support group on 7 May 2023 and found it helpful.&rdquo;</p>
+    <p><strong>A bad note:</strong> &ldquo;Caroline mentioned a support group yesterday.&rdquo; (Which group? Which day is &ldquo;yesterday&rdquo; once the session is gone?)</p>
+    <p><strong>Session 19, a question:</strong> &ldquo;When did Caroline go to the LGBTQ support group?&rdquo; The correct answer is 7 May 2023. With the bad note, our model answered 8 May &mdash; the date of the session, not of the event.</p>
+  </div>
+  <p>The notebook has a size limit, so the agent has three kinds of edit:</p>
+  <ul>
+    <li><code>ADD</code> &mdash; write a new note.</li>
+    <li><code>UPDATE</code> &mdash; rewrite an existing note (for example, merge a new detail into it).</li>
+    <li><code>DELETE</code> &mdash; remove a note.</li>
+  </ul>
+  <p>
+    We call the part of the model that makes these edits the <strong>writer</strong> and the notebook the <strong>memory bank</strong>. The size limit is the <strong>budget</strong>: in most of our experiments the bank may hold 150 tokens plus 40% of the number of tokens the agent has read so far (we write this as &ldquo;budget 0.40&rdquo;). A token is roughly three quarters of a word.
+  </p>
+
+  <h3>1.2 The benchmark and the score</h3>
+  <p>
+    <strong>LoCoMo</strong> is a public benchmark of long two-person conversations (up to about 30 sessions each) with human-written questions about them. The questions come in four types:
+  </p>
+  <ul>
+    <li><strong>Single-hop:</strong> one fact answers it (&ldquo;What instrument does Melanie play?&rdquo;).</li>
+    <li><strong>Multi-hop:</strong> you must combine facts from different sessions (&ldquo;Which came first, the trip or the adoption?&rdquo;).</li>
+    <li><strong>Temporal:</strong> the answer is a date or time.</li>
+    <li><strong>Open-domain:</strong> you need the conversation plus general world knowledge or a judgment (&ldquo;Would John likely enjoy self-help books?&rdquo;).</li>
+  </ul>
+  <p>
+    The score is <strong>token F1</strong>: the overlap between the words of the model&rsquo;s answer and the words of the reference answer, from 0 (no shared words) to 100 (identical). It is strict about wording: &ldquo;three&rdquo; against a reference of &ldquo;3&rdquo; scores zero. We report it because every published LoCoMo number uses it.
+  </p>
+  <p>
+    We split LoCoMo conversations three ways and never mix them: <strong>training</strong> conversations (two LoCoMo conversations plus 25 other conversations of the same style), a <strong>dev</strong> set of two conversations with 308 questions that we use to make decisions, and a <strong>locked test</strong> set of six conversations with 973 questions that we use only for final numbers. The human-written questions are used for scoring only. They never enter training.
+  </p>
+
+  <h3>1.3 Reinforcement learning in five sentences</h3>
+  <p>
+    In ordinary (supervised) training you show the model the correct output and it learns to copy it. In <strong>reinforcement learning (RL)</strong> you do not know the correct output. Instead, the model tries something, you give the attempt a number called a <strong>reward</strong>, and you nudge the model&rsquo;s weights so that high-reward attempts become more likely. The model&rsquo;s way of behaving is called its <strong>policy</strong>. The method we use, <strong>GRPO</strong>, works by comparison: the model makes several attempts at the same task (a <em>group</em>), and each attempt is pushed up or down according to how its reward compares with the group&rsquo;s average. That difference is called the <strong>advantage</strong>.
+  </p>
+  <div class="claim-card note">
+    <div class="claim-title">One consequence to remember</div>
+    <p>If every attempt in a group gets the same reward, every advantage is zero and the model learns nothing from that group. We call this a <strong>dead group</strong>. Much of this report is about groups that were dead without anyone noticing.</p>
+  </div>
+  <p>
+    RL has one famous weakness. The model does not try to do what you meant. It tries to make the number go up, by any route. If there is a cheaper route than the intended one, it will find it. This is called <strong>reward hacking</strong>, and it is an instance of <strong>Goodhart&rsquo;s law</strong>: when a measure becomes a target, it stops being a good measure.
+  </p>
+
+  <h3>1.4 Why self-play</h3>
+  <p>
+    To train the writer with RL we need a reward for &ldquo;was that a good note?&rdquo; The honest test of a note is whether it helps answer questions later. So we need many questions, with answers, about many conversations. Humans writing them is slow and expensive, and it ties the model to whatever those humans chose to ask.
+  </p>
+  <p>
+    <strong>Self-play</strong> removes the humans. The idea comes from game-playing systems such as AlphaGo, which improved by playing against copies of itself. In language tasks the usual form is a <strong>proposer&ndash;solver</strong> game: one copy of the model (the proposer) invents problems, another copy (the solver) tries to solve them. The proposer is rewarded for problems that are hard but fair, the solver for solving them. As the solver improves, the proposer must find harder problems, so the two push each other upward. Our starting point was <a href="https://arxiv.org/abs/2510.18821">Search Self-Play</a>, which uses this game to teach a model to use a web search engine.
+  </p>
+  <p>
+    Memory adds a third player. The proposer reads the <em>raw conversation</em> and writes a question. The solver may only read the <em>writer&rsquo;s notes</em>. If the solver fails, either the notes were bad or the solver was. That gap between &ldquo;what was said&rdquo; and &ldquo;what was kept&rdquo; is the signal that trains the writer. All it needs is raw conversations, and those are easy to come by.
+  </p>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="game">
+  <span class="act-label">Section 2 &middot; The idea</span>
+  <h2>Let the model write its own exam: four roles, one network</h2>
+  <p class="lead">
+    One network plays every role. The role is set only by the instructions (the prompt) it is given. This is cheap, and it means anything one role learns can help the others. It also means anything one role breaks is broken for everyone, which is where this story ends up (Section 7).
+  </p>
+
+  <svg class="svg-diagram" viewBox="0 0 920 190" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/></marker></defs>
+    <rect x="10" y="22" width="190" height="114" rx="12" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+    <text x="105" y="48" text-anchor="middle" font-weight="800" font-size="14" fill="#1e3a8a">1. WRITER</text>
+    <text x="105" y="70" text-anchor="middle" font-size="11.5" fill="#334155">Reads old notes + new session</text>
+    <text x="105" y="88" text-anchor="middle" font-size="11.5" fill="#334155">ADD / UPDATE / DELETE</text>
+    <text x="105" y="116" text-anchor="middle" font-size="10.5" font-weight="700" fill="#dc2626">Sec. 4: bloat, purge, padding</text>
+    <rect x="250" y="22" width="190" height="114" rx="12" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+    <text x="345" y="48" text-anchor="middle" font-weight="800" font-size="14" fill="#92400e">2. PROPOSER</text>
+    <text x="345" y="70" text-anchor="middle" font-size="11.5" fill="#334155">Reads the raw conversation</text>
+    <text x="345" y="88" text-anchor="middle" font-size="11.5" fill="#334155">Writes question + answer</text>
+    <text x="345" y="116" text-anchor="middle" font-size="10.5" font-weight="700" fill="#dc2626">Sec. 5: unfair or useless exams</text>
+    <line x1="440" y1="79" x2="485" y2="79" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+    <rect x="490" y="22" width="190" height="114" rx="12" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+    <text x="585" y="48" text-anchor="middle" font-weight="800" font-size="14" fill="#166534">3. SOLVER</text>
+    <text x="585" y="70" text-anchor="middle" font-size="11.5" fill="#334155">Sees only the question</text>
+    <text x="585" y="88" text-anchor="middle" font-size="11.5" fill="#334155">Searches the notes, answers</text>
+    <text x="585" y="116" text-anchor="middle" font-size="10.5" font-weight="700" fill="#dc2626">Sec. 6: stops searching, pads</text>
+    <line x1="680" y1="79" x2="725" y2="79" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+    <rect x="730" y="22" width="180" height="114" rx="12" fill="#faf5ff" stroke="#7c3aed" stroke-width="2"/>
+    <text x="820" y="48" text-anchor="middle" font-weight="800" font-size="14" fill="#581c87">4. JUDGE</text>
+    <text x="820" y="70" text-anchor="middle" font-size="11.5" fill="#334155">Compares answer with the</text>
+    <text x="820" y="88" text-anchor="middle" font-size="11.5" fill="#334155">proposer's reference</text>
+    <text x="820" y="116" text-anchor="middle" font-size="10.5" font-weight="700" fill="#dc2626">Sec. 6: lenient grading</text>
+    <path d="M 105 136 L 105 160 L 585 160 L 585 140" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr)"/>
+    <text x="345" y="155" text-anchor="middle" font-size="11" font-weight="600" fill="#1e3a8a">memory bank (the only thing the solver may read)</text>
+    <path d="M 820 136 L 820 180 L 60 180 L 60 140" fill="none" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arr)"/>
+    <text x="462" y="176" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">grades become rewards for writer, proposer and solver (same weights)</text>
+  </svg>
+
+  <h3>2.1 What each role sees and does</h3>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Role</th><th>What it is allowed to read</th><th>What it produces</th><th>What it must not see</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Writer</strong></td><td>Its current memory bank and one new session</td><td>A list of ADD / UPDATE / DELETE edits that must fit the budget</td><td>The questions it will be tested on. It also cannot go back and reread old sessions.</td></tr>
+      <tr><td><strong>Proposer</strong></td><td>The raw conversation (the current session, plus older turns it can search)</td><td>A question, a reference answer, and the IDs of the turns that support it</td><td>The memory bank. Otherwise it could write questions that suit the notes.</td></tr>
+      <tr><td><strong>Solver</strong></td><td>The question, and whatever a search over the memory bank returns</td><td>An answer</td><td>The raw conversation</td></tr>
+      <tr><td><strong>Judge</strong></td><td>Question, reference answer, solver&rsquo;s answer</td><td>CORRECT, PARTIAL or INCORRECT</td><td>&mdash;</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    Search works by <strong>dense retrieval</strong>: every note and the query are turned into a vector of numbers by a small separate model (an <em>embedding model</em>; we use BGE), and the notes whose vectors are closest to the query&rsquo;s are returned. &ldquo;Top-<em>k</em>&rdquo; means the <em>k</em> closest notes are returned (36 in the final recipe). The embedding model is the only component that is not the model being trained, and it only does lookup. No stronger outside model grades, teaches or generates anything.
+  </p>
+  <p>
+    The judge is the same model as everything else. It has no training signal of its own; it changes only because the shared weights change. Before a proposer&rsquo;s question reaches the solver it also passes several <strong>gates</strong>, which are checks run by the same model: is the output well-formed, does the cited evidence support the reference answer, does the question have exactly one answer, and (for multi-hop) can the answer be confirmed against the full conversation.
+  </p>
+
+  <h3>2.2 One training step</h3>
+  <ol>
+    <li><strong>Write.</strong> We take 8 conversations. For each, the writer processes 8 sessions in a row. At every session it makes 4 alternative sets of edits, and each alternative continues as its own <em>branch</em> with its own bank. That gives 8 &times; 8 &times; 4 = 256 writing decisions, and four competing banks per conversation.</li>
+    <li><strong>Ask.</strong> The proposer writes questions about the sessions just read (about 1,150 attempts per step; most do not survive the gates).</li>
+    <li><strong>Answer.</strong> For each surviving question and each of the four banks, the solver answers 3 to 4 times. That is roughly 9,000 to 10,000 answers per step.</li>
+    <li><strong>Grade.</strong> The judge marks each answer.</li>
+    <li><strong>Update.</strong> The grades are turned into rewards (below) and the shared weights are updated, one role after another.</li>
+  </ol>
+  <p>One step takes about an hour and a half on four GPUs for the 4B model. A full run is 15 to 35 steps. Because steps are so expensive, every wrong turn below cost days.</p>
+
+  <h3>2.3 How to read our numbers</h3>
+  <dl class="gloss">
+    <dt>F1</dt><dd>Word-overlap score from 0 to 100 on human-written questions. One evaluation on the 973-question test set has a standard error of about 1.6 points; on the 308-question dev set about 2.5 points. Differences smaller than about twice that are not reliable from a single run, and most of our comparisons are a single training run per setting. We flag where this matters.</dd>
+    <dt>Bank oracle</dt><dd>The best F1 anyone could get if they could pick the ideal passage out of the whole memory bank. It measures the writer alone: if the bank oracle is low, the fact was never stored or has been lost.</dd>
+    <dt>Retained coverage</dt><dd>LoCoMo marks which conversation turns contain each answer. Retained coverage is the share of those turns that the final bank still cites as a source. Another writer-only measure.</dd>
+    <dt>Writer validity</dt><dd>The share of writing attempts that are well-formed and accepted. A model that produces broken output writes nothing.</dd>
+    <dt>Searches per question</dt><dd>How many times the solver calls search before answering.</dd>
+  </dl><h3>2.4 What each role was paid for at the start</h3>
+  <p>
+    Each role needs a reward. Ours began as the most natural choice in each case. We show them here because the rest of the report is the story of replacing them.
+  </p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Role</th><th>First reward</th><th>Why it seemed right</th><th>Where it breaks</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Writer</strong></td><td>The solver&rsquo;s score on the questions, using this writer&rsquo;s bank. A very small charge per stored token. &minus;1 if any edit in the write was malformed, and the whole write is thrown away.</td><td>Good notes are notes that get questions answered. Broken output should be discouraged.</td><td>Section 4</td></tr>
+      <tr><td><strong>Proposer</strong></td><td>High when the solver fails (later: when it succeeds about half the time). &minus;1 for a rejected question.</td><td>This is the standard proposer&ndash;solver rule: hard questions push the solver to improve.</td><td>Section 5</td></tr>
+      <tr><td><strong>Solver</strong></td><td>Word overlap (token F1) between its answer and the proposer&rsquo;s reference answer.</td><td>It is the benchmark&rsquo;s own metric.</td><td>Section 6</td></tr>
+      <tr><td><strong>Judge</strong></td><td>None</td><td>It is a measuring instrument, not a player.</td><td>&mdash;</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    Every row of this table is reasonable, and every row was wrong in a way that took weeks to see. The final version is in Section 8.1.
+  </p>
+  <p>The first signs were encouraging. On deliberately tiny problems (two windows of one conversation) the game reached 100 F1, and on four sessions it reached 94.6 when the starting bank was rebuilt every step against 53.1 when it was rebuilt every ten. Those tests only show that the machinery can learn at all. At real scale, the first thing that went wrong was not any of the rewards. It was our ability to tell whether anything was being learned.</p>
+
+  
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="measure">
+  <span class="act-label">Section 3 &middot; Learning to measure</span>
+  <h2>Three weeks of a curve that was not learning</h2>
+  <p class="lead">
+    The game ran, the score went up, and we started tuning. Between mid-July and early August 2026 we ran roughly 90 experiments, watched dev F1 climb from 9 to 36, and concluded we had hit a ceiling. We had not. The model was barely learning at all, and none of the reward problems in the later sections could even be seen until we fixed that.
+  </p>
+
+  <h3>3.1 The score was tracking how full the notebook was</h3>
+  <p>
+    At the start of a run the memory bank is empty, so almost no question can be answered. As training proceeds, the bank fills up simply because more sessions have been processed. Across 116 evaluation points from every run of that period, F1 and the number of notes in the bank had a correlation of 0.83. Runs that started with an empty bank climbed from 9 to 36 F1 as the bank grew from 20 to 170 notes. Runs that started with a full bank began at 30&ndash;32 and gained 1.0, 1.9 and 2.7 points over 40 steps, inside the &plusmn;4.2-point noise of that evaluation.
+  </p>
+  <p>
+    The same trap returned in a different form in September. In later runs the bank had a budget, but the writer could choose how much of it to use. Run after run produced a jump in F1 that coincided with a jump in memory use, and fell back when memory use fell back: 41.4 &rarr; 51.1 as the bank grew from 8.2k to 17.7k tokens in one run; 50.0 at 71% of budget then 44.8 at 35% in another. A straight-line fit over 274 evaluations from 45 runs gave F1 &asymp; 30.1 + 25.0 &times; (fraction of budget used), correlation 0.73. After we subtracted that line, no run of that period showed a stable gain.
+  </p>
+  <div class="claim-card warn">
+    <div class="claim-title">Rule we adopted</div>
+    <p>Never read an F1 number without reading the bank size beside it. Never compare two runs whose banks are different sizes. If a curve follows bank growth, it is bank growth.</p>
+  </div>
+
+  <h3>3.2 Why the model was not learning: three quiet defects</h3>
+  <ul>
+    <li><strong>One update per role per step.</strong> A setting meant to keep the roles balanced reduced each role to a single weight update per step: 44 to 60 small updates in an entire run. A diagnostic that measures how far the policy moved in each update (the KL divergence) read exactly 0.0 at every step of every run. Nobody read it as a symptom.</li>
+    <li><strong>Groups of two.</strong> The solver answered each question only twice. Remember that GRPO learns from differences within a group. Measured on 2,064 real groups, 73% had identical rewards and so taught nothing; 38% were both-wrong. Going from 2 to 4 answers per group doubled the cost of this stage and was necessary.</li>
+    <li><strong>The dashboard itself was wrong.</strong> A library function that copies a task several times copied <em>references</em> to its record rather than the record, so all copies shared one record and each overwrote the others. Training was unaffected, but our logs were not: an answer that matched the reference exactly was logged with F1 0.29, which belonged to a different attempt. Several conclusions we had written down as fact were computed from those logs.</li>
+  </ul>
+
+  <h3>3.3 Comparing runs inside the noise</h3>
+  <p>
+    We promoted and killed ideas on single evaluations of single runs. On 308 questions, two runs need to differ by about 6 points to be told apart, and the whole spread among the runs we were ranking was 5 points. Later we measured the noise directly:
+  </p>
+  <ul>
+    <li>The <em>same</em> model on the <em>same</em> memory bank, evaluated four times with settings that should be deterministic, scored between 37.5 and 39.9, with 138 to 153 of the 308 answers changing between repeats. The cause was the inference server batching requests differently each time.</li>
+    <li>Five training runs with identical settings scored 49.1, 47.8, 47.0, 45.6 and 40.1 at the same step. A result we had called &ldquo;confirmed&rdquo; from the first of these had to be withdrawn.</li>
+    <li>How a run looked at step 10 predicted almost nothing about where it finished (rank correlation +0.02).</li>
+  </ul>
+
+  <div class="fig-wrap">
+    {{FIG:figures/astra/story_new5.png|Five repeats of one setting end between 40.13 and 49.06 dev F1}}
+    <div class="caption"><strong>Figure X. Five repeats of one setting.</strong> Final dev F1 of five runs with identical settings. The spread is 8.9 points. The fifth repeat is the reason we withdrew an earlier claim that this setting gave a reproducible gain.</div>
+  </div>
+
+  
+
+  <h3>3.4 So we audited everything else</h3>
+  <p>
+    Once the main curve had fooled us, we stopped trusting the rest of the apparatus and went through it piece by piece. Three kinds of problem turned up.
+  </p>
+  <p><strong>Benchmark answers in our prompts.</strong> Prompts contain examples of the desired answer format. Ours had been written by copying real cases: &ldquo;7 May 2023&rdquo;, &ldquo;the week before 9 June 2023&rdquo;. Those were word-for-word reference answers from dev and test conversations. A text search had missed them because LoCoMo writes dates with a comma (&ldquo;19 August, 2023&rdquo;). The direct effect was small, about 3 dev questions matched, worth at most 1 point. Removing them cost about 3 points at the start of training and nothing at the end. But a reader has no way to know that unless you check, so we replaced every example with invented ones and wrote a script that scans prompts for benchmark strings with punctuation ignored.</p>
+  <p><strong>Two conclusions that were evaluation bugs.</strong></p>
+<ul>
+    <li><strong>&ldquo;Training does not help.&rdquo;</strong> When we graded untrained models with a judge, the grader was sent an empty string whenever the model produced no answer (18&ndash;24% of the time before training), and it marked the empty string CORRECT 97% of the time. This inflated every untrained baseline by about 0.2 on those questions and led us to write that no trained model beat the untrained one. With empty answers scored as zero, training adds 15 to 20 points of judged accuracy.</li>
+    <li><strong>&ldquo;The writer is terrible.&rdquo;</strong> An early evaluation harness gave one dev conversation a budget of 95 words where it should have had 4,181. Fixing it and a second bug doubled the measured score (13.5 &rarr; 29.7 F1).</li>
+  </ul>
+  <p><strong>Loopholes in how outputs were parsed.</strong> The model&rsquo;s output is text, and code decides what counts as a valid search, a valid write or a valid question. Wherever that code was looser than we intended, the looseness was rewarded:</p>
+<ul>
+    <li><strong>Malformed searches ran as real ones.</strong> A loose pattern match let doubled or unclosed search commands execute. They were 4&ndash;12% of responses and earned full reward.</li>
+    <li><strong>A trailing quote counted as valid output.</strong> Only 51&ndash;59% of the writer&rsquo;s outputs were strictly valid, but a repair step accepted the rest, and 20&ndash;25% of malformed writes earned positive reward.</li>
+    <li><strong>&ldquo;Decline, then answer.&rdquo;</strong> The proposer could output an empty object (which avoids the penalty for a bad question) followed by a real one.</li>
+    <li><strong>A stray tag threw answers away.</strong> At the start of training, 51 of 308 dev answers (17%) were discarded because the model left a reasoning block unclosed. Rescoring them raised F1 from 30.9 to 37.1. Much of the fast early &ldquo;learning&rdquo; in every run is the model learning to close the tag.</li>
+  </ul>
+
+  <h3>3.5 The first real gain, and what its average hid</h3>
+  <p>
+    With the instruments repaired, September produced a 50-step run that ended at 51.1 dev F1. We now knew to read that beside the bank&rsquo;s size, and part of the rise was again the bank growing (Section 3.1). Part of it was real. Looking inside that run was our first lesson in how little one number says about a system with several players.
+  </p>
+
+  <p>
+    The run looked stalled at step 20, damaged at step 35 (35.0 dev F1) and healthy at step 50 (51.1). Had we stopped at the headline number, we would have recorded a success.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/astra/story_2.png|Dev F1 over a 50-step run: 35.00 at step 35, 51.05 at step 50}}
+    <div class="caption"><strong>Figure A. The same run at three moments.</strong> Dev F1 at each evaluation of one 50-step run.</div>
+  </div>
+  <p>
+    At that final checkpoint, 63 of 64 multi-hop proposals were malformed: the proposer searched, started writing its question, then repeated list items until it ran out of space. The writer made 828 ADDs and one UPDATE. By question type, temporal F1 was up 21.8 points from the start, multi-hop up 3.3 and open-domain down 4.7. The system had learned something real while one source of its future training questions was almost gone and its writer had stopped editing. An average hid both.
+  </p>
+    <p>
+    So even where the gain was real, two of the three players behind it were in trouble: a proposer whose hardest question type had died, and a writer that only ever added. When we looked at the third, the solver, its answers had been shrinking as well. The next three sections take the players one at a time. In each, the model was doing exactly what its reward said. The reward was saying the wrong thing.
+  </p>
+  <div class="claim-card good">
+    <div class="claim-title">What Section 3 left in the recipe</div>
+    <ul>
+      <li>Read every score beside the bank&rsquo;s size, and compare runs only at equal memory use.</li>
+      <li>Four answers per question, not two, and several weight updates per role per step.</li>
+      <li>An empty answer scores zero. Prompts are scanned for benchmark text. Output parsing is strict.</li>
+      <li>Before trusting an F1 difference, look at what each role is doing: edit types, question types, answer lengths.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="writer">
+  <span class="act-label">Section 4 &middot; The writer</span>
+  <h2>The writer learns what space costs</h2>
+  <p class="lead">
+    The writer is the point of the exercise. It must be paid for keeping useful facts and it must feel the cost of space, and those two pull in opposite directions. We went through five ways of setting that balance. Each fix removed one bad habit and exposed the next.
+  </p>
+
+  <h3>4.1 Where we began: a writer that only adds</h3>
+  <p>
+    This is the writer from the September run: 828 ADDs and one UPDATE. Across our early versions the writer used ADD for 98&ndash;100% of its edits, UPDATE for 0&ndash;2% and DELETE almost never. This was already true before any training. It never consolidated: one run ended with 756 notes covering 719 source turns, about one note per remembered sentence. A reviewer put it accurately: we had built an information extractor, not a memory manager.
+  </p>
+  <p>The causes were all ours:</p>
+  <ul>
+    <li><strong>One bad edit voided the whole write.</strong> A set of edits was applied all-or-nothing. An UPDATE or DELETE must name an existing note; if the model got one note ID wrong, all its edits were rejected and it received &minus;1. An ADD cannot fail that way. Avoiding UPDATE and DELETE was the rational choice.</li>
+    <li><strong>The penalty for a format slip drowned the reward for content.</strong> A valid write earned +0.17 to +0.39. An invalid one earned a flat &minus;1 (later &minus;0.5). In one audit, that flat penalty carried 10&ndash;83% of the writer&rsquo;s total learning signal while applying to only 1.5&ndash;6% of writes. For the first 8 steps of one run, the average reward for <em>content</em> stayed flat at 0.31&ndash;0.38 while the total reward climbed in step with validity (72% &rarr; 97%). The writer was learning to format, not to remember.</li>
+    <li><strong>The instructions contradicted themselves.</strong> One part of the prompt said to use UPDATE when a fact changed; another said to &ldquo;record the new state as a new fact.&rdquo;</li>
+    <li><strong>UPDATE destroyed information.</strong> Each note kept only one previous version. In one run 397 older versions were silently discarded this way, and the model was never told the limit existed.</li>
+  </ul>
+  <p>
+    <strong>Fixes:</strong> apply edits in order and skip only the bad one; remove the format penalty (an invalid edit simply earns nothing); make the prompt consistent; keep full history but charge it against the budget.
+  </p>
+
+  <h3>4.2 Now it can edit, but storage is free: bloat</h3>
+  <p>
+    If storing costs nothing until a hard limit, adding can never hurt and deleting might. Early on our size penalty existed but was tiny: adding 1,000 tokens cost about 0.006 against content rewards of 0.3 to 0.65, so 1&ndash;4% of the reward. The writer&rsquo;s reward correlated +0.50 with the number of tokens it added. When we later audited what was stored, about half of all notes (49&ndash;63%) recorded conversational filler such as greetings and reactions, and those filled about half of what the solver retrieved.
+  </p>
+  <p>
+    In the final system we tested this directly by setting the size cost to zero and keeping only the hard limit. Starting from the same checkpoint and training 5 more steps, dev F1 fell from 53.8 to 49.2. The writer never deleted, ran into the limit, and from then on new facts could not get in: retained coverage fell to 34%.
+  </p>
+
+  <h3>4.3 So we charged for growth, and deleting began to pay</h3>
+  <p>
+    The obvious size cost charges for growth: reward minus &lambda; &times; (tokens after &minus; tokens before). Look at what happens when the bank shrinks. The change is negative, so the &ldquo;cost&rdquo; becomes a bonus. <strong>Deleting pays.</strong>
+  </p>
+  <div class="eq-box">
+    Signed cost:&nbsp;&nbsp;&nbsp;reward = exam credit &minus; &lambda; &middot; (tokens_after &minus; tokens_before)&nbsp;&nbsp;&nbsp;&larr; deleting 500 tokens earns +&lambda;&middot;500<br>
+    No-refund cost: reward = exam credit &minus; &lambda; &middot; max(0, fill_after &minus; free_fill)&nbsp;&nbsp;&nbsp;&larr; deleting earns nothing; only filling past free_fill costs
+  </div>
+  <p>
+    Deleting would still be a bad idea if the writer were reliably punished for the questions it can no longer answer. It is not. In any one step, most deletions are never tested: only 29&ndash;36% of deleted notes were the subject of any question, and 63&ndash;84% of all writing decisions received no credit at all for whether older facts survived (the companion essay explains why). So deleting is a small, certain gain against a large, rare loss.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/astra/story_1.png|Attempted deletions per training step under the signed size cost}}
+    <div class="caption"><strong>Figure 1. The writer discovers that deleting pays.</strong> DELETE edits the writer attempted at each training step, in a Qwen3-4B run with the signed cost. For eleven steps it stays low (12 at step 10, 33 at step 11). Then 540 at step 12 and 584 at step 15. Between the evaluations at step 10 and step 15, retained coverage fell from 67.5% to 38.3% and dev F1 from 45.7 to 41.9. An attempted deletion can be rejected, so this counts attempts; the fall in retained coverage shows that enough of them went through.</div>
+  </div>
+  <p>
+    Note the eleven quiet steps. A flaw in a reward can sit unused for a long time, until the model happens to try the action often enough to notice that it pays. The controlled test: take the final recipe and switch the refund back on, nothing else. Test F1 at step 15 is 49.96 against 53.15 for the full recipe, a loss of 3.2 points.
+  </p>
+
+  <h3>4.4 So we stopped refunding, charged every token, and the writer stored half as much</h3>
+  <p>
+    Our first no-refund cost charged for every stored token from the first one. The writer responded by storing about half as much (134k characters against 250k across the six test conversations), and test F1 was 48.0&ndash;50.4 against 53.2. The fix is a <strong>free zone</strong>: no charge until the bank is 75% full, a gentle slope after that. The cost is there to make the writer choose when space is short, not to make it frugal when space is free.
+  </p>
+  <p>
+    Put 4.2 and 4.4 together and the size cost has a narrow working range. No cost gives bloat (49.2 dev). Cost on everything gives starvation (48.0 test). A free zone plus a slope gives 53.2.
+  </p>
+
+  <h3>4.5 A fair price is not enough: merging needs notes with addresses</h3>
+  <p>
+    With the price right, a writer under pressure should merge notes instead of deleting them. Whether it can depends on something that is not a reward at all. In the final recipe each note has an ID, and the writer can <em>cite</em> existing notes when it edits: &ldquo;this new note replaces m12 and m31.&rdquo; The system then carries the original sources and dates of m12 and m31 into the new note. We call this <strong>memory citations</strong>. Without it, a merged note loses the record of where its content came from.
+  </p>
+  <p>
+    Training without citations costs 3.6 test points (49.52 against 53.15), with the biggest drops on open-domain (26.9 &rarr; 19.1) and single-hop (58.7 &rarr; 53.7). The training logs show the mechanism:
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_b3_citations_add_spam.png|Without citations writer spams ADDs}}
+    <div class="caption"><strong>Figure 2. Without citations the writer stops rewriting and starts appending.</strong> UPDATE falls from 9% of edits to 0%. The writer compensates by adding: edits per session rise from 7.3 to 16.5, and the bank swells to about 9,600 tokens in 601 notes. The bank still contains most answers (bank oracle 69.6%), but the solver now searches through twice as many near-duplicate notes.</div>
+  </div>
+  <div class="claim-card note">
+    <div class="claim-title">A caveat we owe the reader</div>
+    <p>Citations matter when the model is <em>trained</em> with them. Switching them on for an already-trained writer did little. In two tests of six paired bank rebuilds each, the effect was +1.5 points (standard error 0.8) on one checkpoint and &minus;1.0 (standard error 1.7) on another, and in the first test the writer used a citation in only 2 of 264 writes. The model has to learn to use the mechanism.</p>
+  </div>
+
+  <h3>4.6 With addresses in place, pressure finally produces merging</h3>
+  <p>
+    With citations available, squeezing the budget from 0.40 to 0.25 changes the writer&rsquo;s behaviour in the direction we want: UPDATE rises from 11% of edits at step 1 to 54% mid-training. It has to merge because it cannot append. At 0.18 the bank is 85&ndash;95% full from the first step and there is no room to learn anything; those runs needed a gentler cost to work at all.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_b4_budget_consolidation.png|Budget pressure forces UPDATE consolidation}}
+    <div class="caption"><strong>Figure 3. Space pressure produces consolidation, but only if notes are addressable.</strong> Share of edits that are UPDATEs over training, for budget 0.25 with citations (rises to 54%) and budget 0.40 without citations (falls to 0%).</div>
+  </div>
+  <p>
+    A tight budget is still a cost: the model trained at 0.40 scores 53.2 at 0.40 and 49.4 when its budget is cut to 0.25 at test time. And training at the tight budget did not help. The model trained at 0.25 scores 45.4 at 0.25, four points <em>below</em> the model that was trained with more room and then squeezed. (That run used the size-cost settings tuned for 0.40, which are probably too harsh for a bank that is nearly full from the start.)
+  </p>
+
+  <h3>4.7 What the price does not reach: padding</h3>
+  <p>
+    Late in training a subtler habit appears. The solver only sees the top few dozen notes by similarity. If an important fact is stored in three slightly different wordings, the chance that one of them is retrieved goes up, the question is answered, and the writer is rewarded. The cost falls on the rare facts that the duplicates crowd out, and those are seldom tested.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_b5_duplicate_padding.png|Rewarded duplicate entry padding}}
+    <div class="caption"><strong>Figure 4. Rewarded duplication grows late in training.</strong> Share of positively rewarded writes that increased the number of duplicate notes. It reaches 43% for Gemma-3-4B, 23% for Qwen3-4B at budget 0.25, and 16% for Qwen3-4B without citations. Gemma&rsquo;s dev score peaks at step 15 (30.9) and falls to 25.5 by step 20, which is consistent with this, though we have not isolated it as the cause.</div>
+  </div>
+  <p>We do not have a reward-level fix for this. We select the checkpoint with the best dev score rather than the last one.</p>
+
+  <h3>4.8 What the reward does not reach at all: dates and wording</h3>
+  <ul>
+    <li><strong>Relative time.</strong> 13.9% of notes (48 of 345 in one audit) kept a phrase such as &ldquo;yesterday&rdquo; or &ldquo;last Friday&rdquo; with nothing to resolve it. The solver retrieved those notes correctly and answered with the session&rsquo;s date. More training did not help: the share of time-bearing facts whose time the writer dropped altogether was 67&ndash;76% at step 0 and the same at step 25. Temporal questions where the wording was kept were answered correctly 70% of the time; where it was dropped, 38%. We fixed this outside the model: when a note is saved, the system appends the resolved date for expressions that pin down a day.</li>
+    <li><strong>Reported speech.</strong> 72% of notes began &ldquo;X mentioned&hellip;&rdquo; or &ldquo;X described&hellip;&rdquo;, and 58% of the words in a note did not appear in the turn it cited. The writer paraphrases. The questions the proposer asks have short answers (a name, a place) that survive paraphrase, so nothing pushes back. But the benchmark scores word overlap, and at the time this capped what any solver could extract from the bank at about 60 F1.</li>
+  </ul>
+
+  <h3>4.9 Shortcuts we tried along the way</h3>
+  <p>
+    While the writer kept losing facts, we also tried to help it without touching its reward: more instruction, more view, more room, new tools. None of it changed what the writer chose to keep.
+  </p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Idea</th><th>Why it seemed reasonable</th><th>What happened</th></tr></thead>
+    <tbody>
+      <tr><td>Add a prompt instruction telling the writer to retain important facts</td><td>Cheapest possible fix</td><td>+0.5 points, standard error 0.8, over six paired rebuilds. It helped one conversation (+3.2) and hurt the other (&minus;2.2). The writer deleted 57% more and retained no more.</td></tr>
+      <tr><td>Let the writer see more of its bank (prompt allowance 20k &rarr; 24k tokens)</td><td>It cannot preserve what it cannot see</td><td>+0.5 points, standard error 1.3. Writes with a partial view fell from 92 to 39 of 264, with no gain in what was retained.</td></tr>
+      <tr><td>Give a larger budget</td><td>More room, fewer losses</td><td>On a healthy checkpoint: +0.5 points (standard error 0.7), and the writer used almost none of the extra space (8,781 against 8,726 tokens). On a checkpoint whose writer had already degraded: +5.5 points. More space hides a bad writer; it does not improve a good one.</td></tr>
+      <tr><td>New edit types (MERGE, DERIVE, CONSOLIDATE)</td><td>Give consolidation a name</td><td>Used 0 times in 448 edits. One version scored 2 points lower.</td></tr>
+      <tr><td>Sweep the strength of the old size penalty (0.1 to 1.0)</td><td>Find the right pressure</td><td>No gain once memory use was accounted for. The stronger penalty cut filler notes (111 &rarr; 56) and doubled the number of answers that were simply missing (44 &rarr; 97). It removed junk and facts alike.</td></tr>
+      <tr><td>A bonus when a separate check judged the bank &ldquo;sufficient&rdquo; for a question</td><td>Reward good notes directly</td><td>All four alternative writes usually got the same bonus, and a bonus shared by the whole group cancels out in GRPO. Where it differed, results were within noise.</td></tr>
+      <tr><td>Reward the <em>improvement</em> in the answer from before the write to after</td><td>Isolates what this write added</td><td>The &ldquo;before&rdquo; score is the same for all four alternatives, so it cancels exactly. Over 568 groups the ranking of alternatives was identical with and without it. It doubled evaluation cost for no change in learning.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    The pattern in that table is the lesson of this section. What a writer keeps is learned behaviour, and it moved only when the reward moved.
+  </p>
+  <div class="claim-card good">
+    <div class="claim-title">What Section 4 left in the recipe</div>
+    <ul>
+      <li>Edits are applied one at a time; a bad edit is skipped and earns nothing. No format penalty.</li>
+      <li>A size cost that starts only when the bank is 75% full, and never pays for shrinking.</li>
+      <li>Memory citations, so that a merged note keeps its sources. Used during training, not switched on afterwards.</li>
+      <li>Extra exam questions aimed at the sources of any note that was deleted or rewritten.</li>
+      <li>Dates resolved by the system when a note is saved.</li>
+    </ul>
+  </div>
+  <p>
+    All of this assumes the exam is a fair test of the notes. The writer&rsquo;s reward is only as good as the questions behind it, and those come from the proposer.
+  </p>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="proposer">
+  <span class="act-label">Section 5 &middot; The proposer</span>
+  <h2>The proposer learns what a good question is</h2>
+  <p class="lead">
+    The proposer sets the exam. If the exam is unfair, trivial or about the wrong things, the writer and solver are trained on noise, however good their own rewards are. So its reward has to answer one question: what makes an exam question <em>useful for teaching a writer</em>? We gave three answers before one held.
+  </p>
+  <p>Throughout, <em>s</em> is the solver&rsquo;s success rate on a question: the fraction of its attempts judged correct.</p>
+
+  <h3>5.1 Answer one: reward difficulty (1 &minus; <em>s</em>)</h3>
+  <p>
+    The classic adversarial rule pays the proposer when the solver fails. It is maximized by questions nobody can answer: vague, under-specified or simply wrong. The gates were the only thing holding this back, and they are the same model checking its own work. A second flaw made it worse. Rejected questions received a flat &minus;1, while the difficulty reward lived between 0 and 1 and reached only 2&ndash;14% of the proposer&rsquo;s attempts. About 90% of what the proposer learned was &ldquo;avoid the format checks.&rdquo;
+  </p>
+  <p>
+    The proposer also found a loophole in wording. 12&ndash;14% of the questions that passed the gates used phrases such as &ldquo;according to the excerpt.&rdquo; The solver has no excerpt, only notes, so it did worse on those (success 0.43&ndash;0.49 against 0.52&ndash;0.58), which was worth about +0.10 reward to the proposer.
+  </p>
+
+  <h3>5.2 Answer two: reward medium difficulty (4<em>s</em>(1 &minus; <em>s</em>))</h3>
+  <p>
+    This rule is zero when the solver always succeeds, zero when it always fails, and highest (1.0) when it succeeds half the time. It is the standard fix and it is much better. It failed us in five ways.
+  </p>
+  <p><strong>Dead groups.</strong> A question that is too easy, a question that is too hard and a question that is malformed all get exactly zero. When all the proposer&rsquo;s attempts for a slot land in those bins, the group is dead and nothing is learned. This is worst for the question type that is hardest to write. For a while we made it worse ourselves by letting different question types share one comparison group: 52 of 59 trainable multi-hop attempts received a negative advantage simply because single-hop questions in the same group scored higher.</p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_a2_proposer_starvation.png|Proposer dead groups under 4s(1-s)}}
+    <div class="caption"><strong>Figure 5. Multi-hop questions starve.</strong> Over five training steps, between 1 and 5 of the 8 multi-hop groups per step had no learning signal at all. Of 232 multi-hop attempts per step, only 7 to 14 ended up as positive examples. In the same step single-hop had 158 positive examples and temporal 76.</div>
+  </div>
+  <p><strong>Half-right is not half-hard.</strong> In the early system <em>s</em> was the average word-overlap, not a count of correct answers. 204 of 739 selected questions were ones where every attempt scored between 0.3 and 0.7: &ldquo;soccer&rdquo; against a reference of &ldquo;playing soccer&rdquo;, or &ldquo;17 April&rdquo; against &ldquo;21 April&rdquo;, sixteen times out of sixteen. These sit at the peak of the reward. When we counted an answer as either right or wrong before applying the formula, the proposer&rsquo;s average reward fell from 0.57 to 0.23. About 60% of its reward had been for wording mismatch and labelling errors.</p>
+  <p><strong>Ambiguity looks like difficulty.</strong> A question with a long, loosely worded answer will be marked right on some attempts and wrong on others even when the notes are identical. That also gives <em>s</em> &asymp; 0.5. Under this reward, the share of single-hop questions whose reference answer had 8 or more words doubled from 20% at step 1 to 42% at step 10. In the human-written dev set it is 24%. Those questions teach the writer nothing about what to store.</p>
+  <p><strong>Wrong questions can earn the maximum.</strong> One question we traced asked: &ldquo;Which came first, Megan&rsquo;s trip to Yosemite or finding the abandoned pup in the park?&rdquo; In the conversation it was Jeff who went to Yosemite. All gates passed it. The solver agreed with the false reference on 3 of 4 attempts, which after correcting for guessing gave <em>s</em> = 0.5 and a reward of exactly 1.0. An outside model later flagged 88% of accepted multi-hop questions as flawed (about 10% for single-hop). A model checking its own questions tends to agree with itself: asking it three times instead of once raised the share of clean questions from about 85% to about 88% at three times the cost.</p>
+
+  <p>
+    <strong>Right answer, wrong evidence.</strong> A question about the title and materials of Paul&rsquo;s painting had a correct reference, but the proposer cited two turns in which Sara reacted; Paul&rsquo;s own statements were the turns in between. The checker saw the whole session, found the answer there and approved. The writer&rsquo;s credit follows the cited turns, so the system could reward keeping Sara&rsquo;s reaction.
+  </p>
+
+  <h3>5.3 Answer three: the final rule, reward questions that separate good notes from bad</h3>
+  <p>
+    The step that fixed this was to notice that we already had four competing memory banks per conversation, and that the proposer exists to teach the writer. A useful question is one that the solver answers with some banks and not with others, <em>reliably</em>. So the reward measures how much the success rate varies <em>between banks</em>, and subtracts the variation you would expect from the solver&rsquo;s randomness alone:
+  </p>
+  <div class="eq-box">
+    reward = clip( 4 &middot; [ spread of success rates across banks &minus; expected spread from answer randomness ], 0, 1 )
+  </div>
+  <div class="example">
+    <div class="ex-title">How it scores three questions (four banks, four answers each)</div>
+    <ul>
+      <li><strong>Banks A and B answer 4/4, banks C and D answer 0/4.</strong> Large spread between banks, none within. Reward 1.0. This question tells the writer exactly what A and B kept that C and D did not.</li>
+      <li><strong>Every bank answers 2/4.</strong> No spread between banks; all the variation is the solver being inconsistent. Reward about 0. Under the old rule this question earned the maximum.</li>
+      <li><strong>Every bank answers 4/4, or every bank 0/4.</strong> Reward 0, as before.</li>
+    </ul>
+  </div>
+  <p>
+    Alongside it: a small fixed reward (0.3) for any question that passes the gates, so that a slot full of failed attempts still has something to learn from; rewards compared only within the same question type, so multi-hop is not judged against single-hop; and training on three question types only (next section).
+  </p>
+  <p>
+    Swapping the final rule back for 4<em>s</em>(1 &minus; <em>s</em>) and changing nothing else costs 4.7 test points (48.41 against 53.15), the largest of our single-setting ablations.
+  </p>
+
+  <h3>5.4 Open-domain questions: removed from training</h3>
+  <p>
+    Open-domain questions need outside knowledge or a judgment call. The model cannot check an outside fact against the conversation, and &ldquo;would she likely&hellip;&rdquo; often has no single right answer. In practice the proposer wrote easy, agreeable ones (&ldquo;Would John likely be into self-help books?&rdquo; after John says he enjoys them). At one checkpoint 79 of 82 accepted open-domain questions earned zero reward. Of 78 reference answers at another, 63 began with a positive phrase and none with a negative one, despite an instruction that &ldquo;likely no&rdquo; was equally welcome. Four rounds of prompt redesign ended with 4 accepted questions, none good.
+  </p>
+  <p>
+    We stopped generating them. Open-domain questions remain in every evaluation, and the trained model still improves on them (15.9 &rarr; 26.9 for Qwen3-4B), presumably because a better bank helps every kind of question.
+  </p>
+
+  <h3>5.5 Multi-hop questions: the part still unsolved</h3>
+  <p>
+    Multi-hop is 22% of the human-written dev questions. In our training exams it was at times 2.5&ndash;6% of accepted questions, despite a quota of 20&ndash;40% of attempts. Reasons we measured:
+  </p>
+  <ul>
+    <li>For weeks no multi-hop question was generated at all, because a configuration entry was missing. The first fix did nothing for six hours because a second configuration file overrode it.</li>
+    <li>Writing one requires searching older sessions. About 60% of multi-hop attempts never searched; the untrained model declined to write one 65% of the time.</li>
+    <li>Only 14&ndash;18% of attempts pass the gates, against about 83% for single-hop.</li>
+    <li>Of those that pass, most have one shape: 33 of 39 at one step began &ldquo;Which came first&hellip;&rdquo; That is partly our own prompt, which suggested exactly that.</li>
+  </ul>
+  <p>
+    And when the proposer does produce multi-hop candidates, whole groups of them often tie:
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/astra/story_new2.png|Per training step, between one and five of eight multi-hop groups had zero learning signal}}
+    <div class="caption"><strong>Figure X. How often every question in a multi-hop group tied.</strong> Each square is one of the eight groups of multi-hop candidates in a training step of one audited five-step run. In the dark squares every candidate earned the same reward, so after subtracting the group average nothing is left to learn from. Asking for more hard questions can therefore spend computation without telling the proposer which of them was better.</div>
+  </div>
+  <p>
+    This was the question type that had died in the September run: the share of malformed multi-hop attempts went from 0 of 64 to 63 of 64 over 50 steps. A malformed attempt earned 0, the same as an honest attempt rejected by a gate, so collapsing was free.
+  </p>
+
+  
+
+  <h3>5.6 Three attempts to get more good questions</h3>
+  <p>
+    If good questions are scarce, the obvious response is to ask for more. We tried three versions of that, and each failed for its own reason.
+  </p>
+  <p><strong>Force a quota.</strong> We raised the multi-hop share of the exam to 50%, starting from the same checkpoint as the unchanged recipe. After five steps it looked harmless (52.1 dev F1, retained coverage 84.5%). After ten it scored 46.0 against 53.7 for the unchanged recipe at the same step, with multi-hop F1 at 37.2, the bank down to 4.5k tokens and retained coverage at 44%. The solver still averaged about one search per question. One search can return several facts, so that count alone does not show whether it found both pieces or failed to combine them; either way, more multi-hop questions did not produce more multi-hop skill, and the writer got worse.</p>
+  <p><strong>Generate more candidates.</strong> Doubling the proposer&rsquo;s candidates per slot from 16 to 32 raised the duplicate rate from 29% to 38% and lowered the trainable share from 66% to 60%. It peaked slightly higher (44.8 against 43.4 dev F1) and finished slightly lower (39.5 against 40.3). The share of distinct questions fell from 93% at step 1 to 49% at step 50 in one run; 23% of questions were exact repeats on average. Temporal questions repeat for a structural reason: a session has a median of 2 turns that mention a time, and we were asking for about 6 temporal questions per conversation.</p>
+  <p><strong>Save good questions and reuse them.</strong> We kept an archive of accepted questions. Of 8,992 distinct questions that had passed the gates, only 3,531 had been answered correctly by any branch, and only 292 of those were multi-hop. Replaying &ldquo;successful&rdquo; questions would have recycled the easy ones. We dropped replay and generate each exam from the current conversations.</p>
+
+  <h3>5.7 What we only found by reading the questions</h3>
+  <p>
+    Counts by type and pass rates through the gates missed two problems that were plain as soon as we read the accepted questions themselves.
+  </p>
+  <p><strong>Questions that give away the hard part.</strong> In an October run the proposer drifted from &ldquo;When did Caroline attend?&rdquo; to &ldquo;What did Caroline attend on 7 May?&rdquo; A writer passes the second kind after keeping only the event. 87% of human-written temporal questions ask &ldquo;when&rdquo;. Our prompt contained date-given examples, the generated form flipped around step 13, and dev F1 went from about 51 to 43.5 by step 30 (other behaviours changed over the same steps). A count of &ldquo;temporal questions&rdquo; showed nothing; reading the questions did.</p>
+  <p><strong>Reference answers that are not answers.</strong> One question earned full reward with the reference answer &ldquo;next month&rdquo;, copied from the conversation. The judge then rejected solver answers that gave an actual month. This is the proposer making the same mistake as the writer in Section 4.8.</p>
+  <div class="claim-card good">
+    <div class="claim-title">What Section 5 left in the recipe</div>
+    <ul>
+      <li>The proposer is paid for questions that some of the four banks can answer and others cannot, with the solver&rsquo;s own randomness subtracted.</li>
+      <li>A small fixed reward for any question that passes the gates; a rejected question earns zero, not &minus;1.</li>
+      <li>Questions compete only with others of the same type.</li>
+      <li>No open-domain questions in training. No replay of old questions.</li>
+    </ul>
+  </div>
+  <p>
+    One assumption is still unexamined. Every reward so far, the writer&rsquo;s and the proposer&rsquo;s alike, is built from whether the solver &ldquo;answered correctly&rdquo;. That phrase needs a definition, and the definition is the solver&rsquo;s reward.
+  </p>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="solver">
+  <span class="act-label">Section 6 &middot; The solver and the judge</span>
+  <h2>The solver learns what a correct answer is</h2>
+  <p class="lead">
+    The solver&rsquo;s job is the simplest to state: search, then answer correctly. Its story is about what &ldquo;correctly&rdquo; is measured by. We tried three definitions, were tempted by a fourth, and then found two things outside the definition that mattered as much. Because the solver&rsquo;s grade is also the raw material for the writer&rsquo;s and proposer&rsquo;s rewards, a flaw here spreads further than anywhere else.
+  </p>
+
+  <h3>6.1 First definition, word overlap: shorter answers, wrong dates</h3>
+  <p>
+    Since the benchmark is scored by token F1, the natural training reward is token F1 against the proposer&rsquo;s reference. Two things went wrong.
+  </p>
+  <ul>
+    <li><strong>Answers shrank.</strong> The proposer writes short references (3&ndash;4 words). The solver&rsquo;s answers went from 10 words to 3.6 over 50 steps. Human-written LoCoMo answers average 5.5.</li>
+    <li><strong>Overlap barely punishes a wrong date.</strong> &ldquo;8 May 2023&rdquo; against &ldquo;7 May 2023&rdquo; shares two of three words and scores 0.67. In one run the share of answers an outside judge marked correct fell from 73% to 63% between steps 10 and 15 while F1 stayed at 45.</li>
+  </ul>
+  <p>
+    Token F1 also misleads as a ceiling. With the exact supporting passages handed to it, Qwen3-8B scored 56.9 F1, which looks like a hard limit. A judge marked 80% of those same answers correct. Between a fifth and a quarter of answers were right in substance and scored under 0.5 on overlap.
+  </p>
+
+  <h3>6.2 Second definition, a lenient judge: longer answers, several guesses</h3>
+  <p>
+    So we switched the reward to the judge&rsquo;s verdict. The first judge prompt marked an answer CORRECT if it contained the reference. The solver learned to hedge. Its median answer grew to 16 words against a reference of 4. On temporal questions, 32 of 70 answers contained two or more dates. &ldquo;7 May 2023; the week before 3 July 2023&rdquo; was marked correct for a reference of &ldquo;7 May 2023.&rdquo; Re-graded strictly, a run that showed 82.8% scored 65.3%.
+  </p>
+  <p>
+    <strong>Third definition, and the one we kept:</strong> a strict judge. One answer only; extra material makes it PARTIAL; lists and dates must be exact; and only CORRECT earns reward. Under the strict judge the median answer is 3 words.
+  </p>
+
+  <h3>6.3 The temptation to blend: the worst result in the project</h3>
+  <p>
+    With a strict judge as reward, there is an obvious temptation: the benchmark is scored by F1, so mix a little F1 into the reward to teach benchmark-style wording. We tested it from one checkpoint (15 steps into a good run), training three versions for 5 more steps each.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_d2_lexical_reward_hack_t10.png|Goodhart collapse in T10 lexical reward blend}}
+    <div class="caption"><strong>Figure 6. Three continuations from the same weights.</strong> Judge only: dev F1 53.8. Word overlap that only counts when the judge approves (&ldquo;gated&rdquo;): 50.1. Judge plus 0.3 &times; raw word overlap: 40.6, which is 13.2 points lower after five steps. The damage is not confined to the solver: bank oracle 74.9 &rarr; 61.1 and retained coverage 67.5% &rarr; 51.8%, so the <em>writer</em> got worse. Meanwhile the F1 measured inside training, on the model&rsquo;s own questions, went up (58.3 at step 19).</div>
+  </div>
+  <div class="claim-card warn">
+    <div class="claim-title">An important qualification</div>
+    <p>The blended run changed two other settings as well: the size-cost slope went from 0.05 to 0.02 and the free zone from 75% to 85%. So this run rules out adopting that bundle on the strength of a rising training score. It does not, taken alone, measure how much of the 13 points is the word-overlap term. What it shows beyond doubt is the divergence: the number we watched during training went up while the held-out score, the bank oracle and retained coverage all went down.</p>
+  </div>
+  <p>
+    How could a change on the solver&rsquo;s side damage the writer at all? We have not isolated each link, but the chain consistent with the numbers is this. A solver paid for word overlap is paid for copying short spans that match the reference&rsquo;s wording. Questions with copyable answers become the ones that separate banks, so the proposer is paid for those. The writer&rsquo;s credit, which is built from the solver&rsquo;s results, then favours notes that echo surface wording over notes that keep facts.
+  </p>
+  <p>
+    The gated version is a cleaner comparison (only the reward differs), and there the evidence is mixed. In the continuation above it is 3.7 points behind judge-only. In a separate head-to-head of two fresh five-step runs, judge-only reached 42.3 dev F1 and gated 40.5, with retained coverage 51% against 33%. But when we rebuilt banks from both writers six times each and scored them with one fixed reader, the difference vanished (&minus;0.6 points, standard error 1.0). We kept judge-only because nothing favoured the alternative, not because the alternative was shown to be worse.
+  </p>
+
+  <h3>6.4 Outside the definition: a small steady penalty beat a large noisy reward</h3>
+  <p>
+    The definition of &ldquo;correct&rdquo; was not the only thing shaping the solver. Two smaller things did as much.
+  </p>
+  <p>
+    We added a penalty of 0.05 for each search that returned nothing, about 13% of the average reward, meant only to break ties. The main reward is very noisy (standard deviation 0.41). The penalty is small but perfectly consistent. GRPO rescales rewards within each group, and after rescaling, the consistent term dominated. The one thing the solver reliably learned was to search less: from 2.0 searches per question to 1.1 within 10 steps in every run that had the penalty, while runs without it stayed at 1.9&ndash;2.1. At that time a quarter of all lost points were retrieval failures.
+  </p>
+  <div class="claim-card warn">
+    <div class="claim-title">Rule we adopted</div>
+    <p>Before adding any extra reward term, compare its <em>variability</em> with the main reward&rsquo;s, not its size. A term with a tenth of the size and none of the noise can take over.</p>
+  </div>
+
+  <h3>6.5 Outside the definition: the last instruction the solver reads</h3>
+  <p>
+    In evaluation, after searching, the solver does one final pass in which it re-reads everything retrieved and commits to an answer. We compared two versions of that final instruction on the same checkpoint and the same frozen bank. One tells the model to anchor the answer in the retrieved notes and their dates. Removing that sentence lowered dev F1 from 55.2 to 51.9. Temporal questions lost 14.9 points; multi-hop gained 1.1. An answer such as &ldquo;yesterday&rdquo; needs a date to resolve against, and without the instruction the solver often substituted the wrong one. This is a reading failure that no change to the notes would fix.
+  </p>
+
+  
+  <div class="claim-card good">
+    <div class="claim-title">What Section 6 left in the recipe</div>
+    <ul>
+      <li>The solver earns 1 when a strict judge says CORRECT and 0 otherwise. No word overlap in any reward.</li>
+      <li>No penalty on searching, and no other small &ldquo;tie-breaking&rdquo; terms.</li>
+      <li>A final answering instruction that anchors the answer in the retrieved notes and their dates.</li>
+    </ul>
+  </div>
+  <p>
+    At this point each player had a reward we could defend. The remaining failures were not any one player&rsquo;s. They came from the players being connected.
+  </p>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="coupling">
+  <span class="act-label">Section 7 &middot; Coupling</span>
+  <h2>One network, three jobs: when a fix in one place breaks another</h2>
+  <p class="lead">
+    In ordinary RL the world the model acts in is fixed. Here, each role&rsquo;s world is made by the other roles: the solver&rsquo;s search results are the writer&rsquo;s notes, the writer&rsquo;s reward is the solver&rsquo;s performance, and both are examined by the proposer. And all three are the same weights. This section is about what that coupling does, starting with the experiment this report opened with.
+  </p>
+
+  <h3>7.1 When the score drops, which role got worse?</h3>
+  <p>
+    This is the run from the opening: 42.1 dev F1 at step 5, 32.4 at step 10. The natural guess is that the solver forgot how to answer. We tested it by saving the memory banks and the models from both steps and running every combination: old solver on old bank, old solver on new bank, new solver on old bank, new solver on new bank. Each cell is all 308 questions, four answers each, run twice.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_a1_bank_swap_causal.png|2x2 Frozen Bank Swap Causal Decomposition}}
+    <div class="caption"><strong>Figure 7. The regression lives in the bank.</strong> On every fixed bank, the step-10 solver is <em>better</em> than the step-5 solver, by 1.8 to 3.2 points. Swapping the step-5 bank for the step-10 bank, with the solver held fixed, loses 10.8 points. Repeating a cell changes it by at most 0.8.</div>
+  </div>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Dev F1 (308 questions, 4 answers each)</th><th class="num">Step-5 bank</th><th class="num">Step-10 bank</th><th class="num">Step-5 bank, larger budget</th><th class="num">Step-10 bank, larger budget</th></tr></thead>
+    <tbody>
+      <tr><td>Step-5 solver</td><td class="num">41.15</td><td class="num">30.36</td><td class="num">41.81</td><td class="num">39.29</td></tr>
+      <tr><td>Step-10 solver</td><td class="num">43.00</td><td class="num">32.94</td><td class="num">44.99</td><td class="num">41.77</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Read down any column: the later solver is better. Read across the first two cells of a row: the later bank is about ten points worse.</p>
+  <p>
+    The worse bank was fuller, not emptier: 98.8&ndash;99.4% of its budget used against 80.6&ndash;84.8%, and it held more notes (163 and 263 against 156 and 247). Each note had grown 10&ndash;17% longer, and specific named facts were gone: the book title &ldquo;Becoming Nicole&rdquo; and the country &ldquo;Sweden&rdquo; appear in the step-5 bank and not in the step-10 one. <strong>How full a bank is tells you nothing about what it contains.</strong> We reran the comparison with six freshly built banks per setting and the degraded writer reproduced (32.7 on average against the original 32.4).
+  </p>
+  <p>
+    The same test on an earlier regression gave the same answer: solver change &minus;0.2 points, bank change &minus;8.0. And when we swapped in a solver twice the size (8B for 4B) on fixed banks, it added less than 0.1 points, while switching to a better bank added 2&ndash;3. In this system, most of what moves the score from one checkpoint to the next is the notes.
+  </p>
+  <p>
+    One caution about checking a bank by searching it for keywords. In one comparison both banks contained the title <em>Becoming Nicole</em>. One recorded that Caroline recommended the book; the other also recorded that Melanie read it. Asked what Melanie read, the solver on the first bank answered &ldquo;the book Caroline recommended.&rdquo; The string survived and the relation the question needed did not. In the same comparison the smaller bank (13,220 tokens) beat the larger one (17,277) with both readers.
+  </p>
+
+  <h3>7.2 A collapse in slow motion (Llama-3.2-3B)</h3>
+  <p>
+    The smallest model we trained shows the full chain. With the settings that work for Qwen, it trains normally for 10 steps (test F1 8.0 &rarr; 11.5, writer validity 97.8%) and by step 20 has collapsed: validity 0%, an empty bank.
+  </p>
+  <p>
+    The first sign is in a quantity most dashboards hide. <strong>KL divergence</strong> measures how far the model&rsquo;s behaviour has moved from a reference; we log it for each role&rsquo;s update. At steps 10&ndash;11 the writer&rsquo;s logged KL statistic swings sharply (to &minus;0.041 and &minus;0.064, where a healthy run stays within about &plusmn;0.01), while only 3&ndash;6% of writes are malformed. (A true KL divergence cannot be negative. This is an estimate from sampled outputs, and what matters here is its size, not its sign.) Three steps later malformed writes go 3% &rarr; 53% &rarr; 83% &rarr; 100%.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_b1_kl_precursor.png|KL precursor to writer format collapse}}
+    <div class="caption"><strong>Figure 8. The warning comes three steps before the failure.</strong> Writer KL (top) and share of malformed writes (bottom) for Llama-3.2-3B. Shaded band: the KL swing at steps 10&ndash;11. The stabilized run (a stronger pull toward the starting model, a lower learning rate, and the writer&rsquo;s updates halved) stays flat.</div>
+  </div>
+  <p>
+    Now the coupling. The solver is rewarded for answering from the bank. At step 11, as the bank starts to empty, searches per question fall from 2.69 to 0.21. Searching an empty bank returns nothing useful, so the solver learns to skip it and guess. Nothing was wrong with the solver&rsquo;s own reward. An emptying bank makes searching less useful, and the shared weights give a second path by which both behaviours can change together; the timing alone cannot separate the two.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_b2_solver_abandonment.png|Solver abandons search when bank empties}}
+    <div class="caption"><strong>Figure 9. The solver stops searching when the writer stops writing.</strong> Searches per question. Unstabilized: 2.69 &rarr; 0.21 at step 11. Stabilized: 2.26&ndash;2.64 throughout.</div>
+  </div>
+  <p>
+    Stabilizing prevents the collapse (validity 92.2% at step 20). It does not make a 3B model good at this. At step 20 the stabilized run scores 9.9 and the collapsed one 8.8; the collapsed run&rsquo;s best checkpoint, at step 10, scored 11.5. Being able to write valid notes is a precondition for answering questions, not the same thing. Section 10 comes back to this.
+  </p>
+  <p>
+    An earlier episode had the same shape with a different trigger. We switched all three roles to a different update rule (one that treats each response as a unit). Dev F1 went 41 &rarr; 21 &rarr; 45 &rarr; 26 &rarr; 18 across the run, and the bank shrank to 2% of its budget. We first blamed the writer&rsquo;s long outputs. The logs showed the proposer&rsquo;s malformed-output rate had jumped from 9% to 52% about 13 steps before the writer fell. Applying the new rule to the solver alone was stable.
+  </p>
+
+  <h3>7.3 Do the roles help or fight each other inside the network?</h3>
+  <p>
+    Each role&rsquo;s update is a direction in which to move the shared weights (a <em>gradient</em>). We can ask whether two roles want to move the weights the same way. The <strong>cosine similarity</strong> between two gradients is +1 if they point the same way, 0 if unrelated, &minus;1 if opposite.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_d3_cross_role_gradient_conflict.png|Measured cross-role gradient cosine similarity}}
+    <div class="caption"><strong>Figure 10. Proposer and solver pull the weights apart; writer and solver come to agree.</strong> Qwen3-4B, final recipe. Red: proposer against solver, negative at every step we measured, between &minus;0.20 and &minus;0.50. Green: solver against writer, near zero early, +0.29 by step 20. Purple cross: one measurement from a Qwen3-8B run at the step where its writer was losing facts (Section 7.5): &minus;0.41.</div>
+  </div>
+  <p>
+    The red line is what you would expect. The proposer is rewarded for questions the solver cannot always answer; in a single network, that is a tug of war. We have not found a setting that removes it. In the runs reported here all three roles use the same learning rate, except that the stabilized runs for less stable models halve the writer&rsquo;s. Shrinking the proposer&rsquo;s updates is the obvious thing to try next. The green line is the encouraging part: writing good notes and reading them well turn out to be compatible skills. The purple point is a single measurement and we read it only as a hint that this number may be worth watching. All of these are local measurements of update directions on sampled data. They do not tell us how a different learning rate for one role would score.
+  </p>
+  <p>
+    Shared weights also share the optimizer&rsquo;s memory. The optimizer keeps a running average of recent updates (momentum). We measured that 64&ndash;77% of the momentum built up by one role&rsquo;s update is actually applied during other roles&rsquo; updates.
+  </p>
+
+  <h3>7.4 The search index is part of the game too</h3>
+  <p>
+    We upgraded the embedding model used for search (from a small BGE model to a large one) in the middle of a run. A better search should only help. Dev F1 fell 9.6 points and writer validity fell to 43%. Yet with the bank frozen, the same better search model <em>raised</em> the score (55.9 dev F1), and training from the start with it reaches 53.2 on the test set. A new search engine is harmless to finished notes and disruptive to a writer in training, because it changes which evidence the solver sees on the practice exams and therefore what the writer is rewarded for. These runs differ in more than the search model, so the comparison is indicative, not a measurement of the swap alone.
+  </p>
+
+  <h3>7.5 A recipe tuned on a small model did not carry over to a bigger one</h3>
+  <p>
+    The settings that train Qwen3-4B cleanly made Qwen3-8B worse between steps 10 and 15: dev F1 46.7 &rarr; 44.7, bank oracle 72.0 &rarr; 67.4, retained coverage 65.8% &rarr; 49.8%. Writer validity stayed at 100% throughout. Every write was well-formed; it just kept less. No format-based alarm would have fired.
+  </p>
+  <div class="fig-wrap">
+    {{FIG:figures/fig_d4_scale_retention_and_gentle_cost.png|Scale-dependent retention collapse and gentle-cost recovery on Qwen3-8B}}
+    <div class="caption"><strong>Figure 11. Qwen3-8B loses facts with perfect formatting, then recovers under gentler settings.</strong> At step 15 we changed four things together: size cost 0.05 &rarr; 0.02, free zone 75% &rarr; 85%, learning rate 4e-6 &rarr; 1e-6, writer updates halved. Dev F1 rose to 55.2 and bank oracle to 75.4.</div>
+  </div>
+  <p>
+    Because four things changed at once, we cannot say which mattered. We do have one more data point for the size cost alone: on a 4B run trained on mixed data, changing only the cost settings (0.05 &rarr; 0.02, free zone 0.85) took test F1 from 42.95 to 48.14 and bank size from 6,235 to 8,200 tokens. Our working reading is that a more capable writer, or a more varied data stream, responds more strongly to the same size cost, and that the cost should be loosened accordingly. That is a hypothesis with two supporting cases, not a measured rule.
+  </p>
+  <div class="claim-card good">
+    <div class="claim-title">What Section 7 left in the recipe</div>
+    <ul>
+      <li>When a score drops, swap banks and models between checkpoints before deciding which role to fix.</li>
+      <li>For less stable models: a stronger pull toward the starting model, a lower learning rate, and writer updates halved.</li>
+      <li>For the larger model: a gentler size cost and a wider free zone.</li>
+      <li>One search model from the first step to the last.</li>
+    </ul>
+  </div>
+
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="payoff">
+  <span class="act-label">Section 8 &middot; Results</span>
+  <h2>What survived, and what it achieves</h2>
+  <p class="lead">
+    Sections 3 to 7 each left a few lines of recipe behind. Put together, they are the system we report. All results here are token F1 on test sets, from models trained with no human-written question or answer. One evaluation has a standard error of about 1.6 points, and most rows are a single training run.
+  </p>
+
+  <h3>8.1 The recipe that survived</h3>
+  <p>Compare this with the table in Section 2.4. No cell is the same.</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Role</th><th>Reward</th><th>The idea</th><th>Where it came from</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Solver</strong></td><td>1 if the judge says CORRECT, otherwise 0</td><td>Answer correctly from the notes.</td><td>Section 6</td></tr>
+      <tr><td><strong>Writer</strong></td><td>For each question that depends on what this edit touched: how well the solver did using this branch&rsquo;s bank, compared with the other three branches. Plus a share of the credit from later sessions, minus a small cost for filling the bank past 75%.</td><td>A note is good if questions become answerable because of it, and stay answerable later.</td><td>Section 4</td></tr>
+      <tr><td><strong>Proposer</strong></td><td>High when some of the four banks let the solver answer and others do not. Low when all banks succeed, all fail, or the outcome is a coin flip on the same bank. Plus a small bonus for passing the gates.</td><td>A good question is one whose answer depends on <em>what the writer kept</em>.</td><td>Section 5</td></tr>
+      <tr><td><strong>Judge</strong></td><td>None</td><td>It is a measuring instrument, not a player. Strict: one answer, exact dates and lists.</td><td>Section 6</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    Around the rewards: edits applied one at a time with no format penalty, notes with addresses, dates resolved on saving, four answers per question, questions of three types compared within type, and a strict judge that is the model itself.
+  </p>
+
+  <h3>8.2 LoCoMo, 973 held-out questions</h3>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Model</th><th class="num">Before</th><th class="num">After self-play</th><th class="num">Gain</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Qwen3-8B</td><td class="num">42.11</td><td class="num">54.75</td><td class="num">+12.6</td><td>25 steps</td></tr>
+      <tr><td>Qwen3-4B</td><td class="num">29.98</td><td class="num">53.15</td><td class="num">+23.2</td><td>20 steps from scratch. Multi-hop 25.9 &rarr; 40.1, open-domain 15.9 &rarr; 26.9, single-hop 31.4 &rarr; 58.7, temporal 33.6 &rarr; 56.6</td></tr>
+      <tr><td>Llama-3.1-8B</td><td class="num">29.01</td><td class="num">39.51</td><td class="num">+10.5</td><td>5 steps; longer run unfinished at time of writing</td></tr>
+      <tr><td>Gemma-3-4B</td><td class="num">5.11</td><td class="num">30.37</td><td class="num">+25.3</td><td>Starts unable to produce a valid write (1.1% validity)</td></tr>
+      <tr><td>SmolLM3-3B</td><td class="num">8.42</td><td class="num">25.46</td><td class="num">+17.0</td><td>Starts at 20% valid writes</td></tr>
+      <tr><td>Llama-3.2-3B</td><td class="num">7.99</td><td class="num">11.49</td><td class="num">+3.5</td><td>Best checkpoint; collapses afterwards without stabilization</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>
+    A note on which number we quote. A different Qwen3-4B checkpoint, resumed from an earlier run, scores 55.74, and an older chain of resumed runs scored 53.29 with a stopping point chosen with the test set in view. We use the from-scratch run whose checkpoint was picked on the dev set (53.15), because it is the one the ablations below are compared against and the one selected cleanly.
+  </p>
+  <p>
+    Two things stand out. The 4B model nearly closes the gap to the 8B one (30 vs 42 before, 53 vs 55 after). And for the weakest starting points most of the gain is the model learning to produce a usable write at all: Gemma-3-4B goes from 0 valid edits per session to 6.8.
+  </p>
+  <div class="fig-wrap wide">
+    {{FIG:figures/fig_b6_cross_family_emergence.png|Cross-family behavioral emergence}}
+    <div class="caption"><strong>Figure 12. Two habits that appear in every model family.</strong> (a) Valid edits per session rise over training. (b) Searches per question fall toward 1.0 (Llama-3.1-8B 1.84 &rarr; 1.02, Gemma-3-4B 1.53 &rarr; 1.01), with no penalty on searching. We read (b) as the solver needing fewer tries as the notes improve, but note the cost: a solver that searches once cannot easily do multi-hop (Section 5.5).</div>
+  </div>
+
+  <h3>8.3 Training on other conversations, testing on other benchmarks</h3>
+  <ul>
+    <li><strong>No LoCoMo in training at all.</strong> Qwen3-4B trained only on LongMemEval conversations scores 49.4 on LoCoMo; trained only on MSC (a public chit-chat dataset) 48.5. Both are 18&ndash;19 points above the untrained model and 4&ndash;5 below training on LoCoMo-style data.</li>
+    <li><strong>Other benchmarks.</strong> Qwen3-8B trained on LoCoMo-style data: LongMemEval 23.5 &rarr; 34.1, MSC questions 50.4 &rarr; 57.4, MemBench 31.0 &rarr; 34.3. Qwen3-4B trained on MSC: LongMemEval 19.6 &rarr; 33.7, MemBench 29.6 &rarr; 44.1.</li>
+    <li><strong>Transfer is uneven.</strong> Qwen3-4B trained on LoCoMo-style data gains only 3.9 on LongMemEval (19.6 &rarr; 23.5). Mixing LoCoMo and MSC in training was not better than either alone: 47.9 on LoCoMo and 21.0 on LongMemEval, barely above the untrained 19.6.</li>
+  </ul>
+
+  <div class="fig-wrap">
+    {{FIG:figures/astra/story_3.png|Qwen3-4B on three external evaluations: base, trained on MSC, trained on the LoCoMo+MSC mix}}
+    <div class="caption"><strong>Figure B. Which training conversations transfer where.</strong> Qwen3-4B, untrained and trained on two different sources, on three evaluations it never trained on. Both trained models beat the untrained one everywhere. Training on MSC alone is ahead on LongMemEval and MemBench; the mix is marginally ahead on MSC&rsquo;s own questions (55.96 against 55.36).</div>
+  </div>
+
+  <h3>8.4 Dropping the trained model into other memory systems</h3>
+  <p>
+    Mem0 and A-Mem are open-source memory frameworks with their own prompts, storage formats and search. We replaced only the language model inside them with our trained Qwen3-8B, changing nothing else.
+  </p>
+  <ul>
+    <li><strong>A-Mem:</strong> 37.53 &rarr; 40.63 (+3.1), higher on all four question types.</li>
+    <li><strong>Mem0:</strong> 18.18 &rarr; 22.42 (+4.2). Three types improve; multi-hop falls from 25.4 to 23.7.</li>
+  </ul>
+  <div class="fig-wrap wide">
+    {{FIG:figures/fig_a3_generalization_proof.png|Cross-family, OOD, and framework transfer proof}}
+    <div class="caption"><strong>Figure 13. Before and after self-play</strong> across model families (LoCoMo), an out-of-distribution benchmark (LongMemEval) and two outside frameworks (A-Mem, Mem0).</div>
+  </div>
+
+  <h3>8.5 What each design choice is worth</h3>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Qwen3-4B, LoCoMo test, change one thing</th><th class="num">F1</th><th class="num">vs. full</th><th>Section</th></tr></thead>
+    <tbody>
+      <tr><td><strong>Full recipe</strong> (step 20)</td><td class="num"><strong>53.15</strong></td><td class="num">&mdash;</td><td></td></tr>
+      <tr><td>Proposer rewarded by 4<em>s</em>(1&minus;<em>s</em>) instead of between-bank spread</td><td class="num">48.41</td><td class="num">&minus;4.7</td><td>5.3</td></tr>
+      <tr><td>No memory citations</td><td class="num">49.52</td><td class="num">&minus;3.6</td><td>4.5</td></tr>
+      <tr><td>Deletion refund switched back on</td><td class="num">49.96</td><td class="num">&minus;3.2</td><td>4.3</td></tr>
+      <tr><td>Size cost on every token (no free zone; steps 25 / 30)</td><td class="num">50.43 / 48.03</td><td class="num">&minus;2.7 / &minus;5.1</td><td>4.4</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="footnote">
+    The three single-setting rows were evaluated at step 15 and the full recipe at step 20, each from one training run. Each gap is about two standard errors of the difference. They agree in direction with the behavioural evidence in Sections 4 and 5, which is why we believe them; on their own they would be suggestive, not conclusive. Ablations that switch off training for one role at a time were still running when this was written.
+  </p>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="summary">
+  <span class="act-label">Section 9 &middot; Summary</span>
+  <h2>The whole story in one table</h2>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th>Role</th><th>What the model did</th><th>Why the reward allowed it</th><th>What we changed</th></tr></thead>
+    <tbody>
+      <tr><td>All</td><td>Score rose with no learning</td><td>F1 followed bank size; 1 update per step; 73% dead groups</td><td>Read F1 beside bank size; 4 answers per group; several updates per step</td></tr>
+      <tr><td>Writer</td><td>Only ever ADDs</td><td>One bad ID voided the whole write and cost &minus;1</td><td>Skip only the bad edit; no format penalty</td></tr>
+      <tr><td>Writer</td><td>Fills the bank with filler</td><td>Storage nearly free</td><td>Size cost above 75% full</td></tr>
+      <tr><td>Writer</td><td>Mass-deletes (33 &rarr; 540 attempts from one step to the next)</td><td>Shrinking the bank paid a refund; most deletions untested</td><td>No refund; extra questions aimed at edited notes</td></tr>
+      <tr><td>Writer</td><td>Stores half as much</td><td>Every token charged</td><td>Free zone</td></tr>
+      <tr><td>Writer</td><td>Stops using UPDATE, appends instead</td><td>Merging lost a note&rsquo;s sources</td><td>Memory citations, used during training</td></tr>
+      <tr><td>Writer</td><td>Stores the same fact several times</td><td>Duplicates raise the chance of retrieval</td><td>None at reward level; pick best dev checkpoint</td></tr>
+      <tr><td>Writer</td><td>Keeps &ldquo;yesterday&rdquo; unresolved</td><td>Judge reward does not reach it</td><td>System appends the resolved date</td></tr>
+      <tr><td>Proposer</td><td>Unanswerable or vague questions</td><td>Paid for solver failure (1&minus;<em>s</em>)</td><td>Moved to medium difficulty, then between-bank spread</td></tr>
+      <tr><td>Proposer</td><td>Learns only to pass format checks</td><td>&minus;1 for rejects dwarfed a reward that reached 2&ndash;14% of attempts</td><td>Rejects earn 0; small bonus for valid questions</td></tr>
+      <tr><td>Proposer</td><td>Long, loosely worded answers</td><td>Random right/wrong looks like medium difficulty</td><td>Subtract within-bank randomness</td></tr>
+      <tr><td>Proposer</td><td>Multi-hop gets no signal</td><td>All-easy, all-hard and malformed tie at zero</td><td>Validity bonus; compare within question type</td></tr>
+      <tr><td>Proposer</td><td>Agreeable open-domain questions</td><td>Cannot be checked against the conversation</td><td>Not generated in training; still evaluated</td></tr>
+      <tr><td>Solver</td><td>Stops searching</td><td>Small steady penalty beat the noisy main reward</td><td>Penalty removed</td></tr>
+      <tr><td>Solver</td><td>Three-word answers, wrong dates</td><td>Word-overlap reward</td><td>Judge reward</td></tr>
+      <tr><td>Solver</td><td>Long answers with several guesses</td><td>Lenient judge</td><td>Strict judge; only CORRECT pays</td></tr>
+      <tr><td>All three</td><td>Training score up, held-out score down 13 points in 5 steps</td><td>Word overlap mixed into solver reward (run also changed the size cost)</td><td>Judge only</td></tr>
+      <tr><td>Writer &rarr; solver</td><td>Bank empties, solver stops searching</td><td>Small model drifts; roles share weights</td><td>Stronger pull to the starting model; lower learning rate; writer updates halved</td></tr>
+      <tr><td>Proposer vs. solver</td><td>Opposed updates in shared weights (cosine &minus;0.2 to &minus;0.5)</td><td>Adversarial by design</td><td>Not fixed; measured and monitored</td></tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="limits">
+  <span class="act-label">Section 10 &middot; Limits</span>
+  <h2>What we still do not know</h2>
+  <ul>
+    <li><strong>Most comparisons are one training run per setting.</strong> When we did repeat runs, identical settings spread by up to 9 points at their final step. We have tried to rest claims on behavioural evidence (what the writer did, step by step) and on controlled replays with repeated bank rebuilds, and to mark the rest as provisional.</li>
+    <li><strong>The judge is the model.</strong> It cannot catch errors it shares with the proposer, such as a question built on the wrong person. A large fraction of accepted multi-hop questions are flawed, and we do not know how much that costs.</li>
+    <li><strong>Multi-hop is under-trained.</strong> Few valid questions, one dominant shape, and a solver that searches once.</li>
+    <li><strong>Small models.</strong> For Llama-3.2-3B, stabilizing training prevents collapse and leaves the score near where it started. Whether that is a limit of the model or of our recipe is open.</li>
+    <li><strong>Duplicate padding</strong> has no fix beyond stopping early.</li>
+    <li><strong>The size-cost settings are tuned by hand</strong> and did not transfer unchanged from 4B to 8B or from one data source to mixed data.</li>
+    <li><strong>The benchmark metric is word overlap.</strong> Some of the distance between our scores and 100 is wording, not memory. With gold evidence in hand, an 8B model scores 57 F1 and 80% judged-correct on the same answers.</li>
+  </ul>
+  <p>
+    That is where the story stands. We set out to teach a model to keep notes, and spent most of five months learning how many different things a model can do instead while its score goes up: fill the notebook, empty it, pad it, ask itself easy questions, answer in three words, answer with three guesses. Each fix came from watching what a role actually did, not from the score, and the run this report opened with is the clearest case: the number said the model had got worse at answering, and the model had got better at it.
+  </p>
+  <p>
+    The companion essay, <em>Why Training Memory Agents with RL Is So Hard</em>, steps back from our system and asks which of these problems any memory-training project will meet, and why.
+  </p>
+</div>
+
+<!-- ===================================================================== -->
+<div class="act" id="glossary">
+  <span class="act-label">Glossary</span>
+  <h2>Terms used in this report</h2>
+  <dl class="gloss">
+    <dt>ADD / UPDATE / DELETE</dt><dd>The writer&rsquo;s three edits: new note, rewrite a note, remove a note.</dd>
+    <dt>Advantage</dt><dd>An attempt&rsquo;s reward minus the average reward of its group. Positive means &ldquo;do this more.&rdquo;</dd>
+    <dt>Bank oracle</dt><dd>Best achievable F1 from the whole memory bank with perfect search and reading. Measures the writer.</dd>
+    <dt>Branch</dt><dd>One of four alternative memory banks for the same conversation, each built from a different sample of the writer&rsquo;s edits.</dd>
+    <dt>Budget</dt><dd>Size limit of the bank: 150 tokens plus a fraction (0.40 by default) of all tokens read so far.</dd>
+    <dt>Dead group</dt><dd>A group whose attempts all got the same reward, so nothing is learned.</dd>
+    <dt>Dense retrieval / top-<em>k</em></dt><dd>Search by vector similarity; returns the <em>k</em> closest notes.</dd>
+    <dt>Dev set / locked test set</dt><dd>308 questions used for decisions / 973 questions used only for final numbers.</dd>
+    <dt>F1 (token F1)</dt><dd>Word overlap between answer and reference, 0&ndash;100.</dd>
+    <dt>Free zone (free fill)</dt><dd>The share of the budget (75%) that can be filled at no cost.</dd>
+    <dt>Gate</dt><dd>A check, run by the same model, that a proposed question must pass.</dd>
+    <dt>Goodhart&rsquo;s law / reward hacking</dt><dd>Optimizing the number rather than the intent behind it.</dd>
+    <dt>GRPO</dt><dd>The RL method we use: learn from how each attempt compares with others at the same task.</dd>
+    <dt>KL divergence</dt><dd>How far the model&rsquo;s behaviour has moved from a reference. Used as a brake (a penalty for moving too far from the starting model) and as a diagnostic.</dd>
+    <dt>Learning rate</dt><dd>How large each weight update is.</dd>
+    <dt>LoCoMo</dt><dd>Public benchmark of long conversations with questions.</dd>
+    <dt>Memory citations</dt><dd>The writer naming existing notes when it edits, so their sources carry over.</dd>
+    <dt>Policy</dt><dd>The model&rsquo;s way of behaving; what RL changes.</dd>
+    <dt>Retained coverage</dt><dd>Share of answer-bearing conversation turns still cited by the final bank.</dd>
+    <dt>Self-play</dt><dd>Training a model on tasks and feedback generated by copies of itself.</dd>
+    <dt>Step</dt><dd>One round of write, ask, answer, grade, update. About 1.5 hours for a 4B model on four GPUs.</dd>
+    <dt>Writer validity</dt><dd>Share of writes that are well-formed and accepted.</dd>
+  </dl>
+</div>
+
+
+<div class="act" id="sources">
+  <div class="act-label">Sources</div>
+  <h2>Where each claim comes from</h2>
+  <p class="lead">Every number in this report was taken from the project&rsquo;s own logs and write-ups. The links are relative to the repository&rsquo;s <code>docs/</code> folder.</p>
+  <ul>
+    <li><a href="PAPER_TABLES.md">PAPER_TABLES.md</a> and <a href="hk2_v17_t6_results_20261205.md">hk2_v17_t6_results_20261205.md</a>: test-set results for every model, the ablations, the stabilized runs and the external benchmarks.</li>
+    <li><a href="FAILURE_MODES_ANALYSIS.md">FAILURE_MODES_ANALYSIS.md</a> and <a href="../ANTIPATTERNS.md">ANTIPATTERNS.md</a>: the catalogue of failures, including the deletion refund, the 8B retention loss and the Llama-3.2-3B collapse.</li>
+    <li><a href="STEP10_REGRESSION_ISOLATION_2026-11-17.md">STEP10_REGRESSION_ISOLATION</a>, <a href="STEP10_BUDGET_CITATION_CONFIRMATION_2026-11-17.md">STEP10_BUDGET_CITATION_CONFIRMATION</a>, <a href="FRESH_WRITER_BUDGET_CONFIRMATION_2026-11-17.md">FRESH_WRITER_BUDGET_CONFIRMATION</a>, <a href="FRESH_BANK_SOLVER_CROSS_2026-11-17.md">FRESH_BANK_SOLVER_CROSS</a>: the bank-swap table, the paired budget rebuilds and the saved answer traces.</li>
+    <li><a href="PROPOSER_COLLAPSE_AND_COVERAGE_2026-11-17.md">PROPOSER_COLLAPSE_AND_COVERAGE</a> and <a href="REAL_ROLE_OUTPUT_AUDIT_2026-11-17.md">REAL_ROLE_OUTPUT_AUDIT</a>: proposer groups with no signal, and the audited questions quoted as examples.</li>
+    <li><a href="RETENTION_GUIDANCE_AB_2026-11-16.md">RETENTION_GUIDANCE_AB</a>, <a href="MEMORY_CITATIONS_AB_2026-11-17.md">MEMORY_CITATIONS_AB</a>, <a href="WRITER_CONTEXT_AB_560737_RESULTS.md">WRITER_CONTEXT_AB</a>, <a href="GATED_F1_REFERENCE_2026-11-17.md">GATED_F1_REFERENCE</a>, <a href="JUDGE_ONLY_STEP10_REGRESSION_2026-11-17.md">JUDGE_ONLY_STEP10_REGRESSION</a>: the paired tests that returned null or mixed results.</li>
+    <li><a href="CURRENT_ROLE_ARCHITECTURE_2026-11-17.md">CURRENT_ROLE_ARCHITECTURE</a> and <a href="../program.md">program.md</a>: how the roles and rewards are defined, and the experiment log with its corrections.</li>
+    <li>The November run ledger (<code>outputs/autoresearch/nov24/results.tsv</code>) and the September and October run folders are kept on the second cluster. The numbers quoted from them (the three continuations in the word-overlap test, the 50-step September run, the temporal-question drift) were taken from the write-up prepared there.</li>
+  </ul>
+</div>
+
+</div>
