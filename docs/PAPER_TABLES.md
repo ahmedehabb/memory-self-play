@@ -128,7 +128,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | **MemSP (`v17-T6`, full recipe, s20)** | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) | `free_fill=0.75`, `NO_REFUND=true`, `WRITER_MEMORY_CITATIONS=true` |
 | `w/o free-fill allowance` (cost on every token, s25 / s30) | 38.50 / 35.98 | 27.97 / 26.61 | 56.05 / 51.50 | 51.59 / 54.86 | 50.43 / 48.03 | size penalty from step 0 halves writer store |
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, 15s) | – | – | – | – | – | running on hk2 (`137078` H200) |
-| `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, 15s) | – | – | – | – | – | running on hk2 (`141493` GB200) |
+| `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, s15) | 42.21 | 19.05 | 53.66 | 52.99 | **49.52** (`maj 49.62`, **-3.63**) | `valWval=97.78`, `bankOr=69.57` |
 | `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
 | `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | running (`625474` cn26 H100) |
 | `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, 15s) | – | – | – | – | – | queued next (`625474` cn26 H100) |
