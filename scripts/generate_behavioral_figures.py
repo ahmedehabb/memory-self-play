@@ -82,13 +82,13 @@ ax.annotate("Writer destabilizes ->\nsolver abandons search\n(2.69 -> 0.21 calls
             bbox=dict(boxstyle="round,pad=0.32", fc="white", ec="#fca5a5", lw=0.9, alpha=0.95))
 ax.set_xlabel("Training Step (Llama-3.2-3B-Instruct)")
 ax.set_ylabel("Mean Solver Search Calls / Question")
-ax.set_ylim(0, 3.05)
-ax.set_title("Co-Evolution Cascade: When the Bank Empties, the Solver Stops Searching", pad=26)
-ax.legend(frameon=False, fontsize=8.8, loc="upper center", bbox_to_anchor=(0.5, 1.12), ncol=2)
+ax.set_ylim(0, 3.15)
+ax.set_title("Co-Evolution Cascade: When the Bank Empties, the Solver Stops Searching", pad=30)
+ax.legend(frameon=False, fontsize=8.8, loc="upper center", bbox_to_anchor=(0.5, 1.15), ncol=2)
 save_fig(fig, "fig_b2_solver_abandonment")
 
 # 3. Without Memory Citations, Writer Spams ADDs (16.5 ops/write) and Stops Updating
-fig, ax = plt.subplots(figsize=(7.8, 4.4))
+fig, ax = plt.subplots(figsize=(8.0, 4.6))
 ax.plot(q_nc["step"], q_nc["memsp/exam_all/writer_mean_ops_per_write"],
         "^-", color="#9333ea", lw=2.5, label="w/o Citations (7.3 -> 16.5 ops/write; 0% UPDATE)")
 ax.plot(q_nr["step"], q_nr["memsp/exam_all/writer_mean_ops_per_write"],
@@ -97,16 +97,16 @@ ax.plot(q_qd["step"], q_qd["memsp/exam_all/writer_mean_ops_per_write"],
         "s-", color="#16a34a", lw=2.1, label="w/o between_branch (6.6 -> 12.4 ops/write)")
 ax.plot(q_b18["step"], q_b18["memsp/exam_all/writer_mean_ops_per_write"],
         "o-", color="#dc2626", lw=2.0, label="Budget 0.18 (capped at 5.9 -> 6.9 ops/write)")
-ax.annotate("Append-only bloat:\n16.5 ops/write, 0.0% UPDATE\n(-3.63 locked-test F1)", xy=(15, 16.53), xytext=(15.5, 11.8),
+ax.annotate("Append-only bloat:\n16.5 ops/write, 0.0% UPDATE\n(-3.63 locked-test F1)", xy=(15, 16.53), xytext=(15.6, 12.5),
             arrowprops=dict(arrowstyle="->", color="#9333ea", lw=1.5),
             fontsize=8.5, fontweight="bold", color="#6b21a8",
-            bbox=dict(boxstyle="round,pad=0.32", fc="#faf5ff", ec="#d8b4fe", lw=0.9, alpha=0.95))
+            bbox=dict(boxstyle="round,pad=0.34", fc="#faf5ff", ec="#d8b4fe", lw=0.9, alpha=0.97))
 ax.set_xlabel("Training Step (Qwen3-4B)")
 ax.set_ylabel("Mean Memory Operations / Session Write")
-ax.set_xlim(0.5, 21.5)
-ax.set_ylim(3.5, 21.0)
-ax.set_title("Removing Memory Citations Triggers Blind ADD-Spamming (+2.3x Ops/Write)", pad=34)
-ax.legend(frameon=False, fontsize=8.1, loc="upper center", bbox_to_anchor=(0.5, 1.18), ncol=2)
+ax.set_xlim(0.5, 22.0)
+ax.set_ylim(3.5, 22.0)
+ax.set_title("Removing Memory Citations Triggers Blind ADD-Spamming (+2.3x Ops/Write)", pad=38)
+ax.legend(frameon=False, fontsize=8.1, loc="upper center", bbox_to_anchor=(0.5, 1.20), ncol=2)
 save_fig(fig, "fig_b3_citations_add_spam")
 
 # 4. Budget Pressure Forces Active Consolidation (UPDATE Share Surges to 54%)
@@ -125,7 +125,7 @@ ax.legend(frameon=False, fontsize=8.6, loc="upper right")
 save_fig(fig, "fig_b4_budget_consolidation")
 
 # 5. Emergent Misbehavior: Rewarded Duplicate-Entry Padding Late in Training
-fig, ax = plt.subplots(figsize=(7.8, 4.4))
+fig, ax = plt.subplots(figsize=(8.0, 4.6))
 ax.plot(g3_s["step"], g3_s["memsp/exam_all/writer_positive_reward_duplicate_increase_rate"] * 100,
         "s-", color="#db2777", lw=2.4, label="Gemma-3-4B stab (rises to 43% -> s20 dev dips)")
 ax.plot(q_b25["step"], q_b25["memsp/exam_all/writer_positive_reward_duplicate_increase_rate"] * 100,
@@ -136,9 +136,9 @@ ax.plot(q_nr["step"], q_nr["memsp/exam_all/writer_positive_reward_duplicate_incr
         "D-", color="#2563eb", lw=2.0, label="Qwen3-4B w/o NO_REFUND (3% -> 6%)")
 ax.set_xlabel("Training Step")
 ax.set_ylabel("Positive-Reward Duplicate Increase Rate (%)")
-ax.set_ylim(-2, 56)
-ax.set_title("Subtle Late-Stage Misbehavior: Rewarded Duplicate-Entry Padding", pad=34)
-ax.legend(frameon=False, fontsize=8.1, loc="upper center", bbox_to_anchor=(0.5, 1.18), ncol=2)
+ax.set_ylim(-2, 62)
+ax.set_title("Subtle Late-Stage Misbehavior: Rewarded Duplicate-Entry Padding", pad=40)
+ax.legend(frameon=False, fontsize=8.1, loc="upper center", bbox_to_anchor=(0.5, 1.21), ncol=2)
 save_fig(fig, "fig_b5_duplicate_padding")
 
 # 6. Cross-Family Behavioral Emergence: Structured Writing + 1-Hop Search Sharpening
