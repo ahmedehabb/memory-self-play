@@ -1466,6 +1466,7 @@ python3 -m quarl.main_rl \
     memsp.m7.temperature=${M7_TEMPERATURE} \
     memsp.m7.train_updates=${TRAIN_PROPOSER_UPDATES} \
     memsp.writer_train_updates=${TRAIN_WRITER_UPDATES:-true} \
+    +memsp.solver_train_updates=${TRAIN_SOLVER_UPDATES:-true} \
     memsp.role_lr_scale_writer=${ROLE_LR_SCALE_WRITER:-1.0} \
     memsp.role_lr_scale_solver=${ROLE_LR_SCALE_SOLVER:-1.0} \
     memsp.role_lr_scale_qproposer=${ROLE_LR_SCALE_QPROPOSER:-1.0} \

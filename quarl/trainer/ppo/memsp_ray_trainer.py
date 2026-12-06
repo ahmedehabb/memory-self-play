@@ -3925,6 +3925,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
             )
         # 2026-10-31 (ledger 345): freeze the writer's updates (solver-only optimizer calibration arms)
         self.writer_train_updates = bool(mcfg.get("writer_train_updates", True))
+        self.solver_train_updates = bool(mcfg.get("solver_train_updates", True))
         # 2026-10-31 (ledger 347, optimizer review E7): a role's learning-rate scale on the shared optimizer, e.g. a
         # smaller proposer dose (memsp.role_lr_scale_qproposer=0.25); 1 = unchanged
         self.role_lr_scale_by_role = {
@@ -13439,6 +13440,8 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
                 combined_roles["solver"] = self._capture_solver_log_prob_aligned(combined_roles["solver"])
             metrics["memsp/solver_old_logprob_rows"] = float(len(combined_roles["solver"].batch))
         if not self.inference_only:
+            if not getattr(self, "solver_train_updates", True):
+                combined_roles["solver"] = None
             update_order = role_update_order_for_step(
                 self.role_update_order, self.global_steps,
                 self.rotate_role_update_order,
