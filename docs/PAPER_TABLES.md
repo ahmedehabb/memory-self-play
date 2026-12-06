@@ -132,7 +132,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, s15) | 41.12 | 21.80 | 50.92 | 55.25 | **48.41** (`maj 49.83`, **-4.74**) | `valWval=96.11`, `bankOr=71.86` |
 | `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | running (`625475` cn24 H100) |
 | `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, 15s) | – | – | – | – | – | running on hk2 (`142200` GB200) |
-| `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, 15s) | – | – | – | – | – | queued on hk2 (`141444` H200 after `w/o size cost`; `143824` now used by postsftbench) |
+| `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
 | `w/o size cost` (`WRITER_SIZE_COST_LAMBDA=0.0`, hard cap only, 15s) | – | – | – | – | – | running on hk2 (`141444` H200) |
 | Stabilization (`Llama-3.2-3B`: `KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: 8.78 (`valWval=0.00`, `bankOr=0.00`) |
 
