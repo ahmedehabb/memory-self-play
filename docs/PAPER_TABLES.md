@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
   budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 
-Last updated: 2026-12-06 00:55 UTC.
+Last updated: 2026-12-06 02:55 UTC.
 
 ## Table 1
 
@@ -114,7 +114,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | Training data | Model | LoCoMo | MSC-QA | LME | MB |
 |---|---|---|---|---|---|
 | Base | Qwen3-8B | 41.00 (paper) / 42.11 (current) | running (`625475` cn24) | running (`625475` cn24) | running (`625475` cn24) |
-| LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | **57.36** (`maj 57.68`, OOD, `bankOr=80.89`) | running (`625475` cn24) | **34.34** (`maj 35.42`, OOD, `bankOr=55.03`) |
+| LoCoMo raw | Qwen3-8B | 52.71 (paper, ID) / **54.75** (current, ID) | **57.36** (`maj 57.68`, OOD, `bankOr=80.89`) | **34.11** (`maj 34.77`, OOD, `bankOr=64.54`) | **34.34** (`maj 35.42`, OOD, `bankOr=55.03`) |
 | Base | Qwen3-4B | 29.97 (paper) / 29.98 (current) | 40.09 (`maj 41.74`) | 19.56 (`maj 18.64`, `bankOr=54.18`) | 29.61 (`maj 33.73`) |
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | **55.98** (`maj 56.36`, OOD, `bankOr=80.46`) | **23.49** (`maj 22.90`, OOD, `bankOr=57.29`) | **41.87** (`maj 43.31`, OOD, `bankOr=59.33`) |
 | MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | **55.36** (`maj 56.50`, ID) | **33.67** (`maj 34.91`, OOD, `bankOr=67.26`) | **44.08** (`maj 45.05`, OOD) |
