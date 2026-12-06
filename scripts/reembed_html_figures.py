@@ -29,17 +29,16 @@ for png in set(ALT_TO_PNG.values()):
 for rel in ["docs/memsp_failure_modes_story.html", "docs/why_training_memory_agents_is_hard.html"]:
     path = REPO / rel
     html = path.read_text()
-    replaced = 0
+    replaced = [0]
 
     def _sub(m):
-        nonlocal replaced
         alt = m.group(2)
         png = ALT_TO_PNG.get(alt)
         if png and png in b64_cache:
-            replaced += 1
+            replaced[0] += 1
             return f'<img src="data:image/png;base64,{b64_cache[png]}" alt="{alt}">'
         return m.group(0)
 
     new_html = re.sub(r'<img src="data:image/png;base64,([^"]+)" alt="([^"]+)">', _sub, html)
     path.write_text(new_html)
-    print(f"Updated {rel}: replaced {replaced} embedded figures")
+    print(f"Updated {rel}: replaced {replaced[0]} embedded figures")
