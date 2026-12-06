@@ -63,7 +63,7 @@ to report once it exists.
 | Llama-3.2-3B-Instruct (current, base) | 7.66 | 15.45 | 6.62 | 9.94 | 7.99 (`maj 8.18`) |
 | + MemSP (current, `best_step_10`, bge-large topk=36, F3 greedy, `valWval=97.78`, `bankOr=37.87`) | **10.62** | **16.31** | **10.44** | **13.73** | **11.49** (`maj 11.60`) |
 | Llama-3.1-8B-Instruct (current, base, `valWval=55.56`, `bankOr=58.64`) | 26.94 | 14.30 | 33.91 | 21.45 | **29.01** (`maj 30.23`) |
-| + MemSP (current, `best_step_5`, `KL=0.05, lr=1.5e-6, lam=0.02`, `valWval=85.56`, `bankOr=67.72`) | **34.73** | **22.84** | **46.38** | **29.44** | **39.51** (`maj 40.34`, **+10.50**; 20s still running) |
+| + MemSP (current, `best_step_5`, `KL=0.05, lr=1.5e-6, lam=0.02`, `valWval=85.56`, `bankOr=67.72`) | **34.73** | **22.84** | **46.38** | **29.44** | **39.51** (`maj 40.34`, **+10.50**) |
 
 Note on Gemma-3-4B-it (`sglang==0.4.6.post5` + FlashInfer reproducibility): stock SGLang `0.4.6.post5` omits `window_left` on ragged/paged FlashInfer prefill plans (`use_swa_False`), corrupting Gemma-3 outputs whenever prompt length exceeds its 1024-token sliding window (initially producing 0.10 F1). Applying `scripts/patch_sglang_swa.py` (sets `use_ragged=False` for `WrapperDispatch.SLIDING_WINDOW` and passes `window_left` to `wrapper_paged.begin_forward`, a no-op for non-SWA models) restores exact parity with HuggingFace `transformers` and lifts Gemma-3-4B-it base to 5.11 micro / 4.44 maj (`valWval=1.11`, `bankOr=3.55`).
 
@@ -106,7 +106,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | 0.18 | current (4B scratch s20, 0.40-trained eval) | 36.50 | 24.59 | 45.07 | 48.82 | 43.15 (`maj 43.69`, `bankOr=68.27`) |
 | 0.25 | current (4B scratch s20, 0.40-trained eval) | 39.77 | 25.04 | 52.97 | 54.94 | **49.44** (`maj 50.29`, `bankOr=72.48`) |
 | 0.18 | current (4B dedicated 0.18-trained, `lam=0.02` `best_s4`; `lam=0.05` `s15`: 41.43) | 32.97 | 20.60 | 44.59 | 47.49 | 41.76 (`maj 41.97`, `bankOr=69.51`) |
-| 0.25 | current (4B dedicated 0.25-trained, `lam=0.05` `best_s5`; `lam=0.02` running on hk2) | 38.63 | 25.15 | 49.62 | 45.43 | 45.42 (`maj 46.06`, `bankOr=69.43`) |
+| 0.25 | current (4B dedicated 0.25-trained, `lam=0.05` `best_s5`; `lam=0.02` `s8`: 44.27) | 38.63 | 25.15 | 49.62 | 45.43 | 45.42 (`maj 46.06`, `bankOr=69.43`) |
 | 0.40 | current (4B scratch s20) | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) |
 
 ## Table 2 — ID / OOD (Qwen3-8B & Qwen3-4B)
