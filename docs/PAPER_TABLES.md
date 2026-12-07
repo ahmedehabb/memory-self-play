@@ -119,7 +119,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | LoCoMo raw | Qwen3-4B | 49.69 (paper, ID) / **53.15** (current scratch, ID) | **55.98** (`maj 56.36`, OOD, `bankOr=80.46`) | **23.49** (`maj 22.90`, OOD, `bankOr=57.29`) | **41.87** (`maj 43.31`, OOD, `bankOr=59.33`) |
 | MSC raw | Qwen3-4B | **48.48** (`maj 49.52`, current s15, OOD) | **55.36** (`maj 56.50`, ID) | **33.67** (`maj 34.91`, OOD, `bankOr=67.26`) | **44.08** (`maj 45.05`, OOD) |
 | LoCoMo + MSC | Qwen3-4B | **47.92** (`maj 48.21`, current `best_step_5`; `s15` 47.25 / `maj 47.82`) | **55.96** (`maj 56.66`, ID) | **20.95** (`maj 21.73`, OOD, `bankOr=57.58`) | **41.14** (`maj 41.01`, OOD) |
-| LongMemEval raw | Qwen3-4B | **49.43** (`maj 50.04`, current s15, OOD) | running (`625475` cn24) | running (`625475` cn24, ID) | running (`625475` cn24) |
+| LongMemEval raw | Qwen3-4B | **49.43** (`maj 50.04`, current s15, OOD) | **52.40** (`maj 53.37`, OOD, `bankOr=77.98`) | running (`625475` cn24, ID) | **38.70** (`maj 40.19`, OOD, `bankOr=58.13`) |
 | Mixed (LoCoMo + LME) | Qwen3-4B | **48.14** (`maj 48.04`, current s20 `lam=0.02`, ID) | queued (`625475` cn24) | queued (`625475` cn24, ID) | queued (`625475` cn24) |
 
 ## Table 3 — Ablations (Qwen3-4B, LoCoMo 973-Q locked test)
