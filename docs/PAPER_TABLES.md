@@ -22,6 +22,7 @@ Last updated: 2026-12-07 10:25 UTC.
 | + MemSP (chained recipe r15, step 30) | current | 42.25 | 21.56 | 59.71 | 54.06 | **53.29** | pin `r15_global_step_30` |
 | + MemSP (v17-T1 s15, bge-large topk=36, F3 greedy) | current | **43.90** | **29.26** | **60.40** | **60.53** | **55.74** (`maj 56.53`) | `ar_nov24_T1_573783_real_memory_fixes/ckpt/global_step_15` |
 | + MemSP (from scratch v17-T6, bge-large topk=36, s20) | current | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) | `confirm_20261128_567367_q4b_final_v17_T6_bgelarge_topk36_scratch/ckpt/best_step_20` |
+| + MemSP (from scratch v17-T6, seed 2, `best_step_15`, `valWval=98.33`, `bankOr=73.33`) | current | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
 | + MemSP (same checkpoint, repeat eval) | current | 38.95 | 18.89 | 60.12 | 52.32 | 52.43 | pin `r15_global_step_30` |
 | + MemSP (from scratch, cost on every token, step 30) | current | 35.98 | 26.61 | 51.50 | 54.86 | 48.03 | pin `scratch_global_step_30` |
 | + MemSP (from scratch, step 25, same run) | current | 38.50 | 27.97 | 56.05 | 51.59 | 50.43 | pin `scratch_global_step_25` |
@@ -136,7 +137,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, s15) | 41.36 | 18.92 | 54.47 | 53.68 | **49.96** (`maj 49.85`, **-3.19**) | `valWval=99.44`, `bankOr=72.43` |
 | `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, s15) | 42.21 | 19.05 | 53.66 | 52.99 | **49.52** (`maj 49.62`, **-3.63**) | `valWval=97.78`, `bankOr=69.57` |
 | `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, s15) | 41.12 | 21.80 | 50.92 | 55.25 | **48.41** (`maj 49.83`, **-4.74**) | `valWval=96.11`, `bankOr=71.86` |
-| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 10s) | – | – | – | – | – | running on hk2 (`143824` GB200, handed off from cn24) |
+| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, `best_step_5`; full 15s running on hk2 `143801`) | 35.63 | 21.02 | 42.99 | 40.11 | **39.84** (`maj 40.00`, **-13.31**) | `valWval=80.00`, `bankOr=67.77` |
 | `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, `best_step_10`; `s5`: 43.40) | 38.51 | 21.68 | 47.91 | 47.00 | **44.56** (`maj 45.90`, **-8.59**) | `valWval=98.89`, `bankOr=65.68` |
 | `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, `best_step_10`) | 34.62 | 21.31 | 47.14 | 46.73 | **43.37** (`maj 44.39`, **-9.78**) | `valWval=98.89`, `bankOr=76.37` (writer bank strong, frozen solver bottlenecked) |
 | `w/o size cost` (`WRITER_SIZE_COST_LAMBDA=0.0`, hard cap only, `best_step_15`) | 42.89 | 27.08 | 54.59 | 57.11 | **51.46** (`maj 52.03`, **-1.69**) | `valWval=97.78`, `bankOr=73.16` |
