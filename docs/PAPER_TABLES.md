@@ -139,7 +139,7 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | HANDOFF TO hk2 (stopped on vast cn24 H100 at s2, ~2.2h/step; queued on hk2 `143824` after `w/o Solver RL` or next free node) |
 | `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, `best_step_10`; `s5`: 43.40) | 38.51 | 21.68 | 47.91 | 47.00 | **44.56** (`maj 45.90`, **-8.59**) | `valWval=98.89`, `bankOr=65.68` |
 | `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
-| `w/o size cost` (`WRITER_SIZE_COST_LAMBDA=0.0`, hard cap only, 15s) | – | – | – | – | – | running on hk2 (`141444` H200) |
+| `w/o size cost` (`WRITER_SIZE_COST_LAMBDA=0.0`, hard cap only, `best_step_15`) | 42.89 | 27.08 | 54.59 | 57.11 | **51.46** (`maj 52.03`, **-1.69**) | `valWval=97.78`, `bankOr=73.16` |
 | Stabilization (`Llama-3.2-3B`: `KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: 8.78 (`valWval=0.00`, `bankOr=0.00`) |
 
 ## Other 4B locked-test results (not table rows)
