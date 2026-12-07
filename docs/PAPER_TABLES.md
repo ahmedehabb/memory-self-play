@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
   budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 
-Last updated: 2026-12-06 06:37 UTC.
+Last updated: 2026-12-07 10:25 UTC.
 
 ## Table 1
 
@@ -90,6 +90,10 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | + MemSP (`v1.0.11`, `Qwen3-8B s25`, 743 ADD / 57 UPD / 6 DEL) | 23.65 | **19.74** | **27.61** | **7.84** | **22.42** (`+4.24`) |
 | A-Mem (`WujiangXu/A-mem`, `Qwen3-8B` base, 180 notes / 173 evolutions) | 28.23 | 19.73 | 43.06 | 35.33 | 37.53 |
 | + MemSP (`WujiangXu/A-mem`, `Qwen3-8B s25`, 180 notes / 179 evolutions) | **30.88** | **23.78** | **46.08** | **38.79** | **40.63** (`+3.10`) |
+| Mem0 (`v1.0.11`, `Qwen3-4B` base, 724 ADD / 69 UPD / 2 DEL) | 21.93 | 10.26 | 26.54 | 7.93 | 20.99 |
+| + MemSP (`v1.0.11`, `Qwen3-4B scratch s20`, 697 ADD / 52 UPD / 1 DEL) | **24.32** | **13.90** | 26.10 | 7.15 | **21.21** (`+0.22`) |
+| A-Mem (`WujiangXu/A-mem`, `Qwen3-4B` base, 180 notes / 167 evolutions) | 39.27 | 12.25 | 52.38 | 37.54 | 44.73 |
+| + MemSP (`WujiangXu/A-mem`, `Qwen3-4B scratch s20`, 180 notes / 177 evolutions) | 22.62 | **12.96** | 38.56 | 30.40 | 32.62 (`-12.11`; 4B specializes more tightly than 8B) |
 
 ### Performance across memory budgets (Qwen3-8B + MemSP)
 
