@@ -136,9 +136,9 @@ reference, writer KL 1.3-1.4, and its judge verdicts became unparsable). A resum
 | `w/o size-cost no-refund` (`WRITER_SIZE_COST_NO_REFUND=false`, s15) | 41.36 | 18.92 | 54.47 | 53.68 | **49.96** (`maj 49.85`, **-3.19**) | `valWval=99.44`, `bankOr=72.43` |
 | `w/o writer memory citations` (`WRITER_MEMORY_CITATIONS=false`, s15) | 42.21 | 19.05 | 53.66 | 52.99 | **49.52** (`maj 49.62`, **-3.63**) | `valWval=97.78`, `bankOr=69.57` |
 | `w/o between-branch proposer reward` (`QPROP_REWARD=intermediate_difficulty`, s15) | 41.12 | 21.80 | 50.92 | 55.25 | **48.41** (`maj 49.83`, **-4.74**) | `valWval=96.11`, `bankOr=71.86` |
-| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 15s) | – | – | – | – | – | HANDOFF TO hk2 (stopped on vast cn24 H100 at s2, ~2.2h/step; queued on hk2 `143824` after `w/o Solver RL` or next free node) |
+| `w/o Writer RL` (`memsp.writer_train_updates=false`, solver+proposer only, 10s) | – | – | – | – | – | running on hk2 (`143824` GB200, handed off from cn24) |
 | `w/o Proposer RL` (`memsp.m7.train_updates=false`, writer+solver only, `best_step_10`; `s5`: 43.40) | 38.51 | 21.68 | 47.91 | 47.00 | **44.56** (`maj 45.90`, **-8.59**) | `valWval=98.89`, `bankOr=65.68` |
-| `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, 15s) | – | – | – | – | – | running on hk2 (`143824` GB200) |
+| `w/o Solver RL` (`memsp.solver_train_updates=false`, writer+proposer only, `best_step_10`) | 34.62 | 21.31 | 47.14 | 46.73 | **43.37** (`maj 44.39`, **-9.78**) | `valWval=98.89`, `bankOr=76.37` (writer bank strong, frozen solver bottlenecked) |
 | `w/o size cost` (`WRITER_SIZE_COST_LAMBDA=0.0`, hard cap only, `best_step_15`) | 42.89 | 27.08 | 54.59 | 57.11 | **51.46** (`maj 52.03`, **-1.69**) | `valWval=97.78`, `bankOr=73.16` |
 | Stabilization (`Llama-3.2-3B`: `KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: 8.78 (`valWval=0.00`, `bankOr=0.00`) |
 
