@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), top-64 retrieval,
   budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 
-Last updated: 2026-12-08 12:10 UTC.
+Last updated: 2026-12-08 13:42 UTC.
 
 ## Table 1
 
@@ -24,6 +24,7 @@ Last updated: 2026-12-08 12:10 UTC.
 | + MemSP (from scratch v17-T6, bge-large topk=36, s20) | current | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) | `confirm_20261128_567367_q4b_final_v17_T6_bgelarge_topk36_scratch/ckpt/best_step_20` |
 | + MemSP (from scratch v17-T6, seed 2, `best_step_15`, `valWval=98.33`, `bankOr=73.33`) | current | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
 | + MemSP (from scratch v17-T6, seed 2 cont. `s15→s25`, `KL=0.02, lr=2e-6`, `valWval=99.44`, `bankOr=73.99`) | current | 43.59 | 20.45 | 55.28 | 51.23 | **50.39** (`maj 50.53`) | `train_v17_t6_qwen3_4b_locomo_seed2_s15_to_25/ckpt/best_step_10` |
+| + MemSP (from scratch v17-T6, seed 3, `best_step_15`, `valWval=98.33`, `bankOr=74.83`) | current | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`; repeat `49.27`, `s20`: `49.40`) | `train_v17_t6_qwen3_4b_locomo_seed3_20s/ckpt/best_step_15` |
 | + MemSP (from scratch v17-T6, seed 3, `best_step_15`, `valWval=98.33`, `bankOr=74.83`; `s20`: 49.40) | current | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`; **3-seed: `50.98 ± 1.94`**) | `train_v17_t6_qwen3_4b_locomo_seed3_20s/ckpt/best_step_15` |
 | + MemSP (same checkpoint, repeat eval) | current | 38.95 | 18.89 | 60.12 | 52.32 | 52.43 | pin `r15_global_step_30` |
 | + MemSP (from scratch, cost on every token, step 30) | current | 35.98 | 26.61 | 51.50 | 54.86 | 48.03 | pin `scratch_global_step_30` |
