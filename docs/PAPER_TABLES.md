@@ -28,7 +28,7 @@ Last updated: 2026-12-08 20:55 UTC.
 | + MemSP | paper | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 | |
 | + MemSP (`v17-T6`, s20) | current | 45.35 | 27.77 | 57.73 | 60.85 | 54.47 (`maj 55.43`) | `confirm_20261129_567369_q8b_v17_T6_bgelarge_r18_to_20/ckpt/global_step_20` |
 | **+ MemSP (`v17-T6`, s25 — peak)** | **current** | **46.51** | **27.67** | **57.51** | **61.85** | **54.75** (`maj 55.15`) | `paper_20261201_608691_h200_q8b_v17_T6_s20_to_25_lr1e6/ckpt/global_step_25` |
-| + MemSP (`v17-T6`, s35, `lr=1e-6`) | current | 45.31 | 31.50 | 56.84 | 61.76 | 54.36 (`maj 55.52`) | `paper_20261204_626182_h200_q8b_v17_T6_s31_to_35_truelr1e6/ckpt/global_step_35` |
+| + MemSP (`v17-T6`, s35, `lr=1e-6`) | current | 45.31 | 31.50 | 56.84 | 61.76 | 54.36 (`maj 55.52`, `valWval=99.44`, `bankOr=75.73`) | `paper_20261204_626182_h200_q8b_v17_T6_s31_to_35_truelr1e6/ckpt/global_step_35` |
 
 ### Training on different raw conversation sources (Qwen3-4B & Qwen3-8B + MemSP)
 
@@ -156,11 +156,20 @@ Separates **end-to-end RL training-seed variance** (independent from-scratch run
 
 ---
 
-## Archive — Legacy & Other 4B locked-test results (not main table rows)
+## Archive — Supplementary, Intermediate & Legacy Locked-Test Rows (Zero-Loss Log)
 
-| Checkpoint | Multi-hop | Open domain | Single hop | Temporal | Overall | Notes / Store tokens |
+All intermediate checkpoints, repeat evals, and legacy rows moved out of the main tables so Tables 1–4 stay clean without losing any recorded numbers:
+
+| Checkpoint / Variant | Multi-hop | Open domain | Single hop | Temporal | Overall | Notes / Diagnostics |
 |---|---:|---:|---:|---:|---:|---|
-| chained recipe r15, step 30 (repeat: 52.43) | 42.25 | 21.56 | 59.71 | 54.06 | 53.29 | pin `r15_global_step_30` (resumed chain r10b → r12 → r15) |
+| Qwen3-4B `v17-T6` seed 2 (`best_step_15`, pre-continuation) | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `valWval=98.33`, `bankOr=73.33`, `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
+| Qwen3-4B `v17-T6` seed 3 (`s20`, final step) | 39.18 | 21.05 | 53.46 | 55.01 | **49.40** (`maj 49.40`) | `valWval=97.78`, `bankOr=74.17` (`best_step_15` repeat: `49.27`, MH `41.45`, OD `16.71`, SH `53.43`, Temp `53.71`) |
+| Qwen3-4B LoCoMo + MSC (`s15`, final step) | 38.12 | 21.71 | 53.05 | 46.33 | 47.25 (`maj 47.82`) | `valWval=92.78`, `bankOr=72.84` |
+| Llama-3.2-3B Stabilization (`KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: `8.78` (`valWval=0.00`, `bankOr=0.00`) |
+| chained recipe r15, step 30 | 42.25 | 21.56 | 59.71 | 54.06 | 53.29 | pin `r15_global_step_30` (resumed chain r10b → r12 → r15) |
+| chained recipe r15, step 30 (repeat eval) | 38.95 | 18.89 | 60.12 | 52.32 | 52.43 | pin `r15_global_step_30` |
+| from scratch, cost on every token, step 25 | 38.50 | 27.97 | 56.05 | 51.59 | 50.43 | pin `scratch_global_step_25` (also in Table 3 `w/o free-fill`) |
+| from scratch, cost on every token, step 30 | 35.98 | 26.61 | 51.50 | 54.86 | 48.03 | pin `scratch_global_step_30` (also in Table 3 `w/o free-fill`) |
 | from scratch, seed 2, step 20 (legacy cost) | 39.49 | 22.51 | 52.65 | 54.74 | 49.03 | pin `seed2_global_step_20` |
 | from scratch, budget 0.25, step 20 (legacy) | 41.07 | 20.25 | 52.45 | 54.02 | 48.92 | pin `b025_global_step_20` |
 | r12 step 25 (v14 settings) | 40.44 | 21.62 | 58.34 | 53.56 | 52.10 | 43,984 tokens (6 conversations) |
@@ -168,3 +177,7 @@ Separates **end-to-end RL training-seed variance** (independent from-scratch run
 | r15b step 35 | 41.99 | 18.48 | 55.46 | 56.32 | 51.14 | 30,856 tokens |
 | r15b step 40 | 39.86 | 18.80 | 55.02 | 55.64 | 50.40 | 24,635 tokens |
 | r17 step 40 (budget 0.55) | 39.03 | 19.84 | 53.25 | 56.09 | 49.41 | 28,994 tokens |
+
+> **Additional historical notes preserved:**
+> - **8B dedicated low-budget runs (`0.25` / `0.18` adapted from `s25`, 10s):** previously noted as `HANDOFF TO hk2` (OOMs on 80GB H100; needs H200/GB200).
+> - **SmolLM3-3B early v16 step-5 note:** `train_20261122_567367_smollm3_v16_b040_cost010_free060_scratch_try2/ckpt/global_step_5` lifted writer validity from 20% → 52% and store from 7.8k → 35.7k tokens before later full 20-step `v17-T6` reached `25.46` (`maj 26.65`).
