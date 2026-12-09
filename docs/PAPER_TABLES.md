@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), `bge-large-en-v1.5`, top-36 retrieval, budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 - **Canonical Qwen3-4B + MemSP row used across Tables 1–3:** `v17-T6` from-scratch `best_step_20` = **53.15** (`maj 53.37`; 3-eval-seed mean **53.52 ± 0.75**). See the dedicated **Seed & Stability Analysis** tables below for full training-seed vs. inference-seed variance.
 
-Last updated: 2026-12-08 20:55 UTC.
+Last updated: 2026-12-09 01:58 UTC.
 
 ---
 
@@ -153,6 +153,10 @@ Separates **end-to-end RL training-seed variance** (independent from-scratch run
 | `Seed 2 s15→s25 best_step_10` | `evalseed102` | 41.20 | 21.14 | 55.29 | 50.63 | 49.89 (`maj 50.20`) | `99.44%` / `73.44%` |
 | `Seed 2 s15→s25 best_step_10` | `evalseed103` | 39.43 | 24.05 | 57.52 | 53.48 | 51.59 (`maj 51.74`) | `100.00%` / `74.39%` |
 | **Seed 2 `s25` — 4-Eval Mean ± Std** | — | **41.95 ± 2.02** | **21.13 ± 2.16** | **56.13 ± 1.07** | **51.88 ± 1.24** | **`50.75 ± 0.76`** (`maj 51.15 ± 0.92`) | **< 0.8 pt inference std** |
+| **Best 8B (`Qwen3-8B s25`)** | Original (`seed1`) | 46.51 | 27.67 | 57.51 | 61.85 | **54.75** (`maj 55.15`) | `98.33%` / `75.30%` |
+| **Best 8B (`Qwen3-8B s25`)** | `evalseed102` | 44.53 | 24.08 | 56.71 | 57.39 | **52.83** (`maj 54.24`) | `92.22%` / `73.55%` |
+| **Best 8B (`Qwen3-8B s25`)** | `evalseed103` | 42.84 | 29.64 | 58.10 | 60.27 | **54.22** (`maj 55.68`) | `94.44%` / `75.21%` |
+| **Best 8B — 3-Eval Mean ± Std** | — | **44.63 ± 1.84** | **27.13 ± 2.82** | **57.44 ± 0.70** | **59.84 ± 2.26** | **`53.93 ± 0.99`** (`maj 55.02 ± 0.73`) | **< 1.0 pt inference std** |
 
 ---
 
