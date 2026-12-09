@@ -22,6 +22,7 @@ Last updated: 2026-12-09 21:08 UTC.
 | Qwen3-4B | current | 25.86 | 15.87 | 31.38 | 33.64 | 29.98 | base (`base4b_b040`) |
 | + MemSP | paper | 41.34 | 27.60 | 53.19 | 53.45 | 49.69 | |
 | **+ MemSP (`v17-T6` scratch, s20)** | **current** | **40.07** | **26.88** | **58.68** | **56.59** | **53.15** (`maj 53.37`) | `confirm_20261128_567367_q4b_final_v17_T6_bgelarge_topk36_scratch/ckpt/best_step_20` |
+| + MemSP (`v17-T6` scratch + control polish `s20→s35`, `KL=0.02, lr=1e-6`) | current | **43.14** | 24.96 | 57.80 | **59.30** | **53.64** (`maj 54.22`, `valWval=99.44`, `bankOr=75.05`) | `train_v17_t6_qwen3_4b_locomo_seed1_s20_to_35_hc/ckpt/best_step_15` |
 | + MemSP (`v17-T1` continued, s15) | current | 43.90 | 29.26 | 60.40 | 60.53 | **55.74** (`maj 56.53`) | `ar_nov24_T1_573783_real_memory_fixes/ckpt/global_step_15` |
 | Qwen3-8B | paper | 34.52 | 17.54 | 43.64 | 45.89 | 41.00 | |
 | Qwen3-8B | current | 36.81 | 22.44 | 44.95 | 44.40 | 42.11 | base (`base8b_b040`) |
@@ -168,6 +169,7 @@ All intermediate checkpoints, repeat evals, and legacy rows moved out of the mai
 
 | Checkpoint / Variant | Multi-hop | Open domain | Single hop | Temporal | Overall | Notes / Diagnostics |
 |---|---:|---:|---:|---:|---:|---|
+| Qwen3-4B `v17-T6` Seed 1 polish Arm 1 Control (`s20→s35`, `λ=0.05, free=0.75`, balanced quota, `KL=0.02, lr=1e-6`, `best_step_15`) | 43.14 | 24.96 | 57.80 | 59.30 | **53.64** (`maj 54.22`) | `valWval=99.44`, `bankOr=75.05` (beats Arm 2 by `+1.09` F1; new `v17-T6` 4B peak!) |
 | Qwen3-4B `v17-T6` Seed 1 polish Arm 2 (`s20→s28`, `λ=0.02, free=0.80, MH=0.45, KL=0.02, lr=1e-6`, `best_step_8`) | 40.09 | 24.00 | 58.31 | 55.46 | **52.55** (`maj 52.98`) | `valWval=99.44`, `bankOr=75.09` (dev peaked at `53.81`; locked test confirms `s20` plateau) |
 | Qwen3-4B `v17-T6` seed 2 (`best_step_15`, pre-continuation) | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `valWval=98.33`, `bankOr=73.33`, `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
 | Qwen3-4B `v17-T6` seed 3 (`best_step_15`, pre-continuation) | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`) | `valWval=98.33`, `bankOr=74.83`, `train_v17_t6_qwen3_4b_locomo_seed3_20s/ckpt/best_step_15` |
