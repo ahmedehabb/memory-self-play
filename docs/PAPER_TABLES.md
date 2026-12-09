@@ -137,8 +137,8 @@ Separates **end-to-end RL training-seed variance** (independent from-scratch run
 |---|---|---:|---:|---:|---:|---:|---|
 | Seed 1 (canonical) | `best_step_20` | 40.07 | 26.88 | 58.68 | 56.59 | **53.15** (`maj 53.37`) | — |
 | Seed 2 | `s15→s25` `best_step_10` (`s15`: `49.69`) | 43.59 | 20.45 | 55.28 | 51.23 | **50.39** (`maj 50.53`) | `99.44%` / `73.99%` |
-| Seed 3 | `best_step_15` (`s20`: `49.40`, rep2: `49.27`) | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`) | `98.33%` / `74.83%` |
-| **3-Seed Mean ± Std** | — | **41.38 ± 1.92** | **23.78 ± 3.22** | **55.92 ± 2.50** | **53.31 ± 2.88** | **`50.98 ± 1.94`** (`maj 51.17 ± 1.96`) | **+21.00** vs. Base `29.98` |
+| Seed 3 | `s15→s25` `best_step_10` (`s15`: `49.40`, `s20`: `49.40`) | 40.64 | 23.67 | 56.26 | 54.64 | **51.31** (`maj 51.39`) | `97.78%` / `76.10%` |
+| **3-Seed Mean ± Std** | — | **41.43 ± 1.89** | **23.67 ± 3.22** | **56.74 ± 1.75** | **54.15 ± 2.71** | **`51.62 ± 1.41`** (`maj 51.76 ± 1.46`) | **+21.64** vs. Base `29.98` |
 
 ### 4b. Inference / Eval-Only Seed Stability (Fixed Checkpoint, Zero Training)
 
@@ -167,6 +167,7 @@ All intermediate checkpoints, repeat evals, and legacy rows moved out of the mai
 | Checkpoint / Variant | Multi-hop | Open domain | Single hop | Temporal | Overall | Notes / Diagnostics |
 |---|---:|---:|---:|---:|---:|---|
 | Qwen3-4B `v17-T6` seed 2 (`best_step_15`, pre-continuation) | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `valWval=98.33`, `bankOr=73.33`, `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
+| Qwen3-4B `v17-T6` seed 3 (`best_step_15`, pre-continuation) | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`) | `valWval=98.33`, `bankOr=74.83`, `train_v17_t6_qwen3_4b_locomo_seed3_20s/ckpt/best_step_15` |
 | Qwen3-4B `v17-T6` seed 3 (`s20`, final step) | 39.18 | 21.05 | 53.46 | 55.01 | **49.40** (`maj 49.40`) | `valWval=97.78`, `bankOr=74.17` (`best_step_15` repeat: `49.27`, MH `41.45`, OD `16.71`, SH `53.43`, Temp `53.71`) |
 | Qwen3-4B LoCoMo + MSC (`s15`, final step) | 38.12 | 21.71 | 53.05 | 46.33 | 47.25 (`maj 47.82`) | `valWval=92.78`, `bankOr=72.84` |
 | Llama-3.2-3B Stabilization (`KL=0.05, lr=1.5e-6, writer×0.5`, s20) | 9.53 | 17.31 | 8.05 | 13.31 | 9.92 (`valWval=92.22`) | vs. unstabilized s20 collapse: `8.78` (`valWval=0.00`, `bankOr=0.00`) |
