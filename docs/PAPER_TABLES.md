@@ -166,6 +166,7 @@ All intermediate checkpoints, repeat evals, and legacy rows moved out of the mai
 
 | Checkpoint / Variant | Multi-hop | Open domain | Single hop | Temporal | Overall | Notes / Diagnostics |
 |---|---:|---:|---:|---:|---:|---|
+| Qwen3-4B `v17-T6` Seed 1 polish Arm 2 (`s20→s28`, `λ=0.02, free=0.80, MH=0.45, KL=0.02, lr=1e-6`, `best_step_8`) | 40.09 | 24.00 | 58.31 | 55.46 | **52.55** (`maj 52.98`) | `valWval=99.44`, `bankOr=75.09` (dev peaked at `53.81`; locked test confirms `s20` plateau) |
 | Qwen3-4B `v17-T6` seed 2 (`best_step_15`, pre-continuation) | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `valWval=98.33`, `bankOr=73.33`, `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
 | Qwen3-4B `v17-T6` seed 3 (`best_step_15`, pre-continuation) | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`) | `valWval=98.33`, `bankOr=74.83`, `train_v17_t6_qwen3_4b_locomo_seed3_20s/ckpt/best_step_15` |
 | Qwen3-4B `v17-T6` seed 3 (`s20`, final step) | 39.18 | 21.05 | 53.46 | 55.01 | **49.40** (`maj 49.40`) | `valWval=97.78`, `bankOr=74.17` (`best_step_15` repeat: `49.27`, MH `41.45`, OD `16.71`, SH `53.43`, Temp `53.71`) |
