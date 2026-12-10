@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), `bge-large-en-v1.5`, top-36 retrieval, budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 - **Canonical Qwen3-4B + MemSP row used across Tables 1–3:** `v17-T6` from-scratch `best_step_20` = **53.15** (`maj 53.37`; 3-eval-seed mean **53.52 ± 0.75**). See the dedicated **Seed & Stability Analysis** tables below for full training-seed vs. inference-seed variance.
 
-Last updated: 2026-12-09 21:08 UTC.
+Last updated: 2026-12-10 03:10 UTC.
 
 ---
 
@@ -169,7 +169,8 @@ All intermediate checkpoints, repeat evals, and legacy rows moved out of the mai
 
 | Checkpoint / Variant | Multi-hop | Open domain | Single hop | Temporal | Overall | Notes / Diagnostics |
 |---|---:|---:|---:|---:|---:|---|
-| Qwen3-4B `v17-T6` Seed 1 polish Arm 1 Control (`s20→s35`, `λ=0.05, free=0.75`, balanced quota, `KL=0.02, lr=1e-6`, `best_step_15`) | 43.14 | 24.96 | 57.80 | 59.30 | **53.64** (`maj 54.22`) | `valWval=99.44`, `bankOr=75.05` (beats Arm 2 by `+1.09` F1; new `v17-T6` 4B peak!) |
+| **Qwen3-4B `v18` Seed 1 polish Arm 3 (`s20→s30`, `λ=0.02, free=0.85`, balanced quota, `writer×0.5, proposer×0.25, KL=0.02, lr=1e-6`, `global_step_30`; `s25`: 52.11)** | 41.86 | 27.45 | 58.35 | 58.97 | **53.80** (`maj 54.70`) | `valWval=100.00`, `bankOr=75.80` (beats Arm 1 `53.64` & Arm 2 `52.55` — **NEW `v17-T6/v18` 4B peak & all-time 4B `bankOr`!**) |
+| Qwen3-4B `v17-T6` Seed 1 polish Arm 1 Control (`s20→s35`, `λ=0.05, free=0.75`, balanced quota, `KL=0.02, lr=1e-6`, `best_step_15`) | 43.14 | 24.96 | 57.80 | 59.30 | **53.64** (`maj 54.22`) | `valWval=99.44`, `bankOr=75.05` (beats Arm 2 by `+1.09` F1) |
 | Qwen3-4B `v17-T6` Seed 1 polish Arm 2 (`s20→s28`, `λ=0.02, free=0.80, MH=0.45, KL=0.02, lr=1e-6`, `best_step_8`) | 40.09 | 24.00 | 58.31 | 55.46 | **52.55** (`maj 52.98`) | `valWval=99.44`, `bankOr=75.09` (dev peaked at `53.81`; locked test confirms `s20` plateau) |
 | Qwen3-4B `v17-T6` seed 2 (`best_step_15`, pre-continuation) | 39.17 | 24.82 | 54.68 | 52.01 | **49.69** (`maj 50.24`) | `valWval=98.33`, `bankOr=73.33`, `train_v17_t6_qwen3_4b_locomo_seed2_20s/ckpt/best_step_15` |
 | Qwen3-4B `v17-T6` seed 3 (`best_step_15`, pre-continuation) | 40.48 | 24.01 | 53.80 | 52.10 | **49.40** (`maj 49.60`) | `valWval=98.33`, `bankOr=74.83`, `train_v17_t6_qwen3_4b_locomo_seed3_20s/ckpt/best_step_15` |
