@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), `bge-large-en-v1.5`, top-36 retrieval, budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 - **Canonical Qwen3-4B + MemSP row used across Tables 1–3:** `v17-T6` from-scratch `best_step_20` = **53.15** (`maj 53.37`; 3-eval-seed mean **53.52 ± 0.75**). See the dedicated **Seed & Stability Analysis** tables below for full training-seed vs. inference-seed variance.
 
-Last updated: 2026-12-10 03:10 UTC.
+Last updated: 2026-12-10 06:12 UTC.
 
 ---
 
@@ -151,6 +151,10 @@ Separates **end-to-end RL training-seed variance** (independent from-scratch run
 | **Best 4B (`Seed 1 best_step_20`)** | `evalseed102` | 41.57 | 29.28 | 60.39 | 55.93 | **54.38** (`maj 55.50`) | `99.44%` / `75.00%` |
 | **Best 4B (`Seed 1 best_step_20`)** | `evalseed103` | 43.66 | 28.14 | 57.32 | 56.29 | **53.03** (`maj 53.82`) | `99.44%` / `74.70%` |
 | **Best 4B — 3-Eval Mean ± Std** | — | **41.77 ± 1.80** | **28.10 ± 1.20** | **58.80 ± 1.54** | **56.27 ± 0.33** | **`53.52 ± 0.75`** (`maj 54.23 ± 1.12`) | **< 0.8 pt inference std** |
+| **4B `v18` Arm 3 (`s20→s30` polish)** | Original (`seed1`) | 41.86 | 27.45 | 58.35 | 58.97 | **53.80** (`maj 54.70`) | `100.00%` / `75.80%` |
+| **4B `v18` Arm 3 (`s20→s30` polish)** | `evalseed102` | 40.22 | 27.77 | 58.34 | 56.63 | **53.05** (`maj 53.65`) | `100.00%` / `76.14%` |
+| **4B `v18` Arm 3 (`s20→s30` polish)** | `evalseed103` | 41.46 | 29.60 | 58.16 | 57.84 | **53.51** (`maj 54.53`) | `99.44%` / `74.58%` |
+| **4B `v18` Arm 3 — 3-Eval Mean ± Std** | — | **41.18 ± 0.86** | **28.27 ± 1.16** | **58.28 ± 0.11** | **57.81 ± 1.17** | **`53.45 ± 0.38`** (`maj 54.29 ± 0.56`) | **< 0.4 pt inference std!** |
 | `Seed 2 s15→s25 best_step_10` | `rep1` | 43.59 | 20.45 | 55.28 | 51.23 | 50.39 (`maj 50.53`) | `99.44%` / `73.99%` |
 | `Seed 2 s15→s25 best_step_10` | `rep2` | 43.58 | 18.90 | 56.43 | 52.17 | 51.14 (`maj 52.11`) | `99.44%` / `74.63%` |
 | `Seed 2 s15→s25 best_step_10` | `evalseed102` | 41.20 | 21.14 | 55.29 | 50.63 | 49.89 (`maj 50.20`) | `99.44%` / `73.44%` |
