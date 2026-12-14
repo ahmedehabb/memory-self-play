@@ -10,6 +10,15 @@
 **/*.parquet
 **/*.json
 **/*.jsonl
+
+# Exact LoCoMo-derived artifacts used by the paper runs. Keep the broad data
+# ignores above; only this reproducibility package is tracked.
+!data/raw/locomo_historical25_unlabeled.json
+!data/streams/locomo_sessions_with_hist25.parquet
+!data/streams/locomo_train_conv30_43_hist25.parquet
+!data/streams/locomo_train_conv30_43_hist25_kge7.parquet
+!data/streams/stage4_small_writer_val.parquet
+!data/streams/stage4_small_writer_test.parquet
 *.*~
 *temp/
 *tmp/

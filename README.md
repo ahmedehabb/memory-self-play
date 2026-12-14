@@ -45,9 +45,31 @@ bash scripts/setup_ssp_env.sh
 
 For a training run, set the actor checkpoint, training and validation Parquet paths, session corpus, and memory-service URL through `ACTOR_PATH`, `TRAIN_FILE`, `VAL_FILE`, `SESSIONS_PARQUET`, and `MEMORY_SERVER_URL`. The launcher sources the multi-session recipe and runs on a GPU compute node. [Training launcher](examples/memsp/train_s4_scratch.sh) · [Cluster launch guidance](AGENTS.md)
 
+## Paper data
+
+The exact LoCoMo-derived artifacts used by the paper runs are tracked in the
+repository. See [data/README.md](data/README.md) for hashes, split IDs, counts,
+and provenance.
+
+| Role | Repository path |
+| --- | --- |
+| Historical 25-conversation training source | `data/raw/locomo_historical25_unlabeled.json` |
+| Session bank read by the trainer | `data/streams/locomo_sessions_with_hist25.parquet` |
+| Full training endpoint set | `data/streams/locomo_train_conv30_43_hist25.parquet` |
+| Paper training endpoint set (`k >= 7`) | `data/streams/locomo_train_conv30_43_hist25_kge7.parquet` |
+| Validation split (`conv-26`, `conv-49`) | `data/streams/stage4_small_writer_val.parquet` |
+| Locked test split (`conv-41`, `conv-42`, `conv-44`, `conv-47`, `conv-48`, `conv-50`) | `data/streams/stage4_small_writer_test.parquet` |
+
+The canonical recipe uses the `kge7` training file, not the full 493-row
+intermediate. Validation and test annotations are loaded from LoCoMo at runtime;
+the tracked Parquets define the exact conversation windows and split membership.
+
 ## License
 
 [Apache License 2.0](LICENSE)
+
+The LoCoMo-derived data package has separate terms; see
+[data/README.md](data/README.md#license-and-attribution).
 
 ## Citation
 
