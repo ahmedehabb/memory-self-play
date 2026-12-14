@@ -27,6 +27,7 @@ All scripts wrap `scripts/launch_real_training.sh` (or `eval_frameworks/eval_{me
 - `train_qwen3_8b_dedicated_budgets_025_018_h200.sh` — Dedicated `Qwen3-8B` `0.25` & `0.18` adaptation on 4× H200.
 - `eval_lockedtest_qwen3_8b_b025_and_v18_polish.sh` — 973-Q locked tests for `8B 0.25 s35` (`53.01`) & `4B v18 polish` (`53.80`).
 - `eval_lockedtest_qwen3_8b_b018_s35.sh` — 973-Q locked test for `8B 0.18 s35` (`49.31`).
+- `eval_lockedtest_qwen3_8b_base_b018_b025.sh` — 973-Q locked tests for `Qwen3-8B` **Base** at `0.18` and `0.25` on 4× H100 (~40 min each).
 - `eval_lockedtest_qwen3_4b_s20_b018.sh` & `eval_lockedtest_qwen3_4b_s20_b025.sh` — `4B` zero-shot `0.18` (`43.15`) & `0.25` (`49.44`).
 
 ## Table 2 — ID / OOD Generalization (`MSC-QA`, `MemBench`, `LME-S`)
