@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), `bge-large-en-v1.5`, top-36 retrieval, budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 - **Canonical Qwen3-4B + MemSP row used across Tables 1–3:** `v17-T6` from-scratch `best_step_20` = **53.15** (`maj 53.37`; 3-eval-seed mean **53.52 ± 0.75**). See the dedicated **Seed & Stability Analysis** tables below for full training-seed vs. inference-seed variance.
 
-Last updated: 2026-12-10 12:27 UTC.
+Last updated: 2026-12-14 12:06 UTC.
 
 ---
 
@@ -81,6 +81,9 @@ Last updated: 2026-12-10 12:27 UTC.
 | 0.18 | paper (8B) | – | – | – | – | 50.12 |
 | 0.25 | paper (8B) | – | – | – | – | 49.18 |
 | 0.40 | paper (8B) | 39.58 | 26.06 | 56.16 | 62.02 | 52.71 |
+| 0.18 | current (8B, Base) | 38.15 | 23.36 | 42.18 | 39.99 | 39.94 (`maj 41.19`, `valWval=90.00`, `bankOr=67.32`) |
+| 0.25 | current (8B, Base) | 39.68 | 19.55 | 43.87 | 43.05 | 41.57 (`maj 43.10`, `valWval=91.67`, `bankOr=69.12`) |
+| 0.40 | current (8B, Base) | 36.81 | 22.44 | 44.95 | 44.40 | 42.11 |
 | 0.18 | current (8B, 0.40-trained eval) | 42.10 | 22.41 | 44.58 | 47.30 | 43.43 (`maj 43.96`) |
 | 0.25 | current (8B, 0.40-trained eval) | 41.56 | 24.24 | 46.59 | 55.18 | 46.18 (`maj 47.19`) |
 | **0.25** | **current (8B, dedicated 0.25-adapted from s25, s35)** | **42.91** | **28.39** | **55.96** | **60.51** | **53.01** (`maj 53.21`, `valWval=97.22`, `bankOr=73.50`) |
