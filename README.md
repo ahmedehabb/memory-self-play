@@ -67,9 +67,10 @@ bash scripts/setup_memsp_data.sh
 | Start the memory service | [start_memory_server.sh](examples/memsp/start_memory_server.sh) |
 | Run training or evaluation with the trainer | [train_s4_scratch.sh](examples/memsp/train_s4_scratch.sh) |
 | Evaluate Mem0 and A-Mem | [Framework evaluation scripts](eval_frameworks/) |
+| Score answers with LLM-as-a-Judge (Memory-R2 protocol, gpt-4o-mini) | [Judge prompt](docs/LLM_JUDGE_PROMPT.md) · [llm_judge_locomo.py](eval_frameworks/llm_judge_locomo.py) |
 | Find training and evaluation settings for the paper | [Curated launchers](scripts/launchers/README.md) |
 | Rebuild the MSC-QA and MemBench evaluation inputs from the benchmark sources | [Evaluation data builder](scripts/build_ood_eval_msc_membench.py) |
-| Read the prompt implementation | [Writer](quarl/memsp/stage2_prompts.py), [proposer](quarl/memsp/search_proposer.py), [correctness verifier](quarl/memsp/correctness_judge.py), [uniqueness verifier](quarl/memsp/uniqueness_gate.py), [consistency adjudicator](quarl/memsp/gate_adjudicator.py), [list verifiers](quarl/memsp/list_item_gate.py), [solver](quarl/trainer/ppo/memsp_ray_trainer.py), [answer grader](quarl/memsp/self_judge.py) |
+| Read the prompt implementation | [Writer](quarl/memsp/stage2_prompts.py), [proposer](quarl/memsp/search_proposer.py), [correctness verifier](quarl/memsp/correctness_judge.py), [uniqueness verifier](quarl/memsp/uniqueness_gate.py), [consistency adjudicator](quarl/memsp/gate_adjudicator.py), [list verifiers](quarl/memsp/list_item_gate.py), [solver](quarl/trainer/ppo/memsp_ray_trainer.py), [answer grader](quarl/memsp/self_judge.py), [evaluation judge](docs/LLM_JUDGE_PROMPT.md) |
 
 For a training run, set the actor checkpoint, training and validation Parquet paths, session corpus, and memory-service URL through `ACTOR_PATH`, `TRAIN_FILE`, `VAL_FILE`, `SESSIONS_PARQUET`, and `MEMORY_SERVER_URL`. The launcher sources the multi-session recipe and runs on a GPU compute node. [Training launcher](examples/memsp/train_s4_scratch.sh) · [Cluster launch guidance](AGENTS.md)
 
