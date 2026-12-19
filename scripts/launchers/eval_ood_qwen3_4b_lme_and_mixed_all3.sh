@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -39,8 +40,8 @@ export RESUME_MODE=resume_path
 export LOGGER=console
 export STAGED_SRC="$REPO"
 
-BGE_LARGE=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
-BGE_SMALL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-small-en-v1.5
+BGE_LARGE=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
+BGE_SMALL=$MEMSP_WORKSPACE/models/bge-small-en-v1.5
 
 # =========================================================================
 # PART 1: Qwen3-4B LongMemEval raw (s15) — MSC-QA (OOD), MemBench (OOD), LME-S (ID!)

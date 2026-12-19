@@ -8,7 +8,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-REPO = Path("/mnt/vast/home/ym56kacy/workspace_mem/memory/workspace_memoryselfplay/memory-self-play")
+REPO = Path(__file__).resolve().parents[1]
 FIG_DIR = REPO / "docs" / "figures"
 
 plt.rcParams.update({

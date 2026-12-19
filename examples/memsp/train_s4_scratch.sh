@@ -132,7 +132,7 @@ CHECKPOINT_HF_DTYPE=${CHECKPOINT_HF_DTYPE:-null}
 export CHECKPOINT_HF_DTYPE
 # Unbounded by upstream default (verl's max_actor_ckpt_to_keep=null) -- every
 # save_freq interval keeps a full ~92GB checkpoint (model+optimizer+extra x4
-# ranks) forever. 2026-09-02: this filled the shared /mnt/vast filesystem to
+# ranks) forever. 2026-09-02: this filled the shared filesystem to
 # 0 bytes free mid-session, silently killing/hanging multiple concurrent
 # training runs (some crashed outright, others hung indefinitely in
 # futex_wait on a write that never completed -- no traceback, just a dead

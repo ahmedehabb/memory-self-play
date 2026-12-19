@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -10,7 +11,7 @@ export QPROP_REWARD=between_branch MULTI_SESSION_QUESTION_TURN_ID_CONTRACT=true 
 export PREFIX_BUDGET_RATIO=0.40 VALIDATION_REFERENCE_BUDGET_RATIO=0.0 MAX_ACTOR_CKPT_TO_KEEP=1 MAX_CRITIC_CKPT_TO_KEEP=1 MULTI_SESSION_TEMPORAL_TIME_QUESTION_CONTRACT=true MULTI_SESSION_LIST_SINGLE_SESSION_SALVAGE=true
 export STAGE4_QUOTA="{single_hop:0.334,multi_hop:0.333,temporal:0.333}"
 
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
 export MEMORY_EMBEDDING_DEVICE=cpu
 export TOOL_TOPK=36
 export WRITER_SIZE_COST_NO_REFUND=true
@@ -28,7 +29,7 @@ export STAGED_SRC="$REPO"
 # =========================================================================
 # PART A (~1.5h): Table 4b — Qwen3-8B s25 (54.75) Eval-Only Seed Stability
 # =========================================================================
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
 export MAX_PROMPT_LENGTH=32768
 export MAX_RESPONSE_LENGTH=8192
 export WRITER_MAX_NEW_TOKENS=8192
@@ -63,7 +64,7 @@ bash "$STAGED_SRC/scripts/launch_real_training.sh" "eval_20261208_644479_q8b_s25
 # Hypothesis: Gentle cost (lam=0.02, free=0.85) + Asymmetric Role LR Damping
 # (writer x 0.5, proposer x 0.25) + lr=2.5e-6 beats v17-T6 scratch (53.15)!
 # =========================================================================
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
 export ROLLOUT_GPU_MEM_UTIL=0.35
 export WRITER_SIZE_COST_LAMBDA=0.02
 export WRITER_SIZE_COST_FREE_FILL=0.85

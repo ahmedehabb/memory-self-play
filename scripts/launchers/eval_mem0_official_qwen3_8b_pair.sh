@@ -2,10 +2,11 @@
 # Mem0 official-protocol LoCoMo eval: Qwen3-8B base and MemSP s25 in parallel (TP=2 each on one 4xH100 node).
 # Usage: bash eval_mem0_official_qwen3_8b_pair.sh <run_tag> [which=both|base|memsp] [extra eval args...]
 set -uo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
-SSP_PY=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/conda_env/ssp_upstream/bin/python
-EVAL_PY=/mnt/vast/home/ym56kacy/miniconda3/envs/eval/bin/python
-BASE_MODEL=${BASE_MODEL:-/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218}
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
+SSP_PY=$MEMSP_WORKSPACE/conda_env/ssp_upstream/bin/python
+EVAL_PY=$HOME/miniconda3/envs/eval/bin/python
+BASE_MODEL=${BASE_MODEL:-$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218}
 MEMSP_MODEL="${MEMSP_MODEL:-$REPO/outputs/paper_20261201_608691_h200_q8b_v17_T6_s20_to_25_lr1e6/ckpt/global_step_25/actor/huggingface}"
 BASE_LABEL="${BASE_LABEL:-qwen3_8b_base}"
 MEMSP_LABEL="${MEMSP_LABEL:-qwen3_8b_memsp_s25}"

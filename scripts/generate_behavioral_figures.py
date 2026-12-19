@@ -5,7 +5,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
-REPO = Path("/hfs2/data/project/hk-project-p0022560/lmu_xjh4853/workspace_memselfplay/memory-self-play")
+REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "outputs"
 FIG_DIR = REPO / "docs" / "figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)

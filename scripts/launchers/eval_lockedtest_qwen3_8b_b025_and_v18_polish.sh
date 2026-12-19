@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -25,7 +26,7 @@ export PPO_MAX_TOKEN_LEN_PER_GPU=24576
 export ROLLOUT_MAX_BATCHED_TOKENS=32768
 export SGLANG_MAX_RUNNING_REQUESTS=128
 export REF_PARAM_OFFLOAD=true
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
 export MEMORY_EMBEDDING_DEVICE=cpu
 export TOOL_TOPK=36
 
@@ -46,7 +47,7 @@ export STAGED_SRC="$REPO"
 # =========================================================================
 # 1) Qwen3-8B Dedicated Budget 0.25 (s35, val 50.07 / maj 52.31!)
 # =========================================================================
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
 export ROLLOUT_GPU_MEM_UTIL=0.40
 export PREFIX_BUDGET_RATIO=0.25
 export RESUME_FROM_PATH="$REPO/outputs/paper_20261208_635331_h200_q8b_budget025_from_s25_10s/ckpt/global_step_35"
@@ -56,7 +57,7 @@ bash "$STAGED_SRC/scripts/launch_real_training.sh" "test_20261209_644480_q8b_bud
 # =========================================================================
 # 2) Qwen3-4B v18-polish-asym-lr best_step_25 (val 53.12 / maj 54.29!)
 # =========================================================================
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
 export ROLLOUT_GPU_MEM_UTIL=0.35
 export PREFIX_BUDGET_RATIO=0.40
 ln -sfn "$REPO/outputs/hc_20261208_644480_q4b_s20_to_30_lam002_free085_asymlr_kl002/ckpt/best_step_25" \

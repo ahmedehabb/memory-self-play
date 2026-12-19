@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -25,7 +26,7 @@ export WRITER_FOLLOWUP_THINK_FIRST=true
 export SOLVER_TASK_ANSWER_CONTRACT=true
 export SOLVER_SEARCH_EFFICIENCY_PENALTY=0.0
 
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
 export MAX_PROMPT_LENGTH=32768
 export MAX_RESPONSE_LENGTH=8192
 export WRITER_MAX_NEW_TOKENS=8192
@@ -37,7 +38,7 @@ export PPO_MAX_TOKEN_LEN_PER_GPU=24576
 export ROLLOUT_MAX_BATCHED_TOKENS=32768
 export SGLANG_MAX_RUNNING_REQUESTS=128
 export REF_PARAM_OFFLOAD=true
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
 export MEMORY_EMBEDDING_DEVICE=cpu
 export TOOL_TOPK=36
 

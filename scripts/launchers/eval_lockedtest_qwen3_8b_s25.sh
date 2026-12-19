@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-cd /mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
-source /mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/outputs/analysis/starvation_fixes_20261117/common_v16.env
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+cd $MEMSP_WORKSPACE/memory-self-play
+source $MEMSP_WORKSPACE/memory-self-play/outputs/analysis/starvation_fixes_20261117/common_v16.env
 
 export QPROP_VALIDITY_REWARD=0.3 QPROP_ADV_PER_TYPE_STD=true MULTI_SESSION_QGEN_FIXES_20261117=true MULTI_SESSION_ORDER_TASK_ENV=false MULTI_SESSION_ORDER_DATED_CANDIDATES=8 SELF_JUDGE_CHOICE_RULE=true MULTI_SESSION_LIST_GATE_V_ADVISORY=true
 export MULTI_SESSION_PROPOSER_IN_EPISODE_MIN_FRACTION=0.7 MULTI_SESSION_VALID_QUESTIONS_PER_SESSION=8 MULTI_SESSION_PROPOSER_MAX_REFILL_ROUNDS=2 MULTI_SESSION_PROPOSER_REFILL_PER_SESSION=true MULTI_SESSION_PROPOSER_REFILL_MAX_SLOTS=64 MULTI_SESSION_WRITER_RETURN_GAMMA=0.25 MULTI_SESSION_WRITER_QD_LOCAL_EDITS=true MULTI_SESSION_RETENTION_EXAM_SLOTS=64
@@ -14,7 +15,7 @@ export WRITER_FOLLOWUP_THINK_FIRST=true
 export SOLVER_TASK_ANSWER_CONTRACT=true
 export SOLVER_SEARCH_EFFICIENCY_PENALTY=0.0
 
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
 export REF_PARAM_OFFLOAD=false
 export ROLLOUT_TP=1
 export ULYSSES_SP=1
@@ -23,13 +24,13 @@ export FREE_CACHE_ENGINE=False
 export ROLLOUT_GPU_MEM_UTIL=0.45
 export ROLLOUT_MAX_BATCHED_TOKENS=65536
 export SGLANG_MAX_RUNNING_REQUESTS=256
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
 export TOOL_TOPK=36
 export MEMORY_EMBEDDING_DEVICE=cpu
 
 # OFFICIAL 973-Q LOCKED TEST FOR PAPER TABLE 1 — Qwen3-8B global_step_25 (54.99 val!)
 export VAL_ONLY=True
-export VAL_FILE=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/data/streams/stage4_small_writer_test.parquet
+export VAL_FILE=$MEMSP_WORKSPACE/memory-self-play/data/streams/stage4_small_writer_test.parquet
 export SPLIT_CONTRACT=diagnostic
 export FINAL_TEST_FILE=
 export VALIDATION_TRAIN_MONITOR_EVERY=0
@@ -38,10 +39,10 @@ export VALIDATION_SYNTH_ALL_QTYPES=true
 export VALIDATION_SYNTH_GREEDY=true
 
 export RESUME_MODE=resume_path
-export RESUME_FROM_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/outputs/paper_20261201_608691_h200_q8b_v17_T6_s20_to_25_lr1e6/ckpt/global_step_25
+export RESUME_FROM_PATH=$MEMSP_WORKSPACE/memory-self-play/outputs/paper_20261201_608691_h200_q8b_v17_T6_s20_to_25_lr1e6/ckpt/global_step_25
 export TOTAL_STEPS=25
 export LOGGER=console
 
 export RUN=test_20261201_608691_q8b_lockedtest_s25_bgelarge_topk36_f3
-export STAGED_SRC=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/outputs/analysis/starvation_fixes_20261117/source_v17_nov24_f3
+export STAGED_SRC=$MEMSP_WORKSPACE/memory-self-play/outputs/analysis/starvation_fixes_20261117/source_v17_nov24_f3
 bash "$STAGED_SRC/scripts/launch_real_training.sh" "$RUN" "$STAGED_SRC"

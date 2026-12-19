@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -23,7 +24,7 @@ export ROLLOUT_MAX_BATCHED_TOKENS=32768
 export SGLANG_MAX_RUNNING_REQUESTS=128
 export REF_PARAM_OFFLOAD=true
 
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
 export MEMORY_EMBEDDING_DEVICE=cpu
 export TOOL_TOPK=36
 export WRITER_SIZE_COST_LAMBDA=0.05

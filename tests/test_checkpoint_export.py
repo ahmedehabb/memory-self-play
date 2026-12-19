@@ -25,7 +25,7 @@ TRAIN_LAUNCHER = ROOT / "examples" / "memsp" / "train_s4_scratch.sh"
 REAL_LAUNCHER = ROOT / "scripts" / "launch_real_training.sh"
 VERL_ROOT = Path(os.environ.get(
     "SSP_VERL_ROOT",
-    "/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/staged_verl_20261006_gspo_clip",
+    os.environ.get("MEMSP_WORKSPACE", os.path.expanduser("~/memsp_workspace")) + "/staged_verl_20261006_gspo_clip",
 ))
 
 

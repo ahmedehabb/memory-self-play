@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -25,7 +26,7 @@ export FREE_CACHE_ENGINE=True
 export ROLLOUT_GPU_MEM_UTIL=0.35
 export ROLLOUT_MAX_BATCHED_TOKENS=32768
 export SGLANG_MAX_RUNNING_REQUESTS=128
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
 export TOOL_TOPK=36
 export MEMORY_EMBEDDING_DEVICE=cpu
 
@@ -53,7 +54,7 @@ export SESSIONS_PARQUET="$REPO/data/streams/ood_eval_msc_membench_sessions_20261
 bash "$STAGED_SRC/scripts/launch_real_training.sh" "eval_20261205_625475_ood_membench_q4b_locomo_s20" "$STAGED_SRC"
 
 # 3) LME-S (100 streams) — use bge-small on CPU for LME's 5x longer turns to prevent /search timeout
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-small-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-small-en-v1.5
 export VAL_FILE="$REPO/data/streams/open_mix_eval_lme_test_20261102.parquet"
 export SESSIONS_PARQUET="$REPO/data/streams/open_mix_sessions_20261102.parquet"
 bash "$STAGED_SRC/scripts/launch_real_training.sh" "eval_20261205_625475_ood_lme_q4b_locomo_s20" "$STAGED_SRC"

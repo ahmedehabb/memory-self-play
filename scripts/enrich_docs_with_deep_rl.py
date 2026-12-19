@@ -5,7 +5,7 @@ RL & training-dynamics sections backed by real curves.csv runs."""
 import base64
 from pathlib import Path
 
-REPO = Path("/mnt/vast/home/ym56kacy/workspace_mem/memory/workspace_memoryselfplay/memory-self-play")
+REPO = Path(__file__).resolve().parents[1]
 FIG_DIR = REPO / "docs" / "figures"
 
 

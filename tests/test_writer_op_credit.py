@@ -5,6 +5,7 @@ touch spans hold the question's evidence, by citation precision), and that op's 
 sequence advantage plus a residual built from its own credit with baselines from the OTHER branches.
 Off by default; with the flag off the writer's advantages are bit-identical to before.
 """
+import os
 import inspect
 import json
 import random
@@ -31,7 +32,7 @@ from quarl.memsp.writer_op_credit import (
 )
 
 _QWEN3 = Path(
-    "/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/"
+    os.environ.get("MEMSP_WORKSPACE", os.path.expanduser("~/memsp_workspace")) + "/hf_home/hub/"
     "models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
 )
 

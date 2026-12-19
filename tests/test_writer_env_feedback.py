@@ -5,6 +5,7 @@ is answered with loss-masked <information> feedback naming each operation; the
 writer continues the same reply with a follow-up transaction, and the trainer
 applies the reply as one equivalent transaction (one write, one credit).
 """
+import os
 import json
 from types import SimpleNamespace
 
@@ -894,7 +895,7 @@ def test_per_row_sampling_reaches_the_rollout_request(monkeypatch):
 
 # 2026-10-15: memsp.writer_prompt_style=budget (stage2_prompts.WRITER_BUDGET_*).
 _QWEN3_TOKENIZER = (
-    "/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/"
+    os.environ.get("MEMSP_WORKSPACE", os.path.expanduser("~/memsp_workspace")) + "/hf_home/hub/"
     "models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
 )
 

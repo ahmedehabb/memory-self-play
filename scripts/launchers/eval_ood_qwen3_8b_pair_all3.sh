@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
 cd "$REPO"
 source "$REPO/outputs/analysis/starvation_fixes_20261117/common_v16.env"
 
@@ -15,7 +16,7 @@ export WRITER_FOLLOWUP_THINK_FIRST=true
 export SOLVER_TASK_ANSWER_CONTRACT=true
 export SOLVER_SEARCH_EFFICIENCY_PENALTY=0.0
 
-export ACTOR_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+export ACTOR_PATH=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
 export REF_PARAM_OFFLOAD=true
 export MAX_PROMPT_LENGTH=32768
 export MAX_RESPONSE_LENGTH=8192
@@ -40,8 +41,8 @@ export VALIDATION_SYNTH_GREEDY=true
 export LOGGER=console
 export STAGED_SRC="$REPO"
 
-BGE_LARGE=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5
-BGE_SMALL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-small-en-v1.5
+BGE_LARGE=$MEMSP_WORKSPACE/models/bge-large-en-v1.5
+BGE_SMALL=$MEMSP_WORKSPACE/models/bge-small-en-v1.5
 
 # =========================================================================
 # PART A: Qwen3-8B + MemSP (s25) — Table 2 OOD (MSC-QA, MemBench, LME-S)

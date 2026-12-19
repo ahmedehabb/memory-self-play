@@ -16,6 +16,7 @@ validation rebuilds), ``review_writer_transaction`` (the store answer the rollou
 and ``merged_writer_transaction`` (how the trainer turns an answered reply into one write). Token
 counts use the real Qwen3 tokenizer everywhere (the tests skip when it is not on this machine).
 """
+import os
 import asyncio
 import json
 import math
@@ -52,7 +53,7 @@ from quarl.memsp.writer_env import (
 from quarl.tool import memory_server
 
 _QWEN3 = Path(
-    "/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/"
+    os.environ.get("MEMSP_WORKSPACE", os.path.expanduser("~/memsp_workspace")) + "/hf_home/hub/"
     "models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218"
 )
 

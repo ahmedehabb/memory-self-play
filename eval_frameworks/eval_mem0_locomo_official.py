@@ -333,7 +333,7 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:30000/v1")
     ap.add_argument("--model", required=True)
     ap.add_argument("--embed-model",
-                    default="/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-large-en-v1.5")
+                    default=os.environ.get("MEMSP_WORKSPACE", os.path.expanduser("~/memsp_workspace")) + "/models/bge-large-en-v1.5")
     ap.add_argument("--embed-device", default="cpu")
     ap.add_argument("--locomo-json", default=str(REPO_ROOT / "data/raw/locomo10.json"))
     ap.add_argument("--out-dir", required=True)

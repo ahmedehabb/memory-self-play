@@ -2,7 +2,7 @@
 
 Tracked copies of the exact Slurm launcher scripts (`outputs/.launch_*.sh`, which are gitignored under `outputs/`) used to reproduce Tables 1–4 in `docs/PAPER_TABLES.md`.
 
-All scripts wrap `scripts/launch_real_training.sh` (or `eval_frameworks/eval_{mem0,amem}_locomo.py`). Update `REPO`, `ACTOR_PATH`, and `MEMORY_EMBEDDING_MODEL` paths if running on a different cluster.
+All scripts wrap `scripts/launch_real_training.sh` (or `eval_frameworks/eval_{mem0,amem}_locomo.py`). Set `MEMSP_WORKSPACE` to the directory that holds the repository, models and checkpoints (default `~/memsp_workspace`).
 
 ## Table 1 — Scaling (`Qwen3-4B` & `Qwen3-8B`)
 - `train_qwen3_4b_v17_t6_scratch.sh` — Canonical `Qwen3-4B` from-scratch `v17-T6` (`53.15` locked test).

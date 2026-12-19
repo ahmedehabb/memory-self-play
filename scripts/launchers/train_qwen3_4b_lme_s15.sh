@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-cd /mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
-source /mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/outputs/analysis/starvation_fixes_20261117/common_v16.env
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+cd $MEMSP_WORKSPACE/memory-self-play
+source $MEMSP_WORKSPACE/memory-self-play/outputs/analysis/starvation_fixes_20261117/common_v16.env
 
 export QPROP_VALIDITY_REWARD=0.3 QPROP_ADV_PER_TYPE_STD=true MULTI_SESSION_QGEN_FIXES_20261117=true MULTI_SESSION_ORDER_TASK_ENV=false MULTI_SESSION_ORDER_DATED_CANDIDATES=8 SELF_JUDGE_CHOICE_RULE=true MULTI_SESSION_LIST_GATE_V_ADVISORY=true
 export MULTI_SESSION_PROPOSER_IN_EPISODE_MIN_FRACTION=0.7 MULTI_SESSION_VALID_QUESTIONS_PER_SESSION=8 MULTI_SESSION_PROPOSER_MAX_REFILL_ROUNDS=2 MULTI_SESSION_PROPOSER_REFILL_PER_SESSION=true MULTI_SESSION_PROPOSER_REFILL_MAX_SLOTS=64 MULTI_SESSION_WRITER_RETURN_GAMMA=0.25 MULTI_SESSION_WRITER_QD_LOCAL_EDITS=true MULTI_SESSION_RETENTION_EXAM_SLOTS=16
@@ -10,8 +11,8 @@ export PREFIX_BUDGET_RATIO=0.40 VALIDATION_REFERENCE_BUDGET_RATIO=0.0 MAX_ACTOR_
 export STAGE4_QUOTA="{single_hop:0.334,multi_hop:0.333,temporal:0.333}"
 
 # PAPER TABLE 1 — Raw Conversation Sources: Qwen3-4B + MemSP on LongMemEval raw (final 2 steps: s13 -> s15 on 4x H200!)
-export TRAIN_FILE=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/data/streams/open_mix_train_lme_stride2_20261122.parquet
-export SESSIONS_PARQUET=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/data/streams/open_mix_sessions_20261102.parquet
+export TRAIN_FILE=$MEMSP_WORKSPACE/memory-self-play/data/streams/open_mix_train_lme_stride2_20261122.parquet
+export SESSIONS_PARQUET=$MEMSP_WORKSPACE/memory-self-play/data/streams/open_mix_sessions_20261102.parquet
 export MULTI_SESSION_PROPOSER_CONTEXT_SESSIONS=2
 export MULTI_SESSION_LIST_RELATED_TURNS=4
 export PROPOSER_SEARCH_TOPK=6
@@ -33,7 +34,7 @@ export REF_PARAM_OFFLOAD=false
 export ACTOR_OPTIMIZER_OFFLOAD=false
 export VERL_ADAMW_FUSED=1
 
-export MEMORY_EMBEDDING_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/models/bge-small-en-v1.5
+export MEMORY_EMBEDDING_MODEL=$MEMSP_WORKSPACE/models/bge-small-en-v1.5
 export MEMORY_EMBEDDING_DEVICE=cpu
 export TOOL_TOPK=36
 export WRITER_SIZE_COST_LAMBDA=0.05
@@ -48,7 +49,7 @@ export VALIDATION_SYNTH_ALL_QTYPES=true
 export VALIDATION_SYNTH_GREEDY=true
 
 export RESUME_MODE=resume_path
-export RESUME_FROM_PATH=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/outputs/paper_20261202_608691_h200_q4b_lme_v17_T6_r10_to_15/ckpt/global_step_13
+export RESUME_FROM_PATH=$MEMSP_WORKSPACE/memory-self-play/outputs/paper_20261202_608691_h200_q4b_lme_v17_T6_r10_to_15/ckpt/global_step_13
 export TOTAL_STEPS=15
 export SAVE_FREQ=1
 export TEST_FREQ=5
@@ -57,5 +58,5 @@ export VAL_BEFORE_TRAIN=False
 export LOGGER=console,tensorboard,wandb
 
 export RUN=paper_20261202_625839_h200_q4b_lme_v17_T6_r13_to_15
-export STAGED_SRC=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play/outputs/analysis/starvation_fixes_20261117/source_v17_nov24_f3
+export STAGED_SRC=$MEMSP_WORKSPACE/memory-self-play/outputs/analysis/starvation_fixes_20261117/source_v17_nov24_f3
 bash "$STAGED_SRC/scripts/launch_real_training.sh" "$RUN" "$STAGED_SRC"

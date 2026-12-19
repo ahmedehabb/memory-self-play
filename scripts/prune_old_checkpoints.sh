@@ -26,6 +26,7 @@
 # already active before that default landed, and for the fact that the
 # rotation resets on every resume.
 set -euo pipefail
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 for run_ckpt_dir in outputs/train_*/ckpt; do
@@ -79,4 +80,4 @@ for run_ckpt_dir in outputs/train_*/ckpt; do
 done
 
 echo "--- quota now ---"
-df -h /mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay
+df -h "$MEMSP_WORKSPACE"

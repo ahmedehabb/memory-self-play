@@ -4,7 +4,7 @@ from quarl.utils.chat_template import QuarkChatTemplate
 
 
 MINISTRAL_SNAPSHOT = (
-    "/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/"
+    os.environ.get("MEMSP_WORKSPACE", os.path.expanduser("~/memsp_workspace")) + "/"
     "hf_home/hub/models--mistralai--Ministral-3-3B-Instruct-2512/snapshots/"
     "b35d4dfe56c142746f54dbd64f579faab2744308"
 )

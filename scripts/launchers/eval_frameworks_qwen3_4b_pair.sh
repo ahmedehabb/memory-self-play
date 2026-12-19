@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
-REPO=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/memory-self-play
-SSP_PY=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/conda_env/ssp_upstream/bin/python
-EVAL_PY=/mnt/vast/home/ym56kacy/miniconda3/envs/eval/bin/python
-BASE_MODEL=/mnt/vast/workspaces/cot_pixel_prediction/memory/workspace_memoryselfplay/hf_home/hub/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
+MEMSP_WORKSPACE="${MEMSP_WORKSPACE:-$HOME/memsp_workspace}"
+REPO=$MEMSP_WORKSPACE/memory-self-play
+SSP_PY=$MEMSP_WORKSPACE/conda_env/ssp_upstream/bin/python
+EVAL_PY=$HOME/miniconda3/envs/eval/bin/python
+BASE_MODEL=$MEMSP_WORKSPACE/hf_home/hub/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
 MEMSP_MODEL="$REPO/outputs/confirm_20261128_567367_q4b_final_v17_T6_bgelarge_topk36_scratch/ckpt/global_step_20/actor/huggingface"
 
 cd "$REPO"
