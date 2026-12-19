@@ -1,4 +1,4 @@
-# Memory Self-Play (MemSP)
+# Memory Self-Play: Self-Evolving Memory Agents That Push Their Own Frontier
 
 Memory Self-Play trains language models to manage long-term conversational memory with reinforcement learning. The same model writes a compact memory, generates and verifies questions grounded in the dialogue, and answers from retrieved memory. It generates its training supervision from raw conversations. Benchmark question–answer pairs are used for validation and testing.
 
