@@ -19,7 +19,8 @@ All scripts wrap `scripts/launch_real_training.sh` (or `eval_frameworks/eval_{me
 - `train_llama32_3b_kl005_stabilized.sh` & `eval_lockedtest_llama32_3b_base.sh` — `Llama-3.2-3B-Instruct` base & stabilized training.
 
 ## Table 1 — Transfer Across Memory Frameworks (`Mem0 v1.0.11` & `A-Mem`)
-- `eval_mem0_qwen3_8b_pair.sh` — `Qwen3-8B` Base (`18.18`) vs `+ MemSP s25` (`22.42`, `+4.24`).
+- `eval_mem0_official_qwen3_8b_pair.sh` — **paper version.** Official Mem0 LoCoMo protocol (`eval_frameworks/eval_mem0_locomo_official.py`): `Qwen3-8B` Base (`36.21`) vs `+ MemSP s25` (`36.64`). Override `BASE_MODEL`/`MEMSP_MODEL`/`BASE_LABEL`/`MEMSP_LABEL` for `Qwen3-4B` (Base `36.98` vs `+ MemSP s20` `38.94`).
+- `eval_mem0_qwen3_8b_pair.sh` — superseded (non-official protocol): `Qwen3-8B` Base (`18.18`) vs `+ MemSP s25` (`22.42`).
 - `eval_amem_qwen3_8b_pair.sh` — `Qwen3-8B` Base (`37.53`) vs `+ MemSP s25` (`40.63`, `+3.10`).
 - `eval_frameworks_qwen3_4b_pair.sh` — `Qwen3-4B` Base vs `+ MemSP s20` on both `Mem0` and `A-Mem`.
 

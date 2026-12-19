@@ -8,7 +8,7 @@ Two kinds of number appear here and must not be mixed in one row:
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), `bge-large-en-v1.5`, top-36 retrieval, budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 - **Canonical Qwen3-4B + MemSP row used across Tables 1–3:** `v17-T6` from-scratch `best_step_20` = **53.15** (`maj 53.37`; 3-eval-seed mean **53.52 ± 0.75**). See the dedicated **Seed & Stability Analysis** tables below for full training-seed vs. inference-seed variance.
 
-Last updated: 2026-12-14 12:06 UTC.
+Last updated: 2026-12-19 (official-protocol Mem0 rows; LLM-as-a-Judge).
 
 ---
 
@@ -61,18 +61,32 @@ Last updated: 2026-12-14 12:06 UTC.
 > - **Llama-3.2-3B-Instruct:** dev-selected `best_step_10` achieves 11.49 (+3.50, `valWval=97.78`, `bankOr=37.87`). Unstabilized `global_step_20` collapsed to 8.78 (`valWval=0.00`, `bankOr=0.00`); stabilization (`KL=0.05, lr=1.5e-6, writer×0.5`) prevents collapse at `s20` (`9.92`, `valWval=92.22`).
 > - **SmolLM3-3B base:** writes a valid memory update in only 20% of sessions (malformed JSON / code fences, 7.8k store tokens vs. Qwen3-4B base 91%); MemSP lifts validity and score from 8.42 → 25.46.
 
-### Transfer across memory frameworks (Qwen3-8B primary; Qwen3-4B reference)
+### Transfer across memory frameworks (Qwen3-8B in the paper; Qwen3-4B reference)
+
+Mem0 rows use the **official Mem0 LoCoMo protocol** (`eval_frameworks/eval_mem0_locomo_official.py`, launcher `scripts/launchers/eval_mem0_official_qwen3_8b_pair.sh`): one store per speaker with user/assistant roles swapped, 2 messages per `add()` with the session date as `timestamp` metadata, native ADD/UPDATE/DELETE/NONE, top-10 memories per speaker shown as `{timestamp}: {memory}`, official answer prompt plus a short-answer instruction. Same model for extraction, updates and answering; `bge-large-en-v1.5`; Qwen3 thinking off (thinking on makes the extraction step return empty JSON). Outputs: `outputs/eval_frameworks/mem0official_full_qwen3_{8b_base,8b_memsp_s25,4b_base,4b_memsp_s20}/` on TUD.
 
 | Framework | Multi-hop | Open domain | Single hop | Temporal | Overall |
 |---|---:|---:|---:|---:|---:|
-| Mem0 (`v1.0.11`, `Qwen3-8B` base, 647 ADD / 61 UPD / 2 DEL) | 25.43 | 10.95 | 22.08 | 3.27 | 18.18 |
-| + MemSP (`v1.0.11`, `Qwen3-8B s25`, 743 ADD / 57 UPD / 6 DEL) | 23.65 | **19.74** | **27.61** | **7.84** | **22.42** (`+4.24`) |
+| Mem0 (`v1.0.11` official protocol, `Qwen3-8B` base, 6308 ADD / 1601 UPD / 99 DEL) | 27.13 | 15.59 | **40.01** | 39.36 | 36.21 |
+| + MemSP (`v1.0.11` official protocol, `Qwen3-8B s25`, 7170 ADD / 1720 UPD / 136 DEL) | **29.07** | **16.40** | 39.35 | **41.37** | **36.64** (`+0.43`) |
 | A-Mem (`WujiangXu/A-mem`, `Qwen3-8B` base, 180 notes / 173 evolutions) | 28.23 | 19.73 | 43.06 | 35.33 | 37.53 |
 | + MemSP (`WujiangXu/A-mem`, `Qwen3-8B s25`, 180 notes / 179 evolutions) | **30.88** | **23.78** | **46.08** | **38.79** | **40.63** (`+3.10`) |
-| Mem0 (`v1.0.11`, `Qwen3-4B` base, 724 ADD / 69 UPD / 2 DEL) | 21.93 | 10.26 | 26.54 | 7.93 | 20.99 |
-| + MemSP (`v1.0.11`, `Qwen3-4B scratch s20`, 697 ADD / 52 UPD / 1 DEL) | **24.32** | **13.90** | 26.10 | 7.15 | **21.21** (`+0.22`) |
+| Mem0 (`v1.0.11` official protocol, `Qwen3-4B` base, 4698 ADD / 1126 UPD / 51 DEL) | **30.75** | 16.83 | 39.60 | 40.82 | 36.98 |
+| + MemSP (`v1.0.11` official protocol, `Qwen3-4B scratch s20`, 5960 ADD / 1460 UPD / 41 DEL) | 30.54 | **20.49** | **42.65** | **41.17** | **38.94** (`+1.96`) |
 | A-Mem (`WujiangXu/A-mem`, `Qwen3-4B` base, 180 notes / 167 evolutions) | 39.27 | 12.25 | 52.38 | 37.54 | 44.73 |
 | + MemSP (`WujiangXu/A-mem`, `Qwen3-4B scratch s20`, 180 notes / 177 evolutions) | 22.62 | **12.96** | 38.56 | 30.40 | 32.62 (`-12.11`; 4B specializes more tightly than 8B) |
+
+Paper Table 1 shows the two Qwen3-8B pairs; the Qwen3-4B pairs are quoted in the text.
+
+### LLM-as-a-Judge (J) on the LoCoMo locked test (paper Table 2)
+
+Memory-R2 protocol (Appendix C.1, Figure 9): `gpt-4o-mini`, temperature 0, binary CORRECT/WRONG, JSON `label`. Script: `eval_frameworks/llm_judge_locomo.py` (key from `OPENAI_API_KEY` only). Judged predictions are the canonical locked-test checkpoints: `test_20261130_578545_q4b_lockedtest_confirm4b_scratch_s20_bgelarge_f3/val/step_0020.jsonl` and `test_20261201_608691_q8b_lockedtest_s25_bgelarge_topk36_f3/val/step_0025.jsonl`. 0 judge errors.
+
+| Model | F1 | B1 | Multi-hop J | Open domain J | Single hop J | Temporal J | **J** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen3-4B + MemSP (`v17-T6` s20) | 53.15 | 48.12 | 75.44 | 51.79 | 83.36 | 72.86 | **78.01** |
+| Qwen3-8B + MemSP (s25) | 54.75 | 49.72 | 76.61 | 42.86 | 82.82 | 76.38 | **78.11** |
+| Memory-R2 (reported) | 50.60 | 44.01 | | | | | 80.99 |
 
 ### Performance across memory budgets (Qwen3-8B & Qwen3-4B + MemSP)
 
@@ -171,6 +185,17 @@ Separates **end-to-end RL training-seed variance** (independent from-scratch run
 ---
 
 ## Archive — Supplementary, Intermediate & Legacy Locked-Test Rows (Zero-Loss Log)
+
+### Superseded: Mem0 under the earlier non-official protocol (do not use in the paper)
+
+Whole session sent as one user message, a single shared store, no timestamps (Mem0's extraction prompt then stamps facts with `datetime.now()`), answers without dates, Qwen3 thinking on (55 empty predictions from truncation). Temporal F1 collapses to 3–8 as a result. Script: `eval_frameworks/eval_mem0_locomo.py`.
+
+| Framework | Multi-hop | Open domain | Single hop | Temporal | Overall |
+|---|---:|---:|---:|---:|---:|
+| Mem0 (`Qwen3-8B` base, 647 ADD / 61 UPD / 2 DEL) | 25.43 | 10.95 | 22.08 | 3.27 | 18.18 |
+| + MemSP (`Qwen3-8B s25`, 743 ADD / 57 UPD / 6 DEL) | 23.65 | 19.74 | 27.61 | 7.84 | 22.42 |
+| Mem0 (`Qwen3-4B` base, 724 ADD / 69 UPD / 2 DEL) | 21.93 | 10.26 | 26.54 | 7.93 | 20.99 |
+| + MemSP (`Qwen3-4B scratch s20`, 697 ADD / 52 UPD / 1 DEL) | 24.32 | 13.90 | 26.10 | 7.15 | 21.21 |
 
 All intermediate checkpoints, repeat evals, and legacy rows moved out of the main tables so Tables 1–4 stay clean without losing any recorded numbers:
 
