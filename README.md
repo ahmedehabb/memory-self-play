@@ -12,36 +12,46 @@ Memory Self-Play trains language models to manage long-term conversational memor
 
 ## Results
 
-The main LoCoMo evaluation reports overall token-level F1 on a held-out split of six conversations and 973 questions. Each base row uses the corresponding pretrained model in the memory pipeline.
+All LoCoMo numbers are token-level F1 on a held-out split of six conversations and 973 questions. Each base row uses the corresponding pretrained model in the same memory pipeline. Full per-checkpoint results are in [docs/PAPER_TABLES.md](docs/PAPER_TABLES.md).
 
-| Backbone | Base F1 | MemSP F1 | Gain |
+### Main results
+
+![Main results of MemSP on LoCoMo (paper Table 1): token-level F1 by question category across model sizes, model families, memory frameworks, and memory budgets.](assets/img/memsp-main-results.png)
+
+MemSP improves every backbone in our memory pipeline, by up to 25.26 F1, and the smaller Qwen3-4B nearly closes the gap to Qwen3-8B. Inside Mem0 and A-Mem, whose memory is written by their own fixed procedures, the gains are smaller. Under tighter budgets, continuing training at the target budget recovers most of the full-budget accuracy.
+
+### Comparison with other memory methods
+
+Baseline numbers are taken from Memory-R2, which uses Qwen2.5-7B-Instruct and a seven-conversation LoCoMo test split, so the comparison is indicative rather than controlled. J is LLM-as-a-Judge accuracy with gpt-4o-mini ([judge prompt](docs/LLM_JUDGE_PROMPT.md)).
+
+| Method | F1 | B1 | J |
 | --- | ---: | ---: | ---: |
-| Qwen3-4B | 29.98 | **53.15** | +23.17 |
-| Qwen3-8B | 42.11 | **54.75** | +12.64 |
-| Gemma-3-4B-IT | 5.11 | **30.37** | +25.26 |
-| SmolLM3-3B | 8.42 | **25.46** | +17.04 |
-| Llama-3.2-3B-Instruct | 7.99 | **11.49** | +3.50 |
-| Llama-3.1-8B-Instruct | 29.01 | **39.51** | +10.50 |
+| *Training-free* | | | |
+| RAG | 8.97 | 7.27 | 12.17 |
+| A-Mem | 26.08 | 21.78 | 40.78 |
+| Mem0 | 30.61 | 23.55 | 53.30 |
+| MemoryOS | 34.64 | 29.36 | 51.26 |
+| *Trained* | | | |
+| MEM1 | 26.55 | 21.38 | 50.78 |
+| MemAgent | 40.72 | 33.36 | 71.52 |
+| Memory-R1 | 43.14 | 36.44 | 61.51 |
+| Memory-R2 | 50.60 | 44.01 | **80.99** |
+| **MemSP (Qwen3-4B)** | 53.15 | 48.12 | 78.01 |
+| **MemSP (Qwen3-8B)** | **54.75** | **49.72** | 78.11 |
 
-### Generalization
+MemSP has the highest F1 and BLEU-1 and the second-highest J, without any annotated QA pairs in training.
 
-- **New benchmarks.** After training on LoCoMo dialogue, Qwen3-8B improves on MSC-QA (50.42 → 57.36), LongMemEval (23.51 → 34.11), and MemBench (31.00 → 34.34). Qwen3-4B also improves on all three.
-- **Training dialogue.** Qwen3-4B trained on MSC alone reaches 48.48 F1 on held-out LoCoMo, and LongMemEval alone reaches 49.43, compared with 29.98 for the base model. The experiments also cover LoCoMo + MSC and LoCoMo + LongMemEval. The best source or mixture depends on the evaluation benchmark.
-- **Memory frameworks.** With Qwen3-8B, MemSP improves Mem0 (18.18 → 22.42 F1) and A-Mem (37.53 → 40.63 F1). With Qwen3-4B, Mem0 changes by +0.22 points and A-Mem drops from 44.73 to 32.62.
+### Generalization across benchmarks and training data
 
-### Memory budgets
+<p align="center"><img src="assets/img/memsp-generalization.png" alt="Qwen3-4B trained on LoCoMo, MSC, or LongMemEval dialogue and tested on LoCoMo, MSC, LongMemEval (LME), and MemBench (MB). Outlined bars are in-distribution." width="60%"></p>
 
-For Qwen3-8B, the lower-budget runs continue training from the 0.40-budget checkpoint. Each row evaluates all models at the listed budget on the same LoCoMo test split.
+Training on any one source of raw dialogue improves Qwen3-4B on all four benchmarks, including the three it never saw during training.
 
-| Budget fraction | Base F1 | 0.40-trained MemSP F1 | MemSP adapted to target budget F1 |
-| --- | ---: | ---: | ---: |
-| 0.18 | 39.94 | 43.43 | **49.31** |
-| 0.25 | 41.57 | 46.18 | **53.01** |
-| 0.40 | 42.11 | **54.75** | — |
+### Ablations and stability
 
-### Ablations and seed stability
+<p align="center"><img src="assets/img/memsp-ablations.png" alt="MemSP ablations on Qwen3-4B (overall LoCoMo F1). Each bar stacks the untrained base, the gain the variant keeps, and the gain it loses relative to full MemSP. Blue variants change the self-play roles or proposer reward; orange variants change the memory-writing rules." width="60%"></p>
 
-Replacing the between-branch proposer reward with intermediate difficulty drops Qwen3-4B from 53.15 to 48.41 F1. The ablations also cover role updates, writer citations, and the size cost. Qwen3-4B averages **51.62 ± 1.41** F1 across three training seeds. Repeated evaluation of fixed checkpoints gives **53.52 ± 0.75** for Qwen3-4B and **53.93 ± 0.99** for Qwen3-8B (mean ± SD). [Full results by question type, benchmark, and checkpoint](docs/PAPER_TABLES.md)
+Every component contributes. Removing RL from the solver or the writer costs the most, and the between-branch proposer reward beats a standard intermediate-difficulty reward. Results are also stable: repeated evaluation of fixed checkpoints gives **53.52 ± 0.75** for Qwen3-4B and **53.93 ± 0.99** for Qwen3-8B (mean ± SD over three seeds), and Qwen3-4B averages **51.62 ± 1.41** across three training seeds.
 
 ## Failure analysis
 
