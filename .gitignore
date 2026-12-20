@@ -132,9 +132,10 @@ presentations/
 t.py
 wandb/
 
-# Claude Code auto-memory (personal, machine-local, relocated off $HOME quota)
+# Agent / editor local state
 .claude/memory/
 .claude/settings.local.json
+.codex/
 
 # LongMemEval raw datasets: public downloads, not repo content. longmemeval_m is
 # 2.6 GB, over GitHub's 2 GB per-file LFS ceiling, so tracking it made `git push`
