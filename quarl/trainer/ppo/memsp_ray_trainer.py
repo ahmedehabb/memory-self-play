@@ -8980,8 +8980,7 @@ class MemSPRayTrainer(SSPRayPPOTrainer):
         "<answer>...</answer>. "
     )
     # norules9 (2026-09-28): targets post-reading indecision loops (empty answers).
-    # memsp.solver_commit_rule (default false since 2026-09-29) adds it when true; see handoff
-    # "norules9 (solver commit rule) vs norules7".
+    # memsp.solver_commit_rule (default false since 2026-09-29) adds it when true.
     SOLVER_COMMIT_RULE = (
         "Weigh the evidence once: when two answers or wordings seem possible, choose the one the "
         "entries state most directly and write it; do not re-debate completeness or wording."

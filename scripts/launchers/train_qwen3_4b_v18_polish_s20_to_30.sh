@@ -41,7 +41,7 @@ export SGLANG_MAX_RUNNING_REQUESTS=128
 export REF_PARAM_OFFLOAD=true
 
 # =========================================================================
-# HILL-CLIMB ARM 3 (Complementary to hk2's Control & MH-0.45 Polish):
+# HILL-CLIMB ARM 3 (Complementary to the Control & MH-0.45 Polish):
 # Seed 1 s20 (53.15) -> s30 with:
 #   - Gentle size cost: lam=0.02, free_fill=0.85
 #   - Asymmetric role LR damping (from fig_d3 gradient cosine): writer x 0.5, proposer x 0.25

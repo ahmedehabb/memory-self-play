@@ -1,10 +1,10 @@
 # Paper tables — status
 
-Source of the layout: `required.jpeg` (repo root). F1 × 100 on LoCoMo by question type.
+F1 × 100 on LoCoMo by question type.
 
 Two kinds of number appear here and must not be mixed in one row:
 
-- **paper** — the entry already in the paper draft (older pipeline, older evaluation).
+- **paper** — an earlier pipeline and evaluation, kept for reference.
 - **current** — this pipeline, LOCKED TEST split (conv-41/42/44/47/48/50, 973 questions), `bge-large-en-v1.5`, top-36 retrieval, budget 0.40 unless stated. One evaluation run has a standard error of about 1.6 points.
 - **Canonical Qwen3-4B + MemSP row used across Tables 1–3:** `v17-T6` from-scratch `best_step_20` = **53.15** (`maj 53.37`; 3-eval-seed mean **53.52 ± 0.75**). See the dedicated **Seed & Stability Analysis** tables below for full training-seed vs. inference-seed variance.
 
@@ -222,5 +222,4 @@ All intermediate checkpoints, repeat evals, and legacy rows moved out of the mai
 | r17 step 40 (budget 0.55) | 39.03 | 19.84 | 53.25 | 56.09 | 49.41 | 28,994 tokens |
 
 > **Additional historical notes preserved:**
-> - **8B dedicated low-budget runs (`0.25` / `0.18` adapted from `s25`, 10s):** previously noted as `HANDOFF TO hk2` (OOMs on 80GB H100; needs H200/GB200).
 > - **SmolLM3-3B early v16 step-5 note:** `train_20261122_567367_smollm3_v16_b040_cost010_free060_scratch_try2/ckpt/global_step_5` lifted writer validity from 20% → 52% and store from 7.8k → 35.7k tokens before later full 20-step `v17-T6` reached `25.46` (`maj 26.65`).

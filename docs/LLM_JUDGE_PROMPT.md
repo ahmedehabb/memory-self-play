@@ -1,6 +1,6 @@
 # LLM-as-a-Judge prompt (evaluation)
 
-Used for the LLM-as-a-Judge accuracy (J) in the paper's comparison with other memory methods (Table 2) and given as Prompt C.7 in the paper's appendix. It is the prompt of Memory-R2 (Appendix C.1, Figure 9), unchanged.
+Used for the LLM-as-a-Judge accuracy (J) in the paper's comparison with other memory methods (Table 2) and given as Prompt D.7 in the paper's appendix. It is the prompt of Memory-R2 (Appendix C.1, Figure 9), unchanged.
 
 - Judge model: `gpt-4o-mini`, temperature 0, JSON output (`response_format: json_object`).
 - The prompt is sent as a single user message; there is no system prompt.

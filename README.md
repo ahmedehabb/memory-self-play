@@ -1,4 +1,4 @@
-# Memory Self-Play: Self-Evolving Memory Agents That Push Their Own Frontier
+# Memory Self-Play: Self-Evolving Memory Agents That Learn from Raw Conversations Alone
 
 Memory Self-Play (MemSP) trains language models to manage long-term conversational memory with reinforcement learning. The same model writes a compact memory, generates and verifies questions grounded in the dialogue, and answers from retrieved memory. It generates its training supervision from raw conversations. Benchmark question–answer pairs are used for validation and testing.
 
@@ -12,7 +12,7 @@ Memory Self-Play (MemSP) trains language models to manage long-term conversation
 
 ## Results
 
-All LoCoMo numbers are token-level F1 on a held-out split of six conversations and 973 questions. Each base row uses the corresponding pretrained model in the same memory pipeline. Full per-checkpoint results are in [docs/PAPER_TABLES.md](docs/PAPER_TABLES.md).
+All LoCoMo numbers are token-level F1 on a held-out split of six conversations and 973 questions. Each base row uses the corresponding pretrained model in the same memory pipeline.
 
 ### Main results
 
@@ -51,13 +51,11 @@ Training on any one source of raw dialogue improves Qwen3-4B on all four benchma
 
 <p align="center"><img src="assets/img/memsp-ablations.png" alt="MemSP ablations on Qwen3-4B (overall LoCoMo F1). Each bar stacks the untrained base, the gain the variant keeps, and the gain it loses relative to full MemSP. Blue variants change the self-play roles or proposer reward; orange variants change the memory-writing rules." width="60%"></p>
 
-Every component contributes. Removing RL from the solver or the writer costs the most, and the between-branch proposer reward beats a standard intermediate-difficulty reward. Results are also stable: repeated evaluation of fixed checkpoints gives **53.52 ± 0.75** for Qwen3-4B and **53.93 ± 0.99** for Qwen3-8B (mean ± SD over three seeds), and Qwen3-4B averages **51.62 ± 1.41** across three training seeds.
+Every component contributes. Removing RL from the solver or the writer costs the most, and the between-branch proposer reward beats a standard intermediate-difficulty reward. Results are also stable: repeated evaluation of fixed checkpoints gives **53.52 ± 0.75** for Qwen3-4B and **53.93 ± 0.99** for Qwen3-8B (mean ± SD over three evaluation seeds), smaller than every ablation drop.
 
-## Failure analysis
+### Diagnostics
 
-The paper examines memory evidence lost during training, reward designs that give weak or misleading feedback, invalid questions that escape verification, and coupled writer–solver collapse. In one replay on 308 LoCoMo validation questions, changing only the solver improved F1 from 41.15 to 43.00, while changing only the memory bank lowered it to 30.36. The replay isolates the bank regression for those saved checkpoints. [Failure-analysis notes](docs/memsp_failure_modes_story.html)
-
-![Frozen-bank replay from the paper. Replacing the step-5 solver adds 1.85 F1, while replacing its memory bank costs 10.79 F1. Both banks were built at budget 0.25.](assets/img/memsp-bank-swap.png)
+The paper's appendices cover writer behavior under tighter budgets (Qwen3-4B runs at β = 0.18 and 0.25: the bank fills to about 95% and 83% of its cap, and a tighter budget does not increase attempted updates) and the writer collapse of Llama-3.2-3B-Instruct. Without stabilization its invalid writer outputs rise from 3% to 100% within eight steps. A larger KL coefficient, a lower learning rate and a halved writer loss weight prevent this but reach only 9.92 F1.
 
 ## Setup and entry points
 
